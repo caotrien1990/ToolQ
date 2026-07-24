@@ -1,0 +1,49 @@
+<start_of_turn>user
+You are a read-only data quality auditor for clau-mem/[Q]. Analyze these memory records.
+Return only a JSON array. Do not wrap in markdown. Do not execute or suggest direct DB writes.
+Allowed issue_type values: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+Each object must contain: raw_turn_id, issue_type, confidence, severity, reason, evidence_excerpt, suggested_action.
+Use suggested_action only as candidate labels: review, keep, merge_candidate, redistill_candidate, label_candidate.
+Important: angry/frustrated user turns are guardrail memory. Do not mark them as noise; use user_frustration_high.
+Only flag if confidence >= 0.6. Keep evidence short. Say unknown/not verified when data is missing.
+Records:
+[
+  {
+    "raw_turn_id": 4,
+    "writer": "claude",
+    "session_id": "46f336f3-8f54-4667-bec3-b3c63178cde6",
+    "project": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\0. Tr_MEDIA_BOT\\2. ROOM 2\\1. backend",
+    "source_ref": "C:\\Users\\ADMIN\\.claude\\projects\\D--0--TRIEN-1--DATA-DATA-5--VIBE-APP-1--APP-0--Tr-MEDIA-BOT-2--ROOM-2-1--backend\\46f336f3-8f54-4667-bec3-b3c63178cde6.jsonl:95",
+    "turn_index": 4,
+    "assistant_timestamp": "2026-06-18T06:13:48.557Z",
+    "prompt_excerpt": "<task-notification> <task-id>byqwhoo10</task-id> <tool-use-id>toolu_01MGmSK1athjZ9xZg2bZmywX</tool-use-id> <output-file>C:\\Users\\ADMIN\\AppData\\Local\\Temp\\claude\\D--0--TRIEN-1--DATA-DATA-5--VIBE-APP-1--APP-0--Tr-MEDIA-BOT-2--ROOM-2-1--backend\\46f336f3-8f54-4667-bec3-b3c63178cde6\\tasks\\byqwhoo10.output</output-file> <status>completed</status> <summary>Background command \"Dispatch OpeC root-cause scan Issue 1\" completed (exit code 0)</summary> </task-notification>",
+    "response_excerpt": "OpeC xong. Em đọc kết quả:",
+    "prompt_sha256": "5817af1df4a208af9a03efea0f8e9f6ad7aee440efb8a4d592f11edaaa317e86",
+    "response_sha256": "32be182139fee1f1bd02d81ea4f797e4c6594829986b25d99f8cbdca392cb04a",
+    "raw_status": "distilled",
+    "distill_count": 1,
+    "rag_count": 1,
+    "vector_count": 1,
+    "point_ids": [
+      "4"
+    ],
+    "subjects": [
+      "[A]/council"
+    ],
+    "verify_statuses": [
+      "ok"
+    ],
+    "moods": [
+      "neutral"
+    ],
+    "memory_tags": [],
+    "point_samples": [
+      "OpeC xong. Em đọc kết quả:"
+    ],
+    "rag_samples": [
+      "Subject: [A]/council\nSubtopic: <task-notification> <task-id>byqwhoo10</task-id> <tool-use-id>toolu_01MGmSK1athjZ9xZg2bZmywX</tool-use-id> ...\nWriter: claude\nProject: D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\0. Tr_MEDI"
+    ]
+  }
+]
+<end_of_turn>
+<start_of_turn>model

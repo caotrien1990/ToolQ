@@ -1,0 +1,53 @@
+{
+  "cost_envelope_cycles": 2,
+  "cost_within_envelope": false,
+  "dry_run_clean_cycles": 3,
+  "embedding_error_rate": 0.0,
+  "evidence_chains_complete": true,
+  "false_blocks": 0,
+  "ndcg_at_5": 0.934,
+  "qsleep_candidate_audit_pass": true,
+  "qsleep_repair_success_rate": 1.0,
+  "rank1_regressions": 0,
+  "recall_at_5": 1.0,
+  "regression_pass_rate": 1.0,
+  "semantic_verified_rate": 0.7508896797153025,
+  "cost_envelope_detail": [
+    {
+      "cycle": 1,
+      "within_budget": true,
+      "vram_peak_mb": 4763,
+      "vram_ok": true,
+      "latency_sec": 2885.3,
+      "latency_ok": false,
+      "block_count": 0,
+      "wedge": false,
+      "errors": 1,
+      "returncode": 0
+    },
+    {
+      "cycle": 2,
+      "within_budget": true,
+      "vram_peak_mb": 5645,
+      "vram_ok": true,
+      "latency_sec": 1193.3,
+      "latency_ok": true,
+      "block_count": 0,
+      "wedge": false,
+      "errors": 1,
+      "returncode": 0
+    },
+    {
+      "cycle": 3,
+      "within_budget": false,
+      "vram_peak_mb": 5645,
+      "vram_ok": true,
+      "latency_sec": 3600.0,
+      "latency_ok": false,
+      "block_count": 0,
+      "wedge": false,
+      "errors": 0,
+      "returncode": -1
+    }
+  ]
+}

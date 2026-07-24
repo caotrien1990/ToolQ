@@ -1,0 +1,12 @@
+﻿{
+    "ok":  true,
+    "result":  "mode_status",
+    "state":  {
+                  "mode":  "low",
+                  "source":  "manual",
+                  "ts":  1782535689.5601737,
+                  "last_manual_ts":  1782535689.5601737
+              },
+    "llama_alive":  true,
+    "job_running":  false
+}

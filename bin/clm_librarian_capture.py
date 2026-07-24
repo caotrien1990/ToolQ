@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Capture Claude/Codex user+assistant turns into a sidecar librarian DB.
+
+This intentionally does not modify claude-mem.db or claude-mem hooks. The
+existing clau-mem worker can keep capturing tool use while this sidecar stores
+assistant responses for later distill/RAG.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Any, Iterable
+
+from clm_text_integrity import IntegrityFinding, integrity_findings
+
+
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_CLAUDE_ROOT = Path.home() / ".claude" / "projects"
+DEFAULT_CODEX_ROOT = Path.home() / ".codex" / "sessions"
+SCHEMA_VERSION = 1
+ALLOWED_WRITERS = {"claude", "codex"}
+
+SECRET_PATTERNS = [
+    re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\b\s*[:=]\s*[^\s,;]+"),
+]
+
+
+@dataclass
+class Turn:
+    writer: str
+    session_id: str
+    project: str
+    source_path: str
+    source_line_start: int
+    source_line_end: int
+    source_user_id: str
+    source_assistant_id: str
+    turn_index: int
+    user_timestamp: str
+    assistant_timestamp: str
+    user_prompt: str
+    assistant_response: str
+
+
+@dataclass
+class DiscoveredFile:
+    path: Path
+    tail_window: bool = False
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def redact(text: str) -> tuple[str, bool]:
+    changed = False
+    redacted = text
+    for pattern in SECRET_PATTERNS:
+        new_text = pattern.sub("[REDACTED_SECRET]", redacted)
+        changed = changed or new_text != redacted
+        redacted = new_text
+    return redacted, changed
+
+
+def cap_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + f"\n[TRUNCATED_TO_{max_chars}_CHARS]"
+
+
+def normalize_text(text: str, max_chars: int) -> tuple[str, bool]:
+    redacted, changed = redact(text.strip())
+    capped = cap_text(redacted, max_chars)
+    return capped, changed or capped != redacted
+
+
+def extract_text(value: Any, *, ignore_types: set[str] | None = None) -> str:
+    """Extract human text from common Claude/Codex content shapes."""
+    ignore_types = ignore_types or set()
+    parts: list[str] = []
+
+    def walk(node: Any) -> None:
+        if node is None:
+            return
+        if isinstance(node, str):
+            parts.append(node)
+            return
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+            return
+        if isinstance(node, dict):
+            node_type = str(node.get("type", ""))
+            if node_type in ignore_types:
+                return
+            if "text" in node and isinstance(node["text"], str):
+                parts.append(node["text"])
+                return
+            if "content" in node:
+                walk(node["content"])
+                return
+            if "message" in node:
+                walk(node["message"])
+
+    walk(value)
+    return "\n".join(part.strip() for part in parts if part and part.strip()).strip()
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS schema_versions (
+            version INTEGER PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS file_state (
+            path TEXT PRIMARY KEY,
+            writer TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_epoch REAL NOT NULL,
+            line_count INTEGER NOT NULL,
+            last_seen_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS raw_turns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            writer TEXT NOT NULL CHECK(writer IN ('claude','codex')),
+            session_id TEXT NOT NULL,
+            project TEXT,
+            source_path TEXT NOT NULL,
+            source_line_start INTEGER NOT NULL,
+            source_line_end INTEGER NOT NULL,
+            source_user_id TEXT,
+            source_assistant_id TEXT,
+            turn_index INTEGER NOT NULL,
+            user_timestamp TEXT,
+            assistant_timestamp TEXT,
+            user_prompt TEXT NOT NULL,
+            assistant_response TEXT NOT NULL,
+            prompt_sha256 TEXT NOT NULL,
+            response_sha256 TEXT NOT NULL,
+            content_hash TEXT NOT NULL UNIQUE,
+            redacted INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'captured',
+            created_at TEXT NOT NULL,
+            zone TEXT DEFAULT 'Z3',
+            source_type TEXT DEFAULT 'manual'
+        );
+        CREATE INDEX IF NOT EXISTS idx_raw_turns_writer_session ON raw_turns(writer, session_id);
+        CREATE INDEX IF NOT EXISTS idx_raw_turns_status ON raw_turns(status);
+        CREATE TABLE IF NOT EXISTS distilled_points (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            raw_turn_id INTEGER NOT NULL,
+            subject TEXT NOT NULL,
+            subtopic TEXT,
+            point TEXT NOT NULL,
+            point_type TEXT NOT NULL DEFAULT 'candidate',
+            confidence REAL NOT NULL DEFAULT 0.5,
+            evidence_snippet TEXT,
+            verify_status TEXT NOT NULL DEFAULT 'pending',
+            rag_indexed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)
+        );
+        """
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES (?, ?)",
+        (SCHEMA_VERSION, utc_now()),
+    )
+    conn.commit()
+
+
+def max_file_bytes(max_file_mb: float) -> int:
+    return int(max_file_mb * 1024 * 1024)
+
+
+def discover_files(
+    root: Path,
+    since_days: int,
+    limit_files: int,
+    max_file_mb: float,
+    oversize_policy: str = "skip",
+) -> tuple[list[DiscoveredFile], int]:
+    if not root.exists():
+        return [], 0
+    cutoff = datetime.now(timezone.utc) - timedelta(days=since_days)
+    found: list[tuple[float, DiscoveredFile]] = []
+    skipped_oversize = 0
+    max_bytes = max_file_bytes(max_file_mb)
+    for path in root.rglob("*.jsonl"):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        modified = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
+        if modified < cutoff:
+            continue
+        tail_window = False
+        if stat.st_size > max_bytes:
+            if oversize_policy == "tail-window":
+                tail_window = True
+            else:
+                skipped_oversize += 1
+                continue
+        found.append((stat.st_mtime, DiscoveredFile(path=path, tail_window=tail_window)))
+    found.sort(reverse=True, key=lambda item: item[0])
+    if limit_files > 0:
+        found = found[:limit_files]
+    return [item for _, item in found], skipped_oversize
+
+
+def tail_start_offset(path: Path, max_file_mb: float) -> int:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    max_bytes = max_file_bytes(max_file_mb)
+    if size <= max_bytes:
+        return 0
+    return max(0, size - max_bytes)
+
+
+def decode_source_line(raw_line: bytes) -> tuple[str, list[dict[str, Any]]]:
+    """Decode once for parsing while retaining explicit corruption findings."""
+    try:
+        text = raw_line.decode("utf-8", errors="strict")
+        findings = integrity_findings(text, field="source_line")
+    except UnicodeDecodeError as exc:
+        text = raw_line.decode("utf-8", errors="replace")
+        findings = integrity_findings(text, field="source_line")
+        findings.append(
+            IntegrityFinding(
+                finding_type="encoding_integrity",
+                severity="high",
+                disposition="quarantine",
+                reason_code="invalid_utf8_source_bytes",
+                field="source_line",
+                evidence=f"byte_offset={exc.start}",
+            )
+        )
+    return text, [finding.to_dict() for finding in findings]
+
+
+def parse_jsonl(
+    path: Path,
+    start_offset: int = 0,
+    findings: list[dict[str, Any]] | None = None,
+) -> Iterable[tuple[int, dict[str, Any]]]:
+    with path.open("rb") as handle:
+        if start_offset > 0:
+            handle.seek(start_offset)
+            handle.readline()
+        for line_no, raw_line in enumerate(handle, start=1):
+            line, line_findings = decode_source_line(raw_line)
+            if findings is not None:
+                for finding in line_findings:
+                    findings.append(finding | {"source_path": str(path), "source_line": line_no})
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield line_no, json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+
+def parse_claude(
+    path: Path,
+    max_chars: int,
+    start_offset: int = 0,
+    findings: list[dict[str, Any]] | None = None,
+) -> tuple[list[Turn], int]:
+    turns: list[Turn] = []
+    last_user: dict[str, Any] | None = None
+    turn_index = 0
+    parse_errors = 0
+    project_hint = path.parent.name
+
+    for line_no, event in parse_jsonl(path, start_offset=start_offset, findings=findings):
+        try:
+            event_type = event.get("type")
+            message = event.get("message") if isinstance(event.get("message"), dict) else {}
+            role = message.get("role")
+            session_id = str(event.get("sessionId") or message.get("sessionId") or path.stem)
+            timestamp = str(event.get("timestamp") or message.get("timestamp") or "")
+            project = str(event.get("cwd") or event.get("project") or project_hint)
+            event_id = str(event.get("uuid") or message.get("id") or f"{path.name}:{line_no}")
+
+            if event_type == "user" or role == "user":
+                text = extract_text(message.get("content", event.get("content")), ignore_types={"tool_result"})
+                if text:
+                    user_prompt, redacted = normalize_text(text, max_chars)
+                    last_user = {
+                        "line": line_no,
+                        "id": event_id,
+                        "session_id": session_id,
+                        "timestamp": timestamp,
+                        "project": project,
+                        "text": user_prompt,
+                        "redacted": redacted,
+                    }
+                continue
+
+            if event_type == "assistant" or role == "assistant":
+                text = extract_text(
+                    message.get("content", event.get("content")),
+                    ignore_types={"thinking", "tool_use", "tool_result"},
+                )
+                if text and last_user:
+                    assistant_response, redacted = normalize_text(text, max_chars)
+                    turn_index += 1
+                    turns.append(
+                        Turn(
+                            writer="claude",
+                            session_id=last_user["session_id"],
+                            project=last_user["project"],
+                            source_path=str(path),
+                            source_line_start=int(last_user["line"]),
+                            source_line_end=line_no,
+                            source_user_id=str(last_user["id"]),
+                            source_assistant_id=event_id,
+                            turn_index=turn_index,
+                            user_timestamp=str(last_user["timestamp"]),
+                            assistant_timestamp=timestamp,
+                            user_prompt=last_user["text"],
+                            assistant_response=assistant_response,
+                        )
+                    )
+                    if redacted:
+                        turns[-1].assistant_response = assistant_response
+                    last_user = None
+        except Exception:
+            parse_errors += 1
+    return turns, parse_errors
+
+
+def codex_session_id(event: dict[str, Any], fallback: str) -> str:
+    meta = event.get("session_meta")
+    if isinstance(meta, dict):
+        payload = meta.get("payload")
+        if isinstance(payload, dict):
+            return str(payload.get("id") or payload.get("session_id") or fallback)
+    payload = event.get("payload")
+    if isinstance(payload, dict):
+        return str(payload.get("session_id") or fallback)
+    return fallback
+
+
+def codex_project(event: dict[str, Any], fallback: str) -> str:
+    meta = event.get("session_meta")
+    if isinstance(meta, dict):
+        payload = meta.get("payload")
+        if isinstance(payload, dict):
+            return str(payload.get("cwd") or payload.get("workdir") or fallback)
+    payload = event.get("payload")
+    if isinstance(payload, dict):
+        return str(payload.get("cwd") or payload.get("workdir") or payload.get("project") or fallback)
+    return fallback
+
+
+def parse_codex(
+    path: Path,
+    max_chars: int,
+    start_offset: int = 0,
+    findings: list[dict[str, Any]] | None = None,
+) -> tuple[list[Turn], int]:
+    turns: list[Turn] = []
+    last_user: dict[str, Any] | None = None
+    turn_index = 0
+    parse_errors = 0
+    fallback_session = path.stem
+    fallback_project = str(path.parent)
+
+    for line_no, event in parse_jsonl(path, start_offset=start_offset, findings=findings):
+        try:
+            event_type = event.get("type")
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            role = payload.get("role")
+            session_id = codex_session_id(event, fallback_session)
+            project = codex_project(event, fallback_project)
+            timestamp = str(event.get("timestamp") or payload.get("timestamp") or "")
+            event_id = str(payload.get("id") or payload.get("item_id") or f"{path.name}:{line_no}")
+
+            if event_type == "response_item" and role == "user":
+                text = extract_text(payload.get("content"), ignore_types={"tool_result", "function_call_output"})
+                if text:
+                    user_prompt, redacted = normalize_text(text, max_chars)
+                    last_user = {
+                        "line": line_no,
+                        "id": event_id,
+                        "session_id": session_id,
+                        "timestamp": timestamp,
+                        "project": project,
+                        "text": user_prompt,
+                        "redacted": redacted,
+                    }
+                continue
+
+            assistant_text = ""
+            if event_type == "response_item" and role == "assistant":
+                assistant_text = extract_text(
+                    payload.get("content"),
+                    ignore_types={"reasoning", "encrypted_reasoning", "function_call", "function_call_output"},
+                )
+            elif event_type == "event_msg" and payload.get("type") == "agent_message":
+                assistant_text = str(payload.get("message") or payload.get("text") or "")
+
+            if assistant_text and last_user:
+                assistant_response, _redacted = normalize_text(assistant_text, max_chars)
+                turn_index += 1
+                turns.append(
+                    Turn(
+                        writer="codex",
+                        session_id=last_user["session_id"],
+                        project=last_user["project"],
+                        source_path=str(path),
+                        source_line_start=int(last_user["line"]),
+                        source_line_end=line_no,
+                        source_user_id=str(last_user["id"]),
+                        source_assistant_id=event_id,
+                        turn_index=turn_index,
+                        user_timestamp=str(last_user["timestamp"]),
+                        assistant_timestamp=timestamp,
+                        user_prompt=last_user["text"],
+                        assistant_response=assistant_response,
+                    )
+                )
+                last_user = None
+        except Exception:
+            parse_errors += 1
+    return turns, parse_errors
+
+
+def content_hash(turn: Turn) -> str:
+    payload = "|".join(
+        [
+            turn.writer,
+            turn.session_id,
+            turn.source_user_id,
+            turn.source_assistant_id,
+            sha256_text(turn.user_prompt),
+            sha256_text(turn.assistant_response),
+        ]
+    )
+    return sha256_text(payload)
+
+
+def insert_turn(conn: sqlite3.Connection, turn: Turn) -> bool:
+    prompt_hash = sha256_text(turn.user_prompt)
+    response_hash = sha256_text(turn.assistant_response)
+    combined_hash = content_hash(turn)
+    # Zone at capture (Anh 13-07 RC1 fix): claude/codex sessions belong in Z1.
+    # insert_turn previously omitted zone/source_type, so raw_turns took the
+    # column DEFAULT 'Z3'/'manual'; ensure_api_tables' backfill else-branch only
+    # healed zone='' (never 'Z3'), so every new session stayed stuck in Z3.
+    _zone = "Z1" if turn.writer in ("claude", "codex") else "Z3"
+    _stype = "session" if turn.writer in ("claude", "codex") else "manual"
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO raw_turns(
+                writer, session_id, project, source_path, source_line_start, source_line_end,
+                source_user_id, source_assistant_id, turn_index, user_timestamp, assistant_timestamp,
+                user_prompt, assistant_response, prompt_sha256, response_sha256, content_hash,
+                redacted, status, created_at, zone, source_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'captured', ?, ?, ?)
+            """,
+            (
+                turn.writer,
+                turn.session_id,
+                turn.project,
+                turn.source_path,
+                turn.source_line_start,
+                turn.source_line_end,
+                turn.source_user_id,
+                turn.source_assistant_id,
+                turn.turn_index,
+                turn.user_timestamp,
+                turn.assistant_timestamp,
+                turn.user_prompt,
+                turn.assistant_response,
+                prompt_hash,
+                response_hash,
+                combined_hash,
+                1 if "[REDACTED_SECRET]" in turn.user_prompt or "[REDACTED_SECRET]" in turn.assistant_response else 0,
+                utc_now(),
+                _zone,
+                _stype,
+            ),
+        )
+        raw_turn_id = int(cursor.lastrowid)
+        conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (raw_turn_id,))
+        conn.execute(
+            "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+            (raw_turn_id, _zone, turn.writer if _zone == "Z1" else None, utc_now()),
+        )
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+def update_file_state(conn: sqlite3.Connection, path: Path, writer: str, line_count: int) -> None:
+    stat = path.stat()
+    conn.execute(
+        """
+        INSERT INTO file_state(path, writer, size, mtime_epoch, line_count, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(path) DO UPDATE SET
+            writer=excluded.writer,
+            size=excluded.size,
+            mtime_epoch=excluded.mtime_epoch,
+            line_count=excluded.line_count,
+            last_seen_at=excluded.last_seen_at
+        """,
+        (str(path), writer, stat.st_size, stat.st_mtime, line_count, utc_now()),
+    )
+
+
+def prune_stale_turns(conn: sqlite3.Connection, source_path: str, live_hashes: set[str]) -> int:
+    """Soft-delete raw_turns rows for source_path whose content_hash is NOT in live_hashes.
+    Cascade soft-delete to distilled_points/rag_chunks/vector_chunks + clean zone_index + FTS.
+    Returns count of stale raw_turns pruned."""
+    if not live_hashes:
+        return 0
+    # find stale rows
+    placeholders = ",".join("?" * len(live_hashes))
+    stale_ids = [
+        r[0] for r in conn.execute(
+            f"SELECT id FROM raw_turns WHERE source_path=? AND deleted_at IS NULL "
+            f"AND content_hash NOT IN ({placeholders})",
+            [source_path] + list(live_hashes),
+        ).fetchall()
+    ]
+    if not stale_ids:
+        return 0
+    now = utc_now()
+    id_list = ",".join(str(i) for i in stale_ids)
+    reason = "stale_turn_pruned (file changed/truncated)"
+    conn.execute(
+        f"UPDATE raw_turns SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
+        f"WHERE id IN ({id_list})",
+        (now, reason),
+    )
+    conn.execute(
+        f"UPDATE distilled_points SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
+        f"WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NULL",
+        (now, reason),
+    )
+    conn.execute(
+        f"UPDATE rag_chunks SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
+        f"WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NULL",
+        (now, reason),
+    )
+    # vector_chunks (legacy + v2)
+    for vc_tbl in ("vector_chunks", "vector_chunks_v2"):
+        try:
+            conn.execute(
+                f"UPDATE {vc_tbl} SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
+                f"WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NULL",
+                (now, reason),
+            )
+        except sqlite3.OperationalError:
+            pass  # table may not have deleted_at column
+    # vector_chunks_semantic: F027 — soft-delete like every other vector table
+    # (audit trail preserved). Falls back to hard-delete only on pre-migration
+    # schemas that still lack the deleted_at column.
+    try:
+        conn.execute(
+            f"UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='capture_watcher', "
+            f"deleted_reason=? WHERE chunk_id IN "
+            f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({id_list})) AND deleted_at IS NULL",
+            (now, reason),
+        )
+    except sqlite3.OperationalError:
+        try:
+            conn.execute(
+                f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN "
+                f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({id_list}))"
+            )
+        except sqlite3.OperationalError:
+            pass
+    # zone_index + FTS cleanup
+    conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({id_list})")
+    try:
+        conn.execute(
+            f"DELETE FROM rag_chunks_fts WHERE rowid IN "
+            f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NOT NULL)"
+        )
+    except sqlite3.OperationalError:
+        pass
+    return len(stale_ids)
+
+
+def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3.Connection | None) -> dict[str, Any]:
+    files, skipped_oversize = discover_files(
+        root,
+        args.since_days,
+        args.limit_files,
+        args.max_file_mb,
+        args.oversize_policy,
+    )
+    summary = {
+        "files_seen": len(files),
+        "files_scanned": 0,
+        "turns_found": 0,
+        "turns_inserted": 0,
+        "skipped_existing": 0,
+        "skipped_oversize": skipped_oversize,
+        "tail_windowed_files": 0,
+        "parse_errors": 0,
+        "integrity_findings": [],
+        "integrity_quarantined": 0,
+        "oversize_policy": args.oversize_policy,
+    }
+    parser = parse_claude if writer == "claude" else parse_codex
+    for item in files:
+        path = item.path
+        start_offset = tail_start_offset(path, args.max_file_mb) if item.tail_window else 0
+        if item.tail_window:
+            summary["tail_windowed_files"] += 1
+        file_findings: list[dict[str, Any]] = []
+        turns, errors = parser(
+            path,
+            args.max_text_chars,
+            start_offset=start_offset,
+            findings=file_findings,
+        )
+        summary["files_scanned"] += 1
+        summary["turns_found"] += len(turns)
+        summary["parse_errors"] += errors
+        summary["integrity_findings"].extend(file_findings)
+        summary["integrity_quarantined"] += sum(
+            1 for finding in file_findings if finding.get("disposition") == "quarantine"
+        )
+        line_count = 0
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                line_count = sum(1 for _ in handle)
+        except OSError:
+            pass
+        if conn is not None:
+            live_hashes = set()
+            for turn in turns:
+                if insert_turn(conn, turn):
+                    summary["turns_inserted"] += 1
+                else:
+                    summary["skipped_existing"] += 1
+                live_hashes.add(content_hash(turn))
+            update_file_state(conn, path, writer, line_count)
+            # Feature 1: prune stale turns (file changed/truncated — old hashes not in live set)
+            # --skip-prune: disable stale pruning (keep ingested turns even if source file rotates)
+            if not getattr(args, "skip_prune", False):
+                pruned = prune_stale_turns(conn, str(path), live_hashes)
+                if pruned:
+                    summary.setdefault("stale_pruned", 0)
+                    summary["stale_pruned"] += pruned
+            conn.commit()
+    return summary
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Capture Claude/Codex assistant responses into librarian.db")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument("--claude-root", type=Path, default=DEFAULT_CLAUDE_ROOT)
+    parser.add_argument("--codex-root", type=Path, default=DEFAULT_CODEX_ROOT)
+    parser.add_argument("--writer", choices=["both", "claude", "codex"], default="both")
+    parser.add_argument("--since-days", type=int, default=10)
+    parser.add_argument("--limit-files", type=int, default=50, help="0 means no limit per writer")
+    parser.add_argument("--max-file-mb", type=float, default=100.0)
+    parser.add_argument("--oversize-policy", choices=["skip", "tail-window"], default="skip")
+    parser.add_argument("--max-text-chars", type=int, default=50000)
+    parser.add_argument("--skip-prune", action="store_true",
+                        help="Disable stale turn pruning (keep ingested turns even if source file rotates)")
+    parser.add_argument("--dry-run", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    writers = ["claude", "codex"] if args.writer == "both" else [args.writer]
+    if any(writer not in ALLOWED_WRITERS for writer in writers):
+        print("Refusing writer outside whitelist", file=sys.stderr)
+        return 2
+
+    conn: sqlite3.Connection | None = None
+    if not args.dry_run:
+        # F022: never run two capture instances concurrently (scheduled task
+        # overlap amplified DB lock contention).
+        from clm_lib.runlock import acquire_singleton_lock
+        if acquire_singleton_lock("capture") is None:
+            print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "capture"}))
+            return 0
+        args.db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(args.db), timeout=30)
+        # F021/F026: standardized writer settings
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        init_db(conn)
+
+    roots = {"claude": args.claude_root, "codex": args.codex_root}
+    result = {"db": str(args.db), "dry_run": args.dry_run, "writers": {}}
+    try:
+        for writer in writers:
+            result["writers"][writer] = scan_writer(writer, roots[writer], args, conn)
+    finally:
+        if conn is not None:
+            # F021 (Cozo verify 11-07): SQLite auto-checkpoint is PASSIVE and
+            # keeps losing to concurrent readers, so the WAL regrew to 150MB.
+            # One TRUNCATE per scheduled run keeps it bounded.
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+            conn.close()
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

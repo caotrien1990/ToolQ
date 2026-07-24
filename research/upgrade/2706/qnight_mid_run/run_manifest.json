@@ -1,0 +1,22 @@
+﻿{
+    "wrapper":  "D:\\BR\\ToolQ_QSleep_Audit_20260627\\tools\\run_qnight_with_retry.ps1",
+    "args":  [
+                 "-NoProfile",
+                 "-ExecutionPolicy",
+                 "Bypass",
+                 "-File",
+                 "D:\\BR\\ToolQ_QSleep_Audit_20260627\\tools\\run_qnight_with_retry.ps1",
+                 "-QSleepMax",
+                 "9999",
+                 "-MaxRetries",
+                 "0",
+                 "-GpuMode",
+                 "mid",
+                 "-TimeoutMinutes",
+                 "180"
+             ],
+    "started":  "2026-06-27T14:30:26",
+    "pid":  44748,
+    "stderr":  "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\research\\upgrade\\2706\\qnight_mid_run\\wrapper_stderr_20260627_143026.log",
+    "stdout":  "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\research\\upgrade\\2706\\qnight_mid_run\\wrapper_stdout_20260627_143026.log"
+}

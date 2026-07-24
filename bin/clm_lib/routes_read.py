@@ -1,0 +1,1551 @@
+"""Read-only route handlers split from clm_librarian_api.
+
+These handlers intentionally late-bind globals from the active clm_librarian_api
+module. Q launches clm_librarian_api.py as __main__, so importing that module
+inside this split file would create a second copy of module state.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from typing import Any
+
+
+def _active_api_module():
+    for name in ("clm_librarian_api", "__main__"):
+        mod = sys.modules.get(name)
+        if mod is not None and str(getattr(mod, "__file__", "")).replace("\\", "/").endswith("/clm_librarian_api.py"):
+            return mod
+    raise RuntimeError("active clm_librarian_api module is not loaded")
+
+
+def _bind_api_globals():
+    mod = _active_api_module()
+    for key, value in vars(mod).items():
+        if key not in {"__name__", "__loader__", "__package__", "__spec__"}:
+            globals()[key] = value
+    return mod
+
+
+def _scoped_candidate_limit(
+    conn: Any,
+    top_k: int,
+    zones: list[str],
+    subzones: list[str] | None,
+) -> int:
+    """Return an exact candidate bound before applying a zone filter.
+
+    Retrieval helpers apply LIMIT before zone metadata is filtered. For scoped
+    searches, using the live chunk count prevents a rare/old zone from being
+    starved by globally higher-ranked rows. Unscoped searches keep the small
+    top-k fast path.
+    """
+    if not (zones or subzones):
+        return top_k
+    row = conn.execute(
+        "SELECT COUNT(*) FROM rag_chunks WHERE COALESCE(deleted_at, '') = ''"
+    ).fetchone()
+    return max(top_k, int((row or [0])[0] or 0))
+
+
+def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
+    """Read-only integrity, zone, coverage, and review diagnostics."""
+    _bind_api_globals()
+    import sqlite3 as _sq
+
+    sample_limit = 20
+    if isinstance(body, dict):
+        try:
+            sample_limit = max(0, min(100, int(body.get("samples", 20))))
+        except (TypeError, ValueError):
+            sample_limit = 20
+    conn = connect_readonly()
+    try:
+        conn.row_factory = _sq.Row
+        conn.execute("PRAGMA query_only=ON")
+
+        def columns(table: str) -> set[str]:
+            return {str(row[1]) for row in conn.execute("PRAGMA table_info(%s)" % table)}
+
+        def table_exists(table: str) -> bool:
+            return conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?", (table,)
+            ).fetchone() is not None
+
+        def live_where(table: str, alias: str = "") -> str:
+            prefix = (alias + ".") if alias else ""
+            return "COALESCE(%sdeleted_at,'')=''" % prefix if "deleted_at" in columns(table) else "1=1"
+
+        required = ("raw_turns", "distilled_points", "rag_chunks", "vector_chunks")
+        missing_tables = [table for table in required if not table_exists(table)]
+        if missing_tables:
+            return {
+                "ok": False, "result": "maintenance_diagnostics", "status": "degraded",
+                "read_only": True, "query_only": True,
+                "schema_issues": ["required table missing: %s" % table for table in missing_tables],
+            }
+
+        counts = {
+            table: int(conn.execute(
+                "SELECT COUNT(*) FROM %s WHERE %s" % (table, live_where(table))
+            ).fetchone()[0])
+            for table in required
+        }
+        raw_cols = columns("raw_turns")
+        zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'unknown_source')" if "zone" in raw_cols else "'unknown_source'"
+        zone_rows = [dict(row) for row in conn.execute(
+            "SELECT %s AS zone, COUNT(*) AS raw_turns FROM raw_turns rt WHERE %s GROUP BY 1 ORDER BY 1"
+            % (zone_expr, live_where("raw_turns", "rt"))
+        )]
+        source_expr = "COALESCE(NULLIF(TRIM(rt.writer),''),'unknown_source')" if "writer" in raw_cols else "'unknown_source'"
+        sources = [dict(row) for row in conn.execute(
+            "SELECT %s AS source, COUNT(*) AS raw_turns FROM raw_turns rt WHERE %s GROUP BY 1 ORDER BY raw_turns DESC"
+            % (source_expr, live_where("raw_turns", "rt"))
+        )]
+
+        dp_cols = columns("distilled_points")
+        eligible_predicates = [live_where("distilled_points", "dp")]
+        if "vector_eligible" in dp_cols:
+            eligible_predicates.append("COALESCE(dp.vector_eligible,1)=1")
+        eligible_where = " AND ".join(eligible_predicates)
+        eligible = int(conn.execute(
+            "SELECT COUNT(*) FROM distilled_points dp WHERE " + eligible_where
+        ).fetchone()[0])
+        with_rag = int(conn.execute(
+            "SELECT COUNT(DISTINCT dp.id) FROM distilled_points dp JOIN rag_chunks rc ON rc.point_id=dp.id "
+            "WHERE %s AND %s" % (eligible_where, live_where("rag_chunks", "rc"))
+        ).fetchone()[0])
+        rag_live = counts["rag_chunks"]
+        vector_cols = columns("vector_chunks")
+        vector_chunk_key = "chunk_id" if "chunk_id" in vector_cols else (
+            "rag_chunk_id" if "rag_chunk_id" in vector_cols else None
+        )
+        if vector_chunk_key:
+            with_vector = int(conn.execute(
+                "SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN vector_chunks vc ON vc.%s=rc.id "
+                "WHERE %s AND %s" % (vector_chunk_key, live_where("rag_chunks", "rc"),
+                                      live_where("vector_chunks", "vc"))
+            ).fetchone()[0])
+        else:
+            with_vector = 0
+        distilled_live = counts["distilled_points"]
+        raw_with_distilled = int(conn.execute(
+            "SELECT COUNT(DISTINCT rt.id) FROM raw_turns rt JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
+            "WHERE %s AND %s" % (live_where("raw_turns", "rt"), live_where("distilled_points", "dp"))
+        ).fetchone()[0])
+
+        def metric(numerator: int, denominator: int, threshold: float) -> dict[str, Any]:
+            ratio = (numerator / denominator) if denominator else None
+            return {
+                "numerator": numerator, "denominator": denominator, "ratio": ratio,
+                "threshold": threshold,
+                "status": "unknown" if ratio is None else ("healthy" if ratio >= threshold else "degraded"),
+            }
+
+        thresholds = {"raw_to_distilled": 0.90, "distilled_to_rag": 0.90, "rag_to_vector": 0.90}
+        if isinstance(body, dict) and isinstance(body.get("thresholds"), dict):
+            for key in thresholds:
+                try:
+                    thresholds[key] = max(0.0, min(1.0, float(body["thresholds"].get(key, thresholds[key]))))
+                except (TypeError, ValueError):
+                    pass
+        coverage = {
+            "raw_to_distilled": metric(raw_with_distilled, counts["raw_turns"], thresholds["raw_to_distilled"]),
+            "distilled_to_rag": metric(with_rag, eligible, thresholds["distilled_to_rag"]),
+            "rag_to_vector": metric(with_vector, rag_live, thresholds["rag_to_vector"]),
+        }
+
+        orphan_rag = int(conn.execute(
+            "SELECT COUNT(*) FROM rag_chunks rc LEFT JOIN distilled_points dp "
+            "ON dp.id=rc.point_id AND %s WHERE %s AND dp.id IS NULL" % (
+                live_where("distilled_points", "dp"), live_where("rag_chunks", "rc"))
+        ).fetchone()[0])
+        orphan_distilled = int(conn.execute(
+            "SELECT COUNT(*) FROM distilled_points dp LEFT JOIN raw_turns rt "
+            "ON rt.id=dp.raw_turn_id AND %s WHERE %s AND rt.id IS NULL" % (
+                live_where("raw_turns", "rt"), live_where("distilled_points", "dp"))
+        ).fetchone()[0])
+        unknown_source = sum(int(row["raw_turns"]) for row in zone_rows if row["zone"] == "unknown_source")
+        zone_index_orphans = 0
+        if table_exists("zone_index"):
+            zone_index_orphans = int(conn.execute(
+                "SELECT COUNT(*) FROM zone_index zi LEFT JOIN raw_turns rt ON rt.id=zi.raw_turn_id WHERE rt.id IS NULL"
+            ).fetchone()[0])
+
+        integrity_rows = [str(row[0]) for row in conn.execute("PRAGMA integrity_check")]
+        fk_count = 0
+        fk_rows = []
+        for row in conn.execute("PRAGMA foreign_key_check"):
+            fk_count += 1
+            if len(fk_rows) < sample_limit:
+                fk_rows.append(dict(row))
+        review_counts = {}
+        accepted = 0
+        if table_exists("review_queue"):
+            review_counts = {str(row[0]): int(row[1]) for row in conn.execute(
+                "SELECT status,COUNT(*) FROM review_queue GROUP BY status"
+            )}
+            accepted = review_counts.get("applied", 0)
+        schema_issues = [] if vector_chunk_key else ["vector_chunks has no chunk reference column"]
+        failure_reasons = []
+        if integrity_rows != ["ok"]:
+            failure_reasons.append("integrity_check_failed")
+        if fk_count > 0:
+            failure_reasons.append("foreign_key_violations=%d" % fk_count)
+        if orphan_rag > 0:
+            failure_reasons.append("orphan_rag_chunks=%d" % orphan_rag)
+        if orphan_distilled > 0:
+            failure_reasons.append("orphan_distilled_points=%d" % orphan_distilled)
+        if zone_index_orphans > 0:
+            failure_reasons.append("orphan_zone_index=%d" % zone_index_orphans)
+        failures = bool(failure_reasons)
+        degraded_coverage = any(item["status"] == "degraded" for item in coverage.values())
+        status = "failed" if failures else (
+            "degraded" if degraded_coverage or unknown_source or schema_issues else "healthy"
+        )
+        return {
+            "ok": not failures, "result": "maintenance_diagnostics", "status": status,
+            "failures": failure_reasons,
+            "read_only": True, "query_only": bool(conn.execute("PRAGMA query_only").fetchone()[0]),
+            "counts": counts, "zones": zone_rows, "source_breakdown": sources,
+            "coverage": coverage,
+            "review": {"counts": review_counts, "accepted_only": {"status": "applied", "count": accepted}},
+            "integrity_check": integrity_rows,
+            "foreign_key_violations": {"count": fk_count, "sample": fk_rows},
+            "orphans": {"rag_chunks": orphan_rag, "distilled_points": orphan_distilled,
+                        "zone_index": zone_index_orphans},
+            "contamination": {"unknown_source": unknown_source,
+                              "orphan_total": orphan_rag + orphan_distilled + zone_index_orphans},
+            "schema_issues": schema_issues,
+        }
+    except Exception as exc:
+        return {
+            "ok": False, "result": "maintenance_diagnostics", "status": "failed",
+            "error_name": type(exc).__name__, "error": str(exc), "read_only": True,
+        }
+    finally:
+        conn.close()
+
+
+def handle_health() -> dict[str, Any]:
+    _bind_api_globals()
+    ok = DB_PATH.exists()
+    error = None
+    if ok:
+        try:
+            with connect_readonly() as conn:
+                conn.execute("SELECT 1").fetchone()
+        except Exception as exc:
+            ok = False
+            error = f"{type(exc).__name__}: {exc}"
+    log_event_failures, last_log_event_error = get_log_event_status()
+    result = {
+        "ok": ok,
+        "status": "healthy" if ok else "unavailable",
+        "service": "clm-librarian-api",
+        "port": DEFAULT_PORT,
+        "db": str(DB_PATH),
+        "source_path": str(Path(__file__).resolve()),
+        "source_sha256": source_sha256(),
+        "runtime_source_sha256": RUNTIME_SOURCE_SHA256,
+        "features": {"schema_hint_fast_path": True, "zone_diagnostics": True},
+        "log_event_failures": log_event_failures,
+        "last_log_event_error": last_log_event_error,
+    }
+    if error:
+        result["error"] = error
+    return result
+
+
+def handle_help() -> dict[str, Any]:
+    _bind_api_globals()
+    return {
+        "ok": True,
+        "service": "clm-librarian-api",
+        "endpoints": {
+            "POST /pre_search": {
+                "required_any": ["planned_action", "action", "prompt", "prompt_or_intent", "q", "query"],
+                "returns": ["result", "reason", "suggested_query", "memory_ids", "hints", "hits", "auto_queried", "chunks_checked", "gatekeeper", "hit_gate", "negation_gate", "elapsed_ms"],
+                "result_values": ["no", "hint", "weak_hit", "negation_review", "error"],
+                "search_tips": 'Wrap a meaningful 2+ char term in double quotes (e.g. "CA") to force exact lexical matching/scoring; 1-char quoted terms are still ignored.',
+            },
+            "POST /query": {
+                "required_any": ["q", "query", "prompt", "prompt_or_intent"],
+                "returns": ["result", "query", "memory_ids", "hints", "hits", "hit_gate", "negation_gate", "elapsed_ms"],
+                "result_values": ["no", "hit", "weak_hit", "negation_review", "error"],
+                "search_tips": 'Wrap a meaningful 2+ char term in double quotes (e.g. "CA") to force exact lexical matching/scoring; 1-char quoted terms are still ignored.',
+            },
+            "POST /machine_cluster_report": {
+                **machine_cluster_report_help_contract(),
+            },
+            "POST /librarian_adjudication": {
+                **librarian_adjudication_help_contract(),
+            },
+            "POST /candidate_queue_preview": {
+                **candidate_queue_preview_help_contract(),
+            },
+            "POST /filter_preview": {
+                "selector_any": ["query", "q", "raw_turn_id", "raw_turn_ids", "id", "chunk_ids"],
+                "read_only": True,
+                "returns": ["result", "counts", "total", "targets", "samples", "filter_fields", "hint"],
+            },
+            "POST /filter_delete": {
+                "selector_any": ["query", "q", "raw_turn_ids", "chunk_ids"],
+                "optional": ["actor", "reason"],
+                "effect": "soft-delete only (reversible)",
+                "returns": ["result", "event_id", "affected", "counts"],
+            },
+            "POST /filter_undo": {
+                "required": ["event_id"],
+                "returns": ["result", "restored", "total"],
+            },
+            "POST /filter_purge": {
+                "required": ["confirm=PURGE"],
+                "effect": "physically delete soft-deleted rows + rebuild FTS + WAL checkpoint",
+                "returns": ["result", "purged", "purge_detail", "total", "fts_rebuilt", "wal_checkpoint"],
+            },
+        },
+        "hit_gate": {
+            "weak_hit_score_threshold": WEAK_HIT_SCORE_THRESHOLD,
+            "vector_score_min": VECTOR_SCORE_MIN,
+            "schema_hint_base_score": SCHEMA_HINT_BASE_SCORE,
+            "schema_hint_term_bonus": SCHEMA_HINT_TERM_BONUS,
+            "schema_hint_tools_bonus": SCHEMA_HINT_TOOLS_BONUS,
+            "schema_hint_payload_bonus": SCHEMA_HINT_PAYLOAD_BONUS,
+            "rule": "top_score below threshold => weak_hit (not accepted)",
+        },
+        "default_top_k": DEFAULT_TOP_K,
+        "max_query_chars": MAX_QUERY_CHARS,
+        "max_body_bytes": MAX_BODY_BYTES,
+    }
+def handle_filter_preview(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    limit = clamp_int(body.get("limit") or body.get("top_k"), 10, 1, 50)
+    try:
+        with connect_readonly() as conn:
+            targets, raw_ids, query = resolve_filter_targets(conn, body)
+            counts = {t: len(v) for t, v in targets.items()}
+            samples = _preview_samples(conn, targets, limit)
+        total = sum(counts.values())
+        log_event({"kind": "filter_preview", "agent_id": norm_agent(body.get("agent_id")), "total": total, "counts": counts})
+        return {
+            "ok": True,
+            "result": "match" if total else "no_match",
+            "query": query,
+            "raw_turn_ids": raw_ids,
+            "counts": counts,
+            "total": total,
+            "targets": targets,
+            "samples": samples,
+            "read_only": True,
+            "filter_fields": filter_preview_field_hint(),
+            "hint": filter_preview_no_match_hint() if not total else None,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    except Exception as exc:
+        log_event({"kind": "filter_preview_error", "error": str(exc)})
+        return {"ok": False, "result": "error", "error": str(exc)}
+
+def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
+    """Q-3/Q-7 (2026-07-12): format=ca — agent-compact reply contract. Each hit
+    shrinks to 6 fields (id, score, zone, snippet, source, ts) and the gate/graph
+    wrapper is dropped. Errors and debug=true keep the full response. Default
+    (no format param) stays byte-identical for the UI and old callers."""
+    if str(body.get("format") or body.get("fmt") or "").strip().lower() != "ca":
+        return response
+    if bool(body.get("debug")) or not response.get("ok") or response.get("result") == "error":
+        return response
+    compact = []
+    for h in (response.get("hits") or []):
+        sc = h.get("snippet_clean") or {}
+        # P0 surface (2026-07-14): CA primary text = dialog point, not path wrapper.
+        primary = (
+            h.get("primary_text")
+            or sc.get("point")
+            or sc.get("evidence")
+            or clean_space(h.get("snippet"))[:500]
+        )
+        compact.append({
+            "id": h.get("id"),
+            "score": h.get("score"),
+            "zone": h.get("zone"),
+            "snippet": primary,
+            "source": h.get("source_friendly") or h.get("source"),
+            "writer": h.get("writer"),
+            "ts": h.get("created_at"),
+        })
+    slim: dict[str, Any] = {"ok": response.get("ok"), "result": response.get("result"), "hits": compact}
+    for key in ("reason", "suggested_query", "query", "elapsed_ms"):
+        if key in response:
+            slim[key] = response[key]
+    return slim
+
+def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    # limit=0 fix (2026-07-12 stress-test): see handle_query — accept `limit` alias,
+    # treat explicit 0 as clamp-to-min rather than default.
+    _tk = body.get("top_k")
+    if _tk is None:
+        _tk = body.get("limit")
+    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 10)
+    zones = requested_zones(body)
+    try:
+        subzones = requested_subzones(body, zones)
+    except InvalidSubzone as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": "InvalidSubzone",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    raw_query = clean_space(body.get("prompt") or body.get("prompt_or_intent") or body.get("q") or body.get("query") or body.get("planned_action") or body.get("action") or "")
+    needed, query, reason, chunks, gatekeeper = should_pre_search(body)
+    raw_neg_gate = negation_gate(raw_query, [])
+    if raw_neg_gate["flagged"] and not needed:
+        response = {
+            "ok": True,
+            "result": "negation_review",
+            "reason": raw_neg_gate["reason_code"],
+            "suggested_query": "",
+            "memory_ids": [],
+            "auto_queried": False,
+            "hits": [],
+            "hit_gate": evaluate_hit_gate([]),
+            "negation_gate": raw_neg_gate,
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "negation_gate", "endpoint": "pre_search", "agent_id": body.get("agent_id"), "hits": 0, "top_hit_id": None})
+        return _apply_ca_format(body, response)
+    if not needed:
+        response = {
+            "ok": True,
+            "result": "no",
+            "reason": reason,
+            "suggested_query": "",
+            "memory_ids": [],
+            "auto_queried": False,
+            "hits": [],
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "pre_search", "result": "no", "reason": reason, "agent_id": body.get("agent_id"), "hits": 0, "gatekeeper": gatekeeper})
+        return _apply_ca_format(body, response)
+    try:
+        with connect_readonly() as conn:
+            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            if query_is_latest_responses(query):
+                hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+            else:
+                hit_groups: list[list[dict[str, Any]]] = []
+                for chunk in chunks or [query]:
+                    schema_hits = schema_hint_fast_path(conn, chunk, candidate_k)
+                    fts_hits = fts_query(conn, chunk, candidate_k)
+                    vec_hits = vector_query(conn, chunk, candidate_k)
+                    hit_groups.append(
+                        merge_hits(schema_hits, fts_hits, vec_hits, top_k=candidate_k)
+                    )
+                hits = filter_hits_by_zone(
+                    conn,
+                    merge_hits(*hit_groups, top_k=candidate_k),
+                    zones,
+                    subzones,
+                )[:top_k]
+            # Q-4 (2026-07-12): pre_search hits carry the same enrichment
+            # contract as /query (snippet_clean, source_friendly, zone, ts).
+            try:
+                hits = enrich_query_hits(conn, query, hits)
+            except Exception:
+                pass
+        graph_meta = graph_presearch(raw_query or query, top_k)
+        hit_gate = evaluate_hit_gate(hits)
+        neg_gate = negation_gate(raw_query or query, hits)
+        accepted = hit_gate["accepted"] and not neg_gate["flagged"]
+        result = "hint" if accepted else ("negation_review" if neg_gate["flagged"] else ("weak_hit" if hits else "no"))
+        if neg_gate["flagged"]:
+            log_event({"kind": "negation_gate", "endpoint": "pre_search", "agent_id": body.get("agent_id"), "hits": len(hits), "top_hit_id": neg_gate.get("top_hit_id")})
+        response = {
+            "ok": True,
+            "result": result,
+            "reason": "memory_candidates_found" if accepted else (neg_gate["reason_code"] if neg_gate["flagged"] else hit_gate["reason_code"]),
+            "suggested_query": query[:MAX_QUERY_CHARS] if accepted else "",
+            "memory_ids": [hit["id"] for hit in hits],
+            "auto_queried": bool(accepted),
+            "hits": hits,
+            "hit_gate": hit_gate,
+            "negation_gate": neg_gate,
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+            "graph_status": graph_meta["graph_status"],
+            "graph_used": graph_meta["graph_used"],
+            "graph_degraded_reason": graph_meta["graph_degraded_reason"],
+            "graph_hits": graph_meta["graph_hits"],
+            "hints": [
+                {
+                    "id": hit["id"],
+                    "score": hit["score"],
+                    "subject": hit["subject"],
+                    "source": hit["source"],
+                    "mood": hit["mood"],
+                }
+                for hit in hits
+            ],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "pre_search", "result": result, "agent_id": body.get("agent_id"), "hits": len(hits), "gatekeeper": gatekeeper})
+        return _apply_ca_format(body, response)
+    except Exception as exc:
+        log_event(exception_event(
+            "pre_search_error",
+            exc,
+            agent_id=body.get("agent_id"),
+            top_k=top_k,
+            chunks_checked=len(chunks),
+            query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else "",
+        ))
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": type(exc).__name__,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_query(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    query = require_text(body, ("q", "query", "prompt", "prompt_or_intent"))
+    # limit=0 fix (2026-07-12 stress-test): honor `limit` as an alias for `top_k`
+    # and distinguish "not provided" (None -> default) from an explicit 0 (clamps to
+    # the min of 1, instead of silently falling through to the default).
+    _tk = body.get("top_k")
+    if _tk is None:
+        _tk = body.get("limit")
+    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 10)
+    zones = requested_zones(body)
+    try:
+        subzones = requested_subzones(body, zones)
+    except InvalidSubzone as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "query": query,
+            "reason": str(exc),
+            "error_name": "InvalidSubzone",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    try:
+        with connect_readonly() as conn:
+            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            if query_is_latest_responses(query):
+                hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+            else:
+                try:
+                    from clm_query_expand import expand_for_search
+                    search_query = expand_for_search(query)
+                except Exception:
+                    search_query = query
+                schema_hits = schema_hint_fast_path(conn, search_query, candidate_k)
+                fts_hits = fts_query(conn, search_query, candidate_k)
+                vec_hits = vector_query(conn, search_query, candidate_k)
+                # Semantic search is a fourth RRF signal. Keep IDs that also
+                # occur in lexical/vector results so consensus can raise rank.
+                sem_hits: list[dict[str, Any]] = []
+                try:
+                    from clm_lib.embed import semantic_search as _sem_search, rrf_fuse as _rrf_fuse
+                    semantic_k = candidate_k if (zones or subzones) else top_k * 3
+                    _sem_raw = _sem_search(conn, search_query, semantic_k)
+                    if _sem_raw:
+                        _sem_ids = list(dict.fromkeys(int(r["chunk_id"]) for r in _sem_raw))
+                        _enriched: dict[int, sqlite3.Row] = {}
+                        for _off in range(0, len(_sem_ids), 500):
+                            _batch = _sem_ids[_off:_off + 500]
+                            _sph = ",".join("?" * len(_batch))
+                            for _sr in conn.execute(
+                                "SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic, "
+                                "r.chunk_text, r.source_path, r.source_line_start, "
+                                "COALESCE(v.mood, 'neutral') AS mood, "
+                                "COALESCE(v.priority, 1) AS priority "
+                                "FROM rag_chunks r "
+                                "LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND v.deleted_at IS NULL "
+                                "WHERE r.id IN (" + _sph + ") AND r.deleted_at IS NULL",
+                                _batch,
+                            ).fetchall():
+                                _enriched[int(_sr["id"])] = _sr
+                        for _sr in _sem_raw:
+                            _cid = int(_sr["chunk_id"])
+                            _er = _enriched.get(_cid)
+                            if _er is not None:
+                                sem_hits.append({
+                                    "id": _cid,
+                                    "raw_turn_id": int(_er["raw_turn_id"]),
+                                    "score": float(_sr["score"]),
+                                    "source": "semantic",
+                                    "writer": _er["writer"],
+                                    "project": _er["project"],
+                                    "subject": _er["subject"],
+                                    "subtopic": clean_space(_er["subtopic"])[:180],
+                                    "snippet": clean_space(_er["chunk_text"])[:700],
+                                    "source_ref": f"{_er['source_path']}:{_er['source_line_start']}",
+                                    "mood": _er["mood"],
+                                    "priority": int(_er["priority"] or 1),
+                                })
+                    hits = _rrf_fuse(
+                        schema_hits, fts_hits, vec_hits, sem_hits,
+                        k=60, top_k=candidate_k,
+                    )
+                except Exception:
+                    hits = merge_hits(
+                        schema_hits, fts_hits, vec_hits, top_k=candidate_k,
+                    )
+                if hits:
+                    try:
+                        _hid = [int(h["id"]) for h in hits]
+                        _asc: dict[int, Any] = {}
+                        for _off in range(0, len(_hid), 500):
+                            _batch = _hid[_off:_off + 500]
+                            _ph = ",".join("?" * len(_batch))
+                            _asc.update({
+                                int(r[0]): r[1]
+                                for r in conn.execute(
+                                    "SELECT r.id, d.assist_score FROM rag_chunks r "
+                                    "LEFT JOIN distilled_points d ON d.id = r.point_id "
+                                    "WHERE r.id IN (" + _ph + ")", _batch,
+                                ).fetchall()
+                            })
+                        for _h in hits:
+                            _h["assist_score"] = _asc.get(int(_h["id"]))
+                    except Exception:
+                        pass
+                    try:
+                        import hashlib as _hl
+                        _qsha = _hl.sha256(query.encode("utf-8")).hexdigest()
+                        _rr = {int(r[0]): int(r[1]) for r in conn.execute(
+                            "SELECT chunk_id, rank FROM rerank_cache WHERE query_sha256=? "
+                            "AND created_at > datetime('now','-24 hours')", (_qsha,),
+                        ).fetchall()}
+                        if _rr:
+                            for _h in hits:
+                                _rk = _rr.get(int(_h["id"]))
+                                if _rk:
+                                    _h["score"] = round(
+                                        0.6 * float(_h.get("score") or 0.0)
+                                        + 0.4 * (1.0 / max(_rk, 1)), 4,
+                                    )
+                                    _h["rerank_rank"] = _rk
+                            hits.sort(
+                                key=lambda h: (h.get("score", 0.0), h.get("priority", 1)),
+                                reverse=True,
+                            )
+                    except Exception:
+                        pass
+                    hits = filter_hits_by_zone(conn, hits, zones, subzones)[:top_k]
+            hits = enrich_query_hits(conn, query, hits)
+        graph_meta = graph_presearch(query, top_k)
+        hit_gate = evaluate_hit_gate(hits)
+        neg_gate = negation_gate(query, hits)
+        accepted = hit_gate["accepted"] and not neg_gate["flagged"]
+        if neg_gate["flagged"]:
+            log_event({"kind": "negation_gate", "endpoint": "query", "agent_id": body.get("agent_id"), "hits": len(hits), "top_hit_id": neg_gate.get("top_hit_id")})
+        response = {
+            "ok": True,
+            "result": "hit" if accepted else ("negation_review" if neg_gate["flagged"] else ("weak_hit" if hits else "no")),
+            "query": query,
+            "memory_ids": [hit["id"] for hit in hits],
+            "hits": hits,
+            "hit_gate": hit_gate,
+            "negation_gate": neg_gate,
+            "graph_status": graph_meta["graph_status"],
+            "graph_used": graph_meta["graph_used"],
+            "graph_degraded_reason": graph_meta["graph_degraded_reason"],
+            "graph_hits": graph_meta["graph_hits"],
+            "hints": [
+                {
+                    "id": hit["id"],
+                    "score": hit["score"],
+                    "subject": hit["subject"],
+                    "source": hit["source"],
+                    "mood": hit["mood"],
+                }
+                for hit in hits
+            ],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        if graph_meta["graph_hits"]:
+            response["graph_viz"] = graph_hits_to_mermaid(graph_meta["graph_hits"])
+        try:
+            import hashlib as _hl2
+            _qlp = os.path.join(os.path.dirname(DB_PATH) if "DB_PATH" in globals() else str(HOME), "qsleep", "ledger", "query_log.jsonl")
+            os.makedirs(os.path.dirname(_qlp), exist_ok=True)
+            with open(_qlp, "a", encoding="utf-8") as _qf:
+                _qf.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "query": query,
+                    "query_sha256": _hl2.sha256(query.encode("utf-8")).hexdigest(),
+                    "hits": len(hits), "top_ids": [h["id"] for h in hits[:8]],
+                    "result": response["result"]}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        log_event({"kind": "query", "result": response["result"], "agent_id": body.get("agent_id"), "hits": len(hits)})
+        return _apply_ca_format(body, response)
+    except Exception as exc:
+        log_event(exception_event(
+            "query_error",
+            exc,
+            agent_id=body.get("agent_id"),
+            top_k=top_k,
+            query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else "",
+        ))
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": type(exc).__name__,
+            "hits": [],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_machine_cluster_report(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    raw_ids = normalize_ints(body.get("raw_ids") or body.get("raw_turn_ids") or body.get("raw_id") or body.get("raw_turn_id"))
+    query = clean_space(body.get("query") or body.get("q") or "")
+    limit = clamp_int(body.get("limit") or body.get("top_k"), 10, 1, 50)
+    recent_n = clamp_int(body.get("recent_n"), 0, 0, 100)
+    zone = clean_space(body.get("zone") or "").upper() or None
+    if recent_n and not raw_ids:
+        with connect_readonly() as _rc:
+            raw_ids = [int(r[0]) for r in _rc.execute(
+                "SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')='' ORDER BY id DESC LIMIT ?",
+                (recent_n,)).fetchall()]
+    if not raw_ids and not query:
+        raise ValueError("missing required field: raw_ids/raw_turn_ids or query/q")
+    try:
+        ensure_bin_path()
+        from clm_machine_cluster_report import build_report
+
+        with connect_readonly() as conn:
+            report = build_report(
+                conn,
+                cluster_id=clean_space(body.get("cluster_id") or "") or None,
+                raw_ids=raw_ids or None,
+                query=query,
+                limit=limit,
+                zone=zone,
+            )
+        report["ok"] = True
+        report["result"] = "machine_cluster_report"
+        report["elapsed_ms"] = int((time.perf_counter() - start) * 1000)
+        log_event({"kind": "machine_cluster_report", "agent_id": body.get("agent_id"), "raw_count": len(report.get("raw_ids", [])), "warnings": report.get("warnings", [])})
+        return report
+    except Exception as exc:
+        log_event(exception_event("machine_cluster_report_error", exc, agent_id=body.get("agent_id"), raw_ids=raw_ids, query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else ""))
+        return {
+            "ok": False,
+            "result": "error",
+            "error": str(exc),
+            "error_name": type(exc).__name__,
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "schema_issues": [],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
+    """Nodes+links for the interactive 3D data-graph card (2026-07-11).
+
+    Render-on-demand: caller narrows by zone and/or FTS query; returns a
+    bounded subgraph raw_turns -> distilled_points -> rag_chunks plus
+    max_raw_id so the UI can cheap-poll for live updates."""
+    _bind_api_globals()
+    start = time.perf_counter()
+    zone = clean_space(body.get("zone") or "").upper()
+    query = clean_space(body.get("query") or body.get("q") or "")
+    limit = clamp_int(body.get("limit"), 120, 5, 3000)
+
+    def _snip(s: Any, n: int) -> str:
+        """Human-first one-liner: strip markdown/code noise so a person reads
+        CONTENT, not syntax (Anh 11-07: 'chỉ cần đọc nội dung chính')."""
+        import re as _re
+        t = str(s or "")
+        t = _re.sub(r"```.*?```", " ", t, flags=_re.S)       # code blocks
+        t = _re.sub(r"`[^`]*`", " ", t)                       # inline code
+        t = _re.sub(r"https?://\S+", " ", t)                  # urls
+        t = _re.sub(r"[#*_>|~\[\]{}=-]{1,}", " ", t)          # md tokens/rulers
+        t = " ".join(t.split())
+        return t[:n]
+
+    try:
+        with connect_readonly() as conn:
+            raw_rows = []
+            if query:
+                match = '"' + query.replace('"', '""') + '"'
+                sql = ("SELECT DISTINCT rt.id, rt.writer, rt.session_id, rt.zone, rt.source_type, "
+                       "substr(COALESCE(rt.user_prompt,''),1,240) "
+                       "FROM rag_chunks_fts f JOIN rag_chunks rc ON rc.id=f.rowid "
+                       "JOIN raw_turns rt ON rt.id=rc.raw_turn_id "
+                       "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' ")
+                params: list[Any] = [match]
+                if zone:
+                    sql += "AND rt.zone=? "
+                    params.append(zone)
+                sql += "ORDER BY rt.id DESC LIMIT ?"
+                params.append(limit)
+                raw_rows = conn.execute(sql, params).fetchall()
+            if not raw_rows:
+                # default view: PREFER turns that already have distilled
+                # knowledge — a graph of structure, not a star of raw backlog
+                # (Anh 11-07: 'chưa thật sự graph, rời rạc').
+                base = ("SELECT id, writer, session_id, zone, source_type, "
+                        "substr(COALESCE(user_prompt,''),1,240) FROM raw_turns rt "
+                        "WHERE COALESCE(deleted_at,'')='' ")
+                dp_exists = ("AND EXISTS(SELECT 1 FROM distilled_points dp "
+                             "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='') ")
+                if zone:
+                    raw_rows = conn.execute(
+                        base + "AND zone=? " + dp_exists
+                        + "ORDER BY id DESC LIMIT ?", [zone, limit]).fetchall()
+                    if not raw_rows:  # nothing distilled yet in scope -> recent raws
+                        raw_rows = conn.execute(
+                            base + "AND zone=? ORDER BY id DESC LIMIT ?",
+                            [zone, limit]).fetchall()
+                else:
+                    # all-zone view: fair per-zone slice so the OLDEST zone (small
+                    # ids) is never starved by newer zones under a global id-DESC
+                    # LIMIT (Anh 13-07: 'render all zone thi mat 1 zone'). Each zone
+                    # keeps its newest `per` distilled turns; `limit` is the total
+                    # node budget spread across the zones that exist.
+                    nz = conn.execute(
+                        "SELECT COUNT(DISTINCT COALESCE(zone,'')) FROM raw_turns "
+                        "WHERE COALESCE(deleted_at,'')=''").fetchone()[0] or 1
+                    per = max(5, (limit + nz - 1) // nz)
+                    fair = (
+                        "SELECT id, writer, session_id, zone, source_type, snip FROM ("
+                        "SELECT id, writer, session_id, zone, source_type, "
+                        "substr(COALESCE(user_prompt,''),1,240) AS snip, "
+                        "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
+                        "ORDER BY id DESC) AS rn FROM raw_turns rt "
+                        "WHERE COALESCE(deleted_at,'')='' " + dp_exists +
+                        ") WHERE rn<=? ORDER BY id DESC")
+                    raw_rows = conn.execute(fair, [per]).fetchall()
+                    if not raw_rows:  # nothing distilled yet -> recent raws per zone
+                        fair2 = (
+                            "SELECT id, writer, session_id, zone, source_type, snip FROM ("
+                            "SELECT id, writer, session_id, zone, source_type, "
+                            "substr(COALESCE(user_prompt,''),1,240) AS snip, "
+                            "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
+                            "ORDER BY id DESC) AS rn FROM raw_turns rt "
+                            "WHERE COALESCE(deleted_at,'')='' "
+                            ") WHERE rn<=? ORDER BY id DESC")
+                        raw_rows = conn.execute(fair2, [per]).fetchall()
+            nodes: list[dict[str, Any]] = []
+            links: list[dict[str, Any]] = []
+            raw_ids = [int(r[0]) for r in raw_rows]
+            for r in raw_rows:
+                # human label = actual content snippet; ids/writer live in meta
+                text = _snip(r[5], 70) or f"{r[1] or r[4] or 'turn'} · {_snip(r[2], 30)}"
+                nodes.append({"id": f"r{r[0]}", "group": "raw", "zone": r[3],
+                              "label": text,
+                              "meta": f"Hội thoại gốc · RT {r[0]} · {r[1] or r[4] or ''} · zone {r[3] or '-'}",
+                              "detail": _snip(r[5], 240), "val": 3})
+            raw_zone = {int(r[0]): (r[3] or "") for r in raw_rows}
+            # semantic edge 1: cùng phiên hội thoại (thread) — nối tuần tự
+            by_session: dict[str, list[int]] = {}
+            for r in raw_rows:
+                by_session.setdefault(str(r[2] or ""), []).append(int(r[0]))
+            for _sid, _ids in by_session.items():
+                if _sid and len(_ids) > 1:
+                    _ids.sort()
+                    for _a, _b in zip(_ids, _ids[1:]):
+                        links.append({"source": f"r{_a}", "target": f"r{_b}",
+                                      "kind": "session"})
+            dp_count = rc_count = 0
+            if raw_ids:
+                ph = ",".join("?" * len(raw_ids))
+                dp_rows = conn.execute(
+                    f"SELECT id, raw_turn_id, subject, substr(COALESCE(point,''),1,260) "
+                    f"FROM distilled_points WHERE raw_turn_id IN ({ph}) "
+                    f"AND COALESCE(deleted_at,'')='' LIMIT 300", raw_ids).fetchall()
+                dp_ids = []
+                dp_zone = {}
+                by_subject: dict[str, list[int]] = {}
+                for d in dp_rows:
+                    dp_ids.append(int(d[0]))
+                    dp_zone[int(d[0])] = raw_zone.get(int(d[1]), "")
+                    _subj = " ".join(str(d[2] or "").split()).lower()
+                    if _subj:
+                        by_subject.setdefault(_subj, []).append(int(d[0]))
+                    nodes.append({"id": f"d{d[0]}", "group": "dp",
+                                  "zone": raw_zone.get(int(d[1]), ""),
+                                  "label": _snip(d[2], 48) or _snip(d[3], 48) or f"điểm {d[0]}",
+                                  "meta": f"Điểm chưng cất · DP {d[0]}",
+                                  "detail": _snip(d[3], 260), "val": 2})
+                    links.append({"source": f"r{d[1]}", "target": f"d{d[0]}",
+                                  "kind": "derive"})
+                # semantic edge 2: cùng chủ đề (subject) — nối chuỗi các điểm
+                # chưng cất chung subject, kể cả khác hội thoại/zone
+                for _subj, _dids in by_subject.items():
+                    if len(_dids) > 1:
+                        _dids.sort()
+                        for _a, _b in zip(_dids, _dids[1:]):
+                            links.append({"source": f"d{_a}", "target": f"d{_b}",
+                                          "kind": "subject"})
+                dp_count = len(dp_ids)
+                if dp_ids:
+                    ph2 = ",".join("?" * len(dp_ids))
+                    rc_rows = conn.execute(
+                        f"SELECT id, point_id, substr(COALESCE(chunk_text,''),1,220) "
+                        f"FROM rag_chunks WHERE point_id IN ({ph2}) "
+                        f"AND COALESCE(deleted_at,'')='' LIMIT 400", dp_ids).fetchall()
+                    for c in rc_rows:
+                        nodes.append({"id": f"c{c[0]}", "group": "rc",
+                                      "zone": dp_zone.get(int(c[1]), ""),
+                                      "label": _snip(c[2], 60) or f"mảnh {c[0]}",
+                                      "meta": f"Mảnh RAG · RC {c[0]}",
+                                      "detail": _snip(c[2], 220), "val": 1})
+                        links.append({"source": f"d{c[1]}", "target": f"c{c[0]}",
+                                      "kind": "derive"})
+                    rc_count = len(rc_rows)
+            max_raw = conn.execute(
+                "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
+        return {"ok": True, "nodes": nodes, "links": links,
+                "counts": {"raw": len(raw_ids), "dp": dp_count, "rc": rc_count},
+                "max_raw_id": int(max_raw), "zone": zone or None,
+                "query": query or None,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    except Exception as exc:
+        log_event(exception_event("graph3d_error", exc, agent_id=body.get("agent_id")))
+        return {"ok": False, "result": "error", "error": str(exc),
+                "error_name": type(exc).__name__,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+
+
+def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
+    """Second-brain RAG answer (phase 2, 2026-07-11).
+
+    pre_search top-k -> build cited CONTEXT -> local Qwen (8088, OpenAI-compat)
+    synthesizes a Vietnamese answer grounded ONLY in that context, citing [n].
+    Fail-loud when Qwen is down (no silent empty answer)."""
+    _bind_api_globals()
+    start = time.perf_counter()
+    question = clean_space(body.get("question") or body.get("query") or body.get("q") or "")
+    if not question:
+        return {"ok": False, "result": "error", "error": "question required",
+                "error_name": "MissingField"}
+    top_k = clamp_int(body.get("top_k"), 6, 1, 10)
+    pre_body: dict[str, Any] = {"query": question,
+                                "agent_id": body.get("agent_id") or "ask",
+                                "top_k": top_k}
+    if body.get("zone"):
+        pre_body["zone"] = body["zone"]
+    pre = handle_pre_search(pre_body)
+    if not isinstance(pre, dict) or not pre.get("ok"):
+        pre = pre if isinstance(pre, dict) else {}
+        return {
+            "ok": False,
+            "result": "error",
+            "error_name": pre.get("error_name") or "PRE_SEARCH_ERROR",
+            "error": pre.get("reason") or pre.get("error") or "pre_search failed",
+            "question": question,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    hits = pre.get("hits") or []
+    if not hits:
+        return {"ok": True, "result": "no_context", "answer": "",
+                "sources": [], "question": question,
+                "note": "Không tìm thấy context liên quan trong memory — thử câu hỏi khác hoặc bỏ filter zone.",
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+
+    def _one(s: Any, n: int) -> str:
+        return " ".join(str(s or "").split())[:n]
+
+    sources: list[dict[str, Any]] = []
+    ctx_lines: list[str] = []
+    for i, h in enumerate(hits, 1):
+        sc = h.get("snippet_clean") or {}
+        point = sc.get("point") or h.get("point") or ""
+        text = sc.get("evidence") or h.get("snippet") or h.get("evidence") or point
+        ctx_lines.append(f"[{i}] {_one(point, 160)} — {_one(text, 620)}")
+        sources.append({"n": i, "raw_turn_id": h.get("raw_turn_id"),
+                        "chunk_id": h.get("chunk_id") or h.get("id"), "zone": h.get("zone"),
+                        "score": h.get("score"),
+                        "snippet": _one(text, 220)})
+    sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
+                  "được cung cấp — không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
+                  "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
+                  "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
+    # Qwen thinking model: without this the think block eats the whole token
+    # budget and message.content comes back EMPTY (observed live 11-07;
+    # '/no_think' soft-switch is NOT honored by this template — the
+    # chat_template_kwargs flag is, verified against llama-server 8088).
+    user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
+    # Backend selection (2026-07-18 cloud-only): default follows the standing
+    # gen backend marker (qgen_backend.json). When Anh removes local Qwen the
+    # marker is cli/api, so query auto-uses cloud; body.backend still overrides
+    # (e.g. explicit "local" for a private one-off). Empty/unknown -> local.
+    backend = clean_space(body.get("backend") or "").lower()
+    if not backend:
+        try:
+            _gb = json.loads((HOME / "qsleep" / "ledger" / "qgen_backend.json").read_text(encoding="utf-8"))
+            backend = str(_gb.get("backend") or "local").lower()
+        except Exception:
+            backend = "local"
+    if backend not in ("local", "api", "cli", "commandcode", "council"):
+        backend = "local"
+    if backend == "commandcode":
+        backend = "cli"  # legacy alias -> route through the gen gateway
+    headers = {"Content-Type": "application/json"}
+    api_model = ""  # legacy downstream fallback; gateway/qwen set resp["model"]
+    if backend in ("api", "cli"):
+        # api/cli route through the Q Agent generation gateway (:8090) — the SAME
+        # endpoint QNight uses. api = LTNAI direct (deepseek-v4-pro); cli = commandcode
+        # CLI (per-query model override via cc_model, e.g. laguna-s-2.1-free).
+        url = "http://127.0.0.1:8090/v1/chat/completions"
+        headers["X-QGen-Backend"] = backend
+        if backend == "cli":
+            _ccm = clean_space(body.get("cc_model") or "")
+            if _ccm:
+                headers["X-QGen-Model"] = _ccm
+        payload = {"model": "q",
+                   "messages": [{"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": user_prompt}],
+                   "temperature": 0.3, "max_tokens": 1600}
+        req_timeout = 300
+    else:
+        url = "http://127.0.0.1:8088/v1/chat/completions"
+        payload = {"model": "qwen-local",
+                   "messages": [{"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": user_prompt}],
+                   "temperature": 0.3, "max_tokens": 1600,
+                   "chat_template_kwargs": {"enable_thinking": False}}
+        req_timeout = 180
+    import urllib.request as _ur
+    req = _ur.Request(url, data=json.dumps(payload).encode("utf-8"),
+                      headers=headers, method="POST")
+    _hints = {"api": "cloud endpoint lỗi — check CLM_ASK_API_* env",
+              "council": "[A] :8083 không phản hồi hoặc worker treo — check /health của [A]",
+              "local": "Qwen :8088 chưa chạy hoặc đang bận — bật GPU mode mid/full hoặc chạy start_qwen.bat rồi thử lại."}
+    try:
+        resp = json.loads(_ur.urlopen(req, timeout=req_timeout).read().decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "result": "error",
+                "error_name": {"api": "ASK_API_ERROR", "council": "COUNCIL_ERROR"}.get(backend, "QWEN_UNAVAILABLE"),
+                "error": f"{type(exc).__name__}: {exc}",
+                "hint": _hints.get(backend, _hints["local"]),
+                "sources": sources, "question": question, "backend": backend,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    if backend == "council":
+        if not resp.get("ok"):
+            return {"ok": False, "result": "error",
+                    "error_name": resp.get("error_name") or "COUNCIL_ERROR",
+                    "error": resp.get("error") or "council dispatch failed",
+                    "hint": ("worker chưa set model — chạy council_worker_model set cho worker này trước"
+                             if (resp.get("error_name") == "WORKER_MODEL_NOT_SET")
+                             else resp.get("ca_next_action") or _hints["council"]),
+                    "sources": sources, "question": question, "backend": backend,
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        answer = (resp.get("reply_text") or resp.get("reply") or "").strip()
+        # dọn residual council formatting nếu worker vẫn lỡ chèn
+        import re as _re
+        answer = "\n".join(
+            ln for ln in answer.splitlines()
+            if not _re.match(r"^\s*(RES\b|\[RES|END_[A-Z_]+|ARTIFACT[_ :])", ln))
+        answer = _re.sub(r"\n{3,}", "\n\n", answer).strip()[:2400]
+        model_used = f"council/{worker}" + (f" · {resp.get('model')}" if resp.get("model") else "")
+        usage = resp.get("response_tokens")
+    else:
+        _msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
+        answer = (_msg.get("content") or "").strip()
+        if not answer:
+            # thinking model fallback: budget exhausted inside the think block —
+            # surface the reasoning tail rather than a silent empty answer.
+            _rc = (_msg.get("reasoning_content") or "").strip()
+            if _rc:
+                answer = "(model chưa chốt câu trả lời cuối — phần suy luận):\n" + _rc[-1200:]
+        model_used = resp.get("model") or ("qwen-local" if backend == "local" else api_model)
+        usage = resp.get("usage")
+    log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
+               "backend": backend, "answer_chars": len(answer)})
+    return {"ok": True, "result": "answer", "answer": answer.strip(),
+            "sources": sources, "question": question, "backend": backend,
+            "model": model_used, "usage": usage,
+            "graph_status": (pre or {}).get("graph_status"),
+            "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+
+
+def handle_ingest_status(body: dict[str, Any]) -> dict[str, Any]:
+    """Query ingest job status by job_id.
+
+    GET/POST-compatible. Returns structured status for a known job_id,
+    or JobNotFound if the job never existed or was evicted.
+    """
+    _bind_api_globals()
+    job_id = clean_space(body.get("job_id") or "")
+    if not job_id:
+        return {"ok": False, "result": "error", "error": "missing required field: job_id", "error_name": "MissingField"}
+    job = _INGEST_JOBS.get(job_id)
+    if job is None:
+        return {"ok": False, "result": "JobNotFound", "job_id": job_id, "error": f"no ingest job found for id {job_id}", "error_name": "JobNotFound"}
+    return {"ok": True, "result": job.get("status", "unknown"), "job": job}
+
+def handle_candidate_queue_preview(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    adjudication: Any = None
+    try:
+        if not isinstance(body, dict):
+            raise ValueError(f"JSON body must be an object, got {type(body).__name__}")
+        adjudication = body.get("adjudication")
+        if not isinstance(adjudication, dict):
+            raise ValueError("missing required object: adjudication")
+        ensure_bin_path()
+        from clm_candidate_queue import VERSION as QUEUE_VERSION, build_queue_items
+
+        items = build_queue_items(adjudication)
+        result = {
+            "ok": True,
+            "result": "candidate_queue_preview",
+            "version": QUEUE_VERSION,
+            "cluster_id": adjudication.get("cluster_id"),
+            "items": items,
+            "count": len(items),
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "candidate_queue_preview", "agent_id": body.get("agent_id"), "cluster_id": result.get("cluster_id"), "count": len(items)})
+        return result
+    except Exception as exc:
+        agent_id = body.get("agent_id") if isinstance(body, dict) else None
+        log_event(exception_event("candidate_queue_preview_error", exc, agent_id=agent_id, cluster_id=adjudication.get("cluster_id") if isinstance(adjudication, dict) else ""))
+        return {
+            "ok": False,
+            "result": "error",
+            "error": str(exc),
+            "error_name": type(exc).__name__,
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
+    """Read-only memory browse for the [A] dashboard (P1.5). No mutation."""
+    _bind_api_globals()
+    import sqlite3 as _sq
+
+    try:
+        limit = max(1, min(100, int(body.get("limit", 20)))) if isinstance(body, dict) else 20
+    except (TypeError, ValueError):
+        limit = 20
+    zone_filter = (
+        str(body.get("zone", "") or "").strip().upper()
+        if isinstance(body, dict)
+        else ""
+    )
+
+    conn = connect_readonly()
+    try:
+        conn.row_factory = _sq.Row
+
+        def count_live(table: str) -> int:
+            cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not cols:
+                raise RuntimeError(f"required table missing: {table}")
+            where = " WHERE COALESCE(deleted_at, '') = ''" if "deleted_at" in cols else ""
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}{where}").fetchone()[0])
+
+        counts = {table: count_live(table) for table in (
+            "raw_turns", "distilled_points", "rag_chunks", "vector_chunks"
+        )}
+        writers = [dict(r) for r in conn.execute(
+            "SELECT writer, COUNT(*) AS n FROM raw_turns "
+            "WHERE COALESCE(deleted_at, '') = '' GROUP BY writer"
+        )]
+
+        raw_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_turns)").fetchall()}
+        raw_zone_expr = (
+            "COALESCE(NULLIF(TRIM(zone), ''), 'Z3')" if "zone" in raw_cols else "'Z3'"
+        )
+        if _zone_index_available(conn):
+            zone_expr = (
+                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id "
+                "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
+                "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1), "
+                + raw_zone_expr + ") AS zone"
+            )
+            subzone_expr = (
+                "(SELECT zi.subzone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id "
+                "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
+                "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1) AS subzone"
+            )
+        else:
+            zone_expr = raw_zone_expr + " AS zone"
+            subzone_expr = "NULL AS subzone"
+
+        raw_inner = (
+            "SELECT id, writer, session_id, project, turn_index, "
+            "substr(user_prompt,1,80) AS up, "
+            "substr(assistant_response,1,80) AS ar, status, created_at, "
+            + zone_expr + ", " + subzone_expr
+            + " FROM raw_turns WHERE COALESCE(deleted_at, '') = ''"
+        )
+        raws = [dict(r) for r in conn.execute(
+            "SELECT * FROM (" + raw_inner + ") "
+            "WHERE (? = '' OR zone = ?) ORDER BY id DESC LIMIT ?",
+            (zone_filter, zone_filter, limit),
+        )]
+
+        if _zone_index_available(conn):
+            dist_zone_expr = (
+                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=dp.raw_turn_id "
+                "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
+                "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1), "
+                "COALESCE(NULLIF(TRIM(rt.zone),''),'Z3')) AS zone"
+            )
+        else:
+            dist_zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'Z3') AS zone"
+        dist_inner = (
+            "SELECT dp.id, dp.subject, substr(dp.point,1,60) AS point, "
+            "dp.confidence, dp.verify_status, dp.rag_indexed, " + dist_zone_expr
+            + " FROM distilled_points dp LEFT JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+            "WHERE COALESCE(dp.deleted_at, '') = '' "
+            "AND COALESCE(rt.deleted_at, '') = ''"
+        )
+        dist = [dict(r) for r in conn.execute(
+            "SELECT * FROM (" + dist_inner + ") "
+            "WHERE (? = '' OR zone = ?) ORDER BY id DESC LIMIT ?",
+            (zone_filter, zone_filter, limit),
+        )]
+        return {
+            "ok": True, "result": "browse", "counts": counts, "writers": writers,
+            "recent_raw_turns": raws, "recent_distilled": dist, "read_only": True,
+        }
+    except Exception as exc:
+        log_event(exception_event("browse_error", exc, zone=zone_filter, limit=limit))
+        return {
+            "ok": False, "result": "error", "error_name": type(exc).__name__,
+            "error": str(exc), "read_only": True,
+        }
+    finally:
+        conn.close()
+
+def handle_review_list(body: dict[str, Any]) -> dict[str, Any]:
+    """List review_queue items (default pending). Read-only."""
+    _bind_api_globals()
+    import sqlite3 as _sq
+    status = "pending"
+    zone = ""
+    limit = 50
+    if isinstance(body, dict):
+        status = "applied" if body.get("accepted_only") else str(body.get("status") or "pending")
+        zone = str(body.get("zone") or "").strip().upper()
+        try:
+            limit = max(1, min(200, int(body.get("limit", 50))))
+        except Exception:
+            limit = 50
+    conn = connect_readonly()
+    try:
+        conn.row_factory = _sq.Row
+        # review_queue schema is migrated by startup/write paths; reads never create it.
+        selected = [dict(r) for r in conn.execute(
+            "SELECT queue_id,cluster_id,candidate_type,payload_json,source_refs_json,status,"
+            "ingested_at,decided_at,decided_by,applied_point_id FROM review_queue "
+            "WHERE status=? ORDER BY ingested_at DESC LIMIT ?", (status, 200 if zone else limit))]
+        rows = []
+        for item in selected:
+            try:
+                payload = json.loads(item.get("payload_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+            item_zone = str(payload.get("zone") or "").strip().upper()
+            item["zone"] = item_zone or None
+            if not zone or item_zone == zone:
+                rows.append(item)
+            if len(rows) >= limit:
+                break
+        counts = {r[0]: r[1] for r in conn.execute("SELECT status,COUNT(*) FROM review_queue GROUP BY status")}
+        return {"ok": True, "result": "review_list", "status": status, "zone": zone or None,
+                "accepted_only": status == "applied" and bool(isinstance(body, dict) and body.get("accepted_only")),
+                "counts": counts, "items": rows, "read_only": True}
+    finally:
+        conn.close()
+
+def handle_ops_mode_status(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    try:
+        ensure_bin_path()
+        import mode_manager as _mm
+        return {"ok": True, "result": "mode_status", "state": _mm.read_mode(),
+                "llama_alive": _mm.llama_alive(), "job_running": _mm.job_running()}
+    except Exception as exc:
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+
+# Module-level caches for ops_progress extras. Poll cadence is 2.5s from the UI;
+# the gateway probe (10s TTL) and the distill coverage COUNTs (30s TTL) are much
+# cheaper than probing/querying on every poll.
+_QGEN_HB_CACHE: dict = {"ts": 0.0, "data": None, "last_ok_at": None}
+_DISTILL_CACHE: dict = {"ts": 0.0, "data": None, "busy": False}
+
+
+def _qgen_heartbeat(led) -> dict:
+    """api/cli generation heartbeat: markers + :8090 gateway health probe."""
+    import time as _t
+    now = _t.time()
+    if _QGEN_HB_CACHE["data"] is not None and now - _QGEN_HB_CACHE["ts"] < 10:
+        return _QGEN_HB_CACHE["data"]
+
+    def rj(name):
+        try:
+            return json.loads((led / name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    gen = rj("qgen_backend.json") or {}
+    night = rj("qnight_backend.json") or {}
+    hb = {
+        "backend": str(gen.get("backend") or "local"),
+        "model": str(gen.get("model") or ""),
+        "qnight_backend": str(night.get("backend") or "local"),
+        "gateway_alive": False,
+        "gateway_mode": "",
+        "gateway_model": "",
+        "last_ok_at": _QGEN_HB_CACHE.get("last_ok_at"),
+    }
+    try:
+        import urllib.request as _ur
+        with _ur.urlopen("http://127.0.0.1:8090/health", timeout=0.6) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        if info.get("ok"):
+            hb["gateway_alive"] = True
+            hb["gateway_mode"] = str(info.get("mode") or "")
+            hb["gateway_model"] = str(info.get("model") or "")
+            hb["last_ok_at"] = _t.strftime("%H:%M:%S", _t.localtime(now))
+            _QGEN_HB_CACHE["last_ok_at"] = hb["last_ok_at"]
+    except Exception:
+        pass
+    _QGEN_HB_CACHE.update(ts=now, data=hb)
+    return hb
+
+
+def _distill_progress() -> dict | None:
+    """Share of live raw_turns already covered by >=1 live distilled_point.
+
+    The COUNT runs in a daemon thread and lands in _DISTILL_CACHE; the handler
+    only ever reads the cache, so ops_progress can never block on the DB even
+    under writer contention (observed 60-80s scans before
+    idx_distilled_points_raw_turn existed)."""
+    import threading
+    import time as _t
+    now = _t.time()
+    stale = now - _DISTILL_CACHE["ts"] >= 300
+    if stale and not _DISTILL_CACHE["busy"]:
+        _DISTILL_CACHE["busy"] = True
+        _connect = connect_readonly
+
+        def _worker():
+            data = None
+            try:
+                conn = _connect()
+                try:
+                    # Two light indexed GROUP BYs instead of a LEFT JOIN + CASE:
+                    # the single-pass form scanned raw x distilled and ran ~9s,
+                    # which hung this worker under live contention (cache stayed
+                    # null, distill tile blank). totals per zone (no join); covered
+                    # per zone (inner join on idx_distilled_points_raw_turn). Each
+                    # is sub-second.
+                    tot_rows = conn.execute(
+                        "SELECT zone, COUNT(*) FROM raw_turns "
+                        "WHERE COALESCE(deleted_at,'')='' GROUP BY zone"
+                    ).fetchall()
+                    done_rows = conn.execute(
+                        "SELECT rt.zone, COUNT(DISTINCT rt.id) FROM raw_turns rt "
+                        "JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
+                        "WHERE COALESCE(rt.deleted_at,'')='' "
+                        "AND COALESCE(dp.deleted_at,'')='' GROUP BY rt.zone"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                done_by = {str(z or "?"): int(n or 0) for z, n in done_rows}
+                by_zone = {}
+                total = done = 0
+                for zone, ztot in tot_rows:
+                    zs = str(zone or "?")
+                    ztot = int(ztot or 0)
+                    zdone = done_by.get(zs, 0)
+                    total += ztot
+                    done += zdone
+                    by_zone[zs] = {
+                        "total": ztot, "distilled": zdone,
+                        "pct": round(100.0 * zdone / ztot, 1) if ztot else 0.0}
+                pct = round(100.0 * done / total, 1) if total else 0.0
+                data = {"total_raw": total, "distilled": done, "pct": pct,
+                        "by_zone": by_zone,
+                        "computed_at": _t.strftime("%H:%M:%S", _t.localtime())}
+            except Exception:
+                data = _DISTILL_CACHE["data"]  # keep last good value
+            _DISTILL_CACHE["data"] = data
+            _DISTILL_CACHE["ts"] = _t.time()
+            _DISTILL_CACHE["busy"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+    return _DISTILL_CACHE["data"]
+
+def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    led = HOME / "qsleep" / "ledger"
+    def rj(name):
+        try:
+            return json.loads((led / name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    def tail(name, n=12):
+        try:
+            return (led / name).read_text(encoding="utf-8").splitlines()[-n:]
+        except Exception:
+            return []
+    out = {"ok": True, "result": "progress", "bm25": rj("bm25_progress.json"),
+           "bm25_log": tail("bm25.log"), "qsleep": rj("qsleep_progress.json"), "qsleep_log": tail("qsleep.log")}
+    out["metadata"] = rj("metadata_progress.json")
+    out["dedup"] = rj("dedup_progress.json")
+    out["rerank"] = rj("rerank_progress.json")
+    out["purge"] = rj("purge_progress.json")
+    out["qnight"] = rj("qnight_state.json")
+    out["paused"] = (led / "qnight_pause.json").exists()
+    _activej = None
+    for _j in ("metadata", "dedup", "rerank", "purge"):
+        _pp = out.get(_j)
+        if _pp and _pp.get("running"):
+            _activej = _j
+            break
+    out["qnight_active"] = _activej
+    out["qnight_log"] = tail("%s.log" % _activej, 14) if _activej else (tail("metadata.log", 4) + tail("dedup.log", 4))
+    try:
+        ensure_bin_path()
+        import mode_manager as _mm
+        out["llama_alive"] = _mm.llama_alive()
+        out["mode"] = _mm.read_mode().get("mode")
+        out["job_running"] = _mm.job_running()
+    except Exception:
+        pass
+    out["qgen"] = _qgen_heartbeat(led)
+    out["distill"] = _distill_progress()
+    return out
+
+def handle_qjobs_status(body):
+    _bind_api_globals()
+    led = HOME / "qsleep" / "ledger"
+    def rj(name):
+        try:
+            return json.loads((led / name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    out = {"ok": True, "result": "qjobs_status",
+           "metadata": rj("metadata_progress.json"), "dedup": rj("dedup_progress.json"),
+           "rerank": rj("rerank_progress.json"), "purge": rj("purge_progress.json"),
+           "qnight": rj("qnight_state.json"), "paused": (led / "qnight_pause.json").exists()}
+    try:
+        ensure_bin_path()
+        import mode_manager as _mm
+        out["llama_alive"] = _mm.llama_alive()
+        out["mode"] = _mm.read_mode().get("mode")
+        out["job_running"] = _mm.job_running()
+    except Exception:
+        pass
+    return out
+
+def handle_qjobs_finals(body):
+    _bind_api_globals()
+    import glob as _g, os as _os
+    qd = HOME / "qsleep" / "queue"
+    files = []
+    for fp in sorted(_g.glob(str(qd / "*-final-*.jsonl")), reverse=True)[:40]:
+        try:
+            n = sum(1 for _ in open(fp, encoding="utf-8"))
+        except Exception:
+            n = 0
+        files.append({"name": _os.path.basename(fp), "lines": n})
+    return {"ok": True, "result": "qjobs_finals", "files": files}
+
+def handle_qjobs_finals_view(body):
+    _bind_api_globals()
+    import os as _os
+    name = str(body.get("file") or "") if isinstance(body, dict) else ""
+    fp = HOME / "qsleep" / "queue" / _os.path.basename(name)
+    if not name or not fp.exists():
+        return {"ok": False, "result": "error", "error_name": "NOT_FOUND"}
+    try:
+        lines = [l.rstrip("\n") for l in open(fp, encoding="utf-8") if l.strip()][:200]
+        return {"ok": True, "result": "finals_view", "file": fp.name, "lines": lines}
+    except Exception as exc:
+        return {"ok": False, "result": "error", "error": str(exc)[:160]}
+
+def handle_zone_list(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    conn = connect_readonly()
+    try:
+        rows = conn.execute(
+            "SELECT name, description, subzones_json, auto_update, rank, created_at FROM zones ORDER BY rank"
+        ).fetchall()
+        zones = []
+        for name, desc, sz_json, au, rank, ca in rows:
+            try:
+                subs = json.loads(sz_json or "[]")
+            except Exception:
+                subs = []
+            zones.append({"name": name, "description": desc, "subzones": subs,
+                          "auto_update": bool(au), "rank": rank, "created_at": ca})
+        # also count raw_turns per zone
+        counts = {}
+        for row in conn.execute("SELECT zone, COUNT(*) FROM raw_turns WHERE deleted_at IS NULL GROUP BY zone").fetchall():
+            counts[row[0]] = row[1]
+        for z in zones:
+            z["raw_turns_alive"] = counts.get(z["name"], 0)
+        return {"ok": True, "zones": zones}
+    finally:
+        conn.close()
+
+def handle_ui_zones() -> dict[str, Any]:
+    """GET /ui/zones — list all zones for the zone management UI."""
+    _bind_api_globals()
+    conn = connect()
+    try:
+        zones = []
+        for row in conn.execute("SELECT name, description, subzones_json, auto_update, rank FROM zones ORDER BY rank"):
+            zones.append({
+                "name": row[0],
+                "description": row[1],
+                "subzones": json.loads(row[2]) if row[2] else [],
+                "auto_update": bool(row[3]),
+                "rank": row[4],
+            })
+        return {"ok": True, "zones": zones}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        conn.close()
+
+def handle_ui_watched() -> dict[str, Any]:
+    """GET /ui/watched — list watched folders for the zone management UI."""
+    _bind_api_globals()
+    conn = connect()
+    try:
+        folders = []
+        for row in conn.execute("SELECT path, zone, subzone, recursive, auto_delete_after_hours FROM watched_folders"):
+            folders.append({
+                "path": row[0],
+                "zone": row[1],
+                "subzone": row[2],
+                "recursive": bool(row[3]),
+                "auto_delete_after_hours": row[4],
+            })
+        return {"ok": True, "folders": folders}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        conn.close()

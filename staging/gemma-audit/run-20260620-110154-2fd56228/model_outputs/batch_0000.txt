@@ -1,0 +1,65 @@
+
+Loading model... 
+
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b9726-8c2d6f647
+model      : gemma4-coding-Q4_K_M.gguf
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+> <start_of_turn>user
+You are a read-only data quality auditor for clau-mem/[Q]. Analyze these memory records.
+Return only a JSON array. Do not wrap in markdown. Do not execute or suggest direct DB writes.
+Allowed issue_type values: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+Each object must contain: raw_turn_id, issue_type, confidence, sever ... (truncated)
+
+[Start thinking]
+Goal: audit one memory record and return a JSON array of issues (confidence >= 0.6 only).
+
+Record analysis:
+- raw_turn_id: 1
+- status: distilled, verify_statuses: ok -> not missing/weak distill or wrong distill
+- rag_count: 1, vector_count: 1, point_ids: ["1"]
+- rag_samples show "Subject: [A]/council" and the memory point is just "Anh". The RAG sample for the second chunk ends abruptly ("em là Clau. Anh vừa "). This looks like a truncation issue in the RAG indexing/sampling rather than a distillation error, but it's not clearly one of the allowed issues (duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item).
+- No duplicates (only one record), no obvious noise/frustration, not a stale rule.
+
+Conclusion: no issues found with confidence >= 0.6 for the specified categories. Return empty array.
+[End thinking]
+
+[]
+
+[ Prompt: 386.2 t/s | Generation: 8.8 t/s ]
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+Exiting...
+[0m

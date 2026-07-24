@@ -1,0 +1,82 @@
+$ErrorActionPreference = "Stop"
+
+$ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
+$ScriptPath = Join-Path $ClaudeMemHome "bin\clm_librarian_api.py"
+$LogDir = Join-Path $ClaudeMemHome "logs"
+$LogPath = Join-Path $LogDir "librarian-api-service.log"
+$CrashPath = Join-Path $LogDir "librarian-api-crash.log"
+
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+function Write-Log {
+  param([string]$Message)
+  $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+  try {
+    [System.IO.File]::AppendAllText($LogPath, "[$stamp] $Message`r`n", [System.Text.UTF8Encoding]::new($false))
+  } catch {}
+}
+
+function Write-Crash {
+  param([string]$Message)
+  $stamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+  try {
+    [System.IO.File]::AppendAllText($CrashPath, "[$stamp] $Message`r`n", [System.Text.UTF8Encoding]::new($false))
+  } catch {}
+}
+
+try {
+  if (-not (Test-Path -LiteralPath $ScriptPath)) {
+    Write-Crash "FATAL missing script: $ScriptPath"
+    exit 2
+  }
+
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
+  if (-not $pyCmd) {
+    Write-Crash "FATAL python interpreter not found on PATH"
+    exit 3
+  }
+  $Python = $pyCmd.Source
+
+  $env:PYTHONIOENCODING = "utf-8"
+  $env:PYTHONUTF8 = "1"
+  $env:CLM_LIBRARIAN_API_PORT = "8082"
+  $env:CLAUDE_MEM_HOME = $ClaudeMemHome
+
+  $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
+  $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"
+  Remove-Item -LiteralPath $StdOut,$StdErr -Force -ErrorAction SilentlyContinue
+
+  $quotedScript = '"' + ($ScriptPath -replace '"','\"') + '"'
+  $proc = Start-Process -FilePath $Python `
+    -ArgumentList $quotedScript `
+    -WorkingDirectory (Join-Path $ClaudeMemHome "bin") `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $StdOut `
+    -RedirectStandardError $StdErr `
+    -PassThru
+
+  Write-Log "api process launched pid=$($proc.Id) home=$ClaudeMemHome script=$ScriptPath"
+
+  # STT-6: short start verification. Fire-and-forget previously always exited 0,
+  # masking an immediate launch/crash failure. Wait briefly (non-blocking for the
+  # Q_S.bat 30x600ms health loop) and fail fast ONLY if the child already died.
+  Start-Sleep -Milliseconds 1500
+  if ($proc.HasExited) {
+    $childCode = [int]$proc.ExitCode
+    $errTail = ""
+    try {
+      if (Test-Path -LiteralPath $StdErr) {
+        $errTail = (Get-Content -LiteralPath $StdErr -Tail 20 -ErrorAction SilentlyContinue) -join " | "
+      }
+    } catch {}
+    Write-Crash "api process exited immediately pid=$($proc.Id) exitcode=$childCode stderr_tail=$errTail"
+    if ($childCode -ne 0) { exit $childCode } else { exit 1 }
+  }
+  Write-Log "api process start-verified alive pid=$($proc.Id) after 1500ms"
+  exit 0
+}
+catch {
+  Write-Crash ("FATAL launcher exception: " + $_.Exception.Message)
+  exit 1
+}

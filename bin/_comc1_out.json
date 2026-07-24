@@ -1,0 +1,47 @@
+[
+  {
+    "id": 36,
+    "query_text": "cho tôi xem những vấn đề gần đây",
+    "expected_point_ids": "[1013, 23, 28]",
+    "qtype": "ambiguous",
+    "source_point_id": 1013,
+    "subject": "[A]/council",
+    "point_preview": "Codo sẽ cho HermC chạy lại đúng tên `gemma4-coding-Q4_K_M` với `[antibot]`, rồi đọc raw log để xem nó thật sự có load/đụng tới Camoufox và `last30days` hay vẫn chỉ terminal/curl. Nếu nó vẫn báo thiếu "
+  },
+  {
+    "id": 37,
+    "query_text": "cập nhật quan trọng nhất",
+    "expected_point_ids": "[216, 23, 28]",
+    "qtype": "ambiguous",
+    "source_point_id": 216,
+    "subject": "[A]/council",
+    "point_preview": "Codo hiểu: câu hỏi giờ là root-cause riêng của lỗi OpeC `step_start` stream event không hợp lệ, không phải điều tra lại CommandCode. Codo sẽ kiểm bounded broker/runtime evidence và hỏi HermC phụ theo "
+  },
+  {
+    "id": 38,
+    "query_text": "cập nhật quan trọng nhất",
+    "expected_point_ids": "[1692, 23, 28]",
+    "qtype": "ambiguous",
+    "source_point_id": 1692,
+    "subject": "[A]/council",
+    "point_preview": "Em vào Task 2 theo hướng **decompose** đã chốt. Bước đầu (READ-ONLY, an toàn): **opeC scout** định vị 3 vùng UI để comC có map gọn mà sửa. Guardrail gọn theo mandate:"
+  },
+  {
+    "id": 39,
+    "query_text": "có gì mới không?",
+    "expected_point_ids": "[2266, 41, 68]",
+    "qtype": "ambiguous",
+    "source_point_id": 2266,
+    "subject": "mcp-config",
+    "point_preview": "→ Điểm cốt lõi cần khóa vào rule: **\"Upgrade [A] xong → restart HTTP qua task → BÁO Anh restart Claude Code.\"** (Claude không tự reload MCP được, chỉ HTTP tự restart được"
+  },
+  {
+    "id": 40,
+    "query_text": "cập nhật quan trọng nhất",
+    "expected_point_ids": "[1890, 41, 68]",
+    "qtype": "ambiguous",
+    "source_point_id": 1890,
+    "subject": "mcp-config",
+    "point_preview": "Hiện route cũ đang nói OpeC2 “large-context slow scan/logic, light code/light logic”, OpeC3/OpeC4 “fast split scan/POV” khá chung chung. Nên đổi thành phân vai rõ: **OpeC2 = scan/reason, no long write"
+  }
+]

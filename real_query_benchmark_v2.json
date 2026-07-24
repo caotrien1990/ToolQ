@@ -1,0 +1,137 @@
+{
+  "benchmark": "real_query_v2",
+  "k": 5,
+  "n": 20,
+  "expand": true,
+  "overall": {
+    "recall_at_5": 0.75,
+    "mrr_at_5": 0.3633
+  },
+  "per_qtype": {
+    "paraphrase": {
+      "recall": 0.8,
+      "mrr": 0.3033,
+      "n": 10,
+      "m": 2
+    },
+    "fill_blank": {
+      "recall": 0.6,
+      "mrr": 0.28,
+      "n": 5,
+      "m": 2
+    },
+    "ambiguous": {
+      "recall": 0.8,
+      "mrr": 0.5667,
+      "n": 5,
+      "m": 1
+    }
+  },
+  "misses": [
+    {
+      "q": "Gần đây có thảo luận hay quyết định gì về investigation opec background?",
+      "qt": "paraphrase",
+      "exp": [
+        18,
+        19,
+        481
+      ],
+      "ret": [
+        1157,
+        954,
+        60,
+        1680,
+        630
+      ],
+      "hits_preview": [
+        "[A]/council",
+        "[A]/council",
+        "clau-mem/librarian"
+      ]
+    },
+    {
+      "q": "Tôi muốn tìm hiểu về council codo brainstorm. Có ghi chú hay phân tích gì không?",
+      "qt": "paraphrase",
+      "exp": [
+        23,
+        28,
+        2017
+      ],
+      "ret": [
+        2083,
+        408,
+        2123,
+        714,
+        2165
+      ],
+      "hits_preview": [
+        "workflow-loop-guardrails",
+        "bugfix/debug",
+        "clau-mem/librarian"
+      ]
+    },
+    {
+      "q": "Vấn đề liên quan đến commandcode dùng policy đã được giải quyết chưa và kết quả ra sao?",
+      "qt": "fill_blank",
+      "exp": [
+        41,
+        68,
+        69
+      ],
+      "ret": [
+        1803,
+        86,
+        281,
+        324,
+        325
+      ],
+      "hits_preview": [
+        "[A]/council",
+        "workflow-loop-guardrails",
+        "[A]/council"
+      ]
+    },
+    {
+      "q": "Vấn đề liên quan đến footage generation screenshot đã được giải quyết chưa và kết quả ra sao?",
+      "qt": "fill_blank",
+      "exp": [
+        25,
+        26,
+        504
+      ],
+      "ret": [
+        86,
+        281,
+        324,
+        325,
+        323
+      ],
+      "hits_preview": [
+        "workflow-loop-guardrails",
+        "[A]/council",
+        "[A]/council"
+      ]
+    },
+    {
+      "q": "kernel cache phong cu la gi va cap nhat ra sao",
+      "qt": "ambiguous",
+      "exp": [
+        278,
+        673,
+        674
+      ],
+      "ret": [
+        1210,
+        2050,
+        2060,
+        1270,
+        1111
+      ],
+      "hits_preview": [
+        "[A]/council",
+        "[A]/council",
+        "[A]/council"
+      ]
+    }
+  ]
+}

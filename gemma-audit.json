@@ -1,0 +1,11 @@
+{
+  "live_db": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db",
+  "output_root": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\staging\\legacy-heuristic-audit",
+  "llama_cli": "C:\\Users\\ADMIN\\llama.cpp\\bin\\llama-cli.exe",
+  "model": "",
+  "pause_file": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\staging\\legacy-heuristic-audit\\PAUSE",
+  "ngl": 20,
+  "timeout_sec": 600,
+  "max_vram_percent": 85,
+  "sleep_sec": 3
+}

@@ -1,0 +1,7 @@
+{
+  "recall_at_5": 1.0,
+  "recall_at_10": 1.0,
+  "ndcg_at_5": 0.9342,
+  "mrr_at_5": 0.9123,
+  "n_queries": 50
+}

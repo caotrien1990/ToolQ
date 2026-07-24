@@ -1,0 +1,46 @@
+{
+  "evidence_table": "harness_evidence",
+  "migration_batch_id": "devine_p0_foundation_v0",
+  "mode_policy": {
+    "default": "DRY_RUN",
+    "dry_run_auto_promote_clean_cycles": 3,
+    "dry_run_blocks": false,
+    "live_auto_degrade_after_consecutive_blocks": 3
+  },
+  "name": "toolq-qwen-harness",
+  "phases": {
+    "P0_FOUNDATION": {
+      "depends_on": []
+    },
+    "P1_DRY_RUN": {
+      "depends_on": [
+        "P0_FOUNDATION"
+      ]
+    },
+    "QSLEEP_AUDIT": {
+      "depends_on": [
+        "VECTORIZING"
+      ]
+    },
+    "VECTORIZING": {
+      "depends_on": [
+        "VERIFY"
+      ]
+    },
+    "VERIFY": {
+      "depends_on": [
+        "P1_DRY_RUN"
+      ]
+    }
+  },
+  "schema_version": 3,
+  "status_transition_table": "status_transition_log",
+  "thresholds": {
+    "distill_null_block_rate": 0.05,
+    "embedding_error_block_rate": 0.1,
+    "mojibake_block_rate": 0.05,
+    "mojibake_warn_rate": 0.02,
+    "query_p95_block_ms": 1000,
+    "query_p95_warn_ms": 500
+  }
+}

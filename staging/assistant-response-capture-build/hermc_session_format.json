@@ -1,0 +1,48 @@
+{
+  "claude_format": {
+    "user_prompt": {
+      "event_type": "user",
+      "path": "message.content[0].text",
+      "metadata_fields": ["uuid", "timestamp", "sessionId", "parentUuid", "promptId"]
+    },
+    "assistant_response": {
+      "event_type": "assistant",
+      "path": "message.content[0].text (filter content type=text, ignore type=thinking)",
+      "metadata_fields": ["uuid", "timestamp", "sessionId", "usage.input_tokens", "usage.output_tokens"]
+    }
+  },
+  "codex_format": {
+    "user_prompt": {
+      "event_type": "response_item",
+      "payload_filter": "role == 'user'",
+      "path": "payload.content[0].text (type=input_text)",
+      "metadata_fields": ["timestamp", "payload.role"]
+    },
+    "assistant_response": {
+      "event_type": "response_item",
+      "payload_filter": "role == 'assistant'",
+      "path": "payload.content[0].text (type=output_text)",
+      "metadata_fields": ["timestamp", "payload.role", "phase"]
+    }
+  },
+  "extraction_rules": {
+    "claude": "Scan for type='user' and type='assistant'. Extract text from content array. Ignore 'thinking' type blocks for final response.",
+    "codex": "Scan for response_item. Filter by payload.role. Extract text from content array. Note: 'agent_message' in event_msg is a duplicate of 'response_item' for assistant but with less metadata."
+  },
+  "incremental_state_plan": {
+    "method": "File byte-offset or line-count + mtime",
+    "fields_to_store": {
+      "claude": ["sessionId", "last_line_number", "last_uuid"],
+      "codex": ["session_meta.payload.id", "last_timestamp", "last_line_number"]
+    }
+  },
+  "source_pointer_fields": {
+    "claude": "uuid (unique per message), sessionId (unique per session)",
+    "codex": "session_meta.payload.id (unique per session), timestamp + payload.turn_id (unique per turn)"
+  },
+  "risks": [
+    "Claude logs can grow large (multi-MB) if not filtered by time/offset.",
+    "Codex 'reasoning' content is encrypted (not readable) but prompt/response are plain.",
+    "Claude 'thinking' blocks contain internal monologue; must be excluded from 'assistant_response' extraction if only final answer is needed."
+  ]
+}

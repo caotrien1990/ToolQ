@@ -1,0 +1,1257 @@
+{
+  "benchmark": "real_query_v1",
+  "batch_id": "real_v1_2026-07-22T15:57:23.443102+00:00",
+  "k": 5,
+  "n_queries": 20,
+  "overall": {
+    "recall_at_5": 0.15,
+    "mrr_at_5": 0.075
+  },
+  "per_qtype": {
+    "paraphrase": {
+      "recall": 0.1,
+      "mrr": 0.05,
+      "n": 10,
+      "misses": 9
+    },
+    "fill_blank": {
+      "recall": 0.4,
+      "mrr": 0.2,
+      "n": 5,
+      "misses": 3
+    },
+    "ambiguous": {
+      "recall": 0.0,
+      "mrr": 0.0,
+      "n": 5,
+      "misses": 5
+    }
+  },
+  "per_query": [
+    {
+      "query_id": 66,
+      "query_text": "Tôi muốn tìm hiểu về local deepseek nhận. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        5207
+      ],
+      "retrieved_ids": [
+        910,
+        911,
+        2134,
+        1922,
+        1112
+      ],
+      "retrieved_hits": [
+        {
+          "id": 910,
+          "score": 0.6382,
+          "source": "fts",
+          "subtopic": "distil local hiệu quả không? tôi tưởng các bước đều có LLM chứ? cần model local để lọc trước data ng"
+        },
+        {
+          "id": 911,
+          "score": 0.6382,
+          "source": "fts",
+          "subtopic": "distil local hiệu quả không? tôi tưởng các bước đều có LLM chứ? cần model local để lọc trước data ng"
+        },
+        {
+          "id": 2133,
+          "score": 0.2845,
+          "source": "vector",
+          "subtopic": "codo kiểm tra bản mới xem ok hết chưa? route đúng vị trí và mục tiêu upgrade cho Q đúng hết chưa"
+        },
+        {
+          "id": 1921,
+          "score": 0.2802,
+          "source": "vector",
+          "subtopic": "còn 2 điểm cuối. 1. p1 p2 p3 p4 vẫn giữ nguyên tắc xử lý từng cụm như Qsleep, có Qpause Qwake tương "
+        },
+        {
+          "id": 1112,
+          "score": 0.2801,
+          "source": "vector",
+          "subtopic": "ok. Cập nhật rồi thì phải synce skill chứ?? làm sao để tôi khỏi phải nhắc đây? Còn 1 cái nữa. CA khô"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 277
+    },
+    {
+      "query_id": 67,
+      "query_text": "Tôi muốn tìm hiểu về preference batch judgement. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        5168
+      ],
+      "retrieved_ids": [
+        1159,
+        780,
+        1158,
+        1845,
+        2227
+      ],
+      "retrieved_hits": [
+        {
+          "id": 1159,
+          "score": 0.2679,
+          "source": "vector",
+          "subtopic": "ok gom báo cáo lại thành 1 project. tiếp theo cho opec 2, hermc 2 tiến hành y như hệ thống và đối ch"
+        },
+        {
+          "id": 780,
+          "score": 0.261,
+          "source": "vector",
+          "subtopic": "fix file chứ. backup file version trước, copy ra, rồi fix. bạn ghi mới tốn token quá. chỉ fix đúng n"
+        },
+        {
+          "id": 1158,
+          "score": 0.253,
+          "source": "vector",
+          "subtopic": "ok gom báo cáo lại thành 1 project. tiếp theo cho opec 2, hermc 2 tiến hành y như hệ thống và đối ch"
+        },
+        {
+          "id": 1844,
+          "score": 0.2516,
+          "source": "vector",
+          "subtopic": "Dùng council điều tra và verify report. Issue 1: [A] council không chịu tải nổi khi dispatch các wor"
+        },
+        {
+          "id": 2226,
+          "score": 0.2478,
+          "source": "vector",
+          "subtopic": "dispatch có drift không vậy ở council UI không thấy comc1 hoạt động? đã bật hội đồng tr load skill l"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 252
+    },
+    {
+      "query_id": 68,
+      "query_text": "Gần đây có thảo luận hay quyết định gì về plan execute trạng?",
+      "qtype": "paraphrase",
+      "expected": [
+        5165
+      ],
+      "retrieved_ids": [
+        2533,
+        1157,
+        1321,
+        2234,
+        1334
+      ],
+      "retrieved_hits": [
+        {
+          "id": 2532,
+          "score": 0.2897,
+          "source": "fts+vector",
+          "subtopic": "hiện tại hermc và opec đã thêm model mới glm-5.2-fp8 của provider openai-compatible, display ltnai. "
+        },
+        {
+          "id": 1157,
+          "score": 0.2778,
+          "source": "fts+vector",
+          "subtopic": "khối lượng nhiều không? plan fix đã có từng task cho council chưa? tôi thấy 1 số issue mà chỉ cần có"
+        },
+        {
+          "id": 1321,
+          "score": 0.2396,
+          "source": "vector",
+          "subtopic": "Tìm kiếm thông tin về AirTag và thiết bị định vị trẻ em dưới 500k tại Việt Nam? Có thông tin gì về g"
+        },
+        {
+          "id": 2233,
+          "score": 0.2285,
+          "source": "vector",
+          "subtopic": "đồng ý mid mode cho chạy mức staged/canary và log result đánh giá rõ ràng, đối chiếu targer của devi"
+        },
+        {
+          "id": 1334,
+          "score": 0.2118,
+          "source": "vector",
+          "subtopic": "TIẾP"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 134
+    },
+    {
+      "query_id": 69,
+      "query_text": "Hệ thống có gì liên quan đến download task benchmark không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3572
+      ],
+      "retrieved_ids": [
+        48376,
+        338,
+        1041,
+        2185,
+        2186
+      ],
+      "retrieved_hits": [
+        {
+          "id": 48331,
+          "score": 0.3225,
+          "source": "fts",
+          "subtopic": "import sqlite3, json, math, sys from pathlib import Path sys.path.insert(0, r\"D:/0. TRIEN/1. DATA/DA"
+        },
+        {
+          "id": 338,
+          "score": 0.2821,
+          "source": "vector",
+          "subtopic": "Như không thật sự. Tức là ở vscode thì không enter được, ở codex thì không poke được à? không có các"
+        },
+        {
+          "id": 1041,
+          "score": 0.2803,
+          "source": "vector",
+          "subtopic": "hệ thống này sẽ tự cải tiến đệ quy theo thời gian để toolQ trả kết quả tốt không? dữ liệu lớn được, "
+        },
+        {
+          "id": 2184,
+          "score": 0.2766,
+          "source": "vector",
+          "subtopic": "'''Bổ sung thiết kế cho Ràng buộc \"Zero-Touch Core Memory\" (Autonomous Operation) Vì User không có b"
+        },
+        {
+          "id": 2185,
+          "score": 0.2707,
+          "source": "vector",
+          "subtopic": "'''Bổ sung thiết kế cho Ràng buộc \"Zero-Touch Core Memory\" (Autonomous Operation) Vì User không có b"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 108
+    },
+    {
+      "query_id": 70,
+      "query_text": "Hệ thống có gì liên quan đến retry dispatch builder không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3548,
+        3550
+      ],
+      "retrieved_ids": [
+        258,
+        44693,
+        954,
+        801,
+        1041
+      ],
+      "retrieved_hits": [
+        {
+          "id": 258,
+          "score": 0.4848,
+          "source": "fts+vector",
+          "subtopic": "ok. tiếp theo cần 1 guardrail tổng để plan không chạm vào những gì hệ thống rule của [A] hiện tại đa"
+        },
+        {
+          "id": 44649,
+          "score": 0.4185,
+          "source": "fts",
+          "subtopic": "A có nhiều tool, đã có hệ thống hint schema rule skill graph đầy đủ, nhưng làm sao để CA hay leader "
+        },
+        {
+          "id": 954,
+          "score": 0.375,
+          "source": "fts",
+          "subtopic": "định danh comc mới: chuyển comc 2 thành minimax m3 bình thường và comc 3 là mimo v2. 5 pro. thắc mắc"
+        },
+        {
+          "id": 801,
+          "score": 0.2975,
+          "source": "vector",
+          "subtopic": "vậy tức là loop 2 comc minimax bạn không cập nhật gì thêm?"
+        },
+        {
+          "id": 1041,
+          "score": 0.291,
+          "source": "vector",
+          "subtopic": "hệ thống này sẽ tự cải tiến đệ quy theo thời gian để toolQ trả kết quả tốt không? dữ liệu lớn được, "
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 200
+    },
+    {
+      "query_id": 71,
+      "query_text": "Hệ thống có gì liên quan đến step phase benchmark không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3548,
+        3550
+      ],
+      "retrieved_ids": [
+        48376,
+        2185,
+        1041,
+        2186,
+        338
+      ],
+      "retrieved_hits": [
+        {
+          "id": 48331,
+          "score": 0.3258,
+          "source": "fts",
+          "subtopic": "import sqlite3, json, math, sys from pathlib import Path sys.path.insert(0, r\"D:/0. TRIEN/1. DATA/DA"
+        },
+        {
+          "id": 2184,
+          "score": 0.3099,
+          "source": "vector",
+          "subtopic": "'''Bổ sung thiết kế cho Ràng buộc \"Zero-Touch Core Memory\" (Autonomous Operation) Vì User không có b"
+        },
+        {
+          "id": 1041,
+          "score": 0.2952,
+          "source": "vector",
+          "subtopic": "hệ thống này sẽ tự cải tiến đệ quy theo thời gian để toolQ trả kết quả tốt không? dữ liệu lớn được, "
+        },
+        {
+          "id": 2185,
+          "score": 0.2897,
+          "source": "vector",
+          "subtopic": "'''Bổ sung thiết kế cho Ràng buộc \"Zero-Touch Core Memory\" (Autonomous Operation) Vì User không có b"
+        },
+        {
+          "id": 338,
+          "score": 0.2831,
+          "source": "vector",
+          "subtopic": "Như không thật sự. Tức là ở vscode thì không enter được, ở codex thì không poke được à? không có các"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 218
+    },
+    {
+      "query_id": 72,
+      "query_text": "Tôi muốn tìm hiểu về deepseek judgement provider. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3495,
+        3496,
+        3497
+      ],
+      "retrieved_ids": [
+        2480,
+        3497,
+        2134,
+        1220,
+        780
+      ],
+      "retrieved_hits": [
+        {
+          "id": 2479,
+          "score": 0.3333,
+          "source": "fts",
+          "subtopic": "hiểu rồi. cám ơn và xin lỗi vì đã hiểu nhầm. quyết định cho clinc về provider deepseek, model deepse"
+        },
+        {
+          "id": 3496,
+          "score": 0.2851,
+          "source": "vector",
+          "subtopic": "CANONICAL SKILL: leader-council-skill"
+        },
+        {
+          "id": 2133,
+          "score": 0.2753,
+          "source": "vector",
+          "subtopic": "codo kiểm tra bản mới xem ok hết chưa? route đúng vị trí và mục tiêu upgrade cho Q đúng hết chưa"
+        },
+        {
+          "id": 1220,
+          "score": 0.2626,
+          "source": "vector",
+          "subtopic": "vì trong lúc fix thì hermc bị kẹt ở provider custom. Tức là khi chọn minimax m3, provider tự chọn cu"
+        },
+        {
+          "id": 780,
+          "score": 0.2614,
+          "source": "vector",
+          "subtopic": "fix file chứ. backup file version trước, copy ra, rồi fix. bạn ghi mới tốn token quá. chỉ fix đúng n"
+        }
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.5,
+      "latency_ms": 123
+    },
+    {
+      "query_id": 73,
+      "query_text": "Anh có nhớ gì về brainstorm judgement fallback trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3495,
+        3496,
+        3497
+      ],
+      "retrieved_ids": [
+        1065,
+        2193,
+        741,
+        722,
+        2083
+      ],
+      "retrieved_hits": [
+        {
+          "id": 1065,
+          "score": 0.5321,
+          "source": "fts",
+          "subtopic": "pause lại. đang dùng comc 3 mimo xiaomi v2.5 pro nhiều quá. chưa đáng tin. nhớ dùng comc 1 deepseek "
+        },
+        {
+          "id": 2192,
+          "score": 0.3616,
+          "source": "fts",
+          "subtopic": "D:\\BR\\Working\\toolq_qwen_pipeline_brainstorm_20260630\\PREDEVINE_ZERO_TOUCH_GEMMA4_A0\\next_report Xem"
+        },
+        {
+          "id": 741,
+          "score": 0.3335,
+          "source": "vector",
+          "subtopic": "đề phòng [A] dừng cho phép worker fallback native"
+        },
+        {
+          "id": 722,
+          "score": 0.3188,
+          "source": "vector",
+          "subtopic": "5 vòng brainstorm sai vị trí rồi. 1. HermC fetch internet khi được yêu cầu. mỗi round 1 brainstormer"
+        },
+        {
+          "id": 2082,
+          "score": 0.3036,
+          "source": "vector",
+          "subtopic": "đã phân tích u4 final brainstorm 1. issue brainstorm: vì chỉ có 2 brainstormer nên khi chấm điểm dễ "
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 226
+    },
+    {
+      "query_id": 74,
+      "query_text": "Tôi muốn tìm hiểu về gathering data timeout. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3495,
+        3496,
+        3497
+      ],
+      "retrieved_ids": [
+        943,
+        586,
+        1852,
+        1968,
+        2005
+      ],
+      "retrieved_hits": [
+        {
+          "id": 943,
+          "score": 0.3833,
+          "source": "fts",
+          "subtopic": "không. phức tạp hoá rồi. luồng là use prompt leader nhận prompt bình thường đến phần search thì dùng"
+        },
+        {
+          "id": 586,
+          "score": 0.3217,
+          "source": "vector",
+          "subtopic": "HermC đã response trong council Trước khi tiếp tục xem qua log trong khoảng thời gian pause Clau do "
+        },
+        {
+          "id": 1851,
+          "score": 0.2891,
+          "source": "vector",
+          "subtopic": "1. đã Qwake. tôi chỉ bấm QSleep 1 lần thôi. tiến hành fix /upgrade A, B, C. đồng ý khuyến nghị. đây "
+        },
+        {
+          "id": 1967,
+          "score": 0.2859,
+          "source": "vector",
+          "subtopic": "Ok tôi prompt nhầm. phase đối chiếu giữa Qnight và Qsleep để cải tiến toàn bộ toolQ là phase thủ côn"
+        },
+        {
+          "id": 2004,
+          "score": 0.2832,
+          "source": "vector",
+          "subtopic": "( 0 ): Có biết vì sao sau loop 3 thì stop không? đã tăng temp cho qwen Qsleep để loop tốt hơn và res"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 185
+    },
+    {
+      "query_id": 75,
+      "query_text": "Anh có nhớ gì về clauc mandatory judgement trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3492,
+        3493,
+        3494
+      ],
+      "retrieved_ids": [
+        60299,
+        1704,
+        1107,
+        1703,
+        1700
+      ],
+      "retrieved_hits": [
+        {
+          "id": 60236,
+          "score": 0.6292,
+          "source": "fts",
+          "subtopic": "--- Lưu ý: Bạn là clau, không phải clauC, tất cả CA có tên C cuối đều là worker trong council, không"
+        },
+        {
+          "id": 1704,
+          "score": 0.6292,
+          "source": "fts+vector",
+          "subtopic": "--- Lưu ý: Bạn là clau, không phải clauC, tất cả CA có tên C cuối đều là worker trong council, không"
+        },
+        {
+          "id": 1107,
+          "score": 0.5955,
+          "source": "fts+vector",
+          "subtopic": "có 1 điều quan trọng, khi clauc code đã quét đọc rất nhiều code gây limit rất nhanh. trong prompt gử"
+        },
+        {
+          "id": 1703,
+          "score": 0.4785,
+          "source": "vector",
+          "subtopic": "--- Lưu ý: Bạn là clau, không phải clauC, tất cả CA có tên C cuối đều là worker trong council, không"
+        },
+        {
+          "id": 1700,
+          "score": 0.3749,
+          "source": "vector",
+          "subtopic": "đã backup check point. Câu hỏi: nếu set model cho clauC trong council là haiku, để haiku lên plan và"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 220
+    },
+    {
+      "query_id": 76,
+      "query_text": "Chi tiết nào đã được lưu về dispatch provider template?",
+      "qtype": "fill_blank",
+      "expected": [
+        3492,
+        3493,
+        3494
+      ],
+      "retrieved_ids": [
+        60693,
+        5257,
+        2040,
+        301,
+        2039
+      ],
+      "retrieved_hits": [
+        {
+          "id": 60630,
+          "score": 0.5039,
+          "source": "fts",
+          "subtopic": "1. đồng ý. 2. cho phép. thoải mái. lưu ý tận dụng Q, Q đã có thể tạo zone mới và distil rất nhanh rấ"
+        },
+        {
+          "id": 5255,
+          "score": 0.5039,
+          "source": "fts",
+          "subtopic": "1. đồng ý. 2. cho phép. thoải mái. lưu ý tận dụng Q, Q đã có thể tạo zone mới và distil rất nhanh rấ"
+        },
+        {
+          "id": 2039,
+          "score": 0.375,
+          "source": "fts+vector",
+          "subtopic": "sao dispatch lung tung vâỵ? comc1 và comc3 đều là commandcode provider. đã set sẵn chỉ việc đổi thôi"
+        },
+        {
+          "id": 301,
+          "score": 0.2969,
+          "source": "fts",
+          "subtopic": "Test chất lượng RAG: Hãy trả lời ngắn nhưng đủ chi tiết: (1) Khi Anh hỏi clarify về memory thì Codo "
+        },
+        {
+          "id": 2038,
+          "score": 0.2911,
+          "source": "vector",
+          "subtopic": "sao dispatch lung tung vâỵ? comc1 và comc3 đều là commandcode provider. đã set sẵn chỉ việc đổi thôi"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 238
+    },
+    {
+      "query_id": 77,
+      "query_text": "Nội dung đã ghi nhận về graph clau execute là gì?",
+      "qtype": "fill_blank",
+      "expected": [
+        2585
+      ],
+      "retrieved_ids": [
+        44678,
+        60305,
+        1711,
+        302,
+        1079
+      ],
+      "retrieved_hits": [
+        {
+          "id": 44634,
+          "score": 0.5605,
+          "source": "fts",
+          "subtopic": "Đẵ test render 3D, phần nội dung trả về tôi vẫn chưa hiểu lắm, vẫn là các mã và id cho máy đọc, tôi "
+        },
+        {
+          "id": 60242,
+          "score": 0.3871,
+          "source": "fts",
+          "subtopic": "Lỗi rồi. tắt chức nặng [A] inject broker context đi. Không phải lỗi model đừng nói bậy và khinh thườ"
+        },
+        {
+          "id": 1711,
+          "score": 0.3871,
+          "source": "fts",
+          "subtopic": "Lỗi rồi. tắt chức nặng [A] inject broker context đi. Không phải lỗi model đừng nói bậy và khinh thườ"
+        },
+        {
+          "id": 302,
+          "score": 0.2527,
+          "source": "vector",
+          "subtopic": "Test chất lượng RAG: Hãy trả lời ngắn nhưng đủ chi tiết: (1) Khi Anh hỏi clarify về memory thì Codo "
+        },
+        {
+          "id": 1079,
+          "score": 0.2519,
+          "source": "vector",
+          "subtopic": "có. tiến hành."
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 258
+    },
+    {
+      "query_id": 78,
+      "query_text": "Nội dung đã ghi nhận về consolidation hermc5 memory là gì?",
+      "qtype": "fill_blank",
+      "expected": [
+        2561
+      ],
+      "retrieved_ids": [
+        47815,
+        2561,
+        2533,
+        610,
+        764
+      ],
+      "retrieved_hits": [
+        {
+          "id": 47770,
+          "score": 0.6195,
+          "source": "fts",
+          "subtopic": "n\": \"hint\", \"hits_detail\": [ { \"id\": 2560, \"score\": 0.8, \"subject\": \"[A]/council\", \"snippet\": \"Memor"
+        },
+        {
+          "id": 2560,
+          "score": 0.5177,
+          "source": "fts",
+          "subtopic": "lưu ý tận dụng opec5 hermc5 nhanh và mạnh trong route rule có ghi hoặc tôi cập nhật route thêm: mid "
+        },
+        {
+          "id": 2532,
+          "score": 0.4115,
+          "source": "fts",
+          "subtopic": "hiện tại hermc và opec đã thêm model mới glm-5.2-fp8 của provider openai-compatible, display ltnai. "
+        },
+        {
+          "id": 610,
+          "score": 0.3982,
+          "source": "fts",
+          "subtopic": "1. 2. đã cập nhật rule về switch model cho worker , rule bàn sau 3. ok 4.ok t khi hermes trong quá t"
+        },
+        {
+          "id": 764,
+          "score": 0.3186,
+          "source": "fts+vector",
+          "subtopic": "trigger để codoc hay leader khác dùng skill là gì?"
+        }
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.5,
+      "latency_ms": 382
+    },
+    {
+      "query_id": 79,
+      "query_text": "Nội dung đã ghi nhận về verify function phase là gì?",
+      "qtype": "fill_blank",
+      "expected": [
+        2558
+      ],
+      "retrieved_ids": [
+        2195,
+        2558,
+        1759,
+        1313,
+        2202
+      ],
+      "retrieved_hits": [
+        {
+          "id": 2194,
+          "score": 0.4545,
+          "source": "fts",
+          "subtopic": "GAP 1: Nhầm lẫn giữa \"Trạng thái (Status)\" và \"Cột Boolean (Boolean Columns)\" Vị trí: Phase 2 — Qwen"
+        },
+        {
+          "id": 2557,
+          "score": 0.2908,
+          "source": "vector",
+          "subtopic": "tiếp tục plan. Route rule: high dev clauc = clau leader. chạy plan, xong phase nào chạy skill verify"
+        },
+        {
+          "id": 1758,
+          "score": 0.2871,
+          "source": "vector",
+          "subtopic": "Base directory for this skill: C:\\Users\\ADMIN\\.claude\\skills\\verify-new-function # Verify New Functi"
+        },
+        {
+          "id": 1313,
+          "score": 0.2744,
+          "source": "vector",
+          "subtopic": "bật hội đồng tr tiến hành chạy verrify skill toàn plan từ phase 4 1. querry lại để nắm context của p"
+        },
+        {
+          "id": 2201,
+          "score": 0.2702,
+          "source": "vector",
+          "subtopic": "D:\\BR\\Working\\toolq_qwen_pipeline_brainstorm_20260630 Chốt 2 plan predevine và devine. Đã chuyển ra "
+        }
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.5,
+      "latency_ms": 121
+    },
+    {
+      "query_id": 80,
+      "query_text": "Nội dung đã ghi nhận về skill codo rule là gì?",
+      "qtype": "fill_blank",
+      "expected": [
+        2536
+      ],
+      "retrieved_ids": [
+        1592,
+        1576,
+        1781,
+        1785,
+        764
+      ],
+      "retrieved_hits": [
+        {
+          "id": 1592,
+          "score": 0.6271,
+          "source": "fts",
+          "subtopic": "1. leader rule và skill có tool synce của [A], không fix riêng codex. ID model tôi đã cập nhật. Fix "
+        },
+        {
+          "id": 1576,
+          "score": 0.6102,
+          "source": "fts",
+          "subtopic": "hiện tại minimax 3 tokenrouter đã hết free. cần cập nhật lại skill và rule, các skill loop, bỏ luôn "
+        },
+        {
+          "id": 1780,
+          "score": 0.5085,
+          "source": "fts",
+          "subtopic": "ok tiếp theo. 1. vì hermc1 và opec1 dùng chung model nên khi hermc1 đang chạy nhiều khả năng là comc"
+        },
+        {
+          "id": 1784,
+          "score": 0.5085,
+          "source": "fts",
+          "subtopic": "ok tiếp theo. 1. vì hermc1 và opec1 dùng chung model nên khi hermc1 đang chạy nhiều khả năng là opec"
+        },
+        {
+          "id": 764,
+          "score": 0.4936,
+          "source": "fts",
+          "subtopic": "trigger để codoc hay leader khác dùng skill là gì?"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 265
+    },
+    {
+      "query_id": 81,
+      "query_text": "Có gì đáng chú ý về skill codo rule?",
+      "qtype": "ambiguous",
+      "expected": [
+        2535
+      ],
+      "retrieved_ids": [
+        1131,
+        779,
+        1209,
+        60283,
+        1148
+      ],
+      "retrieved_hits": [
+        {
+          "id": 1131,
+          "score": 0.7268,
+          "source": "fts",
+          "subtopic": "\"- **Roster + routing**: Codo = leader; ComC = single sequential worker; OpeC = local/code/data heav"
+        },
+        {
+          "id": 779,
+          "score": 0.6364,
+          "source": "fts",
+          "subtopic": "ok. bỏ qua codoc và clauc. tiến hành loop với comc 2 - minimax. bạn đã có file review devine plan đố"
+        },
+        {
+          "id": 1209,
+          "score": 0.6288,
+          "source": "fts+vector",
+          "subtopic": "Codo dispatch codoC qua đường user mà. leader council skill và leader rule có hướng dẫn mà??? Kiểm t"
+        },
+        {
+          "id": 60220,
+          "score": 0.4545,
+          "source": "fts",
+          "subtopic": "Cung cấp thêm context cho bạn: Đã set model cho opec là nemotron 3 ultra free có khả năng logic và t"
+        },
+        {
+          "id": 1148,
+          "score": 0.4394,
+          "source": "fts",
+          "subtopic": "bạn phải cho test trong context session của riêng bạn mới benchmark được. test querry prompt, respon"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 301
+    },
+    {
+      "query_id": 82,
+      "query_text": "Cập nhật quan trọng về model council dispatch là gì?",
+      "qtype": "ambiguous",
+      "expected": [
+        2534
+      ],
+      "retrieved_ids": [
+        47851,
+        2467,
+        59586,
+        610,
+        612
+      ],
+      "retrieved_hits": [
+        {
+          "id": 47806,
+          "score": 0.8737,
+          "source": "fts",
+          "subtopic": "### `.council/` — Multi-agent council system (ACTIVE) | File | Ghi chú | |------|---------| | `PROTO"
+        },
+        {
+          "id": 2466,
+          "score": 0.5968,
+          "source": "fts",
+          "subtopic": "lỗi nhiều lắm. tôi xóa rồi. tôi đã backup lại bản full [A] khác cũng trong ngày 9/6 và là bản backup"
+        },
+        {
+          "id": 59523,
+          "score": 0.5403,
+          "source": "fts",
+          "subtopic": "[council dispatch ope::opencode_deepseek-v4-flash-free] đọc council và xem như là có context chứ khô"
+        },
+        {
+          "id": 610,
+          "score": 0.4731,
+          "source": "fts",
+          "subtopic": "1. 2. đã cập nhật rule về switch model cho worker , rule bàn sau 3. ok 4.ok t khi hermes trong quá t"
+        },
+        {
+          "id": 612,
+          "score": 0.3763,
+          "source": "fts",
+          "subtopic": "1. 2. đã cập nhật rule về switch model cho worker , rule bàn sau 3. ok 4.ok t khi hermes trong quá t"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 287
+    },
+    {
+      "query_id": 83,
+      "query_text": "Cập nhật quan trọng về trạng model thái là gì?",
+      "qtype": "ambiguous",
+      "expected": [
+        2533
+      ],
+      "retrieved_ids": [
+        2044,
+        2002,
+        1791,
+        612,
+        35
+      ],
+      "retrieved_hits": [
+        {
+          "id": 2043,
+          "score": 0.4922,
+          "source": "fts",
+          "subtopic": "giải pháp để bạn không drift nữa là gì? có cần cập nhật leader rule khi có trigger bật hội đồng tr p"
+        },
+        {
+          "id": 2001,
+          "score": 0.4922,
+          "source": "fts",
+          "subtopic": "1. hệ thống có 2 kết quả. Hybrid: Qbackend + Qnight = result đang dùng để query LLM: QSleep so sánh "
+        },
+        {
+          "id": 1790,
+          "score": 0.3892,
+          "source": "vector",
+          "subtopic": "địt mẹ thằng ngu này bực quá. 1. cập nhật skill rule thông thường có cập nhật cả 1 số file .py (file"
+        },
+        {
+          "id": 612,
+          "score": 0.3438,
+          "source": "fts",
+          "subtopic": "1. 2. đã cập nhật rule về switch model cho worker , rule bàn sau 3. ok 4.ok t khi hermes trong quá t"
+        },
+        {
+          "id": 35,
+          "score": 0.3438,
+          "source": "fts",
+          "subtopic": "Q&A council: Các vấn đề/rủi ro quan trọng nhất của council/[A] hiện đã được memory ghi nhớ là gì? Nê"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 282
+    },
+    {
+      "query_id": 84,
+      "query_text": "Có gì đáng chú ý về council trước bootstrap?",
+      "qtype": "ambiguous",
+      "expected": [
+        2532
+      ],
+      "retrieved_ids": [
+        47851,
+        65409,
+        406,
+        407,
+        59586
+      ],
+      "retrieved_hits": [
+        {
+          "id": 47806,
+          "score": 0.6348,
+          "source": "fts",
+          "subtopic": "### `.council/` — Multi-agent council system (ACTIVE) | File | Ghi chú | |------|---------| | `PROTO"
+        },
+        {
+          "id": 65346,
+          "score": 0.6109,
+          "source": "fts",
+          "subtopic": "[council dispatch codo::gpt-5.6-sol] real test khả năng native tool use và toolA use và spawn agent"
+        },
+        {
+          "id": 406,
+          "score": 0.4761,
+          "source": "fts",
+          "subtopic": "Có lỗi gì không? hay tôi sai gì không? ''' Tôi prompt: /hội đồng tr Clau session mới response, Chào "
+        },
+        {
+          "id": 407,
+          "score": 0.45,
+          "source": "fts",
+          "subtopic": "Có lỗi gì không? hay tôi sai gì không? ''' Tôi prompt: /hội đồng tr Clau session mới response, Chào "
+        },
+        {
+          "id": 59523,
+          "score": 0.437,
+          "source": "fts",
+          "subtopic": "[council dispatch ope::opencode_deepseek-v4-flash-free] đọc council và xem như là có context chứ khô"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 135
+    },
+    {
+      "query_id": 85,
+      "query_text": "Cập nhật quan trọng về worker model council là gì?",
+      "qtype": "ambiguous",
+      "expected": [
+        2528
+      ],
+      "retrieved_ids": [
+        47851,
+        2467,
+        59586,
+        610,
+        612
+      ],
+      "retrieved_hits": [
+        {
+          "id": 47806,
+          "score": 0.8737,
+          "source": "fts",
+          "subtopic": "### `.council/` — Multi-agent council system (ACTIVE) | File | Ghi chú | |------|---------| | `PROTO"
+        },
+        {
+          "id": 2466,
+          "score": 0.5968,
+          "source": "fts",
+          "subtopic": "lỗi nhiều lắm. tôi xóa rồi. tôi đã backup lại bản full [A] khác cũng trong ngày 9/6 và là bản backup"
+        },
+        {
+          "id": 59523,
+          "score": 0.5403,
+          "source": "fts",
+          "subtopic": "[council dispatch ope::opencode_deepseek-v4-flash-free] đọc council và xem như là có context chứ khô"
+        },
+        {
+          "id": 610,
+          "score": 0.4731,
+          "source": "fts",
+          "subtopic": "1. 2. đã cập nhật rule về switch model cho worker , rule bàn sau 3. ok 4.ok t khi hermes trong quá t"
+        },
+        {
+          "id": 612,
+          "score": 0.3763,
+          "source": "fts",
+          "subtopic": "1. 2. đã cập nhật rule về switch model cho worker , rule bàn sau 3. ok 4.ok t khi hermes trong quá t"
+        }
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "latency_ms": 232
+    }
+  ],
+  "misses": [
+    {
+      "query": "Tôi muốn tìm hiểu về local deepseek nhận. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        5207
+      ],
+      "got": [
+        910,
+        911,
+        2134,
+        1922,
+        1112
+      ],
+      "got_hints": [
+        "id=910 src=fts distil local hiệu quả không? tôi tưởng các bước đều có LLM c",
+        "id=911 src=fts distil local hiệu quả không? tôi tưởng các bước đều có LLM c",
+        "id=2133 src=vector codo kiểm tra bản mới xem ok hết chưa? route đúng vị trí và "
+      ],
+      "source_info": "src_subj='frontend/design' src_pt='EXC **EXECUTE** — Ghi nhận: **D5 = GIỮ v1/v2 vĩnh viễn** (3-model stack qwen-loc'"
+    },
+    {
+      "query": "Tôi muốn tìm hiểu về preference batch judgement. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        5168
+      ],
+      "got": [
+        1159,
+        780,
+        1158,
+        1845,
+        2227
+      ],
+      "got_hints": [
+        "id=1159 src=vector ok gom báo cáo lại thành 1 project. tiếp theo cho opec 2, he",
+        "id=780 src=vector fix file chứ. backup file version trước, copy ra, rồi fix. b",
+        "id=1158 src=vector ok gom báo cáo lại thành 1 project. tiếp theo cho opec 2, he"
+      ],
+      "source_info": "src_subj='[A]/council' src_pt='EXC **EXECUTE** — Ghi nhận: từ giờ ưu tiên tối đa **codoc + opec5/hermc5/kiloc5 '"
+    },
+    {
+      "query": "Gần đây có thảo luận hay quyết định gì về plan execute trạng?",
+      "qtype": "paraphrase",
+      "expected": [
+        5165
+      ],
+      "got": [
+        2533,
+        1157,
+        1321,
+        2234,
+        1334
+      ],
+      "got_hints": [
+        "id=2532 src=fts+vector hiện tại hermc và opec đã thêm model mới glm-5.2-fp8 của pro",
+        "id=1157 src=fts+vector khối lượng nhiều không? plan fix đã có từng task cho council",
+        "id=1321 src=vector Tìm kiếm thông tin về AirTag và thiết bị định vị trẻ em dưới"
+      ],
+      "source_info": "src_subj='bugfix/debug' src_pt='EXC **EXECUTE** — Clau hiểu nhiệm vụ: đối chiếu plan với trạng thái [A] thực tế '"
+    },
+    {
+      "query": "Hệ thống có gì liên quan đến download task benchmark không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3572
+      ],
+      "got": [
+        48376,
+        338,
+        1041,
+        2185,
+        2186
+      ],
+      "got_hints": [
+        "id=48331 src=fts import sqlite3, json, math, sys from pathlib import Path sys",
+        "id=338 src=vector Như không thật sự. Tức là ở vscode thì không enter được, ở c",
+        "id=1041 src=vector hệ thống này sẽ tự cải tiến đệ quy theo thời gian để toolQ t"
+      ],
+      "source_info": "src_subj='workflow-loop-guardrails' src_pt='EXC EXECUTE — Anh duyệt cả 3. Thứ tự tối ưu: khởi động download Qwen3 (lâu nhất,'"
+    },
+    {
+      "query": "Hệ thống có gì liên quan đến retry dispatch builder không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3548,
+        3550
+      ],
+      "got": [
+        258,
+        44693,
+        954,
+        801,
+        1041
+      ],
+      "got_hints": [
+        "id=258 src=fts+vector ok. tiếp theo cần 1 guardrail tổng để plan không chạm vào nh",
+        "id=44649 src=fts A có nhiều tool, đã có hệ thống hint schema rule skill graph",
+        "id=954 src=fts định danh comc mới: chuyển comc 2 thành minimax m3 bình thườ"
+      ],
+      "source_info": "src_subj='workflow-loop-guardrails' src_pt='Route đợt này**: L1 Clau leader main dev/builder/điều phối · L2 OpeC5/HermC5(/Ki'"
+    },
+    {
+      "query": "Hệ thống có gì liên quan đến step phase benchmark không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3548,
+        3550
+      ],
+      "got": [
+        48376,
+        2185,
+        1041,
+        2186,
+        338
+      ],
+      "got_hints": [
+        "id=48331 src=fts import sqlite3, json, math, sys from pathlib import Path sys",
+        "id=2184 src=vector '''Bổ sung thiết kế cho Ràng buộc \"Zero-Touch Core Memory\" (",
+        "id=1041 src=vector hệ thống này sẽ tự cải tiến đệ quy theo thời gian để toolQ t"
+      ],
+      "source_info": "src_subj='workflow-loop-guardrails' src_pt='Trạng thái**: Phase 0-4 đã LOCK/HARD_LOCK (core rule + handoff + plan Phase 5-6 '"
+    },
+    {
+      "query": "Anh có nhớ gì về brainstorm judgement fallback trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3495,
+        3496,
+        3497
+      ],
+      "got": [
+        1065,
+        2193,
+        741,
+        722,
+        2083
+      ],
+      "got_hints": [
+        "id=1065 src=fts pause lại. đang dùng comc 3 mimo xiaomi v2.5 pro nhiều quá. ",
+        "id=2192 src=fts D:\\BR\\Working\\toolq_qwen_pipeline_brainstorm_20260630\\PREDEV",
+        "id=741 src=vector đề phòng [A] dừng cho phép worker fallback native"
+      ],
+      "source_info": "src_subj='workflow-loop-guardrails' src_pt='For brainstorm, adversarial logic review, migration design, architecture tradeof'"
+    },
+    {
+      "query": "Tôi muốn tìm hiểu về gathering data timeout. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3495,
+        3496,
+        3497
+      ],
+      "got": [
+        943,
+        586,
+        1852,
+        1968,
+        2005
+      ],
+      "got_hints": [
+        "id=943 src=fts không. phức tạp hoá rồi. luồng là use prompt leader nhận pro",
+        "id=586 src=vector HermC đã response trong council Trước khi tiếp tục xem qua l",
+        "id=1851 src=vector 1. đã Qwake. tôi chỉ bấm QSleep 1 lần thôi. tiến hành fix /u"
+      ],
+      "source_info": "src_subj='workflow-loop-guardrails' src_pt='Hard gate: after Q `no`, error, or timeout, the leader must not self-query sessi'"
+    },
+    {
+      "query": "Anh có nhớ gì về clauc mandatory judgement trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        3492,
+        3493,
+        3494
+      ],
+      "got": [
+        60299,
+        1704,
+        1107,
+        1703,
+        1700
+      ],
+      "got_hints": [
+        "id=60236 src=fts --- Lưu ý: Bạn là clau, không phải clauC, tất cả CA có tên C",
+        "id=1704 src=fts+vector --- Lưu ý: Bạn là clau, không phải clauC, tất cả CA có tên C",
+        "id=1107 src=fts+vector có 1 điều quan trọng, khi clauc code đã quét đọc rất nhiều c"
+      ],
+      "source_info": "src_subj='bugfix/debug' src_pt='ClauC (Supreme Dev): judgement or scoped existing-code bug fix with a narrow evi'"
+    },
+    {
+      "query": "Chi tiết nào đã được lưu về dispatch provider template?",
+      "qtype": "fill_blank",
+      "expected": [
+        3492,
+        3493,
+        3494
+      ],
+      "got": [
+        60693,
+        5257,
+        2040,
+        301,
+        2039
+      ],
+      "got_hints": [
+        "id=60630 src=fts 1. đồng ý. 2. cho phép. thoải mái. lưu ý tận dụng Q, Q đã có",
+        "id=5255 src=fts 1. đồng ý. 2. cho phép. thoải mái. lưu ý tận dụng Q, Q đã có",
+        "id=2039 src=fts+vector sao dispatch lung tung vâỵ? comc1 và comc3 đều là commandcod"
+      ],
+      "source_info": "src_subj='bugfix/debug' src_pt='If the dispatch was done the **wrong way** (missing Q pre_search First-Dispatch '"
+    }
+  ],
+  "miss_count": 17
+}

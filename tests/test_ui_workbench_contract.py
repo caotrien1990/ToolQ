@@ -1,0 +1,140 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+API = ROOT / "bin" / "clm_librarian_api.py"
+UI = ROOT / "bin" / "toolq_ui"
+TOKENS = UI / "tokens.css"
+CSS = UI / "workbench.css"
+JS = UI / "workbench.js"
+
+
+def test_workbench_assets_exist_and_are_nonempty():
+    for path in (TOKENS, CSS, JS):
+        assert path.is_file(), path
+        assert path.stat().st_size > 1000, path
+
+
+def test_design_system_rejects_known_slop_patterns():
+    css = CSS.read_text(encoding="utf-8").lower()
+    tokens = TOKENS.read_text(encoding="utf-8").lower()
+    for banned in (
+        "linear-gradient",
+        "radial-gradient",
+        "backdrop-filter",
+        "transition: all",
+        "transition-all",
+        "z-index: 9999",
+    ):
+        assert banned not in css
+    assert "--color-accent-ink" in tokens
+    assert "--control-height: 2.75rem" in tokens
+    assert "prefers-reduced-motion" in css
+    assert "overflow-x:clip" in css.replace(" ", "")
+    assert ":focus-visible" in css
+
+
+def test_workbench_js_keeps_every_backend_panel_contract():
+    js = JS.read_text(encoding="utf-8")
+    for workspace in ("memory", "explore", "ingest", "operations"):
+        assert workspace in js
+    for panel in (
+        "ask", "recall", "graph3d", "dist", "raws", "filter", "activity",
+        "gpu", "qnight", "addmem", "ingest", "igstatus", "zones",
+        "createzone", "watched",
+    ):
+        assert f'{panel}:' in js or f'"{panel}"' in js
+    for field in ("askQ", "q", "g3q", "fpQuery", "mbody", "igPath", "zName", "wPath"):
+        assert field in js
+    assert 'aria-live' in js
+    assert 'aria-current' in js
+    assert "annotateTables" in js
+    assert "—" not in js
+    assert "–" not in js
+
+
+def test_accepted_review_uses_route_and_unlimited_total():
+    source = API.read_text(encoding="utf-8")
+    assert "post('/review_list',{accepted_only:true,limit:100})" in source
+    assert "d.counts.applied" in source
+    assert "total=d.counts&&Number.isFinite" in source
+
+
+def test_embedded_page_wires_assets_and_removes_scroll_hijack():
+    source = API.read_text(encoding="utf-8")
+    assert "/assets/toolq-ui/tokens.css" in source
+    assert "/assets/toolq-ui/workbench.css" in source
+    assert "/assets/toolq-ui/workbench.js" in source
+    assert "_UI_ASSET_ROOT" in source
+    assert "page scroll chaining + smooth inertia" not in source
+    assert "document.addEventListener('wheel'" not in source
+
+
+def test_page_has_task_navigation_and_accessible_status_shell():
+    source = API.read_text(encoding="utf-8")
+    assert 'class="workspace-nav"' in source
+    assert 'id="workspace-main"' in source
+    assert 'id="workspaceTitle"' in source
+    assert 'aria-live="polite"' in source
+    assert 'id="systemMenu"' in source
+
+
+def test_page_eliminates_legacy_visual_debt():
+    source = API.read_text(encoding="utf-8")
+    assert 'style="' not in source
+    assert "alert(" not in source
+    assert "mermaid.min.js" not in source
+    assert "<thead><tr>" in source
+    assert 'role="application"' in source
+    assert "G3REDUCED" in source
+    assert "--color-graph-source" in TOKENS.read_text(encoding="utf-8")
+
+
+def test_mobile_navigation_and_table_labels_are_explicit():
+    css = CSS.read_text(encoding="utf-8").lower().replace(" ", "")
+    js = JS.read_text(encoding="utf-8")
+    assert "grid-template-columns:repeat(2,minmax(0,1fr))" in css
+    assert "#modebadge,#rundot,#globalrefresh{display:none!important}" in css
+    assert "#modebadge,#rundot,#globalrefresh{display:inline-flex!important}" not in css
+    assert 'const headerRow=' in js
+    for label in ("Chủ đề", "Nội dung", "Độ tin cậy", "Phiên", "Trạng thái"):
+        assert label in js
+
+
+def test_hallmark_input_and_graph_accessibility_contracts():
+    css = CSS.read_text(encoding="utf-8")
+    tokens = TOKENS.read_text(encoding="utf-8")
+    js = JS.read_text(encoding="utf-8")
+    source = API.read_text(encoding="utf-8")
+    first_line = css.splitlines()[0]
+    assert "Hallmark · macrostructure: Workbench" in first_line
+    assert "pre-emit critique:" in first_line
+    assert "--space-3xs: 0.25rem" in tokens
+    assert "--delay-tooltip: 800ms" in tokens
+    assert ".field__feedback" in css and "min-block-size:1lh" in css
+    assert "ensureFieldFeedback" in js
+    assert 'wrapper=document.createElement("div")' in js
+    assert "label.htmlFor=id" in js
+    assert "function _g3keyboard" in source
+    assert "aria-keyshortcuts=" in source
+    assert "aria-roledescription=" in source
+    assert "graph-tooltip__content" in source
+    assert "graph-tooltip-reveal" in css
+    assert "Memory workbench" not in source
+    assert "Không gian trí nhớ" in source
+    assert "nguồn ghi:" in source
+    assert "translateZoneOptions" in js
+    assert "MutationObserver" in js
+    assert 'id="g3limit" type="number" value="60"' in source
+    assert "zoomToFit(G3REDUCED?0:400,48)" in source
+    assert "M.validateFields=function" in js
+    for fields in (
+        "['askQ','askK']", "['g3limit']", "['mbody']",
+        "['igPath','igContent','igMaxMb']", "['igJob']",
+        "['zName','zRank']", "['wZone','wPath','wTtl']",
+    ):
+        assert f"validateFields({fields})" in source
+    assert 'id="srv-update" aria-hidden="true"' in source
+    assert '["counts","srv-update"' not in js
+    assert "@1/dist/" not in source
+    for pinned in ("force-graph@1.51.4", "3d-force-graph@1.80.0", "https://unpkg.com/"):
+        assert pinned in source

@@ -1,0 +1,36 @@
+{
+  "accepted_candidates": 0,
+  "batches_seen": 0,
+  "current_batch": {
+    "batch_index": 0,
+    "offset": 0,
+    "records": 1,
+    "started_at": "2026-06-20T03:48:15.974777+00:00"
+  },
+  "errors": [],
+  "live_db": "C:\\Users\\ADMIN\\.claude-mem\\librarian.db",
+  "mode": "heuristic+gemma",
+  "preflight": {
+    "live_db_exists": true,
+    "llama_cli_exists": true,
+    "llama_version": "version: 9726 (8c2d6f647) built with Clang 20.1.8 for Windows x86_64",
+    "llama_version_rc": 0,
+    "model_exists": true,
+    "nvidia_vram_percent": 13.439244310863034
+  },
+  "records_seen": 0,
+  "rejected_model_candidates": 0,
+  "report_path": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-104815-b6c27279\\report_20260620_104815.jsonl",
+  "run_dir": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-104815-b6c27279",
+  "run_id": "run-20260620-104815-b6c27279",
+  "snapshot_counts": {
+    "distilled_points": 1037,
+    "memory_tags": 356,
+    "rag_chunks": 1037,
+    "raw_turns": 595,
+    "vector_chunks": 1037
+  },
+  "snapshot_db": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-104815-b6c27279\\snapshot\\librarian.db",
+  "snapshot_sha256": "f4d2d6564b1e577439461a89ebe45f5441264e48d9069721b04442e06b6339f3",
+  "started_at": "2026-06-20T03:48:15.777486+00:00"
+}

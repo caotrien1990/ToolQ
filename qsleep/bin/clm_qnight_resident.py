@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Qnight RESIDENT daemon: luon chay (khong hen gio). Co data -> qnight low pass:
+P1-P5 enrich + QSleep distill raw_turns moi (C-A bridge: folder-watcher chi ingest
+vao raw_turns; resident phat hien raw chua distill va chay distill lowmode).
+PAUSE khi: QSleep dang chay (qsleep.lock), job khac (job_running), hoac pause-signal
+qnight_pause.json — do /qjobs/pause HOAC ops_qpause/ops_qwake ghi (C-A fix 12-07:
+qpause/qwake KHONG con la dieu kien resume; truoc day resident coi "qpause xong" =
+resume roi relaunch model vua bi kill sau 90s -> instability). Resident chi resume
+khi pause-signal duoc xoa boi /qjobs/resume | /ops_qsleep | /qjobs/run_qnight.
+Run: python clm_qnight_resident.py [--once]  (singleton, onlogon)
+"""
+import os, sys, time, json, sqlite3, subprocess
+from pathlib import Path
+
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+sys.path.insert(0, str(HOME / "bin"))
+try:
+    import mode_manager as mm
+except Exception:
+    mm = None
+
+LED = HOME / "qsleep" / "ledger"
+LOCK = LED / "qnight_resident.lock"
+PAUSE = LED / "qnight_pause.json"
+QSLOCK = LED / "qsleep.lock"
+LOG = LED / "qnight_resident.log"
+RUNNER = HOME / "qsleep" / "bin" / "clm_qnight_runner.py"
+DB = str(HOME / "librarian.db")
+PY = sys.executable
+POLL = 90
+QSLEEP_MAX = max(1, int(os.environ.get("QNIGHT_QSLEEP_MAX", "2") or 2))
+
+
+def _log(m):
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("[%s] %s%s" % (time.strftime("%H:%M:%S"), m, chr(10)))
+    except Exception:
+        pass
+
+
+def _no_window_flags() -> int:
+    """FixQ-2607: on Windows a console-subsystem child (tasklist/taskkill/python.exe)
+    launched from a parent that has no console of its own gets a BRAND NEW console
+    window. The resident polls every POLL=90s, so each poll flashed a terminal."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _pid_alive(pid: int) -> bool:
+    """Check if a process is alive on Windows (tasklist pattern, same as mode_manager._llama_proc_alive)."""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=_no_window_flags())
+        # exact CSV field match: bare `str(pid) in stdout` also matched
+        # SUPERSTRING pids (123 in "1234") -> false-positive "alive"
+        return f'"{pid}"' in (out.stdout or "")
+    except Exception:
+        # If we can't confirm, assume alive — safer (don't steal a live process's lock)
+        return True
+
+
+def singleton():
+    LED.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            try:
+                pid = int(LOCK.read_text().strip())
+                if _pid_alive(pid):
+                    return False  # process alive -> yield, don't steal lock
+                # process dead -> reclaim lock
+                LOCK.unlink()
+            except (ValueError, OSError):
+                try:
+                    LOCK.unlink()
+                except OSError:
+                    return False
+    return False
+
+
+def qsleep_active():
+    return QSLOCK.exists() or PAUSE.exists()
+
+
+def has_work():
+    """Enrich work: distilled_points thieu metadata/confidence thap (P1 target)."""
+    try:
+        c = sqlite3.connect(DB, timeout=20)
+        n = c.execute(
+            "SELECT COUNT(*) FROM distilled_points WHERE COALESCE(deleted_at,'')='' "
+            "AND (confidence<0.9 OR COALESCE(tags,'[]')='[]' OR subject IS NULL OR subject='general') "
+            "AND id NOT IN (SELECT json_extract(payload_json,'$.target_id') FROM review_queue "
+            "  WHERE candidate_type='metadata_enrich' AND status IN ('pending','applying','applied'))").fetchone()[0]
+        c.close()
+        return n > 0
+    except Exception:
+        return False
+
+
+def distill_pending():
+    """C-A bridge: dem raw_turns CHUA distill (folder-watcher ingest xong la nam day).
+    Logic loc y het run_qsleep_loop (clm_qnight_runner.py): loai raw da co trong
+    processed_clusters.jsonl (dong QSleep, khong job_type) + deferred failed-groups."""
+    try:
+        processed = set()
+        pc = LED / "processed_clusters.jsonl"
+        if pc.exists():
+            for line in open(pc, encoding="utf-8"):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if "job_type" in d:
+                    continue
+                for seg in str(d.get("cluster_id") or "").split("-"):
+                    if seg.isdigit():
+                        processed.add(int(seg))
+        deferred = set()
+        fp = LED / "qsleep_failed_groups.jsonl"
+        now = time.time()
+        if fp.exists():
+            for line in open(fp, encoding="utf-8"):
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if float(d.get("next_retry_at") or 0) <= now:
+                    continue
+                for rid in d.get("raw_ids") or []:
+                    try:
+                        deferred.add(int(rid))
+                    except Exception:
+                        pass
+        c = sqlite3.connect(DB, timeout=20)
+        ids = [r[0] for r in c.execute("SELECT id FROM raw_turns")]
+        c.close()
+        return sum(1 for i in ids if i not in processed and i not in deferred)
+    except Exception:
+        return 0
+
+
+def run_qnight_low(with_qsleep=False):
+    """Lowmode pass. with_qsleep=True -> kem QSleep distill raw moi (gioi han
+    QNIGHT_QSLEEP_MAX cum/pass de pass ngan, kip nha lease + check pause)."""
+    cmd = [PY, str(RUNNER), "--gpu-mode", "low"]
+    if with_qsleep:
+        cmd += ["--qsleep-max", str(QSLEEP_MAX)]
+    else:
+        cmd += ["--skip-qsleep", "--qsleep-max", "0"]
+    # 2026-07-17: honor qnight_backend.json (local/api/cli) so the auto-on-ingest
+    # resident dispatches each round to the cloud gen gateway (:8090) when Anh
+    # picks api/cli, exactly like the manual QNight launcher and idle_watcher.
+    env = dict(os.environ)
+    try:
+        _b = json.loads((LED / "qnight_backend.json").read_text(encoding="utf-8"))
+        if _b.get("backend") in ("api", "cli"):
+            env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
+            env["QSLEEP_DISTILL_BACKEND"] = _b.get("backend")
+            model = ""
+            try:
+                gen = json.loads((LED / "qgen_backend.json").read_text(encoding="utf-8"))
+                model = str(gen.get("model") or "").strip() if isinstance(gen, dict) else ""
+            except Exception:
+                pass
+            env["QSLEEP_DISTILL_MODEL"] = model
+            env["QSLEEP_AUDIT_MODEL"] = model
+    except Exception:
+        pass
+    try:
+        # FixQ-2607: bind stdout/stderr to DEVNULL. The runner print()s its result JSON
+        # (clm_qnight_runner.py:676/832); until now those writes landed in the console
+        # window this launch was accidentally allocating. Removing the window without
+        # giving Python a valid handle would turn sys.stdout into None and make that
+        # final print raise instead.
+        subprocess.run(cmd, cwd=str(RUNNER.parent), env=env, timeout=21600,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+                                      getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0)
+    except subprocess.TimeoutExpired:
+        _log("qnight low pass timeout 21600s (hard cap)")
+    except Exception as e:
+        _log("qnight run err: %s" % str(e)[:80])
+
+
+def cycle():
+    if qsleep_active():
+        return "paused(qsleep/qpause)"
+    if mm and mm.job_running():
+        return "paused(job)"
+    n_distill = distill_pending()
+    if n_distill or has_work():
+        _log("work found (distill_raw=%d) -> qnight low pass" % n_distill)
+        run_qnight_low(with_qsleep=n_distill > 0)
+        return "ran"
+    return "idle"
+
+
+def main():
+    if "--once" in sys.argv:
+        print(json.dumps({"cycle": cycle(), "qsleep_active": qsleep_active(),
+                          "has_work": has_work(), "distill_pending": distill_pending()}))
+        return
+    if not singleton():
+        print("another qnight resident running; exit")
+        return
+    _log("qnight resident start (poll %ss, qsleep_max %s)" % (POLL, QSLEEP_MAX))
+    try:
+        while True:
+            try:
+                cycle()
+            except Exception as e:
+                _log("loop err: %s" % str(e)[:80])
+            time.sleep(POLL)
+    finally:
+        # Only unlink lock if it still belongs to us (avoid stealing another resident's lock)
+        try:
+            if LOCK.exists():
+                pid_in_lock = LOCK.read_text().strip()
+                if pid_in_lock == str(os.getpid()):
+                    LOCK.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

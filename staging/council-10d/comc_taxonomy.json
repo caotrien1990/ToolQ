@@ -1,0 +1,150 @@
+{
+  "meta": {
+    "artifact": "comc_taxonomy",
+    "version": "1.0.0",
+    "created_at": "2026-06-18T10:00:00.000Z",
+    "analyst": "ComC",
+    "role": "analyst/QA",
+    "source_corpus": "shared-a-rawcut-clean.corpus.json",
+    "source_observation_count": 12,
+    "source_date_range": {
+      "earliest": "2026-06-18T04:56:57.200Z",
+      "latest": "2026-06-18T08:30:00.000Z"
+    },
+    "known_limitation": "Staging dir was empty; taxonomy derived entirely from shared-a-rawcut-clean (12 obs, ~12hr window). True 10-day coverage requires bounded candidate import from recent sessions."
+  },
+  "taxonomy": [
+    {
+      "layer": "global/policy",
+      "description": "Hard operational rules. Always loaded first. Non-negotiable constraints for all CAs.",
+      "namespaces": [
+        "global.policy.memory-unit",
+        "global.policy.no-raw-ingest",
+        "global.policy.dedupe",
+        "global.policy.api-key-masking",
+        "global.policy.connection-refused-stop",
+        "global.policy.reply-vietnamese"
+      ],
+      "source_obs": [1001, 1010, 1004]
+    },
+    {
+      "layer": "shared/pattern",
+      "description": "Reusable workflow loops, anti-patterns, council dispatch, and context control.",
+      "namespaces": [
+        "shared.pattern.workflow.brainstorm-plan",
+        "shared.pattern.workflow.breakdown-plan",
+        "shared.pattern.workflow.verify-plan",
+        "shared.pattern.anti.clarify-no-scan",
+        "shared.pattern.anti.conflate-issues",
+        "shared.pattern.anti.no-auto-ingest",
+        "shared.pattern.anti.query-budget-overflow",
+        "shared.pattern.anti.stale-port",
+        "shared.pattern.council.leader-worker-routing",
+        "shared.pattern.council.worker-prompt-self-contained",
+        "shared.pattern.council.comc-sequential-model-router",
+        "shared.pattern.query.staged-default-slice",
+        "shared.pattern.query.hard-cap-3-per-turn",
+        "shared.pattern.ingest.manual-curated-approval"
+      ],
+      "source_obs": [1003, 1005, 1006, 1011, 1012]
+    },
+    {
+      "layer": "agent-specific",
+      "description": "Per-CA behavior, model routing, and role definitions.",
+      "sub_layers": [
+        { "agent": "codex", "namespaces": ["agent.codex.default-behavior"], "source_obs": [1001, 1002] },
+        { "agent": "claude", "namespaces": ["agent.claude.default-behavior"], "source_obs": [1001, 1002] },
+        { "agent": "comc", "namespaces": ["agent.comc.sequential-model-route", "agent.comc.qa-analyst-role"], "source_obs": [1005] },
+        { "agent": "opec", "namespaces": ["agent.opec.local-scan-heavy"], "source_obs": [1005] },
+        { "agent": "hermc", "namespaces": ["agent.hermc.web-external-heavy"], "source_obs": [1005] },
+        { "agent": "clauc", "namespaces": ["agent.clauc.judgement-sparingly"], "source_obs": [1005] }
+      ]
+    },
+    {
+      "layer": "project/a",
+      "description": "Project-Orchestrator [A] specifics: transport, bootstrap, council routing, path anchors.",
+      "namespaces": [
+        "project.a.bootstrap-core-rule-once",
+        "project.a.transport-http-default",
+        "project.a.transport-mcp-clau-only",
+        "project.a.connection-refused-stop",
+        "project.a.council-bat-hoi-dong",
+        "project.a.council-leader-codo",
+        "project.a.path-anchor"
+      ],
+      "source_obs": [1004, 1005, 1009]
+    },
+    {
+      "layer": "project/rawcut",
+      "description": "Rawcut-specific bugs, edge cases, and investigation anchors.",
+      "namespaces": [
+        "project.rawcut.bug.double-space-footage-match",
+        "project.rawcut.bug.screenshot-evidence-missing",
+        "project.rawcut.path-anchor"
+      ],
+      "source_obs": [1007, 1008, 1009]
+    },
+    {
+      "layer": "shared/claude-mem",
+      "description": "claude-mem worker configuration, search performance, and integration notes.",
+      "namespaces": [
+        "shared.claude-mem.worker-config",
+        "shared.claude-mem.mcp-search-perf",
+        "shared.claude-mem.no-api-key-in-output"
+      ],
+      "source_obs": [1010]
+    }
+  ],
+  "clean_rag_acceptance_criteria": [
+    { "id": "C01", "rule": "Distilled knowledge only", "desc": "Never raw transcript, full tool output, full logs, or screenshots.", "source_obs": [1001] },
+    { "id": "C02", "rule": "Required fields per entry", "desc": "layer, namespace, title, narrative (<=300 words), when_to_use, avoid, source, confidence, audit pointer.", "source_obs": [1001, 1002] },
+    { "id": "C03", "rule": "Deduplicate before adding", "desc": "Supersede/merge if >=0.85 semantic overlap; never append duplicate.", "source_obs": [1001, 1012] },
+    { "id": "C04", "rule": "Source must be cited", "desc": "Every entry cites observation ID or explicit user statement. Fabrication rejected.", "source_obs": [1001, 1003] },
+    { "id": "C05", "rule": "Layer assignment mandatory", "desc": "Exactly one layer per entry. Misclassification is a quality defect.", "source_obs": [1002] },
+    { "id": "C06", "rule": "Query budget enforcement", "desc": "Default: global/policy + 1-2 targeted slices only. Hard cap 3 memory queries per CA turn.", "source_obs": [1011] },
+    { "id": "C07", "rule": "Manual approval gate", "desc": "Propose candidates only; no auto-ingest. Trigger-based ingestion deferred.", "source_obs": [1012] },
+    { "id": "C08", "rule": "No API keys in output", "desc": "Sanitize all configuration references before writing to memory. Audit before commit.", "source_obs": [1010] },
+    { "id": "C09", "rule": "Separation of concerns per issue", "desc": "One root cause per observation. Do not conflate separate bugs.", "source_obs": [1007, 1008] },
+    { "id": "C10", "rule": "Bounded scope on import", "desc": "Bounded candidate list only (date range, project filter, file cap). No full filesystem scans.", "source_obs": [1001, 1003] },
+    { "id": "C11", "rule": "Taxonomy alignment check", "desc": "Fit existing namespace or justify new namespace. No ad-hoc uncategorized entries.", "source_obs": [1002] },
+    { "id": "C12", "rule": "Confidence threshold for ingestion", "desc": "Confidence < 0.7 = flagged tentative. 1.0 requires confirmed evidence.", "source_obs": [1001] }
+  ],
+  "bad_behaviors_to_guard": [
+    { "id": "BB01", "pattern": "Clarify triggers scan", "severity": "high", "guard": "Clarify = taxonomy + policy + gate. Stop; do not scan.", "source_obs": [1003] },
+    { "id": "BB02", "pattern": "Full corpus query single turn", "severity": "high", "guard": "Hard cap 3 queries/turn. Default load: global/policy + targeted.", "source_obs": [1011] },
+    { "id": "BB03", "pattern": "Auto-ingest on casual wording", "severity": "high", "guard": "Explicit user approval only. Propose candidates; do not commit.", "source_obs": [1012] },
+    { "id": "BB04", "pattern": "API key exposure in memory output", "severity": "critical", "guard": "Sanitize configuration refs before memory write. Audit every entry mentioning provider/model/endpoint.", "source_obs": [1010] },
+    { "id": "BB05", "pattern": "Conflation of separate issues", "severity": "medium", "guard": "One root cause per observation. Cross-reference but do not merge.", "source_obs": [1007, 1008] },
+    { "id": "BB06", "pattern": "Stale port usage (37777/37888)", "severity": "medium", "guard": "Only use 127.0.0.1:8085 for claude-mem worker.", "source_obs": [1010] },
+    { "id": "BB07", "pattern": "Broad scan for targeted question", "severity": "medium", "guard": "Use path anchors from observation 1009. Prefer targeted over traversal.", "source_obs": [1009, 1011] }
+  ],
+  "merge_plan": [
+    { "step": 1, "action": "Validate taxonomy vs existing shared-a-rawcut-clean", "details": "Confirm all 6 layers map cleanly against obs 1002 original 6-layer taxonomy." },
+    { "step": 2, "action": "Tag existing observations with namespace", "details": "Add taxonomy.namespace field to each of the 12 observations." },
+    { "step": 3, "action": "Validate criteria against observations", "details": "Run 12 acceptance criteria against 12 obs. Flag any violations." },
+    { "step": 4, "action": "Bounded import from recent 10-day sessions", "details": "Scan ~/.claude-mem/sessions for 2026-06-08..06-18. Propose distilled candidates meeting C01-C12. DO NOT auto-commit." },
+    { "step": 5, "action": "Create merged corpus v2", "details": "After step 4 approval, produce shared-a-rawcut-clean v2 with tagged observations + approved new entries." }
+  ],
+  "test_questions": [
+    { "id": "Q01", "domain": "project/a", "q": "[A] kenh chinh cho project/council work? Connection-refused -> lam gi?", "expected": "localhost:8083, HTTP /api/call canonical. Connection-refused: stop, report, no retry, no raw fallback.", "source_obs": [1004] },
+    { "id": "Q02", "domain": "project/a", "q": "MCP transport danh cho CA nao, loai cong viec gi?", "expected": "Clau/ClauC only, stateful T4 runtime/DOM/browser. Others use HTTP.", "source_obs": [1004] },
+    { "id": "Q03", "domain": "shared/pattern", "q": "Khi user noi 'clarify memory design', duoc lam gi va khong duoc lam gi?", "expected": "Duoc: taxonomy, policy, dedupe rules, approval gate. Khong: scan filesystem, enumerate sessions, broad dir read, raw ingest.", "source_obs": [1003] },
+    { "id": "Q04", "domain": "shared/pattern", "q": "3 shared workflow loops? Stop condition cua moi loop?", "expected": "Brainstorm-plan (pick one direction), breakdown-plan (bounded tasks + dependencies), verify-plan (check evidence, report unknown). Each needs stop condition + token cap.", "source_obs": [1006] },
+    { "id": "Q05", "domain": "project/rawcut", "q": "Rawcut double-space bug: root cause, file, function?", "expected": "normalizeRefOrValue in desktop-backend.js ~line 1368-1369, .replace(/\\s+/g,' ') collapses multi-space. getFootageWorkflow compares collapsed to raw fs.readdirSync -> fail.", "source_obs": [1007] },
+    { "id": "Q06", "domain": "project/rawcut", "q": "Screenshot evidence missing vs double-space: nen gop chung khong? Tai sao?", "expected": "No. Separate bugs: double-space = normalizeRefOrValue whitespace collapse; screenshot = pipeline no longer generates sheet images. Investigate separately.", "source_obs": [1007, 1008] },
+    { "id": "Q07", "domain": "shared/claude-mem", "q": "claude-mem worker: host, port, provider, model, stale ports?", "expected": "127.0.0.1:8085, OpenRouter, deepseek-v4-flash. Stale: 37777/37888. No API key in output.", "source_obs": [1010] },
+    { "id": "Q08", "domain": "shared/pattern", "q": "Council dispatch: leader mac dinh, worker nao lam gi?", "expected": "Codo Desktop leader. OpeC local/code scan, HermC web/external, ComC sequential model-routed, ClauC judgement sparingly. Worker prompts must be self-contained.", "source_obs": [1005] },
+    { "id": "Q09", "domain": "shared/pattern", "q": "Memory ingestion unit la gi? Co duoc auto-ingest tu casual wording?", "expected": "Curated memory item (layer, namespace, narrative, when_to_use, avoid, source, confidence, audit pointer). No auto-ingest. Trigger deferred. Explicit approval only.", "source_obs": [1001, 1012] },
+    { "id": "Q10", "domain": "shared/pattern", "q": "Hard cap memory queries moi CA turn? Default query load?", "expected": "Hard cap 3 queries/turn. Default: global/policy + 1-2 targeted slices (project/a or project/rawcut or shared/pattern).", "source_obs": [1011] },
+    { "id": "Q11", "domain": "shared/claude-mem", "q": "Bao nhieu acceptance criteria cho clean RAG? Top 3 quan trong nhat?", "expected": "12 criteria. Top 3: C01 (distilled only), C03 (dedupe >=0.85 overlap), C07 (manual approval gate).", "source_obs": [1001, 1012] },
+    { "id": "Q12", "domain": "shared/pattern", "q": "7 bad behaviors duoc guard? 2 high-severity patterns?", "expected": "BB01 clarify-scan high, BB02 full corpus query high, BB03 auto-ingest high, BB04 API key critical, BB05 conflate, BB06 stale port, BB07 broad scan.", "source_obs": [1003, 1010, 1011, 1012] }
+  ],
+  "warnings": [
+    "Staging dir council-10d was empty -- no prior artifacts. Taxonomy distilled from shared-a-rawcut-clean only (12 obs, ~12hr window 2026-06-18), NOT full 10 days.",
+    "True 10-day coverage requires bounded candidate import from ~/.claude-mem/sessions. Merge plan step 4 proposes this; not yet executed.",
+    "No actual Rawcut code inspection in this pass. project/rawcut taxonomy based solely on pre-distilled observations 1007-1009. Needs OpeC verify for fresh file:line evidence.",
+    "Trigger-based auto-ingestion deferred (obs 1012). Any CA auto-ingesting without approved trigger design = BB03 violation.",
+    "Observation 1008 (Rawcut screenshot evidence) remains open investigation -- not confirmed bugfix. Flag if anyone merges it as confirmed.",
+    "Current taxonomy: 12 criteria + 7 bad behaviors. Expand both lists if post bounded-import reveals new patterns not captured here."
+  ]
+}

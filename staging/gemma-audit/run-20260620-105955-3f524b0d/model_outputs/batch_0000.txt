@@ -1,0 +1,54 @@
+
+Loading model... 
+
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b9726-8c2d6f647
+model      : gemma4-coding-Q4_K_M.gguf
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+> <start_of_turn>user
+You are a read-only data quality auditor for clau-mem/[Q]. Analyze these memory records.
+Return only a JSON array. Do not wrap in markdown. Do not execute or suggest direct DB writes.
+Allowed issue_type values: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+Each object must contain: raw_turn_id, issue_type, confidence, sever ... (truncated)
+
+[Start thinking]
+Goal: audit one memory record for clau-mem/[Q], return a JSON array of issues with specific fields and allowed values.
+
+Record analysis (id 1):
+- raw_status="distilled", distill_count=1, rag_count=1, vector_count=1 -> not duplicate or orphan.
+- prompt excerpt: "bật hội đồng tr" vs response samples containing the same phrase; no encoding/command corruption.
+- RAG sample 2 is a truncated fragment ("em là Clau. Anh vừa") — this is low signal / noise in the rag chunk, but the main point is intact and verified ok. No actionable issue here.
+
+Conclusion: no issues found at confidence >= 0.6; return empty JSON array [].
+
+[End thinking]
+
+[]
+
+[ Prompt: 415.8 t/s | Generation: 8.7 t/s ]
+
+> 
+
+> 
+
+> 
+
+Exiting...
+[0m

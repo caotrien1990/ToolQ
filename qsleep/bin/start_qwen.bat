@@ -1,0 +1,66 @@
+@echo off
+setlocal enabledelayedexpansion
+REM Cloud-mode guard (2026-07-17): khi Q Agent gateway so huu :8088 (marker
+REM qbackend_mode.json mode=cloud) thi KHONG khoi dong Qwen local — moi caller
+REM van goi :8088 nhu cu, prompt duoc Q dieu phoi len cloud.
+if exist "%~dp0..\ledger\qbackend_mode.json" (
+    findstr /C:"\"mode\": \"cloud\"" "%~dp0..\ledger\qbackend_mode.json" >nul 2>&1
+    if not errorlevel 1 (
+        echo [Qwen] Cloud mode active - Q Agent gateway owns :8088, skip local Qwen
+        exit /b 0
+    )
+)
+REM Qwen launcher. Readiness means /v1/models returns the expected model id,
+REM not merely that an arbitrary process owns TCP 8088.
+set "QWEN_MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
+set "QWEN_EXE=C:\Users\ADMIN\llama.cpp\bin\llama-server.exe"
+set "QWEN_EXPECTED=Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
+
+call :probe_model
+if not errorlevel 1 (
+    echo [Qwen] Expected model is already healthy on :8088
+    exit /b 0
+)
+
+if not exist "%QWEN_MODEL%" (
+    echo [Qwen] ERROR: Model not found: %QWEN_MODEL%
+    exit /b 1
+)
+if not exist "%QWEN_EXE%" (
+    echo [Qwen] ERROR: Server executable not found: %QWEN_EXE%
+    exit /b 1
+)
+
+netstat -ano | findstr ":8088 " | findstr "LISTENING" >nul 2>&1
+if not errorlevel 1 (
+    echo [Qwen] ERROR: Port 8088 is occupied but expected model identity is unavailable
+    exit /b 2
+)
+
+echo [Qwen] Starting expected model hidden via PowerShell...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl 40 -ExtraArgs "--jinja --temp 0.5"
+if errorlevel 1 (
+    echo [Qwen] ERROR: Launcher returned exit=%ERRORLEVEL%
+    exit /b 1
+)
+
+echo [Qwen] Launch command sent; waiting for identity readiness...
+set "_UP="
+for /L %%i in (1,1,24) do (
+    if not defined _UP (
+        ping -n 6 127.0.0.1 >nul
+        call :probe_model
+        if !ERRORLEVEL! EQU 0 set "_UP=1"
+    )
+)
+if not defined _UP (
+    echo [Qwen] ERROR: Expected model did not become ready on :8088 within 120s
+    exit /b 1
+)
+
+echo [Qwen] Expected model healthy on :8088
+exit /b 0
+
+:probe_model
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop';try{$r=Invoke-RestMethod -Uri 'http://127.0.0.1:8088/v1/models' -TimeoutSec 5;$match=$false;foreach($m in @($r.data)){if(([string]$m.id) -eq '%QWEN_EXPECTED%'){$match=$true}};if($match){exit 0};exit 2}catch{exit 1}" >nul 2>&1
+exit /b %ERRORLEVEL%

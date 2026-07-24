@@ -1,0 +1,38 @@
+def handle_librarian_adjudication(body: dict[str, Any]) -> dict[str, Any]:
+    start = time.perf_counter()
+    machine_report: Any = None
+    try:
+        if not isinstance(body, dict):
+            raise ValueError(f"JSON body must be an object, got {type(body).__name__}")
+        machine_report = body.get("machine_report")
+        local_llm_final = None
+        for candidate_key in ("local_llm_final", "qwen_final", "qwen3_final"):
+            if candidate_key in body:
+                local_llm_final = body.get(candidate_key)
+                break
+        if not isinstance(machine_report, dict):
+            raise ValueError("missing required object: machine_report")
+        if not isinstance(local_llm_final, dict):
+            raise ValueError("missing required object: local_llm_final/qwen_final")
+        ensure_bin_path()
+        from clm_librarian_adjudication import adjudicate
+
+        result = adjudicate(machine_report, local_llm_final)
+        result["ok"] = True
+        result["result"] = "librarian_adjudication"
+        result["elapsed_ms"] = int((time.perf_counter() - start) * 1000)
+        log_event({"kind": "librarian_adjudication", "agent_id": body.get("agent_id"), "cluster_id": result.get("cluster_id"), "hallucination_risk": result.get("hallucination_risk")})
+        return result
+    except Exception as exc:
+        agent_id = body.get("agent_id") if isinstance(body, dict) else None
+        log_event(exception_event("librarian_adjudication_error", exc, agent_id=agent_id, cluster_id=machine_report.get("cluster_id") if isinstance(machine_report, dict) else ""))
+        return {
+            "ok": False,
+            "result": "error",
+            "error": str(exc),
+            "error_name": type(exc).__name__,
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }

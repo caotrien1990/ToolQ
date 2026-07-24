@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""clm_folder_watcher.py — polls watched_folders table for changes, re-ingests
+changed/new files, soft-deletes removed files, applies TTL auto-delete.
+
+Runs as a scheduled task (every 10 min). Reads watched_folders from the MAIN
+librarian.db, then opens each per-folder DB to do the actual re-ingest work.
+
+Usage:
+    python clm_folder_watcher.py --db <main_librarian.db> [--dry-run]
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
+ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
+MAX_CHUNK_CHARS = 2000
+TEXT_EXT_ALLOWLIST = {
+    ".txt", ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml",
+    ".csv", ".log", ".py", ".js", ".ts", ".tsx", ".jsx", ".html",
+    ".css", ".xml", ".toml", ".ini", ".cfg", ".ps1", ".bat", ".sh", ".sql",
+}
+SKIP_DIRS = {
+    "__pycache__", "node_modules", ".git", ".hg", ".svn", "venv",
+    ".venv", "site-packages", "dist", "build", ".tox", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache",
+}
+MAX_FILE_MB = 5.0
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS):
+    if len(text) <= 10000:
+        return [(text, 1, text.count("\n") + 1)]
+    chunks = []
+    pos = 0
+    while pos < len(text):
+        end = min(pos + max_chars, len(text))
+        if end < len(text):
+            br = text.rfind("\n\n", pos, end)
+            if br > pos + max_chars // 2:
+                end = br + 2
+        chunk = text[pos:end]
+        ls = text[:pos].count("\n") + 1
+        le = text[:end].count("\n") + 1
+        chunks.append((chunk, ls, le))
+        pos = end
+    return chunks
+
+
+def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None = None):
+    """Yield allowed text files and report any incomplete inventory loudly."""
+    errors = scan_errors if scan_errors is not None else []
+
+    def _on_walk_error(exc: OSError) -> None:
+        errors.append(f"walk error: {exc}")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in TEXT_EXT_ALLOWLIST:
+                continue
+            fp = Path(dirpath) / fn
+            if fp.name == "librarian.db" or fp.suffix in (".db", ".db-wal", ".db-shm", ".bak", ".pyc"):
+                continue
+            try:
+                st = fp.stat()
+            except OSError as exc:
+                errors.append(f"stat error; inventory incomplete: {fp}: {exc}")
+                continue
+            if st.st_size > MAX_FILE_MB * 1024 * 1024:
+                continue
+            yield (str(fp), st.st_mtime, st.st_size)
+        if not recursive:
+            break
+
+
+def _content_digest(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _read_file(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None) -> dict[str, str]:
+    """Return {source_path: digest} from all ordered live chunks."""
+    result = {}
+    params = []
+    where = "WHERE deleted_at IS NULL AND source_type='file'"
+    if zone:
+        where += " AND zone=?"
+        params.append(zone)
+    root_path = str(Path(root).resolve()) if root else ""
+    root_prefix = root_path + os.sep if root_path else ""
+    rows = conn.execute(
+        "SELECT source_path, user_prompt FROM raw_turns "
+        f"{where} ORDER BY source_path, turn_index, id",
+        params,
+    ).fetchall()
+    content_by_source = {}
+    for source, chunk in rows:
+        if root_path:
+            try:
+                resolved = str(Path(source).resolve())
+            except Exception:
+                continue
+            if resolved != root_path and not resolved.startswith(root_prefix):
+                continue
+        content_by_source.setdefault(source, []).append(chunk or "")
+    for source, chunks in content_by_source.items():
+        result[source] = _content_digest("".join(chunks))
+    return result
+
+
+def ingest_file(
+    conn: sqlite3.Connection,
+    path: str,
+    zone: str,
+    subzone,
+    project: str,
+    writer="A",
+    content: str | None = None,
+) -> int:
+    """Insert or revive file chunks. Returns inserted/revived count."""
+    if content is None:
+        content = _read_file(path)
+    if content is None:
+        return 0
+    chunks = chunk_text(content)
+    ts = utc_now()
+    session_id = f"watch-{hashlib.md5(path.encode()).hexdigest()[:12]}"
+    inserted = 0
+    for idx, (chunk, ls, le) in enumerate(chunks):
+        prompt_sha = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+        ch = hashlib.sha256(
+            "|".join([writer, session_id, "file", path, prompt_sha, str(idx)]).encode("utf-8")
+        ).hexdigest()
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO raw_turns(writer,session_id,project,source_path,"
+            "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
+            "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
+            "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
+            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ?)",
+            (writer, session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ch, ts, zone, "file"),
+        )
+        row_id = cur.lastrowid if cur.rowcount > 0 else None
+        if row_id is None:
+            existing = conn.execute(
+                "SELECT id, deleted_at FROM raw_turns WHERE content_hash=?",
+                (ch,),
+            ).fetchone()
+            if existing and existing[1] is not None:
+                row_id = existing[0]
+                conn.execute(
+                    "UPDATE raw_turns SET session_id=?, project=?, source_path=?, "
+                    "source_line_start=?, source_line_end=?, turn_index=?, user_timestamp=?, "
+                    "user_prompt=?, prompt_sha256=?, status='captured', created_at=?, zone=?, "
+                    "source_type='file', deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                    "WHERE id=?",
+                    (session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ts, zone, row_id),
+                )
+        if row_id is not None:
+            try:
+                conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (row_id,))
+                conn.execute(
+                    "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+                    (row_id, zone, subzone, ts),
+                )
+            except sqlite3.OperationalError:
+                pass
+            inserted += 1
+    return inserted
+
+
+def _soft_delete_vectors(conn: sqlite3.Connection, ids: list[int], now: str, reason: str) -> None:
+    """F019/F027: uniform soft-delete cascade into the vector layer.
+
+    vector_chunks / vector_chunks_v2 carry raw_turn_id directly;
+    vector_chunks_semantic only links via chunk_id -> rag_chunks. Tables that
+    predate the deleted_at migration are tolerated (OperationalError pass) —
+    the one-time DB migration adds the columns."""
+    placeholders = ",".join("?" for _ in ids)
+    for vc_tbl in ("vector_chunks", "vector_chunks_v2"):
+        try:
+            conn.execute(
+                f"UPDATE {vc_tbl} SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
+                f"WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL",
+                (now, reason, *ids),
+            )
+        except sqlite3.OperationalError:
+            pass
+    try:
+        conn.execute(
+            f"UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
+            f"WHERE chunk_id IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders})) "
+            f"AND deleted_at IS NULL",
+            (now, reason, *ids),
+        )
+    except sqlite3.OperationalError:
+        # pre-migration schema: no deleted_at on semantic — hard-delete to stay clean
+        try:
+            conn.execute(
+                f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN "
+                f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}))",
+                ids,
+            )
+        except sqlite3.OperationalError:
+            pass
+
+
+def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | None) -> int:
+    """Soft-delete exact live file rows and all downstream indexes for one source."""
+    where = "source_path=? AND deleted_at IS NULL"
+    params: list = [source_path]
+    try:
+        if _has_column(conn, "raw_turns", "source_type"):
+            where += " AND source_type='file'"
+    except Exception:
+        pass
+    if zone is None:
+        where += " AND zone IS NULL"
+    else:
+        where += " AND zone=?"
+        params.append(zone)
+    ids = [r[0] for r in conn.execute(
+        "SELECT id FROM raw_turns WHERE " + where,
+        params).fetchall()]
+    if not ids:
+        return 0
+    now = utc_now()
+    placeholders = ",".join("?" for _ in ids)
+    reason = "folder_watcher: source file removed"
+    conn.execute(f"UPDATE raw_turns SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE id IN ({placeholders})", (now, reason, *ids))
+    conn.execute(f"UPDATE distilled_points SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
+    conn.execute(f"UPDATE rag_chunks SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
+    _soft_delete_vectors(conn, ids, now, reason)
+    conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({placeholders})", ids)
+    try:
+        conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL)", ids)
+    except sqlite3.OperationalError:
+        pass
+    return len(ids)
+
+
+def replace_file_atomic(
+    conn: sqlite3.Connection,
+    path: str,
+    zone: str,
+    subzone,
+    project: str,
+    content: str,
+) -> int:
+    """Replace one source inside a savepoint so its old rows survive failures."""
+    conn.execute("SAVEPOINT folder_watcher_replace")
+    try:
+        soft_delete_source(conn, path, zone)
+        inserted = ingest_file(conn, path, zone, subzone, project, content=content)
+        conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
+        return inserted
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_replace")
+        conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
+        raise
+
+
+def apply_ttl(
+    conn: sqlite3.Connection,
+    zone: str,
+    root: str,
+    ttl_hours: int,
+    current_files: set[str] | None = None,
+) -> int:
+    """Soft-delete expired rows only when their exact source no longer exists.
+
+    A persistent watched file must never oscillate between live and deleted on
+    every scan. File presence is authoritative; TTL is a retention fallback for
+    missing sources, while explicit removal cleanup still happens immediately.
+    """
+    now = utc_now()
+    cutoff_ms = int((time.time() - int(ttl_hours) * 3600) * 1000)
+    root_path = str(Path(root).resolve())
+    root_prefix = root_path.rstrip("\\/") + os.sep
+    rows = conn.execute(
+        "SELECT id, source_path FROM raw_turns WHERE zone=? AND source_type='file' "
+        "AND deleted_at IS NULL AND (source_path=? OR source_path LIKE ?) "
+        "AND (CASE WHEN typeof(created_at) IN ('integer','real') "
+        "OR (trim(CAST(created_at AS TEXT)) <> '' "
+        "AND trim(CAST(created_at AS TEXT)) NOT GLOB '*[^0-9]*') "
+        "THEN CAST(created_at AS INTEGER) < ? "
+        "ELSE datetime(created_at) < datetime('now', ?) END)",
+        (zone, root_path, root_prefix + "%", cutoff_ms, f"-{int(ttl_hours)} hours"),
+    ).fetchall()
+    present = current_files if current_files is not None else None
+    ids = [
+        int(row[0])
+        for row in rows
+        if not (
+            str(row[1]) in present if present is not None
+            else Path(str(row[1])).exists()
+        )
+    ]
+    if not ids:
+        return 0
+    placeholders = ",".join("?" for _ in ids)
+    reason = f"folder_watcher: TTL {ttl_hours}h expired and source missing"
+    conn.execute(f"UPDATE raw_turns SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE id IN ({placeholders})", (now, reason, *ids))
+    conn.execute(f"UPDATE distilled_points SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
+    conn.execute(f"UPDATE rag_chunks SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
+    _soft_delete_vectors(conn, ids, now, reason)
+    conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({placeholders})", ids)
+    try:
+        conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL)", ids)
+    except sqlite3.OperationalError:
+        pass
+    return len(ids)
+
+
+
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    try:
+        return column in {str(row[1]) for row in conn.execute("PRAGMA table_info(%s)" % table)}
+    except sqlite3.OperationalError:
+        return False
+
+
+def audit_missing_source_files(
+    conn: sqlite3.Connection,
+    limit: int = 1000,
+    zone: str | None = None,
+    include_full_missing: bool = False,
+) -> dict:
+    """Bounded dry-run audit for live file captures whose exact source_path is gone."""
+    limit = max(1, min(10000, int(limit or 1000)))
+    required = {"source_path", "source_type", "deleted_at", "zone"}
+    missing_cols = sorted(col for col in required if not _has_column(conn, "raw_turns", col))
+    if missing_cols:
+        return {"ok": False, "error": "raw_turns missing columns", "missing_columns": missing_cols}
+    where = ["deleted_at IS NULL", "source_type='file'", "COALESCE(TRIM(source_path),'')<>''"]
+    params: list = []
+    if zone:
+        where.append("zone=?")
+        params.append(str(zone).strip().upper())
+    rows = conn.execute(
+        "SELECT source_path, zone, COUNT(*) AS raw_count, MIN(id) AS first_raw_id "
+        "FROM raw_turns WHERE " + " AND ".join(where) +
+        " GROUP BY source_path, zone ORDER BY first_raw_id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+    missing = []
+    checked = 0
+    for row in rows:
+        source_path = row["source_path"] if isinstance(row, sqlite3.Row) else row[0]
+        source_zone = row["zone"] if isinstance(row, sqlite3.Row) else row[1]
+        raw_count = row["raw_count"] if isinstance(row, sqlite3.Row) else row[2]
+        first_raw_id = row["first_raw_id"] if isinstance(row, sqlite3.Row) else row[3]
+        checked += 1
+        try:
+            exists = Path(str(source_path)).exists()
+        except Exception:
+            exists = False
+        if not exists:
+            missing.append({
+                "source_path": str(source_path),
+                "zone": source_zone,
+                "raw_count": int(raw_count or 0),
+                "first_raw_id": int(first_raw_id or 0),
+            })
+    return {
+        "ok": True,
+        "result": "missing_source_files_audit",
+        "checked": checked,
+        "limit": limit,
+        "bounded": checked >= limit,
+        "missing_count": len(missing),
+        "missing": missing if include_full_missing else missing[:100],
+        "repair_command": "python bin/clm_folder_watcher.py --db librarian.db --repair-missing-sources --repair-limit %d" % limit,
+    }
+
+
+def repair_missing_source_files(
+    conn: sqlite3.Connection,
+    limit: int = 1000,
+    dry_run: bool = True,
+    zone: str | None = None,
+) -> dict:
+    audit = audit_missing_source_files(conn, limit=limit, zone=zone, include_full_missing=not dry_run)
+    audit["dry_run"] = bool(dry_run)
+    audit["applied"] = False
+    if not audit.get("ok") or dry_run:
+        return audit
+    deleted = 0
+    conn.execute("SAVEPOINT folder_watcher_missing_sources")
+    try:
+        for item in audit.get("missing", []):
+            deleted += soft_delete_source(conn, item["source_path"], item.get("zone"))
+        conn.execute("RELEASE SAVEPOINT folder_watcher_missing_sources")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_missing_sources")
+        conn.execute("RELEASE SAVEPOINT folder_watcher_missing_sources")
+        raise
+    audit["applied"] = True
+    audit["soft_deleted_raw_turns"] = deleted
+    return audit
+
+
+def _parse_iso_timestamp(value) -> float:
+    if not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _load_zone_paths_config(main_db_path: Path) -> dict:
+    candidates = [main_db_path.parent / "zone_paths.json", Path(__file__).resolve().parent / "zone_paths.json"]
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {"enabled": False, "zones": {}}
+        except Exception as exc:
+            return {"enabled": False, "zones": {}, "error": f"zone_paths load failed: {exc}"}
+    return {"enabled": False, "zones": {}}
+
+
+def _zone_config_paths(config: dict, zone: str) -> list[dict]:
+    zones = config.get("zones") if isinstance(config, dict) else {}
+    raw = zones.get(zone) if isinstance(zones, dict) else None
+    if raw is None:
+        raw = zones.get(zone.upper()) if isinstance(zones, dict) else None
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, str):
+            out.append({"path": item, "recursive": True, "subzone": None, "auto_delete_after_hours": None})
+        elif isinstance(item, dict) and item.get("path"):
+            out.append({
+                "path": str(item.get("path")),
+                "recursive": bool(item.get("recursive", True)),
+                "subzone": item.get("subzone"),
+                "auto_delete_after_hours": item.get("auto_delete_after_hours"),
+            })
+    return out
+
+
+def _scan_auto_zones(conn: sqlite3.Connection, main_db_path: Path, dry_run: bool = False) -> dict:
+    config = _load_zone_paths_config(main_db_path)
+    stats = {"enabled": bool(config.get("enabled")), "zones": 0, "paths": 0, "details": []}
+    if not stats["enabled"]:
+        if config.get("error"):
+            stats["warning"] = config.get("error")
+        return stats
+    try:
+        rows = conn.execute("SELECT name, subzones_json FROM zones WHERE auto_update=1").fetchall()
+    except sqlite3.OperationalError as exc:
+        stats["warning"] = f"zones query failed: {exc}"
+        return stats
+    for zone, subzones_json in rows:
+        zone = str(zone).upper()
+        paths = _zone_config_paths(config, zone)
+        if not paths:
+            stats["details"].append({"zone": zone, "warning": "auto_update enabled but no zone_paths mapping"})
+            continue
+        stats["zones"] += 1
+        for item in paths:
+            row = (
+                item["path"],
+                str(main_db_path),
+                zone,
+                item.get("subzone"),
+                1 if item.get("recursive", True) else 0,
+                item.get("auto_delete_after_hours"),
+                None,
+                None,
+            )
+            result = watch_folder(conn, row, dry_run, main_db_path=main_db_path)
+            stats["paths"] += 1
+            stats["details"].append(result)
+    return stats
+
+
+def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None) -> dict:
+    """Process one watched_folders row. Returns stats."""
+    path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
+    stats = {"path": path, "zone": zone, "inserted": 0, "deleted": 0, "ttl_purged": 0, "errors": []}
+
+    if not os.path.isdir(path):
+        stats["errors"].append(f"watched folder missing; skipped: {path}")
+        return stats
+
+    db_path = Path(db_path_str)
+    if not db_path.exists():
+        fallback = Path(main_db_path or MAIN_DB)
+        # F020: single-DB is the committed design. A row still pointing at a
+        # never-created per-folder file routes to the main DB; keep the note
+        # loud so stale watched_folders rows get re-registered via /zone/watch.
+        stats["errors"].append(
+            f"stale db_path {db_path_str}; routing to main db: {fallback} "
+            f"(single-DB design; re-run /zone/watch to update this row)")
+        db_path = fallback
+
+    try:
+        folder_db = sqlite3.connect(str(db_path), timeout=30)
+        folder_db.execute("PRAGMA busy_timeout=30000")  # F021 standardized
+        folder_db.execute("PRAGMA foreign_keys=ON")  # F026
+    except Exception as e:
+        stats["errors"].append(f"connect error: {e}")
+        return stats
+
+    try:
+        # ensure tables exist
+        folder_db.execute("CREATE TABLE IF NOT EXISTS zone_index(raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT, ingested_at TEXT NOT NULL, PRIMARY KEY(raw_turn_id, zone))")
+        folder_db.execute("CREATE TABLE IF NOT EXISTS watched_folders(path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL, subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1, auto_delete_after_hours INTEGER, added_at TEXT NOT NULL, last_scanned_at TEXT)")
+
+        project = os.path.basename(path)
+        recursive_bool = bool(recursive)
+
+        # current DB state for this zone/path only; avoids cross-folder deletes.
+        db_state = get_db_file_state(folder_db, zone=zone, root=path)
+        # A complete inventory is required before any absence-driven mutation.
+        # Permission/share/stat errors are not evidence that a source was removed.
+        scan_errors: list[str] = []
+        current_files = {}
+        for fp, mtime, size in walk_files(
+            Path(path), recursive=recursive_bool, scan_errors=scan_errors
+        ):
+            current_files[fp] = (mtime, size)
+        stats["errors"].extend(scan_errors)
+
+        # F021 fix (2026-07-11): commit in small batches. One implicit write
+        # transaction across a full folder scan held the DB write lock for
+        # MINUTES on large folders, starving every other writer (capture,
+        # distill, API rule-bridge refresh, even API startup DDL).
+        _batch = 0
+
+        def _tick():
+            nonlocal _batch
+            _batch += 1
+            if _batch >= 50 and not dry_run:
+                folder_db.commit()
+                _batch = 0
+
+        # Compare complete decoded content with all live chunks in deterministic
+        # turn order. Reading first guarantees a transient read failure cannot
+        # delete the last good copy.
+        for fp in current_files:
+            content = _read_file(fp)
+            if content is None:
+                stats["errors"].append(f"read error; kept existing rows: {fp}")
+                continue
+            db_digest = db_state.get(fp)
+            content_digest = _content_digest(content)
+            if db_digest is None:
+                if not dry_run:
+                    stats["inserted"] += ingest_file(
+                        folder_db, fp, zone, subzone, project, content=content
+                    )
+                    _tick()
+            elif db_digest != content_digest and not dry_run:
+                stats["inserted"] += replace_file_atomic(
+                    folder_db, fp, zone, subzone, project, content
+                )
+                _tick()
+
+        # Detect removals only after a complete inventory. A partial scan keeps
+        # every prior row and fails loud for operator follow-up.
+        if not scan_errors:
+            for fp in list(db_state.keys()):
+                if fp not in current_files and not dry_run:
+                    stats["deleted"] += soft_delete_source(folder_db, fp, zone)
+                    _tick()
+
+        # TTL cleanup is also absence-driven and must not run on partial scans.
+        if ttl and not dry_run and not scan_errors:
+            stats["ttl_purged"] = apply_ttl(
+                folder_db, zone, path, int(ttl), set(current_files)
+            )
+
+        if not dry_run:
+            # Keep the scan and its timestamp on one connection. Updating through
+            # main_conn can leave a second write transaction open when this is the
+            # single-DB deployment, locking the next watched folder or scan.
+            folder_db.execute(
+                "UPDATE watched_folders SET last_scanned_at=? WHERE path=?",
+                (utc_now(), path),
+            )
+            folder_db.commit()
+    except Exception as e:
+        folder_db.rollback()
+        stats["errors"].append(str(e))
+    finally:
+        try:
+            folder_db.close()
+        except Exception:
+            pass
+    return stats
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Folder watcher for Q librarian")
+    parser.add_argument("--db", default=str(MAIN_DB))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--repair-missing-sources", action="store_true",
+                        help="audit/repair exact source_type=file rows whose source_path no longer exists")
+    parser.add_argument("--repair-limit", type=int, default=1000)
+    parser.add_argument("--zone", default="")
+    args = parser.parse_args()
+
+    if not args.dry_run:
+        # F022: overlap guard — one folder-watch run at a time.
+        from clm_lib.runlock import acquire_singleton_lock
+        if acquire_singleton_lock("folder_watcher") is None:
+            print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher"}))
+            return 0
+
+    conn = sqlite3.connect(args.db, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+
+    if args.repair_missing_sources:
+        try:
+            result = repair_missing_source_files(
+                conn,
+                limit=args.repair_limit,
+                dry_run=args.dry_run,
+                zone=args.zone.strip().upper() or None,
+            )
+            if not args.dry_run:
+                conn.commit()
+        finally:
+            conn.close()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+
+    # ensure watched_folders exists in main DB
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS watched_folders(path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL, subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1, auto_delete_after_hours INTEGER, added_at TEXT NOT NULL, last_scanned_at TEXT)")
+    except sqlite3.OperationalError:
+        pass
+
+    rows = conn.execute(
+        "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders"
+    ).fetchall()
+
+    results = []
+    total_inserted = 0
+    total_deleted = 0
+    total_ttl = 0
+    main_db_path = Path(args.db)
+    for row in rows:
+        r = watch_folder(conn, row, args.dry_run, main_db_path=main_db_path)
+        results.append(r)
+        total_inserted += r["inserted"]
+        total_deleted += r["deleted"]
+        total_ttl += r["ttl_purged"]
+
+    auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
+    for r in auto_zone_stats.get("details", []):
+        if isinstance(r, dict):
+            total_inserted += int(r.get("inserted") or 0)
+            total_deleted += int(r.get("deleted") or 0)
+            total_ttl += int(r.get("ttl_purged") or 0)
+
+    conn.commit()
+    # F021 (Cozo verify 11-07): passive auto-checkpoint loses to concurrent
+    # readers -> WAL regrew to 150MB. TRUNCATE once per scheduled run.
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass
+    conn.close()
+
+    print(json.dumps({
+        "ok": True,
+        "watched_folders": len(rows),
+        "dry_run": args.dry_run,
+        "total_inserted": total_inserted,
+        "total_deleted": total_deleted,
+        "total_ttl_purged": total_ttl,
+        "auto_zones": auto_zone_stats,
+        "details": results,
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

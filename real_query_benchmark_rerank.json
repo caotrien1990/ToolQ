@@ -1,0 +1,519 @@
+{
+  "benchmark": "real_query_rerank_v1",
+  "mode": "rerank",
+  "k": 5,
+  "retrieve_k": 20,
+  "n_queries": 20,
+  "overall": {
+    "recall_at_5": 0.55,
+    "mrr_at_5": 0.3267
+  },
+  "per_qtype": {
+    "paraphrase": {
+      "recall": 0.5,
+      "mrr": 0.325,
+      "n": 10,
+      "misses": 5
+    },
+    "fill_blank": {
+      "recall": 0.4,
+      "mrr": 0.09,
+      "n": 5,
+      "misses": 3
+    },
+    "ambiguous": {
+      "recall": 0.8,
+      "mrr": 0.5667,
+      "n": 5,
+      "misses": 1
+    }
+  },
+  "per_query": [
+    {
+      "query_id": 21,
+      "query_text": "Tôi muốn tìm hiểu về resident qnight controlled. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        40,
+        43,
+        2020
+      ],
+      "retrieved_ids": [
+        1970,
+        2020,
+        1993,
+        2143,
+        2142
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.5,
+      "rerank_latency_ms": 15370.5
+    },
+    {
+      "query_id": 22,
+      "query_text": "Tôi muốn tìm hiểu về serialize return accumulator. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        23,
+        28,
+        663
+      ],
+      "retrieved_ids": [
+        1769,
+        2123,
+        943,
+        1146,
+        1314
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 15315.5
+    },
+    {
+      "query_id": 23,
+      "query_text": "Gần đây có thảo luận hay quyết định gì về investigation opec background?",
+      "qtype": "paraphrase",
+      "expected": [
+        18,
+        19,
+        481
+      ],
+      "retrieved_ids": [
+        1855,
+        1854,
+        1889,
+        2079,
+        1680
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 14022.9
+    },
+    {
+      "query_id": 24,
+      "query_text": "Hệ thống có gì liên quan đến extendscript panel chưa không?",
+      "qtype": "paraphrase",
+      "expected": [
+        18,
+        19,
+        676
+      ],
+      "retrieved_ids": [
+        1428,
+        381,
+        258,
+        676,
+        1150
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.25,
+      "rerank_latency_ms": 34848.4
+    },
+    {
+      "query_id": 25,
+      "query_text": "Hệ thống có gì liên quan đến search librarian original không?",
+      "qtype": "paraphrase",
+      "expected": [
+        40,
+        43,
+        944
+      ],
+      "retrieved_ids": [
+        944,
+        941,
+        943,
+        945,
+        82
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0,
+      "rerank_latency_ms": 12228.9
+    },
+    {
+      "query_id": 26,
+      "query_text": "Hệ thống có gì liên quan đến output entrypoint malformed không?",
+      "qtype": "paraphrase",
+      "expected": [
+        23,
+        28,
+        1106
+      ],
+      "retrieved_ids": [
+        1517,
+        1106,
+        1150,
+        1097,
+        1806
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.5,
+      "rerank_latency_ms": 14540.2
+    },
+    {
+      "query_id": 27,
+      "query_text": "Tôi muốn tìm hiểu về history provenance knowledge. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        49,
+        173,
+        182
+      ],
+      "retrieved_ids": [
+        1769,
+        2123,
+        83,
+        117,
+        301
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 14457.9
+    },
+    {
+      "query_id": 28,
+      "query_text": "Anh có nhớ gì về candidates duplicate evidence trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        18,
+        19,
+        2162
+      ],
+      "retrieved_ids": [
+        2162,
+        1743,
+        1055,
+        1026,
+        1024
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0,
+      "rerank_latency_ms": 13523.4
+    },
+    {
+      "query_id": 29,
+      "query_text": "Tôi muốn tìm hiểu về council codo brainstorm. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        23,
+        28,
+        2017
+      ],
+      "retrieved_ids": [
+        2083,
+        714,
+        530,
+        2103,
+        1845
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 16727.1
+    },
+    {
+      "query_id": 30,
+      "query_text": "Anh có nhớ gì về capture trước assistant trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        40,
+        43,
+        160
+      ],
+      "retrieved_ids": [
+        2122,
+        2121,
+        1253,
+        1254,
+        1255
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 14212.6
+    },
+    {
+      "query_id": 31,
+      "query_text": "Lỗi temp qsleep classifier được phát hiện từ khi nào và ai là người xử lý?",
+      "qtype": "fill_blank",
+      "expected": [
+        49,
+        173,
+        1958
+      ],
+      "retrieved_ids": [
+        1517,
+        1466,
+        1156,
+        1170,
+        1143
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 14115.3
+    },
+    {
+      "query_id": 32,
+      "query_text": "Vấn đề liên quan đến constraint rollback depends đã được giải quyết chưa và kết quả ra sao?",
+      "qtype": "fill_blank",
+      "expected": [
+        18,
+        19,
+        2094
+      ],
+      "retrieved_ids": [
+        324,
+        325,
+        323,
+        2094,
+        1803
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.25,
+      "rerank_latency_ms": 9682.6
+    },
+    {
+      "query_id": 33,
+      "query_text": "Vấn đề liên quan đến commandcode dùng policy đã được giải quyết chưa và kết quả ra sao?",
+      "qtype": "fill_blank",
+      "expected": [
+        41,
+        68,
+        69
+      ],
+      "retrieved_ids": [
+        324,
+        325,
+        323,
+        1803,
+        281
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 36714.1
+    },
+    {
+      "query_id": 34,
+      "query_text": "Vấn đề liên quan đến footage generation screenshot đã được giải quyết chưa và kết quả ra sao?",
+      "qtype": "fill_blank",
+      "expected": [
+        25,
+        26,
+        504
+      ],
+      "retrieved_ids": [
+        1251,
+        324,
+        325,
+        323,
+        86
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 11169.7
+    },
+    {
+      "query_id": 35,
+      "query_text": "Vấn đề liên quan đến restart event round đã được giải quyết chưa và kết quả ra sao?",
+      "qtype": "fill_blank",
+      "expected": [
+        18,
+        19,
+        654
+      ],
+      "retrieved_ids": [
+        324,
+        325,
+        323,
+        1191,
+        654
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.2,
+      "rerank_latency_ms": 11527.7
+    },
+    {
+      "query_id": 41,
+      "query_text": "cach dung CommandCode CLI lam API tu ben ngoai",
+      "qtype": "ambiguous",
+      "expected": [
+        41,
+        68,
+        69
+      ],
+      "retrieved_ids": [
+        963,
+        790,
+        69,
+        68,
+        70
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.3333,
+      "rerank_latency_ms": 11826.2
+    },
+    {
+      "query_id": 42,
+      "query_text": "OpeC bi loi step_start stream event da fix duoc chua",
+      "qtype": "ambiguous",
+      "expected": [
+        23,
+        28,
+        216
+      ],
+      "retrieved_ids": [
+        216,
+        1855,
+        1858,
+        1808,
+        852
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0,
+      "rerank_latency_ms": 12964.3
+    },
+    {
+      "query_id": 43,
+      "query_text": "phan vai OpeC2 OpeC3 OpeC4 lam gi khac nhau",
+      "qtype": "ambiguous",
+      "expected": [
+        41,
+        68,
+        1890
+      ],
+      "retrieved_ids": [
+        1890,
+        1904,
+        2139,
+        2210,
+        2226
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0,
+      "rerank_latency_ms": 13952.8
+    },
+    {
+      "query_id": 44,
+      "query_text": "upgrade A xong can lam gi de Claude nhan MCP moi",
+      "qtype": "ambiguous",
+      "expected": [
+        41,
+        68,
+        2266
+      ],
+      "retrieved_ids": [
+        2265,
+        2266,
+        2267,
+        369,
+        1890
+      ],
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.5,
+      "rerank_latency_ms": 14859.8
+    },
+    {
+      "query_id": 45,
+      "query_text": "kernel cache phong cu la gi va cap nhat ra sao",
+      "qtype": "ambiguous",
+      "expected": [
+        278,
+        673,
+        674
+      ],
+      "retrieved_ids": [
+        1210,
+        1270,
+        2050,
+        2060,
+        1786
+      ],
+      "recall_at_5": 0.0,
+      "mrr_at_5": 0.0,
+      "rerank_latency_ms": 14798.6
+    }
+  ],
+  "misses": [
+    {
+      "query": "Tôi muốn tìm hiểu về serialize return accumulator. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        23,
+        28,
+        663
+      ]
+    },
+    {
+      "query": "Gần đây có thảo luận hay quyết định gì về investigation opec background?",
+      "qtype": "paraphrase",
+      "expected": [
+        18,
+        19,
+        481
+      ]
+    },
+    {
+      "query": "Tôi muốn tìm hiểu về history provenance knowledge. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        49,
+        173,
+        182
+      ]
+    },
+    {
+      "query": "Tôi muốn tìm hiểu về council codo brainstorm. Có ghi chú hay phân tích gì không?",
+      "qtype": "paraphrase",
+      "expected": [
+        23,
+        28,
+        2017
+      ]
+    },
+    {
+      "query": "Anh có nhớ gì về capture trước assistant trong dự án không?",
+      "qtype": "paraphrase",
+      "expected": [
+        40,
+        43,
+        160
+      ]
+    },
+    {
+      "query": "Lỗi temp qsleep classifier được phát hiện từ khi nào và ai là người xử lý?",
+      "qtype": "fill_blank",
+      "expected": [
+        49,
+        173,
+        1958
+      ]
+    },
+    {
+      "query": "Vấn đề liên quan đến commandcode dùng policy đã được giải quyết chưa và kết quả ra sao?",
+      "qtype": "fill_blank",
+      "expected": [
+        41,
+        68,
+        69
+      ]
+    },
+    {
+      "query": "Vấn đề liên quan đến footage generation screenshot đã được giải quyết chưa và kết quả ra sao?",
+      "qtype": "fill_blank",
+      "expected": [
+        25,
+        26,
+        504
+      ]
+    },
+    {
+      "query": "kernel cache phong cu la gi va cap nhat ra sao",
+      "qtype": "ambiguous",
+      "expected": [
+        278,
+        673,
+        674
+      ]
+    }
+  ],
+  "miss_count": 9,
+  "avg_rerank_latency_ms": 15842.9,
+  "total_rerank_latency_ms": 316858.7
+}

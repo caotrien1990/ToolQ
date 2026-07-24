@@ -1,0 +1,7 @@
+direct: 0x173944bc400 keys: ['adjudicator_mode', 'apply_status', 'approved_candidates', 'candidate_only', 'cluster_id', 'generated_at', 'hallucination_risk', 'improvement_candidates', 'raw_vs_Qwen3_gaps', 'raw_vs_local_llm_gaps', 'raw_vs_machine_gaps', 'read_only', 'rejected_candidates', 'version']
+has raw_vs_local_llm_gaps: True
+has raw_vs_Qwen3_gaps: True
+---
+api: 0x173922768c0 keys: ['adjudicator_mode', 'apply_status', 'approved_candidates', 'candidate_only', 'cluster_id', 'elapsed_ms', 'generated_at', 'hallucination_risk', 'improvement_candidates', 'ok', 'raw_vs_Qwen3_gaps', 'raw_vs_local_llm_gaps', 'raw_vs_machine_gaps', 'read_only', 'rejected_candidates', 'result', 'version']
+has raw_vs_local_llm_gaps: True
+has raw_vs_Qwen3_gaps: True

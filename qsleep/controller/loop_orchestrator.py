@@ -1,0 +1,965 @@
+"""
+Phase 4 Loop Orchestrator — QRemer -> QDreamer1 <-> QDreamer2
+
+Pattern inline Hermes: subprocess run, skill_body + task, doc file JSON output.
+"""
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+_build_dir = Path(__file__).parent.resolve()
+if str(_build_dir) not in sys.path:
+    sys.path.insert(0, str(_build_dir))
+
+from stop_conditions import check as check_stop
+from artifact_schemas import validate_candidate, validate_audit
+
+HERMES_BASE = ['hermes', 'chat', '-p', 'qsleep', '-Q', '-t', 'file']
+
+
+def _hidden_process_flags():
+    """Prevent console flashes from background LLM/CLI child processes on Windows."""
+    return (getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+            getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def _load_skill(skill_dir: Path, filename: str) -> str:
+    path = skill_dir / filename
+    return path.read_text(encoding='utf-8')
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    """Write a JSON artifact atomically so readers never see partial content."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name('.%s.%s.%s.tmp' % (path.name, os.getpid(), id(data)))
+    try:
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding='utf-8',
+        )
+        os.replace(str(tmp), str(path))
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+def _log_event(run_dir: Path, event: str, **fields) -> None:
+    try:
+        _led = run_dir.resolve().parent.parent / 'ledger'
+        bits = [f'event={event}']
+        bits.extend(f'{k}={str(v)[:160]}' for k, v in fields.items())
+        with open(_led / 'qsleep.log', 'a', encoding='utf-8') as _f:
+            _f.write('[%s] %s%s' % (
+                datetime.utcnow().strftime('%H:%M:%S'), ' '.join(bits), chr(10)))
+    except Exception:
+        pass
+
+
+def _phase_log_path(run_dir: Path, phase: str) -> Path:
+    stamp = datetime.utcnow().strftime('%Y%m%dT%H%M%S%fZ')
+    safe_phase = ''.join(ch if ch.isalnum() or ch in ('-', '_') else '_' for ch in phase)
+    return run_dir / f'{safe_phase}_{stamp}.log'
+
+
+def _truncate_middle(text: str, limit: int = 500_000) -> str:
+    if len(text) <= limit:
+        return text
+    half = max(0, (limit - 120) // 2)
+    return (
+        text[:half]
+        + '\n\n... [truncated middle; original_chars=%d] ...\n\n' % len(text)
+        + text[-half:]
+    )
+
+
+def _write_phase_log(run_dir: Path, phase: str, timeout: int,
+                     returncode: object = 'timeout',
+                     stdout: object = '', stderr: object = '') -> str:
+    stdout = stdout.decode('utf-8', 'replace') if isinstance(stdout, bytes) else str(stdout or '')
+    stderr = stderr.decode('utf-8', 'replace') if isinstance(stderr, bytes) else str(stderr or '')
+    body = [
+        'PHASE=%s' % phase,
+        'TIMEOUT_SEC=%s' % timeout,
+        'EXIT_CODE=%s' % returncode,
+        'TIMESTAMP_UTC=%s' % (datetime.utcnow().isoformat() + 'Z'),
+        '',
+        '--- STDOUT ---',
+        stdout,
+        '',
+        '--- STDERR ---',
+        stderr,
+        '',
+    ]
+    path = _phase_log_path(run_dir, phase)
+    try:
+        path.write_text(_truncate_middle('\n'.join(body)), encoding='utf-8')
+        return str(path)
+    except Exception as exc:
+        _log_event(run_dir, 'phase_log_write_failed', phase=phase, error=str(exc)[:240])
+        return '<phase_log_write_failed:%s>' % str(exc)[:160]
+
+
+def _classify_phase_error(exc: BaseException) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return 'hermes_timeout'
+    msg = str(exc)
+    if 'hermes_timeout' in msg:
+        return 'hermes_timeout'
+    if 'hermes_crash' in msg:
+        return 'hermes_crash'
+    if 'hermes_oserror' in msg:
+        return 'hermes_oserror'
+    if 'hermes_exit_' in msg:
+        return 'hermes_exit'
+    return 'json_corrupt'
+
+
+def _next_version(stem: str) -> str:
+    """candidate.v001 -> v002"""
+    parts = stem.rsplit('.v', 1)
+    ver = int(parts[-1])
+    return f'v{ver + 1:03d}'
+
+
+def _persist_grounded_ids(run_dir: Path, grounded: list) -> None:
+    """Persist the authoritative grounding set to grounded_ids.json for audit
+    transparency. raw_packet.json omits vector_chunk_ids, so an auditor checking
+    source_ids against raw_packet alone sees FALSE 'ungrounded' leaks; this file
+    is the exact set validate_candidate + QDreamer1 ground against. Best-effort:
+    idempotent, never blocks distill, silently skips a read-only FS."""
+    if not grounded:
+        return
+    try:
+        out = run_dir / 'grounded_ids.json'
+        existing = _read_json(out) if out.exists() else None
+        if isinstance(existing, dict) and existing.get('grounded_ids') == grounded:
+            return
+        _write_json(out, {
+            'grounded_ids': grounded,
+            'count': len(grounded),
+            'sources': ['raw_ids', 'distilled_point_ids', 'rag_chunk_ids',
+                        'vector_chunk_ids'],
+            'note': ('Authoritative grounding set enforced by validate_candidate '
+                     'and QDreamer1. Audit source_ids against THIS file - '
+                     'raw_packet.json omits vector_chunk_ids.'),
+            'written_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+        })
+    except Exception:
+        pass
+
+
+def _get_grounded_ids(run_dir: Path) -> list:
+    """Doc machine_report.json, gom raw_ids + distilled_point_ids +
+    rag_chunk_ids + vector_chunk_ids thanh list str. Persist ra grounded_ids.json
+    de auditor tai lap dung phep grounding (raw_packet.json thieu vector_chunk_ids)."""
+    report_path = run_dir / 'machine_report.json'
+    if not report_path.exists():
+        return []
+    report = _read_json(report_path)
+    keys = ('raw_ids', 'distilled_point_ids', 'rag_chunk_ids', 'vector_chunk_ids')
+    ids: set = set()
+    for key in keys:
+        items = report.get(key, []) if isinstance(report, dict) else []
+        for item in items:
+            if isinstance(item, dict):
+                v = item.get('id') or item.get('_id')
+                if v is not None:
+                    ids.add(str(v))
+            else:
+                ids.add(str(item))
+    resolved = sorted(filter(None, ids))
+    _persist_grounded_ids(run_dir, resolved)
+    return resolved
+
+def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
+    """Run API-selected model through the OpenAI-compatible qgen gateway."""
+    import urllib.request
+    model = (os.environ.get('QSLEEP_AUDIT_MODEL' if phase == 'qdreamer1'
+                            else 'QSLEEP_DISTILL_MODEL', '').strip())
+    task = _extract_task_from_prompt(prompt)
+    output_file = str(task.get('output_file') or ('%s.json' % phase))
+    payload = {'model': model, 'messages': [{'role': 'user', 'content': prompt}],
+               'temperature': 0.0, 'max_tokens': 8192}
+    req = urllib.request.Request(
+        os.environ.get('QSLEEP_MODEL_URL', 'http://127.0.0.1:8090/v1/chat/completions'),
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json', 'X-QGen-Backend': 'api'}, method='POST')
+    with urllib.request.urlopen(req, timeout=max(60, min(int(timeout), 1800))) as resp:
+        reply = json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content']
+    data = _extract_json_object(reply)
+    ok, errs = (validate_audit(data) if phase == 'qdreamer1'
+                else validate_candidate(data, [str(x) for x in (task.get('grounded_ids') or [])]
+                                        or _get_grounded_ids(run_dir)))
+    if not ok:
+        raise RuntimeError('api_schema_invalid: %s' % '; '.join(errs)[:240])
+    _write_json(run_dir / output_file, data)
+    _log_event(run_dir, 'api_done', phase=phase, model=model, output=output_file)
+    return subprocess.CompletedProcess(['api', phase], 0, reply[:2000], '')
+
+def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'hermes'):
+    """Goi Hermes inline KHONG qua -s registry. Hermes ghi file bang file tool."""
+    timeout = int(os.environ.get(
+        f'QSLEEP_{phase.upper()}_TIMEOUT_SEC',
+        os.environ.get('QSLEEP_HERMES_TIMEOUT_SEC', str(timeout)),
+    ))
+    distill_backend = os.environ.get('QSLEEP_DISTILL_BACKEND', '').strip().lower()
+    if distill_backend == 'api':
+        return _run_api_model(prompt, run_dir, timeout, phase)
+    if _cli_enabled(phase):
+        try:
+            return _run_hermes_cli(prompt, run_dir, timeout, phase)
+        except Exception as cli_exc:
+            if os.environ.get('QSLEEP_DISTILL_NO_FALLBACK', '').strip() == '1':
+                raise
+            _log_event(run_dir, 'cli_fallback', phase=phase, error=str(cli_exc)[:240])
+    # C-B ULTRA: env-flag opt-in -> council worker; loi -> fallback Qwen/Hermes
+    if _ultra_enabled(phase):
+        try:
+            return _run_hermes_ultra(prompt, run_dir, timeout, phase)
+        except Exception as ultra_exc:
+            if os.environ.get('QSLEEP_ULTRA_NO_FALLBACK', '').strip() == '1':
+                raise
+            _log_event(run_dir, 'ultra_fallback', phase=phase,
+                       error=str(ultra_exc)[:240])
+    cmd = HERMES_BASE + ['-q', prompt]
+    _log_event(run_dir, 'hermes_start', phase=phase, timeout=timeout,
+               prompt_chars=len(prompt))
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(run_dir),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8',
+            creationflags=_hidden_process_flags(),
+        )
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                               capture_output=True, text=True, timeout=15)
+            except Exception as kill_exc:
+                _log_event(run_dir, 'hermes_kill_tree_failed', phase=phase,
+                           pid=proc.pid, error=str(kill_exc)[:240])
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = '', ''
+        log_path = _write_phase_log(
+            run_dir, phase, timeout, 'timeout', stdout or '', stderr or '')
+        _log_event(run_dir, 'hermes_timeout', phase=phase, timeout=timeout,
+                   log=log_path, stdout=(stdout or '')[-240:],
+                   stderr=(stderr or '')[-240:])
+        raise RuntimeError('hermes_timeout: phase=%s log=%s' % (phase, log_path))
+    except OSError as exc:
+        if proc is not None:
+            try:
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                               capture_output=True, text=True, timeout=15)
+            except Exception as kill_exc:
+                _log_event(run_dir, 'hermes_kill_tree_failed', phase=phase,
+                           pid=proc.pid, error=str(kill_exc)[:240])
+        log_path = _write_phase_log(run_dir, phase, timeout, 'oserror', '', str(exc))
+        _log_event(run_dir, 'hermes_oserror', phase=phase, log=log_path,
+                   error=str(exc)[:240])
+        raise RuntimeError('hermes_oserror: %s log=%s' % (str(exc)[:240], log_path))
+    returncode = proc.returncode if proc is not None else 'unknown'
+    log_path = _write_phase_log(run_dir, phase, timeout, returncode,
+                                stdout or '', stderr or '')
+    _log_event(run_dir, 'hermes_exit', phase=phase, code=returncode,
+               log=log_path, stdout=(stdout or '')[-240:],
+               stderr=(stderr or '')[-240:])
+    if returncode != 0:
+        if not (stdout or '').strip() and not (stderr or '').strip():
+            _log_event(run_dir, 'hermes_crash', phase=phase, code=returncode,
+                       log=log_path)
+            raise RuntimeError('hermes_crash: empty stdout/stderr, exit=%s, log=%s' % (
+                returncode, log_path))
+        raise RuntimeError('hermes_exit_%s: %s' % (
+            returncode, ((stderr or stdout or '')[-500:])))
+    return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+
+# --- QSLEEP ULTRA (C-B): route distill sang council worker thay Qwen local ---
+# Default OFF; bat bang QSLEEP_ULTRA=1 (moi phase) hoac QSLEEP_ULTRA_<PHASE>=1.
+# Worker tra ONLY JSON trong reply chat; QSleep TU ghi output file + validate
+# schema TRUOC khi ghi. Moi loi (timeout/malformed/sai schema) raise ve
+# _run_hermes de fallback duong Qwen/Hermes cu. KHONG cho worker ghi file
+# (giu single-writer cho [Q]).
+
+def _ultra_enabled(phase: str) -> bool:
+    if os.environ.get('QSLEEP_ULTRA', '').strip() == '1':
+        return True
+    return os.environ.get('QSLEEP_ULTRA_%s' % phase.upper(), '').strip() == '1'
+
+
+def _extract_task_from_prompt(prompt: str) -> dict:
+    """Lay task JSON sau marker '=== NHIEM VU ===' (prompt build o step_*)."""
+    marker = '=== NHIEM VU ==='
+    idx = prompt.rfind(marker)
+    if idx == -1:
+        return {}
+    try:
+        return json.loads(prompt[idx + len(marker):].strip())
+    except json.JSONDecodeError:
+        return {}
+
+
+def _extract_json_object(text: str) -> dict:
+    """Extract the first complete JSON object from plain or fenced output."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError('hermes_stdout_no_json')
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    for idx, char in enumerate(text):
+        if char != '{':
+            continue
+        try:
+            data, _end = decoder.raw_decode(text[idx:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    raise ValueError('hermes_stdout_no_json_object')
+
+
+def _require_valid_artifact(data: dict, validator, phase: str) -> dict:
+    """Normalize tuple/bool validators and fail loudly before persisting."""
+    result = validator(data)
+    if isinstance(result, tuple):
+        ok = bool(result[0])
+        errors = list(result[1] or []) if len(result) > 1 else []
+    else:
+        ok = bool(result)
+        errors = []
+    if not ok:
+        detail = '; '.join(str(item) for item in errors)[:500]
+        raise ValueError('%s_schema_invalid: %s' % (phase, detail or 'validator returned false'))
+    return data
+
+
+def _load_or_recover_hermes_output(proc, output_path: Path, phase: str, validator) -> dict:
+    """Prefer a valid tool-written file, otherwise recover validated stdout JSON."""
+    file_error = 'missing output file'
+    if output_path.exists():
+        try:
+            data = _read_json(output_path)
+            return _require_valid_artifact(data, validator, phase)
+        except Exception as exc:
+            file_error = str(exc)[:300]
+            _log_event(
+                output_path.parent,
+                'hermes_file_output_invalid',
+                phase=phase,
+                output=output_path.name,
+                error=file_error,
+            )
+
+    stdout = getattr(proc, 'stdout', '') or ''
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode('utf-8', 'replace')
+    try:
+        data = _extract_json_object(str(stdout))
+        _require_valid_artifact(data, validator, phase)
+    except Exception as exc:
+        raise RuntimeError(
+            'json_corrupt: phase=%s output=%s file_error=%s stdout_error=%s'
+            % (phase, output_path.name, file_error, str(exc)[:300])
+        ) from exc
+
+    _write_json_atomic(output_path, data)
+    _log_event(
+        output_path.parent,
+        'hermes_stdout_recovered',
+        phase=phase,
+        output=output_path.name,
+    )
+    return data
+
+
+def _run_hermes_ultra(prompt: str, run_dir: Path, timeout: int, phase: str):
+    """C-B: forward prompt verbatim sang council worker qua [A] council_message.
+
+    Payload dung schema that {to,text,timeout_sec[,sender][,model]} — KHONG
+    dung 'worker_model'. Validate candidate/audit TRUOC khi ghi file de output
+    y het duong Hermes; caller (_run_hermes) fallback Qwen khi ham nay raise.
+    """
+    import urllib.request
+    broker = os.environ.get('QSLEEP_ULTRA_BROKER_URL', 'http://localhost:8083')
+    worker = os.environ.get('QSLEEP_ULTRA_WORKER', 'comc')
+    model = os.environ.get('QSLEEP_ULTRA_MODEL', '').strip()
+    task = _extract_task_from_prompt(prompt)
+    output_file = str(task.get('output_file') or ('%s.json' % phase))
+    output_path = run_dir / output_file
+    worker_text = (
+        'QSLEEP ULTRA phase=%s. Thuc hien dung NHIEM VU trong prompt giua hai '
+        'marker duoi day. Tra loi bang DUY NHAT mot JSON object dung schema '
+        'output cua nhiem vu (khong markdown fence, khong giai thich, KHONG '
+        'ghi file - he thong tu ghi %s).\n'
+        '--- PROMPT BAT DAU ---\n%s\n--- PROMPT KET THUC ---'
+        % (phase, output_file, prompt)
+    )
+    payload = {'to': worker, 'text': worker_text,
+               'timeout_sec': max(60, min(int(timeout), 1800))}
+    sender = os.environ.get('QSLEEP_ULTRA_SENDER', '').strip()
+    if sender:
+        payload['sender'] = sender
+    if model:
+        payload['model'] = model
+    _log_event(run_dir, 'ultra_dispatch', phase=phase, worker=worker,
+               model=model or 'slot-default', prompt_chars=len(prompt))
+    req = urllib.request.Request(
+        broker.rstrip('/') + '/api/call/council_message',
+        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(req, timeout=payload['timeout_sec'] + 60) as resp:
+        raw = json.loads(resp.read().decode('utf-8', 'replace'))
+    if not isinstance(raw, dict) or not raw.get('ok', True):
+        raise RuntimeError('ultra_broker_error: %s' % str(raw)[:200])
+    reply = ''
+    for key in ('reply', 'response', 'result', 'text', 'message'):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            reply = val
+            break
+    if not reply:
+        raise RuntimeError('ultra_empty_reply: keys=%s' % ','.join(sorted(raw))[:160])
+    data = _extract_json_object(reply)
+    # Fidelity gate: validate dung parser downstream TRUOC khi ghi file
+    # (artifact_schemas tra (ok, errs) — KHONG raise; phai unpack va tu raise)
+    v_ok, v_errs = True, []
+    if phase in ('qremer', 'qdreamer2'):
+        gids = [str(x) for x in (task.get('grounded_ids') or [])] or _get_grounded_ids(run_dir)
+        v_ok, v_errs = validate_candidate(data, gids)
+    elif phase == 'qdreamer1':
+        v_ok, v_errs = validate_audit(data)
+    if not v_ok:
+        raise RuntimeError('ultra_schema_invalid: %s' % '; '.join(v_errs)[:240])
+    _write_json(output_path, data)
+    _log_event(run_dir, 'ultra_done', phase=phase, output=output_file)
+
+
+def _cli_enabled(phase: str) -> bool:
+    """Direct-commandcode distill: QSLEEP_DISTILL_BACKEND=cli (all phases) or
+    QSLEEP_DISTILL_<PHASE>=cli."""
+    if os.environ.get('QSLEEP_DISTILL_BACKEND', '').strip().lower() == 'cli':
+        return True
+    return os.environ.get('QSLEEP_DISTILL_%s' % phase.upper(), '').strip().lower() == 'cli'
+
+
+def _run_hermes_cli(prompt: str, run_dir: Path, timeout: int, phase: str):
+    """Q-owned distill via commandcode CLI spawned DIRECTLY (no council broker).
+    Worker returns a JSON object; the system validates against the downstream
+    schema and writes it — identical output path to Hermes/ultra. Raises on any
+    failure so _run_hermes can fall back to Hermes/Qwen (no bad data written)."""
+    import shutil
+    import subprocess
+    # Phase split: FREE laguna-s-2.1-free for qremer/qdreamer2; paid deepseek
+    # ONLY for qdreamer1 audit (QSleep quality gate).
+    if phase == 'qdreamer1':
+        model = (os.environ.get('QSLEEP_AUDIT_MODEL', '').strip()
+                 or 'deepseek/deepseek-v4-pro')
+    else:
+        model = (os.environ.get('QSLEEP_DISTILL_MODEL', '').strip()
+                 or 'laguna-s-2.1-free')
+    task = _extract_task_from_prompt(prompt)
+    output_file = str(task.get('output_file') or ('%s.json' % phase))
+    output_path = run_dir / output_file
+    # Inline raw_packet.json so the worker never spends a turn opening a file: a
+    # file-read turn under a tight --max-turns budget truncates the run before the
+    # JSON is emitted (observed cli_empty_reply rc=8). Inlining keeps the CLI
+    # distill single-turn + deterministic; grounding ids stay verifiable because
+    # the raw content is present verbatim in the prompt.
+    raw_inline = ''
+    rp = task.get('raw_packet_path')
+    if rp:
+        try:
+            rp_path = Path(rp)
+            if not rp_path.is_absolute():
+                rp_path = run_dir / rp_path.name
+            if rp_path.is_file():
+                raw_inline = rp_path.read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            raw_inline = ''
+    worker_text = (
+        'QSLEEP DISTILL phase=%s. Thuc hien dung NHIEM VU trong prompt giua hai '
+        'marker duoi day. Tra loi bang DUY NHAT mot JSON object dung schema '
+        'output cua nhiem vu (khong markdown fence, khong giai thich, KHONG '
+        'ghi file - he thong tu ghi %s; KHONG mo file - moi du lieu da inline).\n'
+        '--- PROMPT BAT DAU ---\n%s\n--- PROMPT KET THUC ---'
+        % (phase, output_file, prompt)
+    )
+    if raw_inline:
+        worker_text += (
+            '\n--- RAW_PACKET (noi dung day du cua raw_packet.json, dung de '
+            'ground source_ids; KHONG can mo file) ---\n%s' % raw_inline
+        )
+    # Bypass the npm .cmd shim (cmd.exe truncates multi-line -p at first newline);
+    # invoke the node entrypoint directly so the full prompt survives.
+    node = shutil.which('node') or 'node'
+    appdata = os.environ.get('APPDATA', '')
+    entry = os.path.join(appdata, 'npm', 'node_modules', 'command-code',
+                         'dist', 'index.mjs') if appdata else ''
+    flags = ['-m', model, '--trust', '--auto-accept', '--yolo',
+             '--skip-onboarding', '--max-turns', '4']
+    if entry and os.path.exists(entry):
+        argv = [node, entry, '-p', worker_text] + flags
+    else:
+        cc = shutil.which('commandcode') or 'commandcode'
+        argv = [cc, '-p', worker_text.replace('\n', '  |  ')] + flags
+    _log_event(run_dir, 'cli_dispatch', phase=phase, model=model,
+               prompt_chars=len(prompt))
+    proc = subprocess.run(
+        argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
+        timeout=max(60, min(int(timeout), 1800)),
+        creationflags=_hidden_process_flags(),
+    )
+    reply = (proc.stdout or '').strip()
+    if not reply:
+        raise RuntimeError('cli_empty_reply: rc=%s %s'
+                           % (proc.returncode, (proc.stderr or '')[:160]))
+    data = _extract_json_object(reply)
+    v_ok, v_errs = True, []
+    if phase in ('qremer', 'qdreamer2'):
+        gids = [str(x) for x in (task.get('grounded_ids') or [])] or _get_grounded_ids(run_dir)
+        v_ok, v_errs = validate_candidate(data, gids)
+    elif phase == 'qdreamer1':
+        v_ok, v_errs = validate_audit(data)
+    if not v_ok:
+        raise RuntimeError('cli_schema_invalid: %s' % '; '.join(v_errs)[:240])
+    _write_json(output_path, data)
+    _log_event(run_dir, 'cli_done', phase=phase, output=output_file)
+    return subprocess.CompletedProcess(['ultra', phase], 0, reply[:2000], '')
+
+def _load_meta(run_dir: Path) -> dict:
+    meta_path = run_dir / 'cluster_meta.json'
+    try:
+        return _read_json(meta_path) if meta_path.exists() else {}
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return {}
+
+
+def _valid_candidate_path(path: Path, grounded_ids: list) -> bool:
+    try:
+        return bool(validate_candidate(_read_json(path), grounded_ids)[0])
+    except (OSError, json.JSONDecodeError, UnicodeError, TypeError, ValueError):
+        return False
+
+
+def _valid_audit_path(path: Path) -> bool:
+    try:
+        return bool(validate_audit(_read_json(path))[0])
+    except (OSError, json.JSONDecodeError, UnicodeError, TypeError, ValueError):
+        return False
+
+
+def _resume_artifacts(run_dir: Path, grounded_ids: list) -> tuple:
+    marker = run_dir / 'audit_clean.marker'
+    if marker.exists():
+        try:
+            marked = _read_json(marker)
+            candidate = Path(marked.get('final_candidate') or '')
+            audit = Path(marked.get('final_audit') or '')
+            if candidate.is_file() and audit.is_file() and _valid_candidate_path(candidate, grounded_ids) and _valid_audit_path(audit):
+                return candidate, audit, True
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+    candidates = sorted(run_dir.glob('candidate.v*.json'))
+    for candidate in reversed(candidates):
+        if not _valid_candidate_path(candidate, grounded_ids):
+            continue
+        version = candidate.stem.rsplit('.v', 1)[-1]
+        audit = run_dir / ('audit.v%s.json' % version)
+        return candidate, audit if audit.is_file() and _valid_audit_path(audit) else None, False
+    return None, None, False
+
+
+def _update_meta(run_dir: Path, **kwargs) -> dict:
+    """Doc-cap nhat-ghi cluster_meta.json, tra dict moi."""
+    meta_path = run_dir / 'cluster_meta.json'
+    meta = _load_meta(run_dir)
+    meta.update(kwargs)
+    meta['updated_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    _write_json(meta_path, meta)
+    # P-panel: ghi qsleep_progress.json + qsleep.log (global ledger) cho UI Model-activity
+    try:
+        import os as _os
+        _led = run_dir.resolve().parent.parent / 'ledger'
+        _st = meta.get('status')
+        _prog = {'running': _st not in ('audit_clean', 'stopped', 'shutdown', None),
+                 'job': 'qsleep', 'step': _st, 'cluster': meta.get('cluster_id'),
+                 'loop': meta.get('loop_count'), 'updated_at': meta['updated_at']}
+        _tmp = _led / 'qsleep_progress.json.tmp'
+        _tmp.write_text(json.dumps(_prog, ensure_ascii=False), encoding='utf-8')
+        _os.replace(str(_tmp), str(_led / 'qsleep_progress.json'))
+        with open(_led / 'qsleep.log', 'a', encoding='utf-8') as _f:
+            _f.write('[%s] step=%s cluster=%s loop=%s%s' % (
+                datetime.utcnow().strftime('%H:%M:%S'), _st, str(meta.get('cluster_id'))[:28], meta.get('loop_count'), chr(10)))
+    except Exception:
+        pass
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# steps
+# ---------------------------------------------------------------------------
+
+def step_qremer(run_dir: Path, raw_packet_path: Path,
+                skill_dir: Path, cluster_id: str) -> Path:
+    """QRemer: doc skill .md, goi Hermes, doc candidate.v001.json, validate."""
+    skill_body = _load_skill(skill_dir, 'qremer.skill.md')
+    _update_meta(run_dir, status='qremer_running')
+    grounded_ids = _get_grounded_ids(run_dir)
+    task = json.dumps({
+        'phase': 'qremer',
+        'cluster_id': cluster_id,
+        'raw_packet_path': str(raw_packet_path),
+        'grounded_ids': grounded_ids,
+        'output_file': 'candidate.v001.json',
+    }, ensure_ascii=False)
+    prompt = skill_body + '\n=== NHIEM VU ===\n' + task
+    proc = _run_hermes(prompt, run_dir, phase='qremer')
+
+    out = run_dir / 'candidate.v001.json'
+    cand = _load_or_recover_hermes_output(
+        proc,
+        out,
+        'qremer',
+        lambda data: validate_candidate(data, grounded_ids),
+    )
+    # Stamp deterministic cluster_id (do not trust a model echo), revalidate,
+    # then publish atomically.
+    cand['cluster_id'] = cluster_id
+    _require_valid_artifact(
+        cand,
+        lambda data: validate_candidate(data, grounded_ids),
+        'qremer',
+    )
+    _write_json_atomic(out, cand)
+    _update_meta(run_dir, latest_candidate=str(out), status='qremer_done')
+    return out
+
+
+def step_qdreamer1(run_dir: Path, candidate_path: Path,
+                   raw_packet_path: Path, skill_dir: Path) -> Path:
+    """QDreamer1: audit candidate -> audit.vNNN.json."""
+    skill_body = _load_skill(skill_dir, 'qdreamer1.skill.md')
+    _update_meta(run_dir, status='qdre1_running')
+    ver = candidate_path.stem.rsplit('.v', 1)[-1]
+    audit_file = f'audit.v{ver}.json'
+    cand = _read_json(candidate_path)
+
+    task = json.dumps({
+        'phase': 'qdre1_audit',
+        'candidate_path': str(candidate_path),
+        'candidate': cand,
+        'raw_packet_path': str(raw_packet_path),
+        'output_file': audit_file,
+    }, ensure_ascii=False)
+    prompt = skill_body + '\n=== NHIEM VU ===\n' + task
+    proc = _run_hermes(prompt, run_dir, phase='qdreamer1')
+
+    out = run_dir / audit_file
+    audit = _load_or_recover_hermes_output(
+        proc,
+        out,
+        'qdreamer1',
+        validate_audit,
+    )
+    # Override DETERMINISTIC: grounding + extractive-evidence (khong tin LLM phan;
+    # grounding la phep kiem xac dinh, KHONG de model judgment - theo core rule).
+    grounded = set(_get_grounded_ids(run_dir))
+    raw = _read_json(raw_packet_path)
+    def _obj_text(obj: dict) -> str:
+        # Field-name-agnostic: gom MOI gia tri chuoi cua object -> ho tro ca ban
+        # trimmed '*_excerpt' lan ban day du. (Bug cu: doc cung 'user_prompt'/'point'/
+        # 'chunk_text' trong khi raw_packet dung '*_excerpt' -> text rong -> false-fail.)
+        return ' '.join(str(v) for v in obj.values() if isinstance(v, str))
+
+    text_by_id: dict = {}
+    for _grp in ('raw_turns', 'distilled_points', 'rag_chunks', 'vector_chunks'):
+        for _obj in raw.get(_grp, []):
+            if not isinstance(_obj, dict):
+                continue
+            _k = str(_obj.get('id'))
+            text_by_id[_k] = text_by_id.get(_k, '') + ' ' + _obj_text(_obj)
+
+    import re as _re
+    _MD_DECOR = _re.compile(r'[*`#|>_~\\\[\]()]+')
+
+    def _norm(s: str) -> str:
+        # Strip markdown decorators + punctuation -> substring check ben vung
+        # (tranh false-fail do escape/quote/whitespace; van bat paraphrase that).
+        s = _MD_DECOR.sub(' ', s or '')
+        s = _re.sub(r'[^\w\s]', ' ', s, flags=_re.UNICODE)
+        return ' '.join(s.split()).lower()
+
+    findings = cand.get('findings', [])
+    for entry in audit.get('findings_audit', []):
+        idx = entry.get('finding_index')
+        if not isinstance(idx, int) or idx < 0 or idx >= len(findings):
+            continue
+        f = findings[idx]
+        sids = {str(s) for s in (f.get('source_ids') or [])}
+        is_grounded = bool(sids) and sids.issubset(grounded)
+        entry['source_ids_grounded'] = is_grounded
+        src = _norm(' '.join(text_by_id.get(s, '') for s in sids))
+        ev = _norm(f.get('evidence_snippet', ''))
+        ev_match = bool(src) and bool(ev) and ev in src
+        entry['evidence_matches'] = ev_match
+        ptype = f.get('point_type')
+        # DETERMINISTIC gate (khong tin LLM phan):
+        #  - ungrounded -> fail (QDreamer2 sua source_ids hoac bo finding)
+        #  - extractive + evidence khong khop -> fail (QDreamer2 sua evidence/bo)
+        #  - abstractive/corrective: paraphrase cho phep -> warn (van grounded)
+        if not is_grounded:
+            entry['audit_status'] = 'fail'
+            entry['notes'] = 'source_ids not grounded'
+        elif ptype == 'extractive' and not ev_match:
+            entry['audit_status'] = 'fail'
+            entry['notes'] = 'extractive evidence_snippet not found in source content'
+        elif not ev_match:
+            entry['audit_status'] = 'warn'
+            entry['notes'] = 'grounded; evidence paraphrased (abstractive/corrective)'
+        else:
+            entry['audit_status'] = 'pass'
+            entry['notes'] = 'grounded + evidence matched'
+    fa = audit.get('findings_audit', [])
+    audit['overall'] = 'needs_fix' if any(
+        e.get('audit_status') == 'fail' for e in fa) else ('pass' if fa else 'needs_fix')
+    _write_json_atomic(out, audit)
+    _update_meta(run_dir, latest_audit=str(out), status='qdre1_done')
+    return out
+
+
+def step_qdreamer2(run_dir: Path, candidate_path: Path, audit_path: Path,
+                   raw_packet_path: Path, skill_dir: Path) -> Path:
+    """QDreamer2: overall='pass' -> set audit_clean; else -> candidate.vNext."""
+    skill_body = _load_skill(skill_dir, 'qdreamer2.skill.md')
+    _update_meta(run_dir, status='qdre2_running')
+    audit = _read_json(audit_path)
+    grounded_ids = _get_grounded_ids(run_dir)
+
+    if audit.get('overall') == 'pass':
+        # Finalize: stamp status + cluster_id xac dinh vao candidate cuoi
+        cid = _load_meta(run_dir).get('cluster_id', 'unknown')
+        final_cand = _read_json(candidate_path)
+        final_cand['status'] = 'audit_clean'
+        final_cand['cluster_id'] = cid
+        _write_json(candidate_path, final_cand)
+        # ghi marker, cap nhat meta
+        marker = run_dir / 'audit_clean.marker'
+        _write_json(marker, {
+            'status': 'audit_clean',
+            'final_candidate': str(candidate_path),
+            'final_audit': str(audit_path),
+            'version': candidate_path.stem.rsplit('.v', 1)[-1],
+            'finalized_at': datetime.utcnow().isoformat() + 'Z',
+        })
+        _update_meta(run_dir, status='audit_clean',
+                     final_candidate=str(candidate_path))
+        return marker
+
+    # needs_fix: sinh candidate next version
+    next_ver = _next_version(candidate_path.stem)
+    next_candidate_file = f'candidate.{next_ver}.json'
+    cur_cand = _read_json(candidate_path)
+
+    task = json.dumps({
+        'phase': 'qdre2_fix',
+        'current_candidate_path': str(candidate_path),
+        'current_candidate': cur_cand,
+        'audit_path': str(audit_path),
+        'audit': audit,
+        'raw_packet_path': str(raw_packet_path),
+        'grounded_ids': grounded_ids,
+        'output_file': next_candidate_file,
+    }, ensure_ascii=False)
+    prompt = skill_body + '\n=== NHIEM VU ===\n' + task
+    proc = _run_hermes(prompt, run_dir, phase='qdreamer2')
+
+    out = run_dir / next_candidate_file
+    next_cand = _load_or_recover_hermes_output(
+        proc,
+        out,
+        'qdreamer2',
+        lambda data: validate_candidate(data, grounded_ids),
+    )
+    # Stamp deterministic cluster_id, revalidate and publish atomically.
+    next_cand['cluster_id'] = _load_meta(run_dir).get('cluster_id', 'unknown')
+    _require_valid_artifact(
+        next_cand,
+        lambda data: validate_candidate(data, grounded_ids),
+        'qdreamer2',
+    )
+    _write_json_atomic(out, next_cand)
+    _update_meta(run_dir, latest_candidate=str(out), status=f'qdre2_fix_{next_ver}')
+    return out
+
+
+# ---------------------------------------------------------------------------
+# loop
+# ---------------------------------------------------------------------------
+
+def loop_until_clean(run_dir: Path, skill_dir: Path,
+                     max_versions: int = 8) -> dict:
+    """Vong lap chinh:
+    v001: qremer -> qdre1 (audit) -> qdre2 (finalize | fix -> v002).
+    vNNN: qdre1 -> qdre2 (finalize | fix -> vNNN+1).
+    Dung khi audit pass hoac stop_conditions trigger.
+    """
+    run_dir = Path(run_dir).resolve()
+    skill_dir = Path(skill_dir).resolve()
+    raw_packet_path = run_dir / 'raw_packet.json'
+
+    if not raw_packet_path.exists():
+        raise FileNotFoundError(f'Thieu raw_packet.json trong {run_dir}')
+
+    # Khoi tao cluster_meta.json neu chua co
+    meta_path = run_dir / 'cluster_meta.json'
+    if not meta_path.exists():
+        _write_json(meta_path, {
+            'cluster_id': 'unknown',
+            'loop_count': 0,
+            'latest_candidate': None,
+            'latest_audit': None,
+            'final_candidate': None,
+            'status': 'initialized',
+            'stopped_reason': None,
+            'bail_out': False,
+            'created_at': datetime.utcnow().isoformat() + 'Z',
+            'updated_at': datetime.utcnow().isoformat() + 'Z',
+        })
+
+    # cluster_id la transform xac dinh tu machine_report (khong tin model echo)
+    _report = _read_json(run_dir / 'machine_report.json') if (run_dir / 'machine_report.json').exists() else {}
+    cluster_id = str(_report.get('cluster_id') or 'unknown')
+    _update_meta(run_dir, cluster_id=cluster_id)
+
+    state = {
+        'loop_count': 0,
+        'audit_fail_count': 0,
+        'json_error_count': 0,
+        'consecutive_alien_source_id': 0,
+        'max_versions': max_versions,
+        'max_consecutive_audit_fail': int(os.environ.get('QSLEEP_MAX_AUDIT_FAILS', '5')),
+    }
+    grounded_ids = _get_grounded_ids(run_dir)
+    candidate_path, resumed_audit, already_clean = _resume_artifacts(run_dir, grounded_ids)
+    if already_clean:
+        _update_meta(run_dir, status='audit_clean', final_candidate=str(candidate_path), resumed=True)
+        return _load_meta(run_dir)
+    start_ver = 1
+    if candidate_path is not None:
+        start_ver = int(candidate_path.stem.rsplit('.v', 1)[-1])
+        _update_meta(run_dir, latest_candidate=str(candidate_path), resumed=True)
+
+    for ver in range(start_ver, max_versions + 1):
+        state['loop_count'] = ver
+        _update_meta(run_dir, loop_count=ver)
+
+        # -- QRemer: chi khi chua co candidate hop le --
+        if candidate_path is None:
+            try:
+                candidate_path = step_qremer(
+                    run_dir, raw_packet_path, skill_dir, cluster_id)
+            except Exception as exc:
+                state['json_error_count'] += 1
+                reason = _classify_phase_error(exc)
+                _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
+                s = check_stop(state)
+                if s['should_stop']:
+                    _update_meta(run_dir, status='stopped',
+                                 stopped_reason=s['reason'],
+                                 bail_out=s['bail_out'])
+                    return _load_meta(run_dir)
+                # bail graceful thay vi crash: ghi dung reason + dung
+                _update_meta(run_dir, status='stopped',
+                             stopped_reason=reason, bail_out=True)
+                return _load_meta(run_dir)
+
+        # -- QDreamer1 --
+        try:
+            if resumed_audit is not None and ver == start_ver:
+                audit_path = resumed_audit
+                _update_meta(run_dir, latest_audit=str(audit_path), resumed_audit=True)
+            else:
+                audit_path = step_qdreamer1(
+                    run_dir, candidate_path, raw_packet_path, skill_dir)
+        except Exception as exc:
+            state['json_error_count'] += 1
+            reason = _classify_phase_error(exc)
+            _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
+            s = check_stop(state)
+            if s['should_stop']:
+                _update_meta(run_dir, status='stopped',
+                             stopped_reason=s['reason'],
+                             bail_out=s['bail_out'])
+                return _load_meta(run_dir)
+            _update_meta(run_dir, status='stopped',
+                         stopped_reason=reason, bail_out=True)
+            return _load_meta(run_dir)
+
+        # -- QDreamer2 --
+        try:
+            result_path = step_qdreamer2(
+                run_dir, candidate_path, audit_path,
+                raw_packet_path, skill_dir)
+        except Exception as exc:
+            state['json_error_count'] += 1
+            reason = _classify_phase_error(exc)
+            _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
+            s = check_stop(state)
+            if s['should_stop']:
+                _update_meta(run_dir, status='stopped',
+                             stopped_reason=s['reason'],
+                             bail_out=s['bail_out'])
+                return _load_meta(run_dir)
+            _update_meta(run_dir, status='stopped',
+                         stopped_reason=reason, bail_out=True)
+            return _load_meta(run_dir)
+
+        # Kiem tra audit_clean marker
+        if (run_dir / 'audit_clean.marker').exists():
+            return _load_meta(run_dir)
+
+        # Chuan bi vong tiep
+        candidate_path = result_path
+        audit = _read_json(audit_path)
+        if audit.get('overall') in ('needs_fix', None):
+            state['audit_fail_count'] += 1
+
+        s = check_stop(state)
+        if s['should_stop']:
+            _update_meta(run_dir, status='stopped',
+                         stopped_reason=s['reason'],
+                         bail_out=s['bail_out'])
+            return _load_meta(run_dir)
+
+    # Het max_versions
+    _update_meta(run_dir, status='stopped',
+                 stopped_reason='max_versions', bail_out=True)
+    return _load_meta(run_dir)

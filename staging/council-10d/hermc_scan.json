@@ -1,0 +1,128 @@
+{
+  "source_window": "2026-06-08..2026-06-18",
+  "scanned_counts": {
+    "sessions": 100,
+    "project_logs": 50,
+    "memories": 4
+  },
+  "observations": [
+    {
+      "type": "system_instability",
+      "title": "NVIDIA API Integration Failures",
+      "subtitle": "DeepSeek V4 Flash 404/Retry errors",
+      "narrative": "Multiple session dumps from June 18 show max_retries_exhausted for the NVIDIA integration API when attempting to call deepseek-v4-flash. This suggests intermittent connectivity or endpoint issues.",
+      "facts": [
+        "Endpoint: https://integrate.api.nvidia.com/v1/chat/completions",
+        "Model: deepseek-ai/deepseek-v4-flash",
+        "Error: NotFoundError 404 or MaxRetriesExceeded"
+      ],
+      "concepts": ["api_stability", "retry_logic", "nvidia_nim"],
+      "files_read": ["C:\\Users\\ADMIN\\AppData\\Local\\hermes\\sessions\\request_dump_20260618_003544_de71b0_20260618_003556_549527.json"],
+      "files_modified": [],
+      "confidence": 0.95,
+      "source_paths": ["C:\\Users\\ADMIN\\AppData\\Local\\hermes\\sessions"]
+    },
+    {
+      "type": "research",
+      "title": "DeepSeek V4 Flash Performance Review",
+      "subtitle": "Market sentiment and local running",
+      "narrative": "Agent conducted research on Reddit and Google regarding DeepSeek V4 Flash. Findings highlight it as a 'Haiku killer' with high speed (100-150 TPS) and 1M context window, with significant community interest in running it locally on GGUF.",
+      "facts": [
+        "Context Window: 1 million tokens",
+        "Community feedback: Magical speed, cost-effective",
+        "Local running: High VRAM requirement (175-320GB for full, quantized for lower)"
+      ],
+      "concepts": ["model_benchmark", "gguf", "local_llm"],
+      "files_read": ["C:\\Users\\ADMIN\\AppData\\Local\\hermes\\sessions\\request_dump_20260618_003143_7950f9_20260618_003420_778061.json"],
+      "files_modified": [],
+      "confidence": 0.9,
+      "source_paths": ["C:\\Users\\ADMIN\\AppData\\Local\\hermes\\sessions"]
+    },
+    {
+      "type": "architecture",
+      "title": "Claude-Mem Integration Research",
+      "subtitle": "Persistent memory for Claude Code",
+      "narrative": "Extensive investigation into the 'claude-mem' GitHub repo. The user and agent analyzed the system's ability to provide persistent memory across sessions using SQLite and Chroma, specifically looking for ways to use free providers (Hermes/OpenRouter) instead of Claude API tokens.",
+      "facts": [
+        "Repo: thedotmack/claude-mem",
+        "Workers: HTTP API on port 37777",
+        "Database: SQLite + Chroma (hybrid search)",
+        "Providers: Claude (subscription/api-key), Gemini, OpenRouter"
+      ],
+      "concepts": ["memory_management", "vector_db", "mcp_integration"],
+      "files_read": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin\\72c64c8d-fc6d-435b-937b-b905a967d9be.jsonl"],
+      "files_modified": [],
+      "confidence": 0.9,
+      "source_paths": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin"]
+    },
+    {
+      "type": "workflow",
+      "title": "Council and Rule Flow Maintenance",
+      "subtitle": "Verification and bootstrapping",
+      "narrative": "Active sessions focused on verifying 'rule flow' logic and bootstrapping the CA mode. This indicates ongoing maintenance of the [A] orchestrator and council worker dispatch system.",
+      "facts": [
+        "Tasks: Verify rule flow 1 2 3, Bootstrap CA mode",
+        "Model used: MiniMaxAI/MiniMax-M3-Free (for council tasks)"
+      ],
+      "concepts": ["orchestrator", "council_leader", "guardrails"],
+      "files_read": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin\\62192524-dd04-44cf-923d-7e52a1b8bce1.meta.json", "C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin\\bec70bd4-aeca-4bab-abb9-98783acd5a2b.meta.json"],
+      "files_modified": [],
+      "confidence": 0.85,
+      "source_paths": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin"]
+    },
+    {
+      "type": "tool_usage",
+      "title": "Antibot/Camoufox Fallback Pattern",
+      "subtitle": "Scraping blocked sites",
+      "narrative": "Sessions show a recurring pattern of falling back to 'camoufox-text.sh' via WSL when standard browser tools or Firecrawl MCP are blocked by IP restrictions or Cloudflare.",
+      "facts": [
+        "Script: ~/AppData/Local/hermes/scripts/camoufox-text.sh",
+        "Trigger: Firecrawl IP suspicious or 404"
+      ],
+      "concepts": ["web_scraping", "bypass_antibot", "wsl_integration"],
+      "files_read": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin\\72c64c8d-fc6d-435b-937b-b905a967d9be.jsonl"],
+      "files_modified": [],
+      "confidence": 0.9,
+      "source_paths": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin"]
+    },
+    {
+      "type": "configuration",
+      "title": "OpenCode Zen and Model Selection",
+      "subtitle": "Pricing and model IDs",
+      "narrative": "Research into OpenCode Zen pricing and the identification of specific model IDs like 'xiaomi/mimo-v2.5-pro' for use in coding environments.",
+      "facts": [
+        "Target: OpenCode Zen pricing packages",
+        "Specific Model: xiaomi/mimo-v2.5-pro"
+      ],
+      "concepts": ["pricing_analysis", "model_providers"],
+      "files_read": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin\\4ebeed38-73e7-418d-aa2a-f324cd9a0e67.meta.json", "C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin\\f94c4b50-9604-43a7-b226-8fafc2ea19bf.meta.json"],
+      "files_modified": [],
+      "confidence": 0.85,
+      "source_paths": ["C:\\Users\\ADMIN\\.commandcode\\projects\\c-users-admin"]
+    },
+    {
+      "type": "preference",
+      "title": "User Profile Stability",
+      "subtitle": "Local GGUF and concise feedback",
+      "narrative": "Memory files (MEMORY.md, USER.md) remain consistent, reinforcing the user's preference for local GGUF models (Q4_K_M), concise numbered feedback, and immediate execution of tasks.",
+      "facts": [
+        "Model Pref: GGUF Q4_K_M",
+        "Style: Concise tables, numbered feedback",
+        "Behavior: 'script chưa enter' = silent crash"
+      ],
+      "concepts": ["user_profile", "local_inference"],
+      "files_read": ["C:\\Users\\ADMIN\\AppData\\Local\\hermes\\memories\\MEMORY.md", "C:\\Users\\ADMIN\\AppData\\Local\\hermes\\memories\\USER.md"],
+      "files_modified": [],
+      "confidence": 1.0,
+      "source_paths": ["C:\\Users\\ADMIN\\AppData\\Local\\hermes\\memories"]
+    }
+  ],
+  "gaps": [
+    "Limited visibility into actual code changes or deployments (mostly research/config logs).",
+    "Lack of direct MCP/RAG logs outside of CommandCode research tasks."
+  ],
+  "warnings": [
+    "High volume of NVIDIA API failures on 2026-06-18 may indicate a service-wide issue or configuration change needed.",
+    "Firecrawl tool is currently blocked by IP; relying on camoufox fallback."
+  ]
+}

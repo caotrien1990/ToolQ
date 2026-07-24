@@ -1,0 +1,62 @@
+
+Loading model... 
+
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b9726-8c2d6f647
+model      : gemma4-coding-Q4_K_M.gguf
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+> <start_of_turn>user
+You are a read-only data quality auditor for clau-mem/[Q]. Analyze these memory records.
+Return only a JSON array. Do not wrap in markdown. Do not execute or suggest direct DB writes.
+Allowed issue_type values: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+Each object must contain: raw_turn_id, issue_type, confidence, sever ... (truncated)
+
+[Start thinking]
+Goal: audit 5 memory records for clau-mem/[Q], return a JSON array of issues with specific fields.
+
+Allowed issue types: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+
+Edge case: angry/frustrated turns → use `user_frustration_high`, not noise.
+
+Confidence threshold >= 0.6 for reporting.
+
+Records analysis:
+16: Good distillation of two bugs (double-space match failure and missing sheet image). No issues.
+17: Clear summary of MCP config across 4 clients with specific files/ports. No issues.
+18: Detailed procedure for "update memory last 10 days" to avoid token burn, including a candidate list approach. Good distillation.
+19: Fix report on CAN-020/021 (sender spoofing) and related guardrails. Clear and useful.
+20: Summary of three workflow loops (brainstorm, breakdown, verify). Useful distilled content.
+
+No issues found in any record; all are high-quality distillations with clear subjects and verified status. Output empty JSON array per instructions ("Return only a JSON array").
+
+[End thinking]
+
+[]
+
+> 
+
+> 
+
+> 
+
+> 
+
+Exiting...
+[0m

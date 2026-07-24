@@ -1,0 +1,57 @@
+{
+  "db_schema_summary": {
+    "tables": [
+      "schema_versions (version, applied_at)",
+      "sdk_sessions (id, content_session_id, memory_session_id, project, platform_source, user_prompt, started_at_epoch, completed_at_epoch, status, worker_port, prompt_counter)",
+      "observations (id, memory_session_id, project, text, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, content_hash, metadata, agent_type, agent_id, generated_by_model, relevance_count, discovery_tokens, merged_into_project, created_at_epoch)",
+      "session_summaries (id, memory_session_id, project, request, investigated, learned, completed, next_steps, files_read, files_edited, notes, prompt_number, discovery_tokens, merged_into_project, created_at_epoch)",
+      "user_prompts (id, content_session_id, prompt_number, prompt_text, created_at_epoch) + FTS5 virtual table",
+      "pending_messages (id, session_db_id, content_session_id, message_type, tool_name, tool_input, tool_response, cwd, last_user_message, last_assistant_message, prompt_number, status, created_at_epoch)"
+    ],
+    "stores": ["user_prompts (raw prompt text, capped @ 4000 chars)", "observations (AI-generated structured summaries of tool activity)", "session_summaries (per-session AI summary of what happened)"],
+    "no_raw_transcript_table": true
+  },
+  "hook_findings": {
+    "codex_hooks": {
+      "SessionStart": ["start worker", "load context"],
+      "UserPromptSubmit": ["session-init (captures user_prompt into user_prompts table)"],
+      "PreToolUse": ["file-context (Bash & mcp Read tools only)"],
+      "PostToolUse": ["ALL tools → observation capture (tool_name, tool_input, tool_response queued as pending_messages)"],
+      "Stop": ["summarize (triggers AI summary generation)"]
+    },
+    "claude_code_hooks": {
+      "Setup": ["version check"],
+      "SessionStart": ["start worker", "load context"],
+      "UserPromptSubmit": ["session-init"],
+      "PreToolUse": ["file-context (Read tool only)"],
+      "PostToolUse": ["ALL tools → observation capture"],
+      "Stop": ["summarize"]
+    },
+    "no_assistant_reply_hook": true,
+    "transcript_watcher_events": ["session_context", "session_init", "user_message", "assistant_message", "tool_use", "tool_result", "observation", "file_edit", "session_end"],
+    "assistant_message_handling": "transcript-watcher sets session.lastAssistantMessage from 'assistant_message' events, but this is only consumed by queueSummary() at session_end — NOT captured to any DB table persistently"
+  },
+  "assistant_response_support": {
+    "has_dedicated_assistant_table": false,
+    "pending_messages.last_assistant_message": "exists but is ephemeral — set on 'assistant_message' event, used only for summary prompt generation via queueSummarize(), never persisted to a table",
+    "observations": "store AI-generated structured metadata (title/narrative/facts) NOT raw assistant text",
+    "session_summaries": "store AI-generated session summaries NOT raw assistant replies",
+    "gap": "no hook captures raw assistant text before it's lost. PostToolUse fires AFTER tool result, but there's no 'PostAssistantReply' or 'AssistantMessage' hook in Codex/Claude Code"
+  },
+  "recommendation": {
+    "target_db": "SEPARATE sidecar DB (NOT claude-mem.db)",
+    "capture_strategy": "method A: hook into transcript-watcher's 'assistant_message' event handler (line in handleEvent switch) to write raw assistant text to sidecar DB in real-time. method B: tail same transcript file independently. method C: poll pending_messages.last_assistant_message at session_end (lossy — only captures last message)",
+    "recommended_method": "A — minimal risk, real-time, leverages existing transcript-watcher event pipeline without modifying claude-mem core schema",
+    "sidecar_schema_suggestion": {
+      "table": "assistant_responses",
+      "columns": ["id INTEGER PK", "content_session_id TEXT", "prompt_number INT", "assistant_text TEXT", "created_at_epoch INT", "model TEXT", "token_count_input INT", "token_count_output INT"]
+    }
+  },
+  "risks": [
+    "Writing to claude-mem.db: schema version drift (already at v30+), migration conflicts on claude-mem upgrades, WAL lock contention with worker process",
+    "Transcript watcher integration: watcher.cjs is minified/bundled — requires modifying bundled code or adding a separate tail process",
+    "Method B (independent tail): duplicate processing, may race with claude-mem's own transcript watcher",
+    "Method C (poll pending_messages): only captures last_assistant_message per session (lossy), no per-prompt granularity",
+    "No platform hook: neither Codex nor Claude Code exposes an 'assistant response' hook point — only PreToolUse and PostToolUse are available"
+  ]
+}

@@ -1,0 +1,95 @@
+
+Loading model... 
+
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b9726-8c2d6f647
+model      : gemma4-coding-Q4_K_M.gguf
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+> <start_of_turn>user
+You are a read-only data quality auditor for clau-mem/[Q]. Analyze these memory records.
+Return only a JSON array. Do not wrap in markdown. Do not execute or suggest direct DB writes.
+Allowed issue_type values: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+Each object must contain: raw_turn_id, issue_type, confidence, sever ... (truncated)
+
+[Start thinking]
+Goal: audit 5 memory records for clau-mem/[Q], return a JSON array of issues with specific fields.
+
+Allowed issue types: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high (for angry/frustrated turns), stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+
+Confidence >= 0.6 to report; else skip. Suggested actions: review, keep, merge_candidate, redistill_candidate, label_candidate.
+
+Analysis of records:
+- ID 26: RAG sample "Memory point: ✅ EXC EXECUTE Anh" is a truncated snippet from the response start ("✅ EXC EXECUTE Anh, Codo sẽ làm bản riêng..."). The full intent/context is lost in the rag samples (the second and third samples are fragments). This is a classic encoding_or_command_corruption or raw_rag_mismatch due to truncation at special characters.
+- ID 27: RAG sample 3 "`claude-mem@personal installed"` is just a fragment of "Trạng thái hiện tại đã OK ở mức Codex install: `claude-mem@personal installed, enabled 13.6.2`". The full point is split across samples; the third one loses the preceding context entirely.
+- ID 28: RAG sample 2 `" vậy mình kiểm t"` is a hard truncation in the middle of "vậy mình kiểm tra đúng “sau restart” lần nữa...". This is encoding_or_command_corruption (truncated at special characters).
+- ID 29: RAG samples are very short and fragmented ("con LLM trong clau-mem", ""). The first sample cuts off the full intent.
+- ID 30: Rag sample 1 ends with "...". Sample 2 is a fragment of the long paragraph about auto hook/observation worker.
+
+Common pattern: many rag samples are truncated at special characters (quotes, brackets) or just cut short mid-sentence, making them poor representations of the distilled points. I'll flag these as encoding_or_command_corruption where truncation breaks meaning.
+
+Issue 1 (ID26): RAG sample 3 is a fragment; point samples are okay but rag sampling failed to capture full context.
+Issue 2 (ID27): Rag sample 3 is just the quoted string without the preceding sentence.
+Issue 3 (ID28): Hard truncation in middle of "kiểm tra". encoding_or_command_corruption.
+Issue 4 (ID29): RAG samples are too short/fragmented to be useful.
+
+I'll report three clear cases with confidence >= 0.6.
+
+JSON output only, no markdown.
+
+[End thinking]
+
+[
+  {
+    "raw_turn_id": 28,
+    "issue_type": "encoding_or_command_corruption",
+    "confidence": 0.95,
+    "severity": "medium",
+    "reason": "Rag sample is truncated mid-sentence at a special character.",
+    "evidence_excerpt": "\" vậy mình kiểm t\"",
+    "suggested_action": "redistill_candidate"
+  },
+  {
+    "raw_turn_id": 27,
+    "issue_type": "encoding_or_command_corruption",
+    "confidence": 0.85,
+    "severity": "low",
+    "reason": "Rag sample is a fragment of the full point.",
+    "evidence_excerpt": "\"`claude-mem@personal installed`\"",
+    "suggested_action": "review"
+  },
+  {
+    "raw_turn_id": 29,
+    "issue_type": "encoding_or_command_corruption",
+    "confidence": 0.85,
+    "severity": "low",
+    "reason": "Rag samples are truncated and do not represent the full distilled point.",
+    "evidence_excerpt": "\"con LLM trong clau-mem\"",
+    "suggested_action": "redistill_candidate"
+  }
+]
+
+> 
+
+> 
+
+> 
+
+Exiting...
+[0m

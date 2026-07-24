@@ -1,0 +1,104 @@
+﻿[
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8088,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8088,
+        "State":  2,
+        "OwningProcess":  51132
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8088,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8088,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8088,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8088,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  2,
+        "OwningProcess":  4288
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  5,
+        "OwningProcess":  4288
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    },
+    {
+        "LocalAddress":  "127.0.0.1",
+        "LocalPort":  8082,
+        "State":  11,
+        "OwningProcess":  0
+    }
+]

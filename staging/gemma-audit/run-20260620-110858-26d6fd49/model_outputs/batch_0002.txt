@@ -1,0 +1,121 @@
+
+Loading model... 
+
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b9726-8c2d6f647
+model      : gemma4-coding-Q4_K_M.gguf
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+> <start_of_turn>user
+You are a read-only data quality auditor for clau-mem/[Q]. Analyze these memory records.
+Return only a JSON array. Do not wrap in markdown. Do not execute or suggest direct DB writes.
+Allowed issue_type values: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+Each object must contain: raw_turn_id, issue_type, confidence, sever ... (truncated)
+
+[Start thinking]
+Goal: audit 5 memory records for the specified issue types and return a JSON array of issues with confidence >= 0.6.
+
+Allowed issue types: duplicate, missing_or_weak_distill, wrong_distill, raw_rag_mismatch, encoding_or_command_corruption, low_signal_noise, user_frustration_high, stale_rule_or_policy, orphan_vector_or_chunk, action_item.
+
+Candidate actions: review, keep, merge_candidate, redistill_candidate, label_candidate.
+
+Analysis of records:
+- ID 11: RAG sample contains a truncated path "...MEDIA_BOT" and the prompt excerpt is a task notification with a long Windows path; the distilled point samples are short ("OpeC xong..."). The rag_samples field seems to contain raw log lines rather than clean distillations. Issue: encoding_or_command_corruption (truncated paths/raw logs in RAG).
+- ID 12: Rag sample is cut off at "deskto" and the distilled point samples are split across two entries with a newline between them ("EXECUTE... \n refresh trước"). This looks like a bad parse or encoding issue. Issue: encoding_or_command_corruption.
+- ID 13 & 14: These share the same session, project, and subject "workflow-loop-guardrails". The rag samples for both are truncated at "...o" (likely from "\n"). They contain very similar content about a 10-day staging corpus. Issue: duplicate (two records covering nearly identical distilled knowledge).
+- ID 15: RAG sample is split across three entries, the last one being just "OBS:", which is clearly a broken parse of "[OBS:23]". Issue: encoding_or_command_corruption.
+
+Summary of issues:
+- 11: encoding_or_command_corruption (truncated path in rag) -> redistill_candidate
+- 12: encoding_or_command_corruption (split point samples, truncated rag) -> redistill_candidate
+- 13 & 14: duplicate (near identical records on same subject/session) -> merge_candidate
+- 15: encoding_or_command_corruption ("OBS:" fragment) -> redistill_candidate
+
+Confidence for all is high (>0.9). Evidence kept short as required. No markdown wrapper in output.
+[End thinking]
+
+[
+  {
+    "raw_turn_id": 11,
+    "issue_type": "encoding_or_command_corruption",
+    "confidence": 0.95,
+    "severity": "medium",
+    "reason": "RAG sample contains truncated Windows paths and raw log lines instead of clean distillations.",
+    "evidence_excerpt": "...MEDIA_BOT\n",
+    "suggested_action": "redistill_candidate"
+  },
+  {
+    "raw_turn_id": 12,
+    "issue_type": "encoding_or_command_corruption",
+    "confidence": 0.95,
+    "severity": "medium",
+    "reason": "Point samples split across two entries with newline; RAG sample truncated at 'deskto'.",
+    "evidence_excerpt": "\n refresh trước\)",
+    "suggested_action": "redistill_candidate"
+  },
+  {
+    "raw_turn_id": 13,
+    "issue_type": "duplicate",
+    "confidence": 0.95,
+    "severity": "low",
+    "reason": "Nearly identical distilled content to turn 14 on the same session and subject.",
+    "evidence_excerpt": "identical rag samples across turns 13/14",
+    "suggested_action": "merge_candidate"
+  },
+  {
+    "raw_turn_id": 15,
+    "issue_type": "encoding_or_command_corruption",
+    "confidence": 0.98,
+    "severity": "medium",
+    "reason": "RAG sample split into three fragments; last entry is a broken 'OBS:' string.",
+    "evidence_excerpt": "\"point_samples\": [\"...\", \"OBS:\"]",
+    "suggested_action": "redistill_candidate"
+  }
+]
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+> 
+
+Exiting...
+[0m

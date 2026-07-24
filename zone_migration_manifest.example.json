@@ -1,0 +1,86 @@
+{
+  "$schema": "./zone_migration_manifest.schema.json",
+  "schema_version": "toolq-zone-migration.v1",
+  "migration_id": "example-staged-zone-backfill-2026-07",
+  "description": "Illustrative evidence-based rules. Replace selectors with approved IDs and verified project paths before use.",
+  "sample_limit": 10,
+  "rules": [
+    {
+      "id": "legacy-claude-session-to-z1",
+      "description": "Verified legacy Claude session rows under one approved source root.",
+      "filters": {
+        "source_prefixes": [
+          "D:\\approved-project\\sessions\\"
+        ],
+        "writers": [
+          "claude"
+        ],
+        "projects": [
+          "approved-project"
+        ],
+        "current_zones": [
+          "Z3"
+        ]
+      },
+      "destination": {
+        "zone": "Z1",
+        "subzone": "claude_sessions"
+      }
+    },
+    {
+      "id": "verified-a-source-to-z2",
+      "description": "Explicitly reviewed [A] source-layer rows.",
+      "filters": {
+        "explicit_ids": [
+          101,
+          102
+        ],
+        "writers": [
+          "A"
+        ],
+        "current_zones": [
+          "Z3"
+        ]
+      },
+      "destination": {
+        "zone": "Z2",
+        "subzone": "verified_source"
+      }
+    },
+    {
+      "id": "temporary-plan-to-z3",
+      "description": "A specifically designated temporary project plan.",
+      "filters": {
+        "explicit_ids": [
+          201
+        ],
+        "projects": [
+          "approved-project"
+        ]
+      },
+      "destination": {
+        "zone": "Z3",
+        "subzone": "temporary_plan"
+      }
+    },
+    {
+      "id": "current-project-memory-to-z4",
+      "description": "Only the approved current-project memory root; watcher TTL remains configured elsewhere as null.",
+      "filters": {
+        "source_prefixes": [
+          "D:\\approved-project\\.claude\\memory\\"
+        ],
+        "projects": [
+          "approved-project"
+        ],
+        "current_zones": [
+          "Z3"
+        ]
+      },
+      "destination": {
+        "zone": "Z4",
+        "subzone": "clau_mem"
+      }
+    }
+  ]
+}

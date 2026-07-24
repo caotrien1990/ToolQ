@@ -1,0 +1,46 @@
+{
+  "accepted_candidates": 0,
+  "batches_seen": 1,
+  "current_batch": {
+    "batch_index": 0,
+    "offset": 0,
+    "records": 1,
+    "started_at": "2026-06-20T03:59:55.553320+00:00"
+  },
+  "errors": [],
+  "finished_at": "2026-06-20T04:00:22.168217+00:00",
+  "last_model_meta": {
+    "elapsed_sec": 26.566,
+    "error": "llama_cli_nonzero",
+    "output_path": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-105955-3f524b0d\\model_outputs\\batch_0000.txt",
+    "prompt_path": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-105955-3f524b0d\\prompts\\batch_0000.prompt.txt",
+    "returncode": 130,
+    "stdout_chars": 1911
+  },
+  "last_offset": 1,
+  "live_db": "C:\\Users\\ADMIN\\.claude-mem\\librarian.db",
+  "mode": "heuristic+gemma",
+  "preflight": {
+    "live_db_exists": true,
+    "llama_cli_exists": true,
+    "llama_version": "version: 9726 (8c2d6f647) built with Clang 20.1.8 for Windows x86_64",
+    "llama_version_rc": 0,
+    "model_exists": true,
+    "nvidia_vram_percent": 13.56805495920996
+  },
+  "records_seen": 1,
+  "rejected_model_candidates": 0,
+  "report_path": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-105955-3f524b0d\\report_20260620_105955.jsonl",
+  "run_dir": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-105955-3f524b0d",
+  "run_id": "run-20260620-105955-3f524b0d",
+  "snapshot_counts": {
+    "distilled_points": 1037,
+    "memory_tags": 356,
+    "rag_chunks": 1037,
+    "raw_turns": 595,
+    "vector_chunks": 1037
+  },
+  "snapshot_db": "C:\\Users\\ADMIN\\.claude-mem\\staging\\gemma-audit\\run-20260620-105955-3f524b0d\\snapshot\\librarian.db",
+  "snapshot_sha256": "78348697fa57e4d5c515de75a3817aa22a145b5b6dd279a3978a4bfb226a4fcc",
+  "started_at": "2026-06-20T03:59:55.334291+00:00"
+}

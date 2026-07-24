@@ -1,0 +1,20 @@
+# QSleep Hermes profile — qsleep-qwen
+# Cài đặt runtime (P2-T1 gate) bằng các lệnh hermes config set dưới đây.
+# Hermes KHÔNG load GGUF trực tiếp — trỏ vào llama-server OpenAI-compatible.
+model:
+  provider: custom
+  base_url: http://127.0.0.1:8088/v1
+  default: qwen3.6-35b-a3b
+  api_key: not-needed
+  max_tokens: 8192          # cao để tránh bug max_tokens drop với endpoint non-Anthropic
+  context_length: 8192      # = llama-server -c (context thật do -c quyết định)
+
+# Lệnh cài (chạy lúc build runtime):
+#   hermes profile create qsleep
+#   hermes config set model.provider custom --profile qsleep
+#   hermes config set model.base_url "http://127.0.0.1:8088/v1" --profile qsleep
+#   hermes config set model.default qwen3-coder-30b --profile qsleep
+#   hermes config set model.api_key not-needed --profile qsleep
+#   hermes config set model.max_tokens 8192 --profile qsleep
+#   hermes config set model.context_length 8192 --profile qsleep
+#   hermes -p qsleep -Q   # verify exit 0

@@ -1,0 +1,848 @@
+#!/usr/bin/env python3
+"""T14 Q-night runner: orchestrate P1->P2->P3->P4->QSleep tuan tu, pause-aware, state file.
+P1-P4 = subprocess generator scripts; QSleep = local controller run over unprocessed raw_turn groups.
+Usage: python clm_qnight_runner.py [--skip-qsleep] [--p2-llm] [--release-after]
+       [--qsleep-max N] [--qsleep-max-audit-fails N] [--qsleep-hermes-timeout-sec N]
+"""
+import argparse, json, os, subprocess, sys, time, urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from clm_qnight_common import LEDGER, HOME, qpause_requested
+sys.path.insert(0, str(HOME / "bin"))
+from clm_lib.runlock import acquire_singleton_lock
+from state_io import atomic_write_json, new_run_id, read_json, state_envelope
+
+BIN = Path(__file__).resolve().parent
+STATE = LEDGER / "qnight_state.json"
+PY = sys.executable
+
+
+def _hidden_process_flags():
+    """Prevent Windows console allocation for QNight background children."""
+    return (getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+            getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0
+
+def _run_capture_tree(cmd, timeout, env=None):
+    """Run a child command and kill the whole Windows process tree on timeout."""
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            creationflags=_hidden_process_flags(),
+        )
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or "", None
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, text=True, timeout=15,
+                               creationflags=_hidden_process_flags())
+            except Exception as kill_exc:
+                return "timeout", "", "", "kick_timeout_kill_failed:%s" % str(kill_exc)[:160]
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:
+                stdout, stderr = "", ""
+        else:
+            stdout, stderr = "", ""
+        return "timeout", stdout or "", stderr or "", "kick_timeout"
+    except OSError as exc:
+        return "oserror", "", str(exc), "kick_oserror:%s" % str(exc)[:160]
+
+def _phase_failed(result):
+    text = str(result or "").strip().lower()
+    if not text or text.startswith("err:"):
+        return True
+    if text.startswith("ok:") or text.startswith("skip:"):
+        return False
+    try:
+        payload = _parse_json(text)
+    except Exception:
+        payload = {}
+    return payload.get("ok") is False or payload.get("error") is not None
+
+
+def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec=14400):
+    """Popen + poll progress updated_at. Kill chi khi stale > stale_sec. Hard cap chong vo han.
+    Thay the subprocess.run(timeout=3600) cuc - bo phu thuoc timeout cung, dung heartbeat progress."""
+    prog_file = os.path.join(ledger_dir, "%s_progress.json" % job_key)
+    try:
+        proc = subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                creationflags=_hidden_process_flags())
+    except OSError as exc:
+        return "err: popen_fail %s" % str(exc)[:160]
+    last_ts = 0
+    deadline = time.time() + stale_sec
+    hard_deadline = time.time() + hard_cap_sec
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            out, err = proc.communicate()
+            tail = (out or err or "").strip()[-300:]
+            if rc != 0:
+                return "err: exit=%s %s" % (rc, tail)
+            return tail or "ok: exit=0"
+        try:
+            with open(prog_file, encoding="utf-8") as f:
+                d = json.load(f)
+            ts = d.get("updated_at", 0)
+            if isinstance(ts, (int, float)) and ts > last_ts:
+                last_ts = ts
+                deadline = time.time() + stale_sec
+        except Exception:
+            pass
+        if time.time() > deadline or time.time() > hard_deadline:
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=10,
+                               creationflags=_hidden_process_flags())
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=15)
+            except Exception:
+                pass
+            reason = "stale_kill_%ss" % stale_sec if time.time() > deadline else "hardcap_%ss" % hard_cap_sec
+            return "err: watchdog %s (last_progress_ts=%s)" % (reason, last_ts)
+        time.sleep(poll_sec)
+
+
+MAX_HARDCAP_RETRY = 2
+
+def _run_phase_with_retry(run_cmd, job_key, name, state_cb):
+    """Retry chi khi hardcap (progress van dieu ra, het thoi gian) — KHONG retry stale_kill.
+    Idempotent: clm_qtask_metadata.py:72-73 filter review_queue status=applied -> retry skip clusters da xu ly.
+    Tra ve (result_cuoi, so_retry, danh_sach_attempts) de audit."""
+    attempts = [_run_with_watchdog(run_cmd, job_key, str(LEDGER))]
+    retries = 0
+    while "watchdog hardcap" in attempts[-1] and retries < MAX_HARDCAP_RETRY:
+        retries += 1
+        state_cb({"retry": "%s#%d" % (name, retries), "current": name})
+        attempts.append(_run_with_watchdog(run_cmd, job_key, str(LEDGER)))
+    return attempts[-1], retries, attempts
+
+def _cleanup_kick_timeout(qroot, raw_ids, reason):
+    """Best-effort cleanup when outer kick_qsleep timeout kills before finally."""
+    ledger = qroot / "ledger"
+    try:
+        (ledger / "qsleep.lock").unlink(missing_ok=True)
+    except Exception:
+        pass
+    prefix = "raw-" + "-".join(str(x) for x in raw_ids)
+    leases = ledger / "cluster_leases"
+    try:
+        for f in leases.glob(prefix + "*.lease"):
+            f.unlink(missing_ok=True)
+    except Exception:
+        pass
+    try:
+        progress = {
+            "running": False,
+            "job": "qsleep",
+            "step": reason,
+            "cluster": prefix,
+            "loop": None,
+            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        tmp = (ledger / "qsleep_progress.json.tmp")
+        tmp.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, ledger / "qsleep_progress.json")
+    except Exception:
+        pass
+
+
+def _load_deferred_raw(path):
+    deferred = set()
+    now = time.time()
+    if not path.exists():
+        return deferred
+    try:
+        for line in open(path, encoding="utf-8"):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if float(d.get("next_retry_at") or 0) <= now:
+                continue
+            for rid in d.get("raw_ids") or []:
+                try:
+                    deferred.add(int(rid))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return deferred
+
+
+def _defer_group(path, raw_ids, reason, cooldown_sec=86400):
+    try:
+        rec = {
+            "raw_ids": list(raw_ids),
+            "reason": str(reason or "unknown")[:160],
+            "failed_at": time.time(),
+            "next_retry_at": time.time() + cooldown_sec,
+        }
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+_RUN_ID = None
+
+
+def _state(d):
+    global _RUN_ID
+    previous = read_json(STATE) or {}
+    _RUN_ID = d.get("run_id") or _RUN_ID or previous.get("run_id") or new_run_id("qnight")
+    running = bool(d.get("running"))
+    if d.get("failed") or d.get("error"):
+        status = "failed"
+    elif d.get("paused"):
+        status = "paused"
+    elif d.get("finished"):
+        status = "completed"
+    elif running:
+        status = "running"
+    else:
+        status = "stopped"
+    phase = str(d.get("current") or d.get("failed_at") or d.get("stopped_before") or "idle")
+    merged = dict(previous)
+    if running or d.get("finished"):
+        # A resumed/completed run must not inherit terminal flags from an earlier failure.
+        for key in ("failed", "failed_at", "error", "finished", "finished_at", "paused", "stopped_before"):
+            merged.pop(key, None)
+    merged.update(d)
+    merged.update(state_envelope(
+        _RUN_ID, phase, status,
+        started_at=previous.get("started_at") or d.get("started") or time.time(),
+        terminal_reason=(d.get("error") or d.get("failed_at") or d.get("stopped_before")
+                         or (status if status != "running" else None)),
+    ))
+    atomic_write_json(STATE, merged)
+
+
+def _parse_json(txt):
+    try:
+        a = txt.index("{"); b = txt.rindex("}") + 1
+        return json.loads(txt[a:b])
+    except Exception:
+        return {"raw": (txt or "")[-120:]}
+
+
+def _maintenance(db):
+    """(a)+(b) deterministic, KHONG can Qwen: strip junk tags + rebuild rag_chunks_fts (prune stale).
+    Chay sau P1-P4 -> QSleep redistill tren data DA SACH."""
+    import sqlite3 as _sq, re as _re
+    JUNK = _re.compile(r"toolu_|task-id|task-notification|tool-use-id|output-file|^b[0-9a-z]{7,}$|^\\[a\\]$", _re.I)
+    cleaned = 0
+    cleaned_pids = []
+    con = _sq.connect(db, timeout=30)
+    con.execute("PRAGMA busy_timeout=30000")
+    try:
+        con.execute("BEGIN")
+        rows = con.execute("SELECT id, tags FROM distilled_points WHERE COALESCE(deleted_at,'')='' "
+                           "AND tags IS NOT NULL AND (tags LIKE '%toolu_%' OR tags LIKE '%task-id%' "
+                           "OR tags LIKE '%task-notification%' OR tags LIKE '%tool-use-id%' "
+                           "OR tags LIKE '%output-file%' OR tags LIKE '%[a]%')").fetchall()
+        for pid, tg in rows:
+            try:
+                tags = json.loads(tg or "[]")
+            except Exception:
+                continue
+            clean = [t for t in tags if not JUNK.search(str(t))]
+            if clean != tags:
+                cj = json.dumps(clean, ensure_ascii=False)
+                con.execute("UPDATE distilled_points SET tags=? WHERE id=?", (cj, pid))
+                con.execute("UPDATE rag_chunks SET tags_json=? WHERE point_id=? AND deleted_at IS NULL", (cj, pid))
+                cleaned += 1
+                cleaned_pids.append(pid)
+        # FTS5 maintenance (2026-07-12 durable fix): INCREMENTAL prune instead of a
+        # full DELETE-all + reinsert-38k every pass. Removes rows whose rag_chunk is
+        # gone/soft-deleted (the stale that leaks nothing at query time but bloats the
+        # index), re-indexes rows whose tags were just cleaned, and adds missing
+        # active rows. CLM_FTS_FORCE_FULL=1 falls back to the old full rebuild.
+        if os.environ.get("CLM_FTS_FORCE_FULL") == "1":
+            con.execute("DELETE FROM rag_chunks_fts")
+            con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                        "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                        "COALESCE(tags_json,'') FROM rag_chunks WHERE deleted_at IS NULL")
+        else:
+            con.execute("DELETE FROM rag_chunks_fts WHERE rowid IN ("
+                        "SELECT f.rowid FROM rag_chunks_fts f "
+                        "LEFT JOIN rag_chunks r ON r.id=f.rowid "
+                        "WHERE r.id IS NULL OR r.deleted_at IS NOT NULL)")
+            if cleaned_pids:
+                ph = ",".join("?" * len(cleaned_pids))
+                reidx = [r[0] for r in con.execute(
+                    "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
+                    cleaned_pids).fetchall()]
+                for rcid in reidx:
+                    con.execute("DELETE FROM rag_chunks_fts WHERE rowid=?", (rcid,))
+                con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                            "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                            "COALESCE(tags_json,'') FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
+                            cleaned_pids)
+            con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                        "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                        "COALESCE(tags_json,'') FROM rag_chunks r "
+                        "WHERE r.deleted_at IS NULL AND r.id NOT IN (SELECT rowid FROM rag_chunks_fts)")
+        con.commit()
+        fts = con.execute("SELECT COUNT(*) FROM rag_chunks_fts").fetchone()[0]
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+    return {"ok": True, "tags_cleaned": cleaned, "fts_rows": fts}
+
+
+def _embed_pending(db):
+    """BGE M3 embed pending vector_chunks_semantic (Phase 4 demo 2026-07-06).
+    Chay sau P1-P4 + QSleep redistill -> bat ki distilled_point moi duoc qwen verify
+    (vector_eligible=1) se co vector BGE M3. Fail-open: loi embed -> bo qua, khong block QNight."""
+    import sqlite3 as _sq
+    import sys as _sys
+    bin_dir = HOME / "bin"
+    embed_script = bin_dir / "clm_semantic_embed.py"
+    if not embed_script.exists():
+        return {"ok": False, "error": "clm_semantic_embed.py not found", "pending": 0}
+    try:
+        out = subprocess.run(
+            [_sys.executable, str(embed_script), "--db", db, "--index", "--apply", "--limit", "5000"],
+            capture_output=True, text=True, timeout=1800,
+            creationflags=_hidden_process_flags(),
+        )
+        try:
+            stats = json.loads((out.stdout or "").strip().split("\n")[-1] if out.stdout else "{}")
+        except Exception:
+            stats = {"raw_stdout": (out.stdout or "")[-200:]}
+        stats["ok"] = out.returncode == 0
+        if out.returncode != 0:
+            stats["error"] = (out.stderr or "")[-200:]
+        return stats
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "embed timeout 1800s", "pending": -1}
+    except Exception as exc:
+        return {"ok": False, "error": "embed err: %s" % str(exc)[:160], "pending": -1}
+
+
+def _json_dict(path: Path) -> dict:
+    try:
+        data = read_json(path) or {}
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _pipeline_config_path(target: str) -> Path:
+    name = "qsleep_backend.json" if target == "qsleep" else "qnight_backend.json"
+    return LEDGER / name
+
+
+def _normalize_backend(value) -> str:
+    backend = str(value or "").strip().lower()
+    return backend if backend in ("local", "api", "cli") else ""
+
+
+def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
+    """Read independent QNight/QSleep model routing with migration fallback.
+
+    Older installs only had qnight_backend.json plus qgen_backend.json.  QSleep
+    now owns qsleep_backend.json so QNight P1-P5 and QSleep audit/distill can be
+    routed independently after the first migration read.
+    """
+    target = "qsleep" if target == "qsleep" else "qnight"
+    target_path = _pipeline_config_path(target)
+    data = _json_dict(target_path)
+    backend = _normalize_backend(data.get("backend"))
+    model = str(data.get("model") or data.get("model_id") or data.get("cc_model") or "").strip()
+    migrated_from = []
+
+    if not backend and target == "qsleep":
+        old_qnight = _json_dict(LEDGER / "qnight_backend.json")
+        backend = _normalize_backend(old_qnight.get("backend"))
+        if not model:
+            model = str(old_qnight.get("model") or old_qnight.get("model_id") or old_qnight.get("cc_model") or "").strip()
+        if backend:
+            migrated_from.append("qnight_backend.json")
+
+    if not backend:
+        backend = "local"
+
+    if backend in ("api", "cli") and not model:
+        for candidate in (LEDGER / "qgen_backend.json", LEDGER / "qnight_backend.json"):
+            old = _json_dict(candidate)
+            model = str(old.get("model") or old.get("model_id") or old.get("cc_model") or "").strip()
+            if model:
+                migrated_from.append(candidate.name)
+                break
+
+    cfg = {"backend": backend, "model": model}
+    if persist_migration and target == "qsleep" and migrated_from:
+        try:
+            payload = dict(cfg)
+            payload["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            payload["migrated_from"] = sorted(set(migrated_from))
+            atomic_write_json(target_path, payload)
+        except Exception:
+            pass
+    return cfg
+
+
+def _resolve_distill_env(base_env=None):
+    """Resolve independent persisted QSleep backend/model at the QSleep phase."""
+    env = dict(base_env or os.environ)
+    cfg = _read_pipeline_config("qsleep", persist_migration=True)
+    backend, model = cfg["backend"], cfg["model"]
+    if backend in ("api", "cli"):
+        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
+        env["QSLEEP_DISTILL_BACKEND"] = backend
+        env["QSLEEP_DISTILL_MODEL"] = model
+        env["QSLEEP_AUDIT_MODEL"] = model
+        if backend == "api":
+            env["QSLEEP_DISTILL_NO_FALLBACK"] = "1"
+        else:
+            env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
+    else:
+        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
+        env.pop("QSLEEP_DISTILL_BACKEND", None)
+        env.pop("QSLEEP_DISTILL_MODEL", None)
+        env.pop("QSLEEP_AUDIT_MODEL", None)
+        env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
+    return env, backend, model
+
+
+def _load_processed_raw_ids(path: Path) -> set[int]:
+    processed: set[int] = set()
+    if not path.exists():
+        return processed
+    try:
+        for line in open(path, encoding="utf-8"):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if "job_type" in d:
+                continue
+            for rid in d.get("raw_ids") or []:
+                try:
+                    processed.add(int(rid))
+                except Exception:
+                    pass
+            for seg in str(d.get("cluster_id") or "").split("-"):
+                if seg.isdigit():
+                    processed.add(int(seg))
+    except Exception:
+        pass
+    return processed
+
+
+def _table_names(conn) -> set[str]:
+    return {str(r[0]) for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
+    )}
+
+
+def _table_columns(conn, table: str) -> set[str]:
+    try:
+        return {str(r[1]) for r in conn.execute("PRAGMA table_info(%s)" % table)}
+    except Exception:
+        return set()
+
+
+def _eligible_qsleep_rows(db_path: str, processed_raw: set[int], deferred_raw: set[int]) -> list[dict]:
+    import sqlite3 as _sq
+    con = _sq.connect(db_path, timeout=30)
+    con.row_factory = _sq.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    try:
+        names = _table_names(con)
+        raw_cols = _table_columns(con, "raw_turns")
+        dp_cols = _table_columns(con, "distilled_points") if "distilled_points" in names else set()
+        zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'UNZONED')" if "zone" in raw_cols else "'UNZONED'"
+        source_expr = "COALESCE(NULLIF(TRIM(rt.source_type),''),'')" if "source_type" in raw_cols else "''"
+        where = []
+        if "deleted_at" in raw_cols:
+            where.append("COALESCE(rt.deleted_at,'')=''")
+        if "distilled_points" in names and "raw_turn_id" in dp_cols:
+            dp_live = "COALESCE(dp.deleted_at,'')=''" if "deleted_at" in dp_cols else "1=1"
+            where.append(
+                "NOT EXISTS (SELECT 1 FROM distilled_points dp "
+                "WHERE dp.raw_turn_id=rt.id AND %s)" % dp_live
+            )
+        sql = (
+            "SELECT rt.id AS id, %s AS zone, %s AS source_type "
+            "FROM raw_turns rt %s ORDER BY rt.id" % (
+                zone_expr, source_expr, ("WHERE " + " AND ".join(where)) if where else ""
+            )
+        )
+        rows = []
+        for row in con.execute(sql):
+            try:
+                rid = int(row["id"])
+            except Exception:
+                continue
+            if rid in processed_raw or rid in deferred_raw:
+                continue
+            rows.append({
+                "id": rid,
+                "zone": str(row["zone"] or "UNZONED").strip().upper() or "UNZONED",
+                "source_type": str(row["source_type"] or ""),
+            })
+        return rows
+    finally:
+        con.close()
+
+
+def _parse_zone_quota(value: str | None = None) -> tuple[int, dict[str, int]]:
+    raw = (value if value is not None else os.environ.get("QSLEEP_ZONE_QUOTAS") or os.environ.get("QSLEEP_ZONE_QUOTA") or "1")
+    default_quota = 1
+    quotas: dict[str, int] = {}
+    for part in str(raw or "").split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" in item:
+            key, val = item.split("=", 1)
+            key = key.strip().upper() or "*"
+        else:
+            key, val = "*", item
+        try:
+            parsed = max(1, min(50, int(val)))
+        except Exception:
+            continue
+        if key == "*":
+            default_quota = parsed
+        else:
+            quotas[key] = parsed
+    return default_quota, quotas
+
+
+def _select_qsleep_groups(
+    db_path: str,
+    processed_raw: set[int] | None = None,
+    deferred_raw: set[int] | None = None,
+    max_groups: int = 12,
+    group_size: int = 5,
+    zone_quota: str | None = None,
+) -> dict:
+    from collections import OrderedDict, deque
+    processed_raw = processed_raw or set()
+    deferred_raw = deferred_raw or set()
+    rows = _eligible_qsleep_rows(db_path, processed_raw, deferred_raw)
+    by_zone = OrderedDict()
+    for row in rows:
+        by_zone.setdefault(row["zone"], deque()).append(row["id"])
+    eligible_by_zone = {zone: len(ids) for zone, ids in by_zone.items()}
+    group_size = max(1, min(50, int(group_size or 5)))
+    max_groups = max(0, int(max_groups or 0))
+    quota_default, quota_by_zone = _parse_zone_quota(zone_quota)
+    groups = []
+    while len(groups) < max_groups and any(by_zone.values()):
+        made_progress = False
+        for zone in list(by_zone.keys()):
+            quota = quota_by_zone.get(zone, quota_default)
+            for _ in range(quota):
+                if not by_zone[zone]:
+                    break
+                raw_ids = []
+                while by_zone[zone] and len(raw_ids) < group_size:
+                    raw_ids.append(by_zone[zone].popleft())
+                if raw_ids:
+                    groups.append({"zone": zone, "raw_ids": raw_ids})
+                    made_progress = True
+                if len(groups) >= max_groups:
+                    break
+            if len(groups) >= max_groups:
+                break
+        if not made_progress:
+            break
+    selected_by_zone: dict[str, int] = {}
+    for group in groups:
+        selected_by_zone[group["zone"]] = selected_by_zone.get(group["zone"], 0) + 1
+    total_groups = sum((count + group_size - 1) // group_size for count in eligible_by_zone.values())
+    return {
+        "groups": groups,
+        "eligible_raw_total": sum(eligible_by_zone.values()),
+        "eligible_groups_total": total_groups,
+        "eligible_by_zone": eligible_by_zone,
+        "selected_by_zone": selected_by_zone,
+        "zone_quota_default": quota_default,
+        "zone_quotas": quota_by_zone,
+        "group_size": group_size,
+    }
+
+
+def run_qsleep_loop(max_clusters):
+    """Zone-fair QSleep redistill for active raw rows that still lack live distilled_points."""
+    qroot = HOME / "qsleep"
+    ctrl = qroot / "controller"
+    db = str(HOME / "librarian.db")
+    pc = HOME / "qsleep" / "ledger" / "processed_clusters.jsonl"
+    failed_path = HOME / "qsleep" / "ledger" / "qsleep_failed_groups.jsonl"
+    processed_raw = _load_processed_raw_ids(pc)
+    deferred_raw = _load_deferred_raw(failed_path)
+    try:
+        group_size = int(os.environ.get("QSLEEP_RAW_GROUP_SIZE", "5"))
+    except Exception:
+        group_size = 5
+    selection = _select_qsleep_groups(
+        db,
+        processed_raw=processed_raw,
+        deferred_raw=deferred_raw,
+        max_groups=max_clusters,
+        group_size=group_size,
+    )
+    groups = selection["groups"]
+    env, distill_backend, distill_model = _resolve_distill_env()
+    env["QSLEEP_FORCE"] = "1"
+    try:
+        from urllib.parse import urlsplit as _urlsplit
+        _url = _urlsplit(env.get("QSLEEP_MODEL_URL", ""))
+        _endpoint = "%s://%s" % (_url.scheme, _url.netloc) if _url.scheme and _url.netloc else ""
+    except Exception:
+        _endpoint = ""
+    try:
+        with open(LEDGER / "qsleep.log", "a", encoding="utf-8") as _log:
+            _log.write("[%s] event=distill_env backend=%s model=%s endpoint=%s selected_by_zone=%s%s" % (
+                time.strftime("%H:%M:%S"), distill_backend, distill_model or "(empty)",
+                _endpoint or "(empty)", json.dumps(selection.get("selected_by_zone"), sort_keys=True), chr(10)))
+    except Exception:
+        pass
+    detail = []
+    processed = []; skipped = 0; errors = 0; tried = 0
+    for group in groups:
+        g = group["raw_ids"]
+        if len(processed) >= max_clusters or tried >= max_clusters:
+            break
+        if qpause_requested():
+            break
+        tried += 1
+        env["QSLEEP_RAW_IDS"] = ",".join(str(x) for x in g)
+        label = "redistill %s raw " % group.get("zone", "UNZONED") + ",".join(str(x) for x in g[:3])
+        cmd = [PY, str(ctrl / "kick_qsleep.py"), label, str(qroot),
+               str(qroot / "skills"), str(qroot / "queue")]
+        try:
+            timeout = int(env.get("QSLEEP_KICK_TIMEOUT_SEC", "3600"))
+            code, stdout, stderr, run_error = _run_capture_tree(cmd, timeout, env=env)
+            if run_error:
+                _cleanup_kick_timeout(qroot, g, run_error.split(":", 1)[0])
+            res = {"error": run_error} if run_error else _parse_json(stdout or stderr or "")
+        except Exception as e:
+            res = {"error": str(e)[:100]}
+            code, stdout, stderr = None, "", ""
+        rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown", "cluster_id": res.get("cluster_id")}
+        if res.get("ok"):
+            processed.append(res.get("cluster_id"))
+            rec["result"] = "ok"
+        elif res.get("error"):
+            errors += 1
+            rec["result"] = "error"; rec["error"] = res.get("error")
+            _defer_group(failed_path, g, res.get("error"))
+        else:
+            skipped += 1
+            rec["result"] = "skipped"
+            rec["reason"] = res.get("skipped") or res.get("bail") or res.get("rejected") or res.get("raw")
+            _defer_group(failed_path, g, rec["reason"])
+        if code is not None:
+            rec["exit_code"] = code
+            rec["stdout_tail"] = (stdout or "")[-240:]
+            rec["stderr_tail"] = (stderr or "")[-240:]
+        detail.append(rec)
+    result = {"processed_clusters": processed, "new": len(processed), "skipped": skipped,
+              "errors": errors, "groups_tried": tried,
+              "unprocessed_groups_total": selection.get("eligible_groups_total", 0),
+              "backend": distill_backend, "model": distill_model, "detail": detail,
+              "scheduler": {k: selection[k] for k in (
+                  "eligible_raw_total", "eligible_by_zone", "selected_by_zone",
+                  "zone_quota_default", "zone_quotas", "group_size")}}
+    if tried and not processed and (errors + skipped) == tried:
+        result["ok"] = False
+        result["error"] = "qsleep_all_groups_failed"
+    else:
+        result["ok"] = True
+    return result
+
+def main():
+    run_lock = acquire_singleton_lock("qnight", stale_after_s=24 * 60 * 60)
+    if run_lock is None:
+        result = {"ok": False, "error": "qnight_already_running"}
+        print(json.dumps(result))
+        return 3
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--skip-qsleep", action="store_true")
+    ap.add_argument("--p2-llm", action="store_true")
+    ap.add_argument("--release-after", action="store_true")
+    ap.add_argument("--qsleep-max", type=int, default=12)
+    ap.add_argument("--qsleep-max-audit-fails", type=int, default=5)
+    ap.add_argument("--qsleep-hermes-timeout-sec", type=int, default=1200)
+    ap.add_argument("--gpu-mode", default="low", choices=["low"])
+    ap.add_argument("--no-auto-apply", action="store_true")
+    args = ap.parse_args()
+
+    # C-A fix 12-07: check qpause TRUOC khi ensure GPU mode. Dong race:
+    # resident spawn runner ngay truoc/luc user qpause -> ops_set_mode se
+    # relaunch model vua bi kill. Pause-signal do ops_qpause/ops_qwake/qjobs_pause ghi.
+    if qpause_requested():
+        _state({"running": False, "paused": True, "done": [], "stopped_before": "gpu_mode",
+                "started": time.time(), "updated": time.time()})
+        print(json.dumps({"ok": True, "paused": True, "done": [], "stopped_before": "gpu_mode"}))
+        return
+
+    jobs = [
+        ("p1_metadata", [PY, str(BIN / "clm_qtask_metadata.py"), "--limit", "5000"]),
+        ("p2_dedup", [PY, str(BIN / "clm_qtask_dedup.py"), "--limit", "3000"] + (["--no-llm"] if not args.p2_llm and os.environ.get("QNIGHT_P2_NO_LLM", "").strip() == "1" else [])),
+        ("p3_rerank", [PY, str(BIN / "clm_qtask_rerank.py"), "--limit-queries", "50"]),
+        ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
+                      ("report" if args.no_auto_apply else "delete")]),
+    ]
+    # ensure safe GPU mode (mid) truoc chuoi: full nghet VRAM voi GPG -> model wedge/timeout
+    # F023/F042 fix (2026-07-11): was fail-open (bare except: pass) — when
+    # mode_manager was down the runner proceeded on an UNCONFIRMED GPU mode.
+    # Now: retry with backoff, verify the mode took, fail CLOSED for non-'mid'
+    # targets; 'mid' (the safe profile) proceeds with a loud degraded note.
+    def _ops_call(path, body, timeout):
+        req = urllib.request.Request(
+            "http://127.0.0.1:8082" + path, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode())
+
+    _mode_ok, _mode_err = False, None
+    for _delay in (0, 5, 15):
+        if _delay:
+            time.sleep(_delay)
+        try:
+            _ms = _ops_call("/ops_mode_status", {}, 10)
+            if (_ms.get("state") or {}).get("mode") == args.gpu_mode:
+                _mode_ok = True
+                break
+            _ops_call("/ops_set_mode", {"mode": args.gpu_mode}, 120)
+            _ms = _ops_call("/ops_mode_status", {}, 10)
+            _got = (_ms.get("state") or {}).get("mode")
+            if _got == args.gpu_mode:
+                _mode_ok = True
+                break
+            _mode_err = f"mode_not_confirmed: want={args.gpu_mode} got={_got}"
+        except Exception as _exc:
+            _mode_err = f"{type(_exc).__name__}: {_exc}"
+    if not _mode_ok:
+        sys.stderr.write(f"[qnight] GPU mode switch FAILED ({_mode_err}); target={args.gpu_mode}\n")
+        if args.gpu_mode != "mid":
+            _state({"running": False, "error": f"gpu_mode_switch_failed: {_mode_err}",
+                    "target_mode": args.gpu_mode, "updated": time.time()})
+            print(json.dumps({"ok": False, "error": "gpu_mode_switch_failed",
+                              "detail": _mode_err, "target_mode": args.gpu_mode}))
+            return 2
+    seq = list(jobs) + [("p5_embed", None), ("maintenance", None)] + ([] if args.skip_qsleep else [("qsleep", None)])
+    started = time.time()
+    previous = read_json(STATE) or {}
+    resumable = previous.get("status") in ("running", "paused", "failed")
+    done = [str(item) for item in previous.get("done", [])] if resumable else []
+    results = dict(previous.get("results") or {}) if resumable else {}
+    _state({"running": True, "current": "start", "done": done, "results": results,
+            "started": previous.get("started") or started, "resumed": bool(done),
+            "updated": time.time()})
+    # A3: don *.running orphan tu cycle truoc (mtime > 30p = process chet, try/finally khong bat duoc SIGKILL)
+    for _f in ["metadata.running", "dedup.running", "rerank.running", "purge.running"]:
+        _p = os.path.join(str(LEDGER), _f)
+        try:
+            if os.path.exists(_p) and (time.time() - os.path.getmtime(_p)) > 1800:
+                os.unlink(_p)
+        except Exception:
+            pass
+    # A3b: don orphan leases trong cluster_leases (age > 600s TTL = process chet, release khong chay)
+    _leases_dir = os.path.join(str(LEDGER), "cluster_leases")
+    if os.path.isdir(_leases_dir):
+        for _lf in os.listdir(_leases_dir):
+            if not _lf.endswith(".lease"):
+                continue
+            _lp = os.path.join(_leases_dir, _lf)
+            try:
+                if time.time() - os.path.getmtime(_lp) > 600:
+                    os.unlink(_lp)
+            except Exception:
+                pass
+    for name, cmd in seq:
+        if name in done:
+            continue
+        if qpause_requested():
+            _state({"running": False, "paused": True, "done": done, "stopped_before": name,
+                    "started": started, "updated": time.time()})
+            print(json.dumps({"ok": True, "paused": True, "done": done}))
+            return
+        _state({"running": True, "current": name, "done": done, "started": started, "updated": time.time()})
+        if name == "qsleep":
+            os.environ["QSLEEP_MAX_AUDIT_FAILS"] = str(args.qsleep_max_audit_fails)
+            os.environ["QSLEEP_HERMES_TIMEOUT_SEC"] = str(args.qsleep_hermes_timeout_sec)
+            results[name] = run_qsleep_loop(args.qsleep_max)
+        elif name == "maintenance":
+            results[name] = _maintenance(str(HOME / "librarian.db"))
+        elif name == "p5_embed":
+            results[name] = _embed_pending(str(HOME / "librarian.db"))
+        else:
+            run_cmd = list(cmd)
+            if args.release_after and name == "p4_purge" and args.skip_qsleep:
+                run_cmd.append("--release-after")
+            job_key = name.split("_")[1] if "_" in name else name
+            result, retries, attempts = _run_phase_with_retry(
+                run_cmd, job_key, name,
+                lambda st: _state({"running": True, "current": name, "retry": st.get("retry"),
+                                   "done": done, "results": results, "started": started, "updated": time.time()})
+            )
+            results[name] = result
+            if retries:
+                results[name + "_retry"] = {"count": retries, "attempts": attempts, "final": result}
+            if _phase_failed(result):
+                _state({"running": False, "failed": True, "failed_at": name,
+                        "error": str(result)[:500], "done": done, "results": results,
+                        "started": started, "updated": time.time()})
+                raise RuntimeError("%s failed: %s" % (name, str(result)[:300]))
+        if isinstance(results.get(name), dict) and results[name].get("ok") is False:
+            _state({"running": False, "failed": True, "failed_at": name,
+                    "error": str(results[name])[:500], "done": done, "results": results,
+                    "started": started, "updated": time.time()})
+            raise RuntimeError("%s failed: %s" % (name, str(results[name])[:300]))
+        # auto-apply candidate cua P-job (khep kin pipeline; reversible + apply.log)
+        if not args.no_auto_apply and name in ("p1_metadata", "p2_dedup", "p4_purge"):
+            _ct = {"p1_metadata": "metadata_enrich", "p2_dedup": "dedup_merge",
+                   "p4_purge": "purge_candidate"}[name]
+            try:
+                _b = json.dumps({"candidate_type": _ct, "limit": 5000}).encode("utf-8")
+                _rq = urllib.request.Request("http://127.0.0.1:8082/qjobs/apply_all", data=_b,
+                        headers={"Content-Type": "application/json"}, method="POST")
+                results[name + "_apply"] = urllib.request.urlopen(_rq, timeout=600).read().decode("utf-8", "replace")[-200:]
+            except Exception as _e:
+                results[name + "_apply"] = "apply err: %s" % str(_e)[:120]
+                _state({"running": False, "failed": True, "failed_at": name + "_apply",
+                        "done": done, "results": results,
+                        "started": started, "updated": time.time()})
+                raise RuntimeError(results[name + "_apply"])
+        done.append(name)
+        _state({"running": True, "current": name + ":done", "done": done, "results": results,
+                "started": started, "updated": time.time()})
+    _state({"running": False, "finished": True, "done": done, "results": results,
+            "started": started, "updated": time.time()})
+    print(json.dumps({"ok": True, "done": done, "results": results}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        try:
+            _state({"running": False, "failed": True, "failed_at": "top_level",
+                    "error": "%s: %s" % (type(exc).__name__, str(exc)[:500]),
+                    "updated": time.time()})
+        finally:
+            raise

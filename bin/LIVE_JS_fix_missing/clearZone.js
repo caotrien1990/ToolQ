@@ -1,0 +1,1 @@
+async function clearZone(name){if(!confirm('Clear all data in zone '+name+'? (soft-delete raw_turns + cascade)'))return;const d=await post('/clear_zone',{zone:name});showZoneResult('zoneResult',d);if(d.ok)loadBrowse();}

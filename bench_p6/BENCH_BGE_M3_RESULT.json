@@ -1,0 +1,627 @@
+{
+  "bench": "embedding_baseline_bge_m3",
+  "model_version": "bge-m3-q8",
+  "embedding_endpoint": "http://127.0.0.1:8089/embedding",
+  "db": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db",
+  "truth_set": "D:/BR/A_Q_devineupgrade_breakdown_plan2nd/phase6/S25_TRUTH_SET_25Q.json",
+  "n_vectors": 1707,
+  "n_query": 25,
+  "missing_truth_ids": [],
+  "recall_at_1": 0.92,
+  "recall_at_3": 0.92,
+  "recall_at_5": 0.92,
+  "mrr": 0.9273,
+  "mean_latency_ms": 15.668,
+  "p95_latency_ms": 31.692,
+  "mean_embed_ms": 15.313,
+  "p95_embed_ms": 31.263,
+  "dim": [
+    1024
+  ],
+  "model_version_counts": {
+    "bge-m3-q8": 1707,
+    "qwen3-embed-06b-q8": 1707
+  },
+  "per_query": [
+    {
+      "query": "khi tra memory, mỗi lượt chỉ nên hỏi tối đa bao nhiêu câu?",
+      "truth_chunk_id": 23,
+      "truth_point_id": 23,
+      "subject": "[A]/council",
+      "rank": 10,
+      "hit_at_5": false,
+      "top5_chunk_ids": [
+        1809,
+        442,
+        302,
+        300,
+        1322
+      ],
+      "top5_scores": [
+        0.5958607792854309,
+        0.5945221185684204,
+        0.5824745893478394,
+        0.5810751914978027,
+        0.5775256752967834
+      ],
+      "latency_ms": 43.903,
+      "embed_ms": 43.339
+    },
+    {
+      "query": "scan orchestrator và council module tìm bao nhiêu fragile seam và guardrail seed?",
+      "truth_chunk_id": 36,
+      "truth_point_id": 36,
+      "subject": "[A]/council",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        36,
+        20,
+        19,
+        1513,
+        875
+      ],
+      "top5_scores": [
+        0.6728850603103638,
+        0.5845991373062134,
+        0.572382926940918,
+        0.565429151058197,
+        0.5503654479980469
+      ],
+      "latency_ms": 29.287,
+      "embed_ms": 28.78
+    },
+    {
+      "query": "bật leader hội đồng thì phải gọi hàm nào qua HTTP để bám live leader rule?",
+      "truth_chunk_id": 73,
+      "truth_point_id": 73,
+      "subject": "[A]/council",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        73,
+        1843,
+        161,
+        701,
+        2070
+      ],
+      "top5_scores": [
+        0.7535586357116699,
+        0.6721686720848083,
+        0.6644563674926758,
+        0.6580651998519897,
+        0.6493397951126099
+      ],
+      "latency_ms": 31.822,
+      "embed_ms": 31.387
+    },
+    {
+      "query": "council broker dispatch hard gate có bao nhiêu finding ComC2 về JSON schema và anti-spoof?",
+      "truth_chunk_id": 18,
+      "truth_point_id": 18,
+      "subject": "workflow-loop-guardrails",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        18,
+        19,
+        1480,
+        20,
+        2320
+      ],
+      "top5_scores": [
+        0.6062564253807068,
+        0.5460647344589233,
+        0.5395774841308594,
+        0.5353555679321289,
+        0.5262647867202759
+      ],
+      "latency_ms": 11.428,
+      "embed_ms": 11.081
+    },
+    {
+      "query": "bug sender spoofing CAN-020 và CAN-021 fix thế nào, hàm nào enforce PID-trace?",
+      "truth_chunk_id": 19,
+      "truth_point_id": 19,
+      "subject": "workflow-loop-guardrails",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        19,
+        598,
+        2320,
+        503,
+        2321
+      ],
+      "top5_scores": [
+        0.5946030616760254,
+        0.5572433471679688,
+        0.5523099899291992,
+        0.5373931527137756,
+        0.5363394021987915
+      ],
+      "latency_ms": 7.657,
+      "embed_ms": 7.299
+    },
+    {
+      "query": "output distillation council nên là distilled decision hay long transcript?",
+      "truth_chunk_id": 37,
+      "truth_point_id": 37,
+      "subject": "workflow-loop-guardrails",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        37,
+        101,
+        2544,
+        121,
+        909
+      ],
+      "top5_scores": [
+        0.5654900074005127,
+        0.5648026466369629,
+        0.5618656873703003,
+        0.5525597333908081,
+        0.5451831817626953
+      ],
+      "latency_ms": 27.061,
+      "embed_ms": 26.717
+    },
+    {
+      "query": "Codo kiểm tra skill clau-mem đã cài vào Codex chưa, có load được không?",
+      "truth_chunk_id": 40,
+      "truth_point_id": 40,
+      "subject": "clau-mem/librarian",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        40,
+        41,
+        42,
+        43,
+        47
+      ],
+      "top5_scores": [
+        0.7965914011001587,
+        0.7745689153671265,
+        0.724119246006012,
+        0.7190393805503845,
+        0.7067267894744873
+      ],
+      "latency_ms": 7.956,
+      "embed_ms": 7.615
+    },
+    {
+      "query": "chế độ thủ thư memory manual chỉ hoạt động khi được gọi là gì?",
+      "truth_chunk_id": 51,
+      "truth_point_id": 51,
+      "subject": "clau-mem/librarian",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        51,
+        52,
+        54,
+        53,
+        97
+      ],
+      "top5_scores": [
+        0.7249470353126526,
+        0.6683595180511475,
+        0.6469861268997192,
+        0.632553219795227,
+        0.5887806415557861
+      ],
+      "latency_ms": 9.873,
+      "embed_ms": 9.522
+    },
+    {
+      "query": "tại sao sheet_scanner.py không sinh ảnh sheet, hai hàm save_outputs và write_sheet_png_pages bị xóa?",
+      "truth_chunk_id": 26,
+      "truth_point_id": 26,
+      "subject": "bugfix/debug",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        26,
+        25,
+        1176,
+        304,
+        303
+      ],
+      "top5_scores": [
+        0.7200980186462402,
+        0.5664661526679993,
+        0.548928439617157,
+        0.5444968342781067,
+        0.5411670207977295
+      ],
+      "latency_ms": 28.361,
+      "embed_ms": 28.072
+    },
+    {
+      "query": "root cause lỗi footage double-space do hàm normalizeRefOrValue trong desktop-backend.js?",
+      "truth_chunk_id": 25,
+      "truth_point_id": 25,
+      "subject": "bugfix/debug",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        25,
+        304,
+        1317,
+        503,
+        303
+      ],
+      "top5_scores": [
+        0.729746401309967,
+        0.690169632434845,
+        0.6867456436157227,
+        0.6612934470176697,
+        0.6489893198013306
+      ],
+      "latency_ms": 7.629,
+      "embed_ms": 7.331
+    },
+    {
+      "query": "workflow gặp AGENT_ERROR có nên dispatch OpeC điều tra ngay rồi mới retry?",
+      "truth_chunk_id": 210,
+      "truth_point_id": 210,
+      "subject": "bugfix/debug",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        210,
+        212,
+        525,
+        1854,
+        2132
+      ],
+      "top5_scores": [
+        0.7465570569038391,
+        0.6420192718505859,
+        0.6107139587402344,
+        0.6054837703704834,
+        0.6010173559188843
+      ],
+      "latency_ms": 24.73,
+      "embed_ms": 24.391
+    },
+    {
+      "query": "kiểm tra taste-skill bị cài nhầm hỏng trong Codex, lỗi ở điểm nào?",
+      "truth_chunk_id": 41,
+      "truth_point_id": 41,
+      "subject": "mcp-config",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        41,
+        42,
+        40,
+        1795,
+        1210
+      ],
+      "top5_scores": [
+        0.7416869401931763,
+        0.6855766773223877,
+        0.5922024846076965,
+        0.5825927257537842,
+        0.5709664821624756
+      ],
+      "latency_ms": 8.594,
+      "embed_ms": 8.244
+    },
+    {
+      "query": "cách dựng local proxy dùng CommandCode CLI làm backend nhận request kiểu OpenAI?",
+      "truth_chunk_id": 70,
+      "truth_point_id": 70,
+      "subject": "mcp-config",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        70,
+        68,
+        69,
+        363,
+        461
+      ],
+      "top5_scores": [
+        0.7339089512825012,
+        0.678587794303894,
+        0.6637687087059021,
+        0.5613044500350952,
+        0.5547835826873779
+      ],
+      "latency_ms": 7.189,
+      "embed_ms": 6.866
+    },
+    {
+      "query": "đổi model OpenRouter sang DeepSeek v4 Flash và dọn worker về port 8085?",
+      "truth_chunk_id": 77,
+      "truth_point_id": 77,
+      "subject": "mcp-config",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        77,
+        78,
+        2211,
+        70,
+        925
+      ],
+      "top5_scores": [
+        0.8100159168243408,
+        0.6639606952667236,
+        0.6259042024612427,
+        0.5938788056373596,
+        0.5802657604217529
+      ],
+      "latency_ms": 7.688,
+      "embed_ms": 7.345
+    },
+    {
+      "query": "quy ước folder D BR: 4_Output chứa gì, 3_Working và 1_History chứa gì?",
+      "truth_chunk_id": 182,
+      "truth_point_id": 182,
+      "subject": "general-session-memory",
+      "rank": 12,
+      "hit_at_5": false,
+      "top5_chunk_ids": [
+        167,
+        166,
+        181,
+        172,
+        179
+      ],
+      "top5_scores": [
+        0.6157490015029907,
+        0.5712902545928955,
+        0.5600300431251526,
+        0.535029411315918,
+        0.5334131121635437
+      ],
+      "latency_ms": 21.415,
+      "embed_ms": 21.106
+    },
+    {
+      "query": "test gửi prompt tiếng Anh cho Codo trả lời ngắn XONG có thành công không?",
+      "truth_chunk_id": 343,
+      "truth_point_id": 343,
+      "subject": "general-session-memory",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        343,
+        1809,
+        2224,
+        1650,
+        962
+      ],
+      "top5_scores": [
+        0.6792223453521729,
+        0.5823424458503723,
+        0.5677226781845093,
+        0.5672457218170166,
+        0.5648880004882812
+      ],
+      "latency_ms": 7.848,
+      "embed_ms": 7.54
+    },
+    {
+      "query": "sắp lại D BR theo timeline OpeC: History Working Data Output, tên project hiện tại là gì?",
+      "truth_chunk_id": 172,
+      "truth_point_id": 172,
+      "subject": "frontend/design",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        172,
+        164,
+        179,
+        184,
+        181
+      ],
+      "top5_scores": [
+        0.6621065139770508,
+        0.5620403289794922,
+        0.5612446665763855,
+        0.5449225902557373,
+        0.5379024147987366
+      ],
+      "latency_ms": 7.373,
+      "embed_ms": 7.105
+    },
+    {
+      "query": "A/B bật CLM_BM25_WEIGHTED recall@5 cải thiện từ 0.13 lên bao nhiêu, weight subject subtopic thế nào?",
+      "truth_chunk_id": 3545,
+      "truth_point_id": 3546,
+      "subject": "BM25 weighted shadow A/B recall",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        3545,
+        1834,
+        1697,
+        1626,
+        2013
+      ],
+      "top5_scores": [
+        0.6817377805709839,
+        0.5555958151817322,
+        0.5548837184906006,
+        0.5517476797103882,
+        0.5496031045913696
+      ],
+      "latency_ms": 7.633,
+      "embed_ms": 7.313
+    },
+    {
+      "query": "vì sao tên manual giống clip Premiere mà không match, Premiere collapse khoảng trắng?",
+      "truth_chunk_id": 1076,
+      "truth_point_id": 1076,
+      "subject": "rawcut",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        1076,
+        1078,
+        1455,
+        681,
+        492
+      ],
+      "top5_scores": [
+        0.7142175436019897,
+        0.5816806554794312,
+        0.5419403314590454,
+        0.5400431752204895,
+        0.5398098826408386
+      ],
+      "latency_ms": 11.237,
+      "embed_ms": 10.831
+    },
+    {
+      "query": "mở VS Code kèm debug port nên dùng cổng nào, tại sao không dùng 9223?",
+      "truth_chunk_id": 347,
+      "truth_point_id": 347,
+      "subject": "rawcut",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        347,
+        350,
+        348,
+        337,
+        1563
+      ],
+      "top5_scores": [
+        0.7214271426200867,
+        0.6124764680862427,
+        0.5998357534408569,
+        0.5590270757675171,
+        0.5575757026672363
+      ],
+      "latency_ms": 6.617,
+      "embed_ms": 6.212
+    },
+    {
+      "query": "cách chụp snapshot Premiere monitor 2 có GPU bị che bằng PrintWindow PW_RENDERFULLCONTENT?",
+      "truth_chunk_id": 692,
+      "truth_point_id": 692,
+      "subject": "assistant-response-capture",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        692,
+        691,
+        693,
+        695,
+        1431
+      ],
+      "top5_scores": [
+        0.720970094203949,
+        0.6984485387802124,
+        0.5853257775306702,
+        0.5815776586532593,
+        0.5523606538772583
+      ],
+      "latency_ms": 8.022,
+      "embed_ms": 7.702
+    },
+    {
+      "query": "cbm_incremental_index reindex chỉ file đổi theo SHA-256 content_hash, 1 file mất bao nhiêu ms?",
+      "truth_chunk_id": 3542,
+      "truth_point_id": 3543,
+      "subject": "incremental_index graph update",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        3542,
+        3543,
+        80,
+        2321,
+        1800
+      ],
+      "top5_scores": [
+        0.7545700073242188,
+        0.6936924457550049,
+        0.5132474899291992,
+        0.4873009920120239,
+        0.48689571022987366
+      ],
+      "latency_ms": 9.096,
+      "embed_ms": 8.808
+    },
+    {
+      "query": "auto-reindex hybrid fail-open trong cbm_get_architecture: stale_files > 0 reindex ngầm, bằng 0 thì 0ms overhead?",
+      "truth_chunk_id": 3543,
+      "truth_point_id": 3544,
+      "subject": "hybrid auto-reindex architecture",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        3543,
+        3542,
+        3544,
+        2012,
+        179
+      ],
+      "top5_scores": [
+        0.7821718454360962,
+        0.6339895129203796,
+        0.5217567682266235,
+        0.5187842845916748,
+        0.5174676179885864
+      ],
+      "latency_ms": 20.73,
+      "embed_ms": 20.387
+    },
+    {
+      "query": "CLM_GRAPH_PRESEARCH tách code term camelCase URLParser và enrich hit qua graph_bridge thế nào?",
+      "truth_chunk_id": 3544,
+      "truth_point_id": 3545,
+      "subject": "graph presearch fail-open retrieval",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        3544,
+        853,
+        243,
+        908,
+        1705
+      ],
+      "top5_scores": [
+        0.7606532573699951,
+        0.5357292890548706,
+        0.529915988445282,
+        0.5279977321624756,
+        0.5277912020683289
+      ],
+      "latency_ms": 31.17,
+      "embed_ms": 30.766
+    },
+    {
+      "query": "cbm_dead_code phát hiện unused private function confidence 0.7, guardrail không auto-delete?",
+      "truth_chunk_id": 3541,
+      "truth_point_id": 3542,
+      "subject": "dead_code conservative detection",
+      "rank": 1,
+      "hit_at_5": true,
+      "top5_chunk_ids": [
+        3541,
+        1522,
+        1758,
+        660,
+        35
+      ],
+      "top5_scores": [
+        0.7217796444892883,
+        0.5700000524520874,
+        0.5644639730453491,
+        0.5615643262863159,
+        0.559251070022583
+      ],
+      "latency_ms": 7.379,
+      "embed_ms": 7.072
+    }
+  ]
+}

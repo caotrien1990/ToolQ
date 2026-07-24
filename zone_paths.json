@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "review_required": true,
+  "note": "Staged current-project memory mapping. Keep disabled until explicitly reviewed and enabled.",
+  "zones": {
+    "Z4": [
+      {
+        "path": "D:/BR/A_Q_devineupgrade_breakdown_plan2nd/.zcode",
+        "subzone": "clau_mem",
+        "recursive": true,
+        "auto_delete_after_hours": null
+      }
+    ]
+  }
+}

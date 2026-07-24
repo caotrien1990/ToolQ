@@ -1,0 +1,65 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Runtime databases and sidecars
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Generated runtime state
+.orchestrator_cache/
+.runtime/
+locks/
+logs/
+backups/
+qsleep/runs/
+qsleep/queue/
+qsleep/ledger/*.lock
+qsleep/ledger/*.log
+spawn.lock
+*.lock
+
+# Python/test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pytest-*/
+.pytest_*/
+coverage.xml
+.coverage
+htmlcov/
+
+# Generated/vector stores
+chroma/
+*.bak
+*.tmp
+
+# OS/editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
+
+# ── FixQ-2607 P2-3: baseline hygiene ──────────────────────────────────────────
+# Everything below is runtime state, not source. Without these rules the first
+# baseline commit dragged in 48 MB (a 22 MB clusters manifest, a 14.8 MB zone-repair
+# baseline, rotated logs), which is what kept the repo unreviewable.
+qsleep/ledger/
+*.log
+*.jsonl
+*.jsonl.gz
+*.rar
+*.zip
+*.gguf
+
+# Gemma-audit / benchmark staging runs: per-run prompt+output dumps, same class of
+# artifact as qsleep/runs/. 193 files of them were the rest of the baseline noise.
+staging/
+
+# Timestamped/suffixed editor backups: the existing *.bak rule missed every
+# *.bak_s12 / *.bak_ui_20260714_110543 style snapshot.
+*.bak_*
