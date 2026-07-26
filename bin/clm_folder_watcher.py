@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """clm_folder_watcher.py â€” polls watched_folders table for changes, re-ingests
 changed/new files, soft-deletes removed files, applies TTL auto-delete.
 
@@ -713,6 +713,11 @@ def main() -> int:
         return 0 if result.get("ok") else 1
 
     ensure_schema(conn)
+    # FixQ-2607b: ensure_schema() ends on an uncommitted INSERT (schema_versions),
+    # so the main conn held the WAL single-writer lock across the whole folder loop,
+    # blocking every per-folder folder_db write for 30s -> "database is locked".
+    # Commit now to release the schema-owner write lock before the loop.
+    conn.commit()
 
     rows = conn.execute(
         "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders"
