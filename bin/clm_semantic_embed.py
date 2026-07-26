@@ -1,4 +1,4 @@
-"""Semantic embedding index for librarian.db using bge-m3 via HTTP embedding server.
+﻿"""Semantic embedding index for librarian.db using bge-m3 via HTTP embedding server.
 
 Stores float32 embeddings in vector_chunks_semantic table. Uses dot product
 for cosine similarity (embeddings are L2-normalized by the server).
@@ -14,6 +14,8 @@ import sys
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+from clm_lib.schema import ensure_schema
 
 try:
     import numpy as np
@@ -47,26 +49,8 @@ def utc_now() -> str:
 # ---------------------------------------------------------------------------
 
 def ensure_table(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS vector_chunks_semantic (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chunk_id INTEGER NOT NULL,
-            point_id INTEGER,
-            embedding BLOB NOT NULL,
-            dim INTEGER NOT NULL,
-            model_version TEXT,
-            created_at TEXT NOT NULL,
-            UNIQUE(chunk_id, model_version)
-        )
-        """
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_vcs_chunk_model "
-        "ON vector_chunks_semantic(chunk_id, model_version)"
-    )
+    ensure_schema(conn)
     conn.commit()
-
 
 # ---------------------------------------------------------------------------
 # 2. Embed text via HTTP
@@ -78,7 +62,7 @@ def ensure_table(conn: sqlite3.Connection) -> None:
 # embed each segment, then mean-pool + L2-normalize so the stored vector stays
 # a single 1024-d unit vector compatible with dot-product cosine.
 # NOTE: 500 chars is safe for code/regex content where escape sequences (\\s,
-# \\d, \\w) tokenize denser than natural language — 1000 chars of regex can
+# \\d, \\w) tokenize denser than natural language â€” 1000 chars of regex can
 # exceed the 512-token cap even though 1000 chars of prose fits.
 _MAX_EMBED_CHARS = 500  # ~238 tokens Vietnamese / ~250 English / safe for regex-dense code
 
@@ -159,6 +143,270 @@ def embed_text(text: str, model_url: str = DEFAULT_MODEL_URL) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# 2b. Near-duplicate helpers (FixA2507 Q-7)
+# ---------------------------------------------------------------------------
+
+NEAR_DUP_THRESHOLD = 0.93  # cosine similarity cutoff for semantic dedup-merge
+
+# ---------------------------------------------------------------------------
+# 2c. Suspected-contradiction helpers (FixA2507 Q-9)
+# ---------------------------------------------------------------------------
+#
+# Q-9 closes the "two opposite facts stored as one" gap. Distillation is
+# single-pass and the existing `verify_status` column records *review* state
+# but never flags when a brand-new point lands in the same topic-band as an
+# existing LIVE point WITHOUT being a near-duplicate. A brain that silently
+# stores two opposite facts and returns whichever is retrieved first is worse
+# than one that says "I have conflicting records".
+#
+# This module adds a DETERMINISTIC, topic-overlap band check:
+#   - cosine in [SIM_LOW, SIM_HIGH) = SUSPECTED conflict (same topic, not
+#     same wording). Both the new point and each suspect are marked with
+#     verify_status='needs_adjudication' so the QSleep auditor can resolve.
+#   - cosine >= NEAR_DUP_THRESHOLD  = near-duplicate -> Q-7 merge, NOT a flag
+#   - cosine <  SIM_LOW             = unrelated, no action
+#
+# NOTE (deferred to QSleep): this is a SUSPECTED-CONFLICT flag by topic
+# overlap only. TRUE semantic contradiction (one fact negating the other)
+# requires an LLM judge and is QSleep's job. This module is intentionally a
+# pure similarity filter, NOT a semantic judge.
+
+SIM_LOW = 0.85   # below this = unrelated, no action
+SIM_HIGH = 0.93  # >= this = Q-7 near-duplicate merge; we stop below this
+
+
+def detect_potential_contradiction(
+    new_vec: Any,
+    candidate_vecs: Iterable[tuple[int, Any]],
+    sim_low: float = SIM_LOW,
+    sim_high: float = SIM_HIGH,
+) -> list[int]:
+    """Return point_ids whose cosine similarity with *new_vec* is in
+    [sim_low, sim_high) -- the SUSPECTED-CONFLICT band.
+
+    Same topic as the new point but NOT a near-duplicate, so Q-7 will not
+    merge them. Caller is expected to mark both sides with
+    verify_status='needs_adjudication' (see ``flag_for_adjudication``).
+
+    Pure helper, NO database access, NO network. Mirrors the design of
+    ``find_near_duplicate`` (numpy / list / bytes accepted, zero-norm skipped)
+    so unit tests can drive it with synthetic embeddings.
+
+    Band semantics (defaults tuned for BGE-M3 on Vietnamese+English mixed
+    corpora, see Q-9 FIX_REPORT.md):
+
+      * cos <  sim_low           : unrelated. No flag.
+      * sim_low <= cos < sim_high: SUSPECTED conflict. Flag.
+      * cos >= sim_high (0.93)   : near-duplicate, owned by Q-7 (merge path).
+
+    Returns a list of point_ids (preserving caller-supplied order, deduped
+    to be safe) for any candidate that lands in the band. Empty list when no
+    suspect is found -- caller treats that as "no action".
+    """
+    _require_numpy()
+    a = _as_unit_vec(new_vec)
+    if a is None:
+        print("[WARN] detect_potential_contradiction: new_vec has zero norm; skipping", file=sys.stderr)
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for point_id, cand in candidate_vecs:
+        b = _as_unit_vec(cand)
+        if b is None:
+            continue
+        score = float(np.dot(a, b))
+        if sim_low <= score < sim_high:
+            pid = int(point_id)
+            if pid not in seen:
+                seen.add(pid)
+                out.append(pid)
+    return out
+
+
+def flag_for_adjudication(
+    conn: sqlite3.Connection,
+    point_ids: Iterable[int],
+    *,
+    actor: str = "q9_contradiction_flag",
+) -> dict[str, int | list[int]]:
+    """Set ``verify_status='needs_adjudication'`` on each LIVE point in
+    *point_ids*. Reuses the existing ``distilled_points.verify_status`` column
+    the schema owner controls (see clm_lib/schema.py:14, default 'pending',
+    already in active use by Q-7 + the reviewed dedup-merge path).
+
+    Non-fatal:
+      * Tombstoned (deleted_at IS NOT NULL) points are skipped.
+      * Missing point_ids are skipped.
+      * If *point_ids* is empty, this is a no-op returning
+        ``{"flagged": 0, "skipped": 0, "ids": []}``.
+
+    Returns ``{"flagged": N, "skipped": M, "ids": [...live ids actually
+    updated...]}``. Caller is responsible for the transaction / commit; this
+    function only issues UPDATEs.
+    """
+    ids: list[int] = sorted({int(p) for p in point_ids if p is not None})
+    if not ids:
+        return {"flagged": 0, "skipped": 0, "ids": []}
+    ph = ",".join("?" for _ in ids)
+    live_rows = conn.execute(
+        f"SELECT id FROM distilled_points "
+        f"WHERE id IN ({ph}) AND COALESCE(deleted_at,'') = ''",
+        ids,
+    ).fetchall()
+    live_ids = [int(r[0]) for r in live_rows]
+    if not live_ids:
+        return {"flagged": 0, "skipped": len(ids), "ids": []}
+    ph2 = ",".join("?" for _ in live_ids)
+    now = utc_now()
+    conn.execute(
+        f"UPDATE distilled_points "
+        f"SET verify_status='needs_adjudication' "
+        f"WHERE id IN ({ph2}) AND COALESCE(deleted_at,'') = ''",
+        (*live_ids,),
+    )
+    skipped = len(ids) - len(live_ids)
+    return {"flagged": len(live_ids), "skipped": skipped, "ids": live_ids, "actor": actor, "marked_at": now}
+
+
+def find_near_duplicate(
+    new_vec: Any,
+    candidate_vecs: Iterable[tuple[int, Any]],
+    threshold: float = NEAR_DUP_THRESHOLD,
+) -> int | None:
+    """Return the point_id of the first candidate whose cosine similarity with
+    *new_vec* is >= *threshold*, else None.
+
+    Pure helper, NO database access, NO network. Designed for testability:
+    callers (production index() loop, unit tests) inject synthetic numpy /
+    list-of-floats vectors. Cosine is computed on L2-normalized vectors via
+    the standard formula: cos(a, b) = dot(a, b) / (||a|| * ||b||). For
+    pre-normalized unit vectors the denominator collapses to 1 and the call
+    degenerates to a plain dot product (the production BGE-M3 server returns
+    L2-normalized 1024-d unit vectors, so this is the common case).
+
+    *candidate_vecs* is an iterable of (point_id, vec) tuples; the first match
+    wins (order is caller-defined). Empty norm on either side is treated as a
+    no-match and logged to stderr, never raised — Q-7 must NEVER fail the
+    caller because of malformed embedding input.
+    """
+    _require_numpy()
+    a = _as_unit_vec(new_vec)
+    if a is None:
+        print("[WARN] find_near_duplicate: new_vec has zero norm; skipping", file=sys.stderr)
+        return None
+    for point_id, cand in candidate_vecs:
+        b = _as_unit_vec(cand)
+        if b is None:
+            continue
+        score = float(np.dot(a, b))
+        if score >= threshold:
+            return int(point_id)
+    return None
+
+
+def _as_unit_vec(v: Any) -> np.ndarray | None:
+    """Coerce *v* to a 1-D float32 L2-normalized numpy array. Returns None when
+    the input has zero norm (caller decides whether to skip). Accepts numpy
+    arrays, bytes (raw float32 LE blob), and any iterable of numbers.
+    """
+    _require_numpy()
+    if v is None:
+        return None
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        arr = np.frombuffer(bytes(v), dtype=np.float32)
+    else:
+        try:
+            arr = np.asarray(v, dtype=np.float32)
+        except (TypeError, ValueError):
+            return None
+    if arr.ndim != 1 or arr.size == 0:
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm == 0.0:
+        return None
+    return arr / norm
+
+
+def merge_into_existing(
+    conn: sqlite3.Connection,
+    point_id: int,
+    *,
+    actor: str = "q7_near_dup_merge",
+) -> dict[str, int | str]:
+    """Increment observation_count + stamp last_seen on a live distilled_point.
+
+    Reuses the same observation_count column the reviewed dedup-merge path
+    already writes to (see clm_lib/routes_write.py:1048); no new schema.
+    Returns the resulting observation_count. No-op if the point is tombstoned
+    or missing — the call site then falls back to a normal insert.
+
+    Atomicity: the UPDATE itself is a single statement (SQLite auto-commits
+    within an explicit transaction when the caller is in one, which index()
+    is — see clm_librarian_distill.distill() which wraps the batch in a
+    single conn.commit() at the end of the run).
+    """
+    now = utc_now()
+    row = conn.execute(
+        "SELECT observation_count, deleted_at FROM distilled_points WHERE id=?",
+        (int(point_id),),
+    ).fetchone()
+    if not row:
+        return {"point_id": int(point_id), "merged": False, "reason": "missing"}
+    if row["deleted_at"]:
+        return {"point_id": int(point_id), "merged": False, "reason": "tombstoned"}
+    conn.execute(
+        "UPDATE distilled_points "
+        "SET observation_count = COALESCE(observation_count, 1) + 1, last_seen = ? "
+        "WHERE id = ? AND COALESCE(deleted_at, '') = ''",
+        (now, int(point_id)),
+    )
+    new_oc = int(
+        conn.execute(
+            "SELECT observation_count FROM distilled_points WHERE id=?",
+            (int(point_id),),
+        ).fetchone()[0]
+    )
+    return {"point_id": int(point_id), "merged": True, "observation_count": new_oc, "actor": actor}
+
+
+def select_live_point_vectors(
+    conn: sqlite3.Connection,
+    point_ids: Iterable[int] | None = None,
+    model_version: str = MODEL_VERSION,
+) -> list[sqlite3.Row]:
+    """Return (point_id, embedding) for LIVE distilled_points with a stored
+    semantic vector. Used by index() to build the candidate_vecs argument for
+    find_near_duplicate. Honors the same live-chain guard as
+    select_live_semantic_rows (defense-in-depth, Q-3 lineage).
+    """
+    ids: list[int] = [int(p) for p in (point_ids or []) if p is not None]
+    if point_ids is not None and not ids:
+        return []
+    where_extra = ""
+    params: list[Any] = [model_version]
+    if ids:
+        ph = ",".join("?" for _ in ids)
+        where_extra = f" AND dp.id IN ({ph})"
+        params.extend(ids)
+    return conn.execute(
+        f"""
+        SELECT vcs.point_id AS point_id, vcs.embedding AS embedding
+        FROM vector_chunks_semantic vcs
+        JOIN rag_chunks rc ON rc.id = vcs.chunk_id
+        JOIN distilled_points dp ON dp.id = vcs.point_id
+        JOIN raw_turns rt ON rt.id = rc.raw_turn_id
+        WHERE vcs.model_version = ?
+          AND vcs.deleted_at IS NULL
+          AND rc.deleted_at IS NULL
+          AND dp.deleted_at IS NULL
+          AND rt.deleted_at IS NULL
+          {where_extra}
+        """,
+        params,
+    ).fetchall()
+
+
+# ---------------------------------------------------------------------------
 # 3. Select pending chunks
 # ---------------------------------------------------------------------------
 
@@ -167,9 +415,13 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
         SELECT r.id AS chunk_id, r.point_id, r.chunk_text
         FROM rag_chunks r
         JOIN distilled_points dp ON dp.id = r.point_id
+        JOIN raw_turns rt ON rt.id = r.raw_turn_id
         LEFT JOIN vector_chunks_semantic v
             ON v.chunk_id = r.id AND v.model_version = ?
         WHERE dp.vector_eligible = 1
+          AND r.deleted_at IS NULL
+          AND dp.deleted_at IS NULL
+          AND rt.deleted_at IS NULL
           AND v.id IS NULL
         ORDER BY r.id ASC
     """
@@ -196,9 +448,23 @@ def index(
         "pending": len(pending),
         "encoded": 0,
         "inserted": 0,
+        "merged": 0,
         "errors": 0,
+        "contradictions_flagged": 0,
         "dry_run": not apply,
     }
+
+    # FixA2507 Q-7: load the full set of LIVE point vectors once per run so each
+    # new chunk can ask find_near_duplicate() in O(N) WITHOUT an extra DB hit
+    # per chunk. Small in practice (10k points * 1024-d float32 ~= 40 MB);
+    # well within the scheduled-run memory budget. The candidate set is
+    # refreshed AFTER each successful merge/insert so a run that emits many
+    # new vectors can still find a near-duplicate against any vector it just
+    # added.
+    live_point_rows = select_live_point_vectors(conn, model_version=model_version)
+    candidate_vecs: list[tuple[int, Any]] = [
+        (int(r["point_id"]), r["embedding"]) for r in live_point_rows
+    ]
 
     for row in pending:
         try:
@@ -207,6 +473,28 @@ def index(
             assert len(blob) == DIM * 4, f"blob size mismatch: {len(blob)}"
             stats["encoded"] = int(stats["encoded"]) + 1
             if apply:
+                # Q-7: if this new vector is a near-duplicate of an existing
+                # LIVE point, increment that point's observation_count and
+                # stamp last_seen INSTEAD of inserting a fresh vector + chunk
+                # lineage. Reuses the same observation_count plumbing the
+                # reviewed dedup-merge path uses (clm_lib/routes_write.py
+                # dedup_merge branch + clm_qtask_dedup.py).
+                dup_pid = find_near_duplicate(vec, candidate_vecs)
+                if dup_pid is not None and int(dup_pid) != int(row["point_id"]):
+                    merge_into_existing(conn, int(dup_pid), actor="q7_near_dup_merge")
+                    stats["merged"] = int(stats["merged"]) + 1
+                    continue
+                # Q-9: same-topic band [0.85, 0.93) -> SUSPECTED contradiction
+                # (not near-dup). Mark the NEW point + every suspect with
+                # verify_status='needs_adjudication' so the QSleep auditor
+                # can adjudicate. Pure topic-overlap flag; true semantic
+                # contradiction judgement is QSleep's job (deferred).
+                suspect_ids = detect_potential_contradiction(vec, candidate_vecs)
+                suspect_ids = [int(s) for s in suspect_ids if int(s) != int(row["point_id"])]
+                if suspect_ids:
+                    all_ids = sorted(set(suspect_ids + [int(row["point_id"])]))
+                    flag_for_adjudication(conn, all_ids, actor="q9_contradiction_flag")
+                    stats["contradictions_flagged"] = int(stats["contradictions_flagged"]) + len(all_ids)
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO vector_chunks_semantic
@@ -215,7 +503,12 @@ def index(
                     """,
                     (row["chunk_id"], row["point_id"], blob, DIM, model_version, utc_now()),
                 )
-                stats["inserted"] = int(stats["inserted"]) + int(cur.rowcount > 0)
+                inserted_now = int(cur.rowcount > 0)
+                stats["inserted"] = int(stats["inserted"]) + inserted_now
+                if inserted_now:
+                    # Refresh candidate set so subsequent chunks in this batch
+                    # can match against vectors we just wrote.
+                    candidate_vecs.append((int(row["point_id"]), blob))
         except Exception as exc:
             stats["errors"] = int(stats["errors"]) + 1
             print(f"[WARN] chunk_id={row['chunk_id']} error: {exc}", file=sys.stderr)
@@ -231,6 +524,33 @@ def index(
 # 5. Semantic search
 # ---------------------------------------------------------------------------
 
+def select_live_semantic_rows(
+    conn: sqlite3.Connection,
+    model_version: str = MODEL_VERSION,
+) -> list[sqlite3.Row]:
+    """Return semantic-vector rows whose entire live chain is intact.
+
+    Q-3 (FixA2507): defense-in-depth — a cascade miss in soft_delete_subtree must
+    never let a tombstoned chunk/point/turn surface in retrieval. This is the
+    single source of truth for liveness on the vector read path.
+    """
+    return conn.execute(
+        """
+        SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
+        FROM vector_chunks_semantic vcs
+        JOIN rag_chunks rc ON rc.id = vcs.chunk_id
+        JOIN distilled_points dp ON dp.id = vcs.point_id
+        JOIN raw_turns rt ON rt.id = rc.raw_turn_id
+        WHERE vcs.model_version = ?
+          AND vcs.deleted_at IS NULL
+          AND rc.deleted_at IS NULL
+          AND dp.deleted_at IS NULL
+          AND rt.deleted_at IS NULL
+        """,
+        (model_version,),
+    ).fetchall()
+
+
 def semantic_search(
     conn: sqlite3.Connection,
     query: str,
@@ -241,14 +561,7 @@ def semantic_search(
     _require_numpy()
     qvec = embed_text(query, model_url)
 
-    rows = conn.execute(
-        """
-        SELECT chunk_id, point_id, embedding
-        FROM vector_chunks_semantic
-        WHERE model_version = ?
-        """,
-        (model_version,),
-    ).fetchall()
+    rows = select_live_semantic_rows(conn, model_version)
 
     results: list[dict[str, object]] = []
     for row in rows:
@@ -271,7 +584,7 @@ def rrf_fuse(*hit_lists: list[dict[str, object]], k: int = 60, top_k: int = 5) -
     Each hit must have an ``id`` (chunk_id) and ``score`` field.
     Returns fused list sorted by RRF score, capped at *top_k*.
 
-    P0 surface (2026-07-14): RRF raw values (~1/(k+rank) ≈ 0.016) used to
+    P0 surface (2026-07-14): RRF raw values (~1/(k+rank) â‰ˆ 0.016) used to
     overwrite lexical/vector scores and trip WEAK_HIT_SCORE_THRESHOLD (0.35)
     even for usable dialog. Keep RRF for *ordering* only; surface the best
     original list score as ``score`` so /query gate matches /pre_search scale.

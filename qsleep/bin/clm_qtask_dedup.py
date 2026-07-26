@@ -44,6 +44,7 @@ def llm_same(url, pa, pb, timeout=120):
     headers = {"Content-Type": "application/json"}
     if backend in ("api", "cli"):
         headers["X-QGen-Backend"] = backend
+        headers["X-QGen-Target"] = "qnight"
     if model != "q":
         headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")

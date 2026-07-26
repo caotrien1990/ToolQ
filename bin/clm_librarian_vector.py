@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Local vector index/search for librarian.db.
 
 The encoder is deterministic hashing over Unicode text. It keeps original text
@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from clm_text_integrity import low_signal_findings, vector_integrity_eligible
+from clm_lib.schema import ensure_schema
 if not str(getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "").startswith("utf8"):
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
@@ -43,9 +44,9 @@ MAX_CANDIDATES = 5000
 # STT-5: dropped bare ascii-folded forms (me/dien/chui/tuc) that over-trigger on
 # English/Vietnamese substrings. Accented forms keep the frustration guardrail.
 ANGER_PATTERNS = [
-    r"\bbuc\b", r"\bbực\b", r"\bđiên\b", r"\bchửi\b",
-    r"\bmẹ\b", r"\bfuck\b", r"\bshit\b", r"\bwtf\b", r"\bdamn\b",
-    r"\bbitch\b", r"\bngu\b", r"\btức\b", r"\bpissed\b",
+    r"\bbuc\b", r"\bbá»±c\b", r"\bÄ‘iÃªn\b", r"\bchá»­i\b",
+    r"\bmáº¹\b", r"\bfuck\b", r"\bshit\b", r"\bwtf\b", r"\bdamn\b",
+    r"\bbitch\b", r"\bngu\b", r"\btá»©c\b", r"\bpissed\b",
 ]
 
 
@@ -88,8 +89,8 @@ def parse_iso(value: object) -> datetime | None:
 
 def detect_mood(text: str) -> str:
     # STT-47: single casefold pass. ANGER_PATTERNS already carry both accented
-    # ("điên") and bare-ascii ("buc") forms, so the extra folded search only added
-    # false positives (e.g. "diện"->"dien") without catching anything new.
+    # ("Ä‘iÃªn") and bare-ascii ("buc") forms, so the extra folded search only added
+    # false positives (e.g. "diá»‡n"->"dien") without catching anything new.
     folded = text.casefold()
     for pattern in ANGER_PATTERNS:
         if re.search(pattern, folded):
@@ -204,61 +205,8 @@ def dot(left: array.array, right: array.array) -> float:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA foreign_keys = ON")  # STT-34: enforce declared FKs
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS vector_chunks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chunk_id INTEGER NOT NULL UNIQUE,
-            point_id INTEGER NOT NULL,
-            raw_turn_id INTEGER NOT NULL,
-            model TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            vector_blob BLOB NOT NULL,
-            text_sha256 TEXT NOT NULL,
-            mood TEXT NOT NULL DEFAULT 'neutral',
-            priority INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(chunk_id) REFERENCES rag_chunks(id),
-            FOREIGN KEY(point_id) REFERENCES distilled_points(id),
-            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)
-        );
-        CREATE TABLE IF NOT EXISTS memory_tags (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            point_id INTEGER NOT NULL,
-            raw_turn_id INTEGER NOT NULL,
-            tag TEXT NOT NULL,
-            priority INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL,
-            UNIQUE(point_id, tag),
-            FOREIGN KEY(point_id) REFERENCES distilled_points(id),
-            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_vector_chunks_mood ON vector_chunks(mood);
-        CREATE INDEX IF NOT EXISTS idx_vector_chunks_model ON vector_chunks(model);
-        CREATE TABLE IF NOT EXISTS vector_chunks_v2 (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chunk_id INTEGER NOT NULL,
-            point_id INTEGER NOT NULL,
-            raw_turn_id INTEGER NOT NULL,
-            model TEXT NOT NULL,
-            dim INTEGER NOT NULL,
-            vector_blob BLOB NOT NULL,
-            text_sha256 TEXT NOT NULL,
-            mood TEXT NOT NULL DEFAULT 'neutral',
-            priority INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL,
-            UNIQUE(chunk_id, model),
-            FOREIGN KEY(chunk_id) REFERENCES rag_chunks(id),
-            FOREIGN KEY(point_id) REFERENCES distilled_points(id),
-            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_vector_chunks_v2_mood ON vector_chunks_v2(mood);
-        CREATE INDEX IF NOT EXISTS idx_vector_chunks_v2_model ON vector_chunks_v2(model);
-        """
-    )
+    ensure_schema(conn)
     conn.commit()
-
 
 def table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
@@ -498,11 +446,11 @@ def search(conn: sqlite3.Connection, query: str, top_k: int, threshold: float) -
 
 def self_test() -> dict[str, object]:
     samples = [
-        "xin chào tiếng Việt đủ dấu",
-        "café - naïve - 漢字 - Ω≠ö - 🚀",
+        "xin chÃ o tiáº¿ng Viá»‡t Ä‘á»§ dáº¥u",
+        "cafÃ© - naÃ¯ve - æ¼¢å­— - Î©â‰ Ã¶ - ðŸš€",
         "git reset --hard && echo Y29tbWFuZA==",
         "'; DROP TABLE vector_chunks; -- stored as text only",
-        "👨‍👩‍👧 zero width joiner survives",
+        "ðŸ‘¨â€ðŸ‘©â€ðŸ‘§ zero width joiner survives",
     ]
     round_trip = all(base64.b64decode(base64.b64encode(s.encode("utf-8"))).decode("utf-8") == s for s in samples)
     random_ok = True
@@ -513,7 +461,7 @@ def self_test() -> dict[str, object]:
             random_ok = False
             break
     vectors_ok = all(len(embed(sample)) == DIM for sample in samples)
-    angry_ok = detect_mood("tôi bực thật, wtf") == "angry"
+    angry_ok = detect_mood("tÃ´i bá»±c tháº­t, wtf") == "angry"
     return {
         "utf8_base64_round_trip": round_trip,
         "random_bytes_base64_round_trip": random_ok,
@@ -539,7 +487,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     # F022 follow-up (2026-07-18): guard the write-heavy index build with a
-    # singleton lock BEFORE connect()/init_db — overlapping --limit runs (each can
+    # singleton lock BEFORE connect()/init_db â€” overlapping --limit runs (each can
     # outlast the 10-min schedule) piled up vector writers that stampeded
     # librarian.db (WAL >230MB, write-lock starvation, frozen distill progress).
     # distill + folder_watcher already guard; vector was the missing runner (see

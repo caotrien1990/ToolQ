@@ -72,10 +72,15 @@ def _fingerprint(key: str) -> str:
 class SecretStore:
     """DPAPI-protected secret at <home>/state/ltnai.secret (+ .meta.json)."""
 
-    def __init__(self, home: str | os.PathLike):
+    def __init__(self, home: str | os.PathLike, scope: str = ""):
         self.home = Path(home)
-        self.path = self.home / "state" / "ltnai.secret"
-        self.meta_path = self.home / "state" / "ltnai.secret.meta.json"
+        clean_scope = (scope or "").strip().lower()
+        if clean_scope and clean_scope not in ("qnight", "qsleep"):
+            raise QAgentError(SECRET_NOT_CONFIGURED, "secret scope must be qnight or qsleep")
+        stem = "ltnai.%s" % clean_scope if clean_scope else "ltnai"
+        self.path = self.home / "state" / (stem + ".secret")
+        self.meta_path = self.home / "state" / (stem + ".secret.meta.json")
+        self.scope = clean_scope
         self._lock = threading.RLock()
 
     def _apply_acl(self, path: Path) -> None:

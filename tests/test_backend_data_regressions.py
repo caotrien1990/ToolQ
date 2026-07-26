@@ -454,3 +454,59 @@ def test_zone_delete_refuses_non_purge_when_references_exist(tmp_path: Path):
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT COUNT(*) FROM zones").fetchone()[0] == 1
     conn.close()
+
+
+def test_ask_routes_through_librarian_and_selected_model_slot(tmp_path):
+    mod = load_module("routes_read_ask_slot_test", "clm_lib/routes_read.py")
+    ledger = tmp_path / "qsleep" / "ledger"
+    ledger.mkdir(parents=True)
+    (ledger / "qnight_backend.json").write_text(
+        json.dumps({"backend": "api", "model": "laguna-s-2.1"}), encoding="utf-8")
+    mod._bind_api_globals = lambda: None
+    mod.HOME = tmp_path
+    mod.time = time
+    mod.clean_space = lambda value: " ".join(str(value or "").split())
+    mod.clamp_int = lambda value, default, low, high: default
+    mod.handle_pre_search = lambda body: {
+        "ok": True, "hits": [{"id": 9, "point": "fact", "snippet": "evidence", "zone": "Z1"}]}
+    mod.log_event = lambda event: None
+    captured = {}
+
+    class Response:
+        def read(self):
+            return json.dumps({
+                "model": "laguna-s-2.1",
+                "choices": [{"message": {"content": "answer [1]"}}],
+                "usage": {"total_tokens": 7},
+            }).encode("utf-8")
+
+    import urllib.request
+    old_urlopen = urllib.request.urlopen
+    try:
+        def fake_urlopen(request, timeout=0):
+            captured["headers"] = {key.lower(): value for key, value in request.header_items()}
+            return Response()
+        urllib.request.urlopen = fake_urlopen
+        result = mod.handle_ask({"question": "test", "backend": "auto",
+                                 "model_target": "qnight"})
+    finally:
+        urllib.request.urlopen = old_urlopen
+
+    assert result["ok"] is True
+    assert result["retrieval"] == "librarian/pre_search"
+    assert result["model_target"] == "qnight"
+    assert result["model"] == "laguna-s-2.1"
+    assert captured["headers"]["x-qgen-target"] == "qnight"
+    assert captured["headers"]["x-qgen-model"] == "laguna-s-2.1"
+
+
+def test_ask_rejects_unknown_model_slot():
+    mod = load_module("routes_read_ask_bad_slot_test", "clm_lib/routes_read.py")
+    mod._bind_api_globals = lambda: None
+    mod.time = time
+    mod.clean_space = lambda value: " ".join(str(value or "").split())
+    mod.clamp_int = lambda value, default, low, high: default
+    mod.handle_pre_search = lambda body: {"ok": True, "hits": [{"id": 1, "point": "x"}]}
+    result = mod.handle_ask({"question": "test", "model_target": "other"})
+    assert result["ok"] is False
+    assert result["error_name"] == "ASK_TARGET_INVALID"

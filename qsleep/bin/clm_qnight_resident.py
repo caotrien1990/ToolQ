@@ -28,7 +28,13 @@ RUNNER = HOME / "qsleep" / "bin" / "clm_qnight_runner.py"
 DB = str(HOME / "librarian.db")
 PY = sys.executable
 POLL = 90
-QSLEEP_MAX = max(1, int(os.environ.get("QNIGHT_QSLEEP_MAX", "2") or 2))
+# FixQ-2607: with the local Qwen retired and generation running on the LTNAI API, the
+# old cap of 2 groups/pass was the bottleneck, not the model. group_size defaults to 5,
+# so 2 groups meant ~10 raw rows every 90s -- against a 60k-row backlog that is weeks of
+# wall time. The API is durable, so drain the store instead: run_qsleep_loop() re-checks
+# qpause_requested() before EVERY group (clm_qnight_runner.py:626) and the resident caps
+# a pass at 6h, so a large value stays interruptible and resumable.
+QSLEEP_MAX = max(1, int(os.environ.get("QNIGHT_QSLEEP_MAX", "500") or 500))
 
 
 def _log(m):

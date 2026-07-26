@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Capture Claude/Codex user+assistant turns into a sidecar librarian DB.
 
 This intentionally does not modify claude-mem.db or claude-mem hooks. The
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from clm_text_integrity import IntegrityFinding, integrity_findings
+from clm_lib.schema import ensure_schema, soft_delete_subtree
 
 
 DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
@@ -33,7 +35,81 @@ SECRET_PATTERNS = [
     re.compile(r"\bsk-or-v1-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\b\s*[:=]\s*[^\s,;]+"),
+    # Q2 gap found by tests/test_capture_route_redacts_secrets.py: an
+    # "Authorization: Bearer <token>" header matched NONE of the rules above - the word
+    # "token" never appears, and the value has no sk- prefix. Every ingest route shares
+    # this list, so the header form was being stored in the clear and then embedded into
+    # searchable memory by distill.
+    re.compile(r"(?i)\bauthorization\b\s*[:=]\s*\S+(?:\s+\S+)?"),
+    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,}"),
+    # Common provider key shapes that carry no "key=" label.
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),          # GitHub
+    re.compile(r"\bAKIA[0-9A-Z]{12,}\b"),                    # AWS access key id
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),         # Slack
+    # JWT: three dot-separated base64url segments.
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
 ]
+
+# Q4 entropy second layer: any run of >= ENTROPY_MIN_LEN chars whose Shannon
+# entropy exceeds ENTROPY_MIN_BITS, that sits within ENTROPY_PROXIMITY chars of
+# a credential-ish word (key|token|secret|bearer|authorization|password|api),
+# is redacted even when no explicit pattern matched. Required because the
+# SECRET_PATTERNS list above is a deny-list: a vendor that issues a new token
+# shape leaks in the clear until someone updates the list. The entropy layer
+# catches the unknown shapes without us having to enumerate them.
+ENTROPY_PATTERN_ID = "entropy_high"
+ENTROPY_MIN_LEN = 20
+ENTROPY_MIN_BITS = 3.5
+ENTROPY_PROXIMITY = 40
+ENTROPY_CRED_RE = re.compile(
+    r"(?i)\b(api[_-]?key|token|secret|bearer|authorization|password|api)\b"
+)
+ENTROPY_RUN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{" + str(ENTROPY_MIN_LEN) + r",}")
+
+
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _redact_entropy_layer(text: str) -> tuple[str, bool]:
+    """Entropy second layer: redact high-entropy runs near credential words.
+
+    Returns (new_text, changed). Emits NO log here; callers own the audit log
+    and pass back the matched pattern name. Never logs the matched value - only
+    the pattern id - so coverage is measurable without leaking secrets.
+    """
+    cred_matches = list(ENTROPY_CRED_RE.finditer(text))
+    if not cred_matches:
+        return text, False
+
+    # Iterate from the end so earlier offsets stay valid as we rewrite.
+    spans: list[tuple[int, int]] = []
+    for m in reversed(creds := cred_matches):
+        ctx_start = max(0, m.start() - ENTROPY_PROXIMITY)
+        ctx_end = min(len(text), m.end() + ENTROPY_PROXIMITY)
+        for run in ENTROPY_RUN_RE.finditer(text, ctx_start, ctx_end):
+            run_s, run_e = run.start(), run.end()
+            # Skip if already inside a previously-collected span.
+            if any(s <= run_s and run_e <= e for s, e in spans):
+                continue
+            value = run.group(0)
+            if _shannon_entropy(value) > ENTROPY_MIN_BITS:
+                spans.append((run_s, run_e))
+
+    if not spans:
+        return text, False
+
+    # Apply spans right-to-left so byte offsets stay valid.
+    out = text
+    for run_s, run_e in reversed(spans):
+        out = out[:run_s] + "[REDACTED_SECRET]" + out[run_e:]
+    return out, True
 
 
 @dataclass
@@ -74,7 +150,47 @@ def redact(text: str) -> tuple[str, bool]:
         new_text = pattern.sub("[REDACTED_SECRET]", redacted)
         changed = changed or new_text != redacted
         redacted = new_text
+    # Q4 entropy second layer (additive; patterns above are untouched).
+    redacted, entropy_changed = _redact_entropy_layer(redacted)
+    changed = changed or entropy_changed
     return redacted, changed
+
+
+def redact_with_patterns(text: str) -> tuple[str, bool, list[str]]:
+    """Redact and return the list of pattern names that matched.
+
+    Audit log call sites use this variant so coverage is measurable. The list
+    contains ONLY pattern names (e.g. "pattern_3", "entropy_high"); matched
+    values are NEVER included, so logging this tuple can never leak a secret
+    even if a downstream sink is over-shared.
+    """
+    matched: list[str] = []
+    redacted = text
+    for idx, pattern in enumerate(SECRET_PATTERNS):
+        before = redacted
+        redacted = pattern.sub("[REDACTED_SECRET]", redacted)
+        if redacted != before:
+            matched.append(f"pattern_{idx}")
+    # Entropy layer pass - independent of whether patterns fired. The layer
+    # runs on whatever survived the deny-list so an unknown token shape that
+    # also slipped past every regex still gets caught.
+    cred_matches = list(ENTROPY_CRED_RE.finditer(redacted))
+    if cred_matches:
+        spans: list[tuple[int, int]] = []
+        for m in reversed(cred_matches):
+            ctx_start = max(0, m.start() - ENTROPY_PROXIMITY)
+            ctx_end = min(len(redacted), m.end() + ENTROPY_PROXIMITY)
+            for run in ENTROPY_RUN_RE.finditer(redacted, ctx_start, ctx_end):
+                rs, re_ = run.start(), run.end()
+                if any(s <= rs and re_ <= e for s, e in spans):
+                    continue
+                if _shannon_entropy(run.group(0)) > ENTROPY_MIN_BITS:
+                    spans.append((rs, re_))
+        if spans:
+            for rs, re_ in reversed(spans):
+                redacted = redacted[:rs] + "[REDACTED_SECRET]" + redacted[re_:]
+            matched.append(ENTROPY_PATTERN_ID)
+    return redacted, bool(matched), matched
 
 
 def cap_text(text: str, max_chars: int) -> str:
@@ -122,69 +238,9 @@ def extract_text(value: Any, *, ignore_types: set[str] | None = None) -> str:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS schema_versions (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS file_state (
-            path TEXT PRIMARY KEY,
-            writer TEXT NOT NULL,
-            size INTEGER NOT NULL,
-            mtime_epoch REAL NOT NULL,
-            line_count INTEGER NOT NULL,
-            last_seen_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS raw_turns (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            writer TEXT NOT NULL CHECK(writer IN ('claude','codex')),
-            session_id TEXT NOT NULL,
-            project TEXT,
-            source_path TEXT NOT NULL,
-            source_line_start INTEGER NOT NULL,
-            source_line_end INTEGER NOT NULL,
-            source_user_id TEXT,
-            source_assistant_id TEXT,
-            turn_index INTEGER NOT NULL,
-            user_timestamp TEXT,
-            assistant_timestamp TEXT,
-            user_prompt TEXT NOT NULL,
-            assistant_response TEXT NOT NULL,
-            prompt_sha256 TEXT NOT NULL,
-            response_sha256 TEXT NOT NULL,
-            content_hash TEXT NOT NULL UNIQUE,
-            redacted INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'captured',
-            created_at TEXT NOT NULL,
-            zone TEXT DEFAULT 'Z3',
-            source_type TEXT DEFAULT 'manual'
-        );
-        CREATE INDEX IF NOT EXISTS idx_raw_turns_writer_session ON raw_turns(writer, session_id);
-        CREATE INDEX IF NOT EXISTS idx_raw_turns_status ON raw_turns(status);
-        CREATE TABLE IF NOT EXISTS distilled_points (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            raw_turn_id INTEGER NOT NULL,
-            subject TEXT NOT NULL,
-            subtopic TEXT,
-            point TEXT NOT NULL,
-            point_type TEXT NOT NULL DEFAULT 'candidate',
-            confidence REAL NOT NULL DEFAULT 0.5,
-            evidence_snippet TEXT,
-            verify_status TEXT NOT NULL DEFAULT 'pending',
-            rag_indexed INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)
-        );
-        """
-    )
-    conn.execute(
-        "INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES (?, ?)",
-        (SCHEMA_VERSION, utc_now()),
-    )
+    conn.execute("PRAGMA journal_mode=WAL")
+    ensure_schema(conn)
     conn.commit()
-
 
 def max_file_bytes(max_file_mb: float) -> int:
     return int(max_file_mb * 1024 * 1024)
@@ -323,28 +379,36 @@ def parse_claude(
                     ignore_types={"thinking", "tool_use", "tool_result"},
                 )
                 if text and last_user:
-                    assistant_response, redacted = normalize_text(text, max_chars)
-                    turn_index += 1
-                    turns.append(
-                        Turn(
-                            writer="claude",
-                            session_id=last_user["session_id"],
-                            project=last_user["project"],
-                            source_path=str(path),
-                            source_line_start=int(last_user["line"]),
-                            source_line_end=line_no,
-                            source_user_id=str(last_user["id"]),
-                            source_assistant_id=event_id,
-                            turn_index=turn_index,
-                            user_timestamp=str(last_user["timestamp"]),
-                            assistant_timestamp=timestamp,
-                            user_prompt=last_user["text"],
-                            assistant_response=assistant_response,
+                    assistant_response, _redacted = normalize_text(text, max_chars)
+                    # BUG2-fix: if the previous turn already belongs to this user prompt
+                    # (tool-loop continuation), append instead of creating a duplicate turn.
+                    if turns and turns[-1].source_user_id == str(last_user["id"]):
+                        turns[-1].assistant_response += "\n" + assistant_response
+                        turns[-1].source_line_end = line_no
+                        turns[-1].source_assistant_id = event_id
+                        turns[-1].assistant_timestamp = timestamp
+                    else:
+                        turn_index += 1
+                        turns.append(
+                            Turn(
+                                writer="claude",
+                                session_id=last_user["session_id"],
+                                project=last_user["project"],
+                                source_path=str(path),
+                                source_line_start=int(last_user["line"]),
+                                source_line_end=line_no,
+                                source_user_id=str(last_user["id"]),
+                                source_assistant_id=event_id,
+                                turn_index=turn_index,
+                                user_timestamp=str(last_user["timestamp"]),
+                                assistant_timestamp=timestamp,
+                                user_prompt=last_user["text"],
+                                assistant_response=assistant_response,
+                            )
                         )
-                    )
-                    if redacted:
-                        turns[-1].assistant_response = assistant_response
-                    last_user = None
+                    # Do NOT clear last_user here â€” tool_result events (which arrive as
+                    # role=user with type=tool_result) are filtered out by extract_text's
+                    # ignore_types, so last_user survives until the next genuine user turn.
         except Exception:
             parse_errors += 1
     return turns, parse_errors
@@ -423,25 +487,35 @@ def parse_codex(
 
             if assistant_text and last_user:
                 assistant_response, _redacted = normalize_text(assistant_text, max_chars)
-                turn_index += 1
-                turns.append(
-                    Turn(
-                        writer="codex",
-                        session_id=last_user["session_id"],
-                        project=last_user["project"],
-                        source_path=str(path),
-                        source_line_start=int(last_user["line"]),
-                        source_line_end=line_no,
-                        source_user_id=str(last_user["id"]),
-                        source_assistant_id=event_id,
-                        turn_index=turn_index,
-                        user_timestamp=str(last_user["timestamp"]),
-                        assistant_timestamp=timestamp,
-                        user_prompt=last_user["text"],
-                        assistant_response=assistant_response,
+                # BUG2-fix: if the previous turn already belongs to this user prompt
+                # (tool-loop continuation), append instead of creating a duplicate turn.
+                if turns and turns[-1].source_user_id == str(last_user["id"]):
+                    turns[-1].assistant_response += "\n" + assistant_response
+                    turns[-1].source_line_end = line_no
+                    turns[-1].source_assistant_id = event_id
+                    turns[-1].assistant_timestamp = timestamp
+                else:
+                    turn_index += 1
+                    turns.append(
+                        Turn(
+                            writer="codex",
+                            session_id=last_user["session_id"],
+                            project=last_user["project"],
+                            source_path=str(path),
+                            source_line_start=int(last_user["line"]),
+                            source_line_end=line_no,
+                            source_user_id=str(last_user["id"]),
+                            source_assistant_id=event_id,
+                            turn_index=turn_index,
+                            user_timestamp=str(last_user["timestamp"]),
+                            assistant_timestamp=timestamp,
+                            user_prompt=last_user["text"],
+                            assistant_response=assistant_response,
+                        )
                     )
-                )
-                last_user = None
+                # Do NOT clear last_user here â€” function_call_output events (which arrive as
+                # role=user with type=function_call_output) are filtered out by extract_text's
+                # ignore_types, so last_user survives until the next genuine user turn.
         except Exception:
             parse_errors += 1
     return turns, parse_errors
@@ -533,79 +607,18 @@ def update_file_state(conn: sqlite3.Connection, path: Path, writer: str, line_co
 
 
 def prune_stale_turns(conn: sqlite3.Connection, source_path: str, live_hashes: set[str]) -> int:
-    """Soft-delete raw_turns rows for source_path whose content_hash is NOT in live_hashes.
-    Cascade soft-delete to distilled_points/rag_chunks/vector_chunks + clean zone_index + FTS.
-    Returns count of stale raw_turns pruned."""
+    """Soft-delete stale captured turns through the canonical lineage primitive."""
     if not live_hashes:
         return 0
-    # find stale rows
     placeholders = ",".join("?" * len(live_hashes))
-    stale_ids = [
-        r[0] for r in conn.execute(
-            f"SELECT id FROM raw_turns WHERE source_path=? AND deleted_at IS NULL "
-            f"AND content_hash NOT IN ({placeholders})",
-            [source_path] + list(live_hashes),
-        ).fetchall()
-    ]
-    if not stale_ids:
-        return 0
-    now = utc_now()
-    id_list = ",".join(str(i) for i in stale_ids)
-    reason = "stale_turn_pruned (file changed/truncated)"
-    conn.execute(
-        f"UPDATE raw_turns SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
-        f"WHERE id IN ({id_list})",
-        (now, reason),
-    )
-    conn.execute(
-        f"UPDATE distilled_points SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
-        f"WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NULL",
-        (now, reason),
-    )
-    conn.execute(
-        f"UPDATE rag_chunks SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
-        f"WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NULL",
-        (now, reason),
-    )
-    # vector_chunks (legacy + v2)
-    for vc_tbl in ("vector_chunks", "vector_chunks_v2"):
-        try:
-            conn.execute(
-                f"UPDATE {vc_tbl} SET deleted_at=?, deleted_by='capture_watcher', deleted_reason=? "
-                f"WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NULL",
-                (now, reason),
-            )
-        except sqlite3.OperationalError:
-            pass  # table may not have deleted_at column
-    # vector_chunks_semantic: F027 — soft-delete like every other vector table
-    # (audit trail preserved). Falls back to hard-delete only on pre-migration
-    # schemas that still lack the deleted_at column.
-    try:
-        conn.execute(
-            f"UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='capture_watcher', "
-            f"deleted_reason=? WHERE chunk_id IN "
-            f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({id_list})) AND deleted_at IS NULL",
-            (now, reason),
-        )
-    except sqlite3.OperationalError:
-        try:
-            conn.execute(
-                f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN "
-                f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({id_list}))"
-            )
-        except sqlite3.OperationalError:
-            pass
-    # zone_index + FTS cleanup
-    conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({id_list})")
-    try:
-        conn.execute(
-            f"DELETE FROM rag_chunks_fts WHERE rowid IN "
-            f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({id_list}) AND deleted_at IS NOT NULL)"
-        )
-    except sqlite3.OperationalError:
-        pass
+    stale_ids = [int(row[0]) for row in conn.execute(
+        f"SELECT id FROM raw_turns WHERE source_path=? AND deleted_at IS NULL "
+        f"AND content_hash NOT IN ({placeholders})",
+        [source_path, *live_hashes],
+    )]
+    if stale_ids:
+        soft_delete_subtree(conn, raw_turn_ids=stale_ids, actor="capture_watcher", reason="stale_turn_pruned (file changed/truncated)")
     return len(stale_ids)
-
 
 def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3.Connection | None) -> dict[str, Any]:
     files, skipped_oversize = discover_files(
@@ -663,9 +676,11 @@ def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3
                     summary["skipped_existing"] += 1
                 live_hashes.add(content_hash(turn))
             update_file_state(conn, path, writer, line_count)
-            # Feature 1: prune stale turns (file changed/truncated — old hashes not in live set)
+            # Feature 1: prune stale turns (file changed/truncated â€” old hashes not in live set)
             # --skip-prune: disable stale pruning (keep ingested turns even if source file rotates)
-            if not getattr(args, "skip_prune", False):
+            # BUG1-fix: NEVER prune from a tail-window scan â€” live_hashes only covers the
+            # tail portion, so every turn before the window would be falsely marked stale.
+            if not getattr(args, "skip_prune", False) and not item.tail_window:
                 pruned = prune_stale_turns(conn, str(path), live_hashes)
                 if pruned:
                     summary.setdefault("stale_pruned", 0)

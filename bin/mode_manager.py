@@ -42,7 +42,39 @@ def write_mode(mode: str, source: str) -> dict:
     return d
 
 
+def _no_window_flags() -> int:
+    """FixQ-2607: netstat/tasklist/taskkill are console binaries. Spawned from a parent
+    that has no console of its own (the pythonw services) each call pops a terminal."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _proc_name(pid: int | None) -> str:
+    """Image name of a pid, or '' when it cannot be determined."""
+    if not pid:
+        return ""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=_no_window_flags())
+        rows = [r.strip() for r in (out.stdout or "").splitlines() if r.strip()]
+        if not rows or not rows[0].startswith('"'):
+            return ""
+        return rows[0].split('","')[0].strip('"')
+    except Exception:
+        return ""
+
+
 def llama_alive() -> bool:
+    """True only when :8088 is served by an actual llama-server process.
+
+    Cloud-only (2026-07-24): the Q Agent gateway now owns :8088 and answers /v1/models
+    itself, so the old HTTP-only probe reported "llama alive" while no Qwen existed at
+    all. Two callers depend on this being honest: set_mode() short-circuits on it, and
+    kill_llama() uses the same port to pick its target.
+    """
+    pid = _llama_pid_on_port(PORT)
+    if pid is None or "llama-server" not in _proc_name(pid).lower():
+        return False
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models", timeout=3)
         return True
@@ -58,7 +90,8 @@ def _llama_pid_on_port(port: int = PORT) -> int | None:
     """
     try:
         out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
-                             capture_output=True, text=True, timeout=10)
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=_no_window_flags())
         for line in (out.stdout or "").splitlines():
             if f":{port} " in line and "LISTENING" in line.upper():
                 parts = line.split()
@@ -76,7 +109,8 @@ def _llama_proc_alive(pid: int | None = None) -> bool:
     if pid:
         try:
             out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                                 capture_output=True, text=True, timeout=10)
+                                 capture_output=True, text=True, timeout=10,
+                                 creationflags=_no_window_flags())
             # H2 fix (2026-07-12 stress-test): exact CSV-quoted PID match, mirroring
             # resident.py — avoids a superstring false-positive (pid 123 matching a
             # "1,234 K" memory column) even though /FI already scopes the query.
@@ -85,7 +119,7 @@ def _llama_proc_alive(pid: int | None = None) -> bool:
             return False
     # legacy fallback: any llama-server.exe (broad; only used when pid unknown)
     out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq llama-server.exe", "/FO", "CSV", "/NH"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, creationflags=_no_window_flags())
     return "llama-server.exe" in (out.stdout or "")
 
 
@@ -95,7 +129,14 @@ def kill_llama(timeout: float = 8.0) -> bool:
     if pid is None:
         # Nothing listening on 8088 -> nothing to kill. Do NOT broad-kill by image name.
         return True
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10)
+    owner = _proc_name(pid).lower()
+    if owner and "llama-server" not in owner:
+        # Cloud-only guard: :8088 now belongs to the Q Agent gateway (pythonw), which
+        # also serves :8090 and :8092. Killing it would take the entire cloud path down
+        # in order to "restart" a local model that is not even running.
+        return True
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10,
+                   creationflags=_no_window_flags())
     t0 = time.time()
     while time.time() - t0 < timeout:
         if not _llama_proc_alive(pid):
@@ -132,6 +173,27 @@ def job_running() -> bool:
 
 
 def start_llama_mode(mode: str) -> None:
+    """Launch the local Qwen. HARD no-op on a cloud-only install.
+
+    A1: local Qwen is out of the pipeline entirely - generation runs on the LTNAI
+    gateway - so any surviving launch path just burns VRAM that BGE-M3 (:8089) needs.
+    Two callers could still reach here:
+      * clm_wedge_watchdog.py asks for mode "mid", which no longer exists in MODES, so
+        MODES.get("mid", {}) returned {} and the server was launched with NO CPU_MOE at
+        all - i.e. FULL GPU offload, the largest possible footprint;
+      * idle_watcher.py restarts a "hung" llama when its cloud gate is bypassed.
+    This is the single Python choke point, so guarding here covers every caller.
+    Removing qsleep/ledger/qbackend_cloud.flag re-enables local mode for a real
+    local build.
+    """
+    if _cloud_only():
+        try:
+            with open(LEDGER / "qnight_resident.log", "a", encoding="utf-8") as fh:
+                fh.write("[%s] start_llama_mode(%s) suppressed: cloud-only build, "
+                         "VRAM reserved for BGE-M3%s" % (time.strftime("%H:%M:%S"), mode, chr(10)))
+        except Exception:
+            pass
+        return
     env = dict(os.environ)
     for k in ("CPU_MOE", "N_CPU_MOE"):
         env.pop(k, None)
@@ -155,12 +217,38 @@ def _vram_free_mb() -> int:
         return -1
 
 
+def _cloud_only() -> bool:
+    """True when this install runs generation on the cloud gateway and has no Qwen."""
+    try:
+        return (LEDGER / "qbackend_cloud.flag").exists()
+    except Exception:
+        return False
+
+
 def set_mode(mode: str, source: str = "manual", wait_health: float = 60.0) -> dict:
     if mode != "low":
         return {"ok": False, "error_name": "MODE_LOCKED_LOW_ONLY",
                 "error": "ToolQ is locked to low mode; mid/full are disabled"}
     if job_running():
         return {"ok": False, "error_name": "JOB_RUNNING", "error": "QSleep/BM25 dang chay; khong doi mode"}
+    # Q3-2: on a cloud-only install there is no local Qwen to run. The old path called
+    # kill_llama(), launched start_llama.bat against a port the q_agent gateway already
+    # owns, waited out wait_health, and returned ok=true/healthy=false - the UI showed a
+    # successful mode change for a model that must not exist. Low mode is a cloud
+    # resource policy here, so record it and report the gateway health honestly.
+    if _cloud_only():
+        write_mode("low", source)
+        healthy = False
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=5) as resp:
+                healthy = json.loads(resp.read().decode("utf-8", "replace")).get("ok") is True
+        except Exception:
+            healthy = False
+        return {"ok": healthy, "result": "set_mode", "mode": "low", "source": source,
+                "healthy": healthy, "cloud_only": True,
+                "error_name": "" if healthy else "GATEWAY_UNHEALTHY",
+                "error": "" if healthy else "q_agent generation gateway :8090 is not healthy",
+                "note": "cloud-only: no local model is started for low mode"}
     if read_mode().get("mode") == "low" and llama_alive():
         return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
                 "healthy": True, "unchanged": True}

@@ -116,6 +116,27 @@ class GatewayCase(unittest.TestCase):
         self.assertEqual(status, 401)
         self.assertEqual(data["error"]["code"], "PROVIDER_AUTH_FAILED")
 
+    def test_api_target_uses_its_own_model_and_secret(self):
+        self.tr.set("GET", "/models", 200, models_body(["night-model", "sleep-model"]))
+        self.provider.save_config_transactional(
+            base_url="https://api.example.com/v1", model="night-model",
+            submitted_key="sk-night", target="qnight")
+        self.provider.save_config_transactional(
+            base_url="https://api.example.com/v1", model="sleep-model",
+            submitted_key="sk-sleep", target="qsleep")
+        self.assertEqual(self.provider.status("qnight")["model"], "night-model")
+        self.assertEqual(self.provider.status("qsleep")["model"], "sleep-model")
+
+    def test_api_target_rejects_model_from_other_panel(self):
+        from q_agent.errors import QAgentError
+        self.tr.set("GET", "/models", 200, models_body(["night-model", "sleep-model"]))
+        self.provider.save_config_transactional(
+            base_url="https://api.example.com/v1", model="night-model",
+            submitted_key="sk-night", target="qnight")
+        with self.assertRaises(QAgentError) as caught:
+            self.provider.generate([{"role": "user", "content": "hi"}],
+                                   target="qnight", requested_model="sleep-model")
+        self.assertEqual(caught.exception.code, "PROVIDER_MODEL_MISSING")
     def test_gen_backend_marker_routes_to_cli(self):
         # allow_cli gateway with marker=cli must call commandcode, not LTNAI
         from q_agent import gateway as gw

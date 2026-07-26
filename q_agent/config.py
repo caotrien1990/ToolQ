@@ -70,9 +70,14 @@ def validate_base_url(url: str) -> str:
 class ConfigStore:
     """Atomic JSON config under <home>/state/config.json."""
 
-    def __init__(self, home: str | os.PathLike):
+    def __init__(self, home: str | os.PathLike, scope: str = ""):
         self.home = Path(home)
-        self.path = self.home / "state" / "config.json"
+        clean_scope = (scope or "").strip().lower()
+        if clean_scope and clean_scope not in ("qnight", "qsleep"):
+            raise QAgentError(CONFIG_INVALID, "config scope must be qnight or qsleep")
+        name = "config.%s.json" % clean_scope if clean_scope else "config.json"
+        self.path = self.home / "state" / name
+        self.scope = clean_scope
         self._lock = threading.RLock()
 
     def load(self) -> dict[str, Any]:

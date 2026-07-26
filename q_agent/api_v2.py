@@ -9,6 +9,7 @@ import json
 import re
 import threading
 import uuid
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -104,7 +105,11 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
             state_version = 0
         try:
             body = self._read_body() if method in ("POST", "PUT", "DELETE") else {}
-            status, payload = self._route(method, self.path.split("?", 1)[0], body)
+            parsed = urlsplit(self.path)
+            query = parse_qs(parsed.query)
+            if "target" in query and "target" not in body:
+                body["target"] = query["target"][0]
+            status, payload = self._route(method, parsed.path, body)
             self._send_json(status, ok_envelope(payload, request_id,
                                                 svc.config_store.state_version()))
         except QAgentError as err:
@@ -133,12 +138,13 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
 
         if path == "/api/v2/provider/config":
             if method == "GET":
-                return 200, {"provider": svc.provider.status()}
+                return 200, {"provider": svc.provider.status(body.get("target"))}
             if method == "PUT":
                 saved = svc.provider.save_config_transactional(
                     base_url=body.get("base_url", ""),
                     model=body.get("model", ""),
-                    submitted_key=body.get("key"))
+                    submitted_key=body.get("key"),
+                    target=body.get("target"))
                 svc.preflight()  # config change re-evaluates readiness
                 return 200, {"provider": saved}
             if method == "DELETE":
@@ -149,13 +155,16 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
                              "state_version_after": cfg["state_version"]}
 
         if method == "GET" and path == "/api/v2/provider/models":
-            return 200, {"models": svc.provider.list_models()}
+            return 200, {"models": svc.provider.list_models(body.get("target"))}
 
         if method == "POST" and path == "/api/v2/provider/probe":
-            result = svc.provider.probe()
+            result = svc.provider.probe(body.get("target"))
             svc.preflight()
             return 200, result
 
+        if method == "POST" and path == "/api/v2/circuit/reset":
+            # _dispatch already rejects non-loopback clients; POST is required.
+            return 200, svc.provider.reset_circuit(body.get("target"))
         if method == "POST" and path == "/api/v2/query":
             question = str(body.get("question") or body.get("q") or "")
             try:

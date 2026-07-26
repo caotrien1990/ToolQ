@@ -27,6 +27,83 @@ def _bind_api_globals():
     return mod
 
 
+def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
+    """Q-5 (2026-07-25): cheap, non-fatal retrieval-feedback log.
+
+    For every hit returned by the retrieval path, append a row to retrieval_log
+    AND bump distilled_points.retrieval_hits / last_retrieved_at. The point_id
+    resolution is best-effort: a hit may carry a chunk_id; we look up the
+    owning distilled_point via rag_chunks. Any exception is swallowed — a
+    logging failure must NEVER break retrieval.
+    """
+    if not hits:
+        return
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        from .store import connect as _connect_rw
+        _ts = _dt.now(_tz.utc).isoformat()
+        _q = (query or "")[:1024]
+        _rows: list[tuple[int, int, int, int, str]] = []
+        _chunk_ids: list[int] = []
+        _seen_chunk: set[int] = set()
+        for _h in hits:
+            _cid = int(_h.get("id") or 0)
+            if not _cid or _cid in _seen_chunk:
+                continue
+            _seen_chunk.add(_cid)
+            _chunk_ids.append(_cid)
+            _rank = int(_h.get("rank") or (_seen_chunk and len(_seen_chunk)) or 0)
+            _used = 1 if _h.get("used") else 0
+            _rows.append((0, _cid, _q, _rank, _used, _ts))  # point_id=0 placeholder
+        if not _chunk_ids:
+            return
+        _conn = _connect_rw()
+        try:
+            _ph = ",".join("?" * len(_chunk_ids))
+            _mapping = {
+                int(r[0]): int(r[1])
+                for r in _conn.execute(
+                    f"SELECT id, point_id FROM rag_chunks WHERE id IN ({_ph}) AND deleted_at IS NULL",
+                    _chunk_ids,
+                ).fetchall()
+            }
+            _final_rows: list[tuple[int, str, int, int, str]] = []
+            _point_ids: set[int] = set()
+            for _i, _cid in enumerate(_chunk_ids):
+                _pid = _mapping.get(_cid)
+                if not _pid:
+                    continue
+                _point_ids.add(_pid)
+                _rank, _used, _ts2 = _rows[_i][3], _rows[_i][4], _rows[_i][5]
+                _final_rows.append((_pid, _q, _rank, _used, _ts2))
+            if _final_rows:
+                _conn.executemany(
+                    "INSERT INTO retrieval_log(point_id, query, rank, used, ts) VALUES(?,?,?,?,?)",
+                    _final_rows,
+                )
+            if _point_ids:
+                _pph = ",".join("?" * len(_point_ids))
+                _conn.execute(
+                    f"UPDATE distilled_points SET retrieval_hits = COALESCE(retrieval_hits,0)+1, "
+                    f"last_retrieved_at = ? WHERE id IN ({_pph}) AND COALESCE(deleted_at,'')=''",
+                    [_ts, *sorted(_point_ids)],
+                )
+                # Q-8 (2026-07-25): refresh posterior confidence for every
+                # point that was just served by retrieval. The base stays
+                # whatever the extractor assigned; this only nudges the
+                # score using observation/retrieval/authority/age signals.
+                try:
+                    from .posterior import recompute_confidence
+                    recompute_confidence(_conn, sorted(_point_ids), now_iso=_ts)
+                except Exception:
+                    pass
+            _conn.commit()
+        finally:
+            _conn.close()
+    except Exception:
+        return
+
+
 def _scoped_candidate_limit(
     conn: Any,
     top_k: int,
@@ -462,6 +539,7 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
                 hits = enrich_query_hits(conn, query, hits)
             except Exception:
                 pass
+        _record_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(raw_query or query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(raw_query or query, hits)
@@ -646,6 +724,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                         pass
                     hits = filter_hits_by_zone(conn, hits, zones, subzones)[:top_k]
             hits = enrich_query_hits(conn, query, hits)
+        _record_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(query, hits)
@@ -788,7 +867,10 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                        "substr(COALESCE(rt.user_prompt,''),1,240) "
                        "FROM rag_chunks_fts f JOIN rag_chunks rc ON rc.id=f.rowid "
                        "JOIN raw_turns rt ON rt.id=rc.raw_turn_id "
-                       "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' ")
+                       "LEFT JOIN distilled_points dp ON dp.raw_turn_id = rt.id AND dp.id = rc.point_id "
+                       "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' "
+                       "AND COALESCE(rc.deleted_at,'')='' "
+                       "AND (dp.id IS NULL OR COALESCE(dp.deleted_at,'')='') ")
                 params: list[Any] = [match]
                 if zone:
                     sql += "AND rt.zone=? "
@@ -969,10 +1051,19 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         sc = h.get("snippet_clean") or {}
         point = sc.get("point") or h.get("point") or ""
         text = sc.get("evidence") or h.get("snippet") or h.get("evidence") or point
+        # Q-10 (2026-07-25): citation is the product for a researcher brain.
+        # Every returned source must carry the raw provenance chain
+        # raw_turn -> source_path -> line, so the renderer can show path:line.
+        # Pre-existing legacy path was dropping source_ref at the answer boundary.
+        src_ref = clean_space(h.get("source_ref") or h.get("source_friendly") or "")
         ctx_lines.append(f"[{i}] {_one(point, 160)} — {_one(text, 620)}")
         sources.append({"n": i, "raw_turn_id": h.get("raw_turn_id"),
                         "chunk_id": h.get("chunk_id") or h.get("id"), "zone": h.get("zone"),
                         "score": h.get("score"),
+                        "source_ref": src_ref,
+                        "source_path": h.get("source_path"),
+                        "source_line_start": h.get("source_line_start"),
+                        "writer": h.get("writer"),
                         "snippet": _one(text, 220)})
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
                   "được cung cấp — không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
@@ -983,33 +1074,60 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     # '/no_think' soft-switch is NOT honored by this template — the
     # chat_template_kwargs flag is, verified against llama-server 8088).
     user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
-    # Backend selection (2026-07-18 cloud-only): default follows the standing
-    # gen backend marker (qgen_backend.json). When Anh removes local Qwen the
-    # marker is cli/api, so query auto-uses cloud; body.backend still overrides
-    # (e.g. explicit "local" for a private one-off). Empty/unknown -> local.
-    backend = clean_space(body.get("backend") or "").lower()
-    if not backend:
-        try:
-            _gb = json.loads((HOME / "qsleep" / "ledger" / "qgen_backend.json").read_text(encoding="utf-8"))
-            backend = str(_gb.get("backend") or "local").lower()
-        except Exception:
-            backend = "local"
-    if backend not in ("local", "api", "cli", "commandcode", "council"):
-        backend = "local"
+    # Ask is always Librarian retrieval first; inference then follows one explicit
+    # pipeline slot. The selected QNight/QSleep slot owns backend, model, and API key.
+    model_target = clean_space(body.get("model_target") or body.get("target") or "qnight").lower()
+    if model_target not in ("qnight", "qsleep"):
+        return {"ok": False, "result": "error", "error_name": "ASK_TARGET_INVALID",
+                "error": "model_target must be qnight or qsleep"}
+    try:
+        _slot_name = "qsleep_backend.json" if model_target == "qsleep" else "qnight_backend.json"
+        _slot = json.loads((HOME / "qsleep" / "ledger" / _slot_name).read_text(encoding="utf-8"))
+        if not isinstance(_slot, dict):
+            _slot = {}
+    except Exception:
+        _slot = {}
+    slot_backend = clean_space(_slot.get("backend") or "").lower()
+    slot_model = clean_space(_slot.get("model") or "")
+    backend = clean_space(body.get("backend") or "auto").lower()
+    if backend == "auto":
+        backend = slot_backend
+    if backend == "commandcode":
+        backend = "cli"
+    if backend not in ("local", "api", "cli", "council"):
+        return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
+                "error": "backend must be auto, local, api, or cli",
+                "model_target": model_target}
+    if backend in ("api", "cli") and not slot_model:
+        return {"ok": False, "result": "error", "error_name": "ASK_MODEL_NOT_CONFIGURED",
+                "error": f"{model_target} has no configured model",
+                "model_target": model_target, "backend": backend}
+    try:
+        _cloud_only = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+    except Exception:
+        _cloud_only = False
+    if _cloud_only and backend == "local":
+        return {"ok": False, "result": "error", "error_name": "MODE_CLOUD_ONLY",
+                "error": ("backend=local is unavailable: this ToolQ build is cloud-only and "
+                          "there is no local Qwen. Use backend=api (or cli).")}
+    if backend == "council":
+        # Q3-4: "council" passed validation and then fell into the else branch below,
+        # which POSTs an OpenAI chat payload to :8088 and parses the reply as a council
+        # response - so it deterministically failed or mis-parsed. Fail loudly instead of
+        # pretending the route exists.
+        return {"ok": False, "result": "error", "error_name": "BACKEND_NOT_IMPLEMENTED",
+                "error": ("backend=council is not wired to the orchestrator council "
+                          "endpoint yet; use backend=api or cli.")}
     if backend == "commandcode":
         backend = "cli"  # legacy alias -> route through the gen gateway
     headers = {"Content-Type": "application/json"}
     api_model = ""  # legacy downstream fallback; gateway/qwen set resp["model"]
     if backend in ("api", "cli"):
-        # api/cli route through the Q Agent generation gateway (:8090) — the SAME
-        # endpoint QNight uses. api = LTNAI direct (deepseek-v4-pro); cli = commandcode
-        # CLI (per-query model override via cc_model, e.g. laguna-s-2.1-free).
+        # Route inference through the explicitly selected QNight/QSleep slot.
         url = "http://127.0.0.1:8090/v1/chat/completions"
         headers["X-QGen-Backend"] = backend
-        if backend == "cli":
-            _ccm = clean_space(body.get("cc_model") or "")
-            if _ccm:
-                headers["X-QGen-Model"] = _ccm
+        headers["X-QGen-Target"] = model_target
+        headers["X-QGen-Model"] = slot_model
         payload = {"model": "q",
                    "messages": [{"role": "system", "content": sys_prompt},
                                 {"role": "user", "content": user_prompt}],
@@ -1069,9 +1187,13 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         model_used = resp.get("model") or ("qwen-local" if backend == "local" else api_model)
         usage = resp.get("usage")
     log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
-               "backend": backend, "answer_chars": len(answer)})
+               "retrieval": "librarian/pre_search", "backend": backend,
+               "model_target": model_target, "model": model_used,
+               "answer_chars": len(answer)})
     return {"ok": True, "result": "answer", "answer": answer.strip(),
-            "sources": sources, "question": question, "backend": backend,
+            "sources": sources, "question": question,
+            "retrieval": "librarian/pre_search", "backend": backend,
+            "model_target": model_target, "configured_model": slot_model or model_used,
             "model": model_used, "usage": usage,
             "graph_status": (pre or {}).get("graph_status"),
             "elapsed_ms": int((time.perf_counter() - start) * 1000)}

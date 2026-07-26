@@ -239,6 +239,20 @@ class TestProviderServiceTransactional(TempHomeCase):
         self.assertTrue(out["secret"]["configured"])
         self.assertEqual(svc.config_store.load()["model"], "glm-5.2")
 
+    def test_target_configs_and_keys_are_isolated(self):
+        tr = FakeTransport()
+        tr.set("GET", "/models", 200, models_body(["night-model", "sleep-model"]))
+        tr.set("POST", "/chat/completions", 200, chat_body())
+        svc = self._svc(tr)
+        svc.save_config_transactional(base_url="https://api.example.com/v1",
+                                      model="night-model", submitted_key="sk-night",
+                                      target="qnight")
+        svc.save_config_transactional(base_url="https://api.example.com/v1",
+                                      model="sleep-model", submitted_key="sk-sleep",
+                                      target="qsleep")
+        self.assertEqual(svc.status("qnight")["model"], "night-model")
+        self.assertEqual(svc.status("qsleep")["model"], "sleep-model")
+
     def test_save_config_model_missing_keeps_old_config_and_secret(self):
         tr = FakeTransport()
         tr.set("GET", "/models", 200, models_body(["another-model"]))

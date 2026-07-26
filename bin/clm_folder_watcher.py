@@ -1,5 +1,5 @@
-#!/usr/bin/env python3
-"""clm_folder_watcher.py — polls watched_folders table for changes, re-ingests
+﻿#!/usr/bin/env python3
+"""clm_folder_watcher.py â€” polls watched_folders table for changes, re-ingests
 changed/new files, soft-deletes removed files, applies TTL auto-delete.
 
 Runs as a scheduled task (every 10 min). Reads watched_folders from the MAIN
@@ -18,6 +18,8 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from clm_lib.schema import ensure_schema, soft_delete_subtree
 
 MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
 ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
@@ -175,6 +177,12 @@ def ingest_file(
                     "WHERE id=?",
                     (session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ts, zone, row_id),
                 )
+                # FixQ-2607: this branch only fires on an exact content_hash match, i.e.
+                # the chunk text is byte-identical to what was distilled before, so the
+                # derived rows replace_file_atomic() just retired are still valid. Bring
+                # them back instead of leaving the raw turn live with no knowledge
+                # attached and making QNight pay to distil the same text again.
+                revive_derived(conn, row_id)
         if row_id is not None:
             try:
                 conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (row_id,))
@@ -188,40 +196,101 @@ def ingest_file(
     return inserted
 
 
-def _soft_delete_vectors(conn: sqlite3.Connection, ids: list[int], now: str, reason: str) -> None:
-    """F019/F027: uniform soft-delete cascade into the vector layer.
+def reconcile_orphans(conn: sqlite3.Connection, reason: str = "folder_watcher: orphan of deleted raw_turn") -> dict:
+    """Soft-delete derived rows whose raw_turn is already deleted.
 
-    vector_chunks / vector_chunks_v2 carry raw_turn_id directly;
-    vector_chunks_semantic only links via chunk_id -> rag_chunks. Tables that
-    predate the deleted_at migration are tolerated (OperationalError pass) —
-    the one-time DB migration adds the columns."""
-    placeholders = ",".join("?" for _ in ids)
-    for vc_tbl in ("vector_chunks", "vector_chunks_v2"):
+    soft_delete_source()/apply_ttl() cascade only over the ids THEY delete. Any raw
+    turn retired by someone else - a noise purge, a zone migration, an older watcher
+    build without the cascade - left its distilled_points / rag_chunks / vectors LIVE,
+    so retrieval kept serving knowledge derived from content that no longer exists.
+    Measured 2026-07-24 before this landed: 6762 orphaned points, 6761 orphaned chunks,
+    190 orphaned v2 vectors.
+
+    Idempotent and cheap: after the first pass each scan finds nothing.
+    """
+    now = utc_now()
+    stats: dict[str, int] = {}
+    # Count with a SELECT rather than trusting cur.rowcount: on the first live run the
+    # UPDATEs retired 6762 + 6761 + 190 rows while rowcount reported 0, which would have
+    # made every sweep look like a no-op in the scan stats.
+    for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2"):
         try:
+            n = conn.execute(
+                f"SELECT COUNT(*) FROM {tbl} WHERE deleted_at IS NULL AND raw_turn_id IN "
+                f"(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)").fetchone()[0]
+            if n:
+                conn.execute(
+                    f"UPDATE {tbl} SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
+                    f"WHERE deleted_at IS NULL AND raw_turn_id IN "
+                    f"(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)",
+                    (now, reason),
+                )
+            stats[tbl] = int(n or 0)
+        except sqlite3.OperationalError:
+            stats[tbl] = 0  # table or column absent on this schema version
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM vector_chunks_semantic WHERE deleted_at IS NULL AND chunk_id IN "
+            "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL)").fetchone()[0]
+        if n:
             conn.execute(
-                f"UPDATE {vc_tbl} SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
-                f"WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL",
-                (now, reason, *ids),
+                "UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
+                "WHERE deleted_at IS NULL AND chunk_id IN "
+                "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL)",
+                (now, reason),
             )
+        stats["vector_chunks_semantic"] = int(n or 0)
+    except sqlite3.OperationalError:
+        stats["vector_chunks_semantic"] = 0
+    try:
+        conn.execute(
+            "DELETE FROM zone_index WHERE raw_turn_id IN "
+            "(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute(
+            "DELETE FROM rag_chunks_fts WHERE rowid IN "
+            "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL)")
+    except sqlite3.OperationalError:
+        pass
+    stats["total"] = sum(v for k, v in stats.items() if k != "total")
+    return stats
+
+
+def revive_derived(conn: sqlite3.Connection, raw_turn_id: int) -> int:
+    """Bring back the derived rows the watcher itself retired for one raw turn.
+
+    replace_file_atomic() soft-deletes every row of a source and re-ingests it. Chunks
+    whose text did not change hash-match the existing row, so raw_turns is revived
+    (deleted_at=NULL) while its distilled_points stayed deleted - the raw turn went
+    live with its knowledge missing, and QNight then paid to distil identical text
+    again. Measured 849 raw turns in that state.
+
+    Only rows retired by the folder watcher are revived: a deliberate noise purge
+    (deleted_by='herm' and friends) must stay purged.
+    """
+    revived = 0
+    for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2"):
+        try:
+            cur = conn.execute(
+                f"UPDATE {tbl} SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                f"WHERE raw_turn_id=? AND deleted_at IS NOT NULL AND deleted_by='folder_watcher'",
+                (raw_turn_id,),
+            )
+            revived += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         except sqlite3.OperationalError:
             pass
     try:
         conn.execute(
-            f"UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
-            f"WHERE chunk_id IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders})) "
-            f"AND deleted_at IS NULL",
-            (now, reason, *ids),
+            "UPDATE vector_chunks_semantic SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+            "WHERE deleted_at IS NOT NULL AND deleted_by='folder_watcher' AND chunk_id IN "
+            "(SELECT id FROM rag_chunks WHERE raw_turn_id=? AND deleted_at IS NULL)",
+            (raw_turn_id,),
         )
     except sqlite3.OperationalError:
-        # pre-migration schema: no deleted_at on semantic — hard-delete to stay clean
-        try:
-            conn.execute(
-                f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN "
-                f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}))",
-                ids,
-            )
-        except sqlite3.OperationalError:
-            pass
+        pass
+    return revived
 
 
 def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | None) -> int:
@@ -243,18 +312,10 @@ def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | N
         params).fetchall()]
     if not ids:
         return 0
-    now = utc_now()
-    placeholders = ",".join("?" for _ in ids)
-    reason = "folder_watcher: source file removed"
-    conn.execute(f"UPDATE raw_turns SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE id IN ({placeholders})", (now, reason, *ids))
-    conn.execute(f"UPDATE distilled_points SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
-    conn.execute(f"UPDATE rag_chunks SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
-    _soft_delete_vectors(conn, ids, now, reason)
-    conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({placeholders})", ids)
-    try:
-        conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL)", ids)
-    except sqlite3.OperationalError:
-        pass
+    soft_delete_subtree(
+        conn, raw_turn_ids=ids, actor="folder_watcher",
+        reason="folder_watcher: source file removed",
+    )
     return len(ids)
 
 
@@ -317,17 +378,8 @@ def apply_ttl(
     ]
     if not ids:
         return 0
-    placeholders = ",".join("?" for _ in ids)
     reason = f"folder_watcher: TTL {ttl_hours}h expired and source missing"
-    conn.execute(f"UPDATE raw_turns SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE id IN ({placeholders})", (now, reason, *ids))
-    conn.execute(f"UPDATE distilled_points SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
-    conn.execute(f"UPDATE rag_chunks SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", (now, reason, *ids))
-    _soft_delete_vectors(conn, ids, now, reason)
-    conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({placeholders})", ids)
-    try:
-        conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL)", ids)
-    except sqlite3.OperationalError:
-        pass
+    soft_delete_subtree(conn, raw_turn_ids=ids, actor="folder_watcher", reason=reason)
     return len(ids)
 
 
@@ -531,9 +583,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         return stats
 
     try:
-        # ensure tables exist
-        folder_db.execute("CREATE TABLE IF NOT EXISTS zone_index(raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT, ingested_at TEXT NOT NULL, PRIMARY KEY(raw_turn_id, zone))")
-        folder_db.execute("CREATE TABLE IF NOT EXISTS watched_folders(path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL, subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1, auto_delete_after_hours INTEGER, added_at TEXT NOT NULL, last_scanned_at TEXT)")
+        ensure_schema(folder_db)
 
         project = os.path.basename(path)
         recursive_bool = bool(recursive)
@@ -599,6 +649,13 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 folder_db, zone, path, int(ttl), set(current_files)
             )
 
+        # FixQ-2607: sweep derived rows that outlived their raw turn. The per-source
+        # cascades only cover the ids they delete themselves, so anything retired by
+        # another actor kept feeding retrieval stale knowledge. Runs on every scan and
+        # is idempotent, so "watcher saw new data" now also means "stale data is gone".
+        if not dry_run:
+            stats["orphans_cleaned"] = reconcile_orphans(folder_db).get("total", 0)
+
         if not dry_run:
             # Keep the scan and its timestamp on one connection. Updating through
             # main_conn can leave a second write transaction open when this is the
@@ -630,7 +687,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if not args.dry_run:
-        # F022: overlap guard — one folder-watch run at a time.
+        # F022: overlap guard â€” one folder-watch run at a time.
         from clm_lib.runlock import acquire_singleton_lock
         if acquire_singleton_lock("folder_watcher") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher"}))
@@ -655,11 +712,7 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
 
-    # ensure watched_folders exists in main DB
-    try:
-        conn.execute("CREATE TABLE IF NOT EXISTS watched_folders(path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL, subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1, auto_delete_after_hours INTEGER, added_at TEXT NOT NULL, last_scanned_at TEXT)")
-    except sqlite3.OperationalError:
-        pass
+    ensure_schema(conn)
 
     rows = conn.execute(
         "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders"

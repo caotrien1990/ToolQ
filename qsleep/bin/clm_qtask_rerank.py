@@ -130,6 +130,7 @@ def rank_qwen(url, q, frags, timeout=120):
                or os.environ.get("QSLEEP_DISTILL_BACKEND", "").strip().lower())
     if backend in ("api", "cli"):
         headers["X-QGen-Backend"] = backend
+        headers["X-QGen-Target"] = ("qnight" if os.environ.get("QNIGHT_MODEL", "").strip() else "qsleep")
     if model != "q":
         headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")

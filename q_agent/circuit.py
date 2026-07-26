@@ -57,6 +57,17 @@ class CircuitBreaker:
             self.consecutive_transient = 0
             self._probe_inflight = False
 
+    def reset(self) -> dict[str, Any]:
+        """Clear the latch so the next request performs a live upstream trial."""
+        with self._lock:
+            previous = self.snapshot()
+            self.state = CLOSED
+            self.reason = None
+            self.opened_at = None
+            self.open_until = None
+            self.consecutive_transient = 0
+            self._probe_inflight = False
+            return previous
     def record_failure(self, failure_class: str) -> None:
         with self._lock:
             if failure_class in (RATE_LIMITED, BAD_OUTPUT):

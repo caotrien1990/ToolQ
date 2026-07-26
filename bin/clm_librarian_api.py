@@ -88,6 +88,7 @@ from clm_lib.cache import (
     set_zone_taxonomy_cache,
 )
 from clm_lib.store import _connect_db_path, connect, connect_readonly
+from clm_lib.schema import ensure_schema
 
 # STT-18: in-process observability for fail-open log_event. These let /health
 # reveal silent audit-logging failures without crashing the request path.
@@ -125,30 +126,8 @@ sys.modules[__name__].__class__ = _CacheShimModule
 
 
 def _seed_zones_table(conn: sqlite3.Connection) -> None:
-    """Create zones table and seed the built-in taxonomy if not present."""
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS zones (
-            name TEXT PRIMARY KEY,
-            description TEXT,
-            subzones_json TEXT NOT NULL DEFAULT '[]',
-            auto_update INTEGER NOT NULL DEFAULT 0,
-            rank INTEGER NOT NULL DEFAULT 9,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS watched_folders (
-            path TEXT PRIMARY KEY,
-            db_path TEXT NOT NULL,
-            zone TEXT NOT NULL,
-            subzone TEXT,
-            recursive INTEGER NOT NULL DEFAULT 1,
-            auto_delete_after_hours INTEGER,
-            added_at TEXT NOT NULL,
-            last_scanned_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_watched_folders_zone ON watched_folders(zone);
-        """
-    )
+    """Seed the built-in taxonomy after canonical schema migration."""
+    ensure_schema(conn)
     now_ts = utc_now()
     conn.executemany(
         "INSERT OR IGNORE INTO zones(name, description, subzones_json, auto_update, rank, created_at) VALUES(?,?,?,?,?,?)",
@@ -514,116 +493,19 @@ def ensure_bin_path() -> None:
 
 
 def ensure_api_tables(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS zones (
-            name TEXT PRIMARY KEY,
-            description TEXT,
-            subzones_json TEXT NOT NULL DEFAULT '[]',
-            auto_update INTEGER NOT NULL DEFAULT 0,
-            rank INTEGER NOT NULL DEFAULT 9,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS watched_folders (
-            path TEXT PRIMARY KEY,
-            db_path TEXT NOT NULL,
-            zone TEXT NOT NULL,
-            subzone TEXT,
-            recursive INTEGER NOT NULL DEFAULT 1,
-            auto_delete_after_hours INTEGER,
-            added_at TEXT NOT NULL,
-            last_scanned_at TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_watched_folders_zone ON watched_folders(zone);
-        CREATE TABLE IF NOT EXISTS rule_bridge_index (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source_path TEXT NOT NULL UNIQUE,
-            scope TEXT NOT NULL,
-            sha256 TEXT NOT NULL,
-            mtime_epoch REAL NOT NULL,
-            size INTEGER NOT NULL,
-            indexed_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_rule_bridge_scope ON rule_bridge_index(scope);
-        CREATE TABLE IF NOT EXISTS schema_versions (
-            version INTEGER PRIMARY KEY,
-            applied_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS zone_index (
-            raw_turn_id INTEGER NOT NULL,
-            zone TEXT NOT NULL,
-            subzone TEXT,
-            ingested_at TEXT NOT NULL,
-            PRIMARY KEY(raw_turn_id, zone)
-        );
-        CREATE INDEX IF NOT EXISTS idx_zone_index_zone_subzone ON zone_index(zone, subzone);
-        CREATE INDEX IF NOT EXISTS idx_zone_index_subzone ON zone_index(subzone);
-        """
-    )
-    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    ensure_schema(conn)
     migration_version = 2026062801
-    migration_applied = (
-        "schema_versions" in tables
-        and conn.execute(
-            "SELECT 1 FROM schema_versions WHERE version = ?",
-            (migration_version,),
-        ).fetchone() is not None
-    )
-    if "raw_turns" in tables:
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_turns)").fetchall()}
-        added_zone = False
-        added_source_type = False
-        if "zone" not in cols:
-            conn.execute("ALTER TABLE raw_turns ADD COLUMN zone TEXT DEFAULT 'Z3'")
-            cols.add("zone")
-            added_zone = True
-        if "source_type" not in cols:
-            conn.execute("ALTER TABLE raw_turns ADD COLUMN source_type TEXT DEFAULT 'manual'")
-            cols.add("source_type")
-            added_source_type = True
-        added_zone_metadata_columns = added_zone or added_source_type
-        if not migration_applied or added_zone_metadata_columns:
-            if added_zone_metadata_columns:
-                conn.execute(
-                    "UPDATE raw_turns SET zone='Z1', source_type='session' "
-                    "WHERE writer IN ('claude','codex') "
-                    "AND COALESCE(NULLIF(TRIM(zone),''),'Z3')='Z3' "
-                    "AND COALESCE(NULLIF(TRIM(source_type),''),'manual')='manual'"
-                )
-                conn.execute(
-                    "UPDATE raw_turns SET zone='Z2', source_type='capture' "
-                    "WHERE writer='A' "
-                    "AND COALESCE(NULLIF(TRIM(zone),''),'Z3')='Z3' "
-                    "AND COALESCE(NULLIF(TRIM(source_type),''),'manual')='manual'"
-                )
-            else:
-                conn.execute(
-                    "UPDATE raw_turns SET zone='Z1', source_type='session' "
-                    "WHERE writer IN ('claude','codex') "
-                    "AND COALESCE(NULLIF(TRIM(zone),''),'')='' "
-                    "AND COALESCE(NULLIF(TRIM(source_type),''),'')=''"
-                )
-                conn.execute(
-                    "UPDATE raw_turns SET zone='Z2', source_type='capture' "
-                    "WHERE writer='A' "
-                    "AND COALESCE(NULLIF(TRIM(zone),''),'')='' "
-                    "AND COALESCE(NULLIF(TRIM(source_type),''),'')=''"
-                )
-            now = utc_now()
-            ingested_expr = "COALESCE(created_at, ?)" if "created_at" in cols else "?"
-            conn.execute(
-                "INSERT OR IGNORE INTO zone_index(raw_turn_id, zone, subzone, ingested_at) "
-                f"SELECT id, COALESCE(NULLIF(TRIM(zone), ''), 'Z3'), NULL, {ingested_expr} FROM raw_turns",
-                (now,),
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES(?, ?)",
-                (migration_version, utc_now()),
-            )
-    # Seed the built-in zone taxonomy if not yet present.
+    applied = {int(r[0]) for r in conn.execute("SELECT version FROM schema_versions")}
+    if migration_version not in applied and "raw_turns" in {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+        now = utc_now()
+        conn.execute(
+            "INSERT OR IGNORE INTO zone_index(raw_turn_id, zone, subzone, ingested_at) "
+            "SELECT id, COALESCE(NULLIF(TRIM(zone), ''), 'Z3'), NULL, COALESCE(created_at, ?) FROM raw_turns",
+            (now,),
+        )
+        conn.execute("INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES(?, ?)", (migration_version, now))
     _seed_zones_table(conn)
     conn.commit()
-
 
 FILTER_TABLES = ("raw_turns", "distilled_points", "rag_chunks", "vector_chunks")
 
@@ -633,45 +515,8 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def ensure_filter_schema(conn: sqlite3.Connection) -> None:
-    """Idempotent migration: soft-delete columns, filter_events table, indexes."""
-    for table in FILTER_TABLES:
-        cols = _table_columns(conn, table)
-        for col in ("deleted_at", "deleted_by", "deleted_reason"):
-            if col not in cols:
-                conn.execute(
-                    f"ALTER TABLE {quote_ident(table)} ADD COLUMN {quote_ident(col)} TEXT"
-                )
-        conn.execute(
-            f"CREATE INDEX IF NOT EXISTS {quote_ident('idx_' + table + '_deleted_at')} "
-            f"ON {quote_ident(table)}({quote_ident('deleted_at')})"
-        )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS filter_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_id TEXT NOT NULL UNIQUE,
-            action TEXT NOT NULL,
-            actor TEXT,
-            reason TEXT,
-            query TEXT,
-            match_json TEXT,
-            affected_json TEXT,
-            affected_count INTEGER DEFAULT 0,
-            created_at TEXT NOT NULL,
-            undone_at TEXT,
-            undone_by TEXT
-        )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_filter_events_action ON filter_events(action)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_filter_events_created ON filter_events(created_at)")
-    conn.execute(
-        "INSERT INTO schema_versions(version, applied_at) "
-        "SELECT 2, ? WHERE NOT EXISTS (SELECT 1 FROM schema_versions WHERE version = 2)",
-        (utc_now(),),
-    )
+    ensure_schema(conn)
     conn.commit()
-
 
 def _int_list(values: Any) -> list[int]:
     out: list[int] = []
@@ -1026,7 +871,7 @@ def refresh_rule_bridge(conn: sqlite3.Connection) -> dict[str, int]:
     return {"seen": seen, "updated": updated, "purged": purged}
 
 
-# ── A_Q Phase 4 Step 19: BM25 shadow helpers ──────────────────────────────
+# â”€â”€ A_Q Phase 4 Step 19: BM25 shadow helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # SUSPECT-3 hardening (defense-in-depth): unicode quote homoglyphs are not in
 # the term regex charset today, but strip them anyway so the per-term quote
 # wrapping below can never be broken by a charset change.
@@ -1256,7 +1101,7 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
         return []
 
 
-# ── A_Q Phase 4 Step 20: graph-aware /pre_search (advisory, fail-open) ──────
+# â”€â”€ A_Q Phase 4 Step 20: graph-aware /pre_search (advisory, fail-open) â”€â”€â”€â”€â”€â”€
 _GRAPH_CODE_TERM_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
@@ -2295,10 +2140,10 @@ _BROWSE_HTML = '''<!doctype html>
 <div class="system-popover">
 <p class="system-popover__title">Trạng thái dịch vụ</p>
 <div class="server-status" role="status" aria-live="polite">
-<span class="srv unknown" id="srv-8088"><span class="srv-name">Qwen 8088</span><span class="srv-dot" aria-hidden="true">●</span></span>
-<span class="srv unknown" id="srv-8089"><span class="srv-name">BGE-M3 8089</span><span class="srv-dot" aria-hidden="true">●</span></span>
-<span class="srv unknown" id="srv-8082"><span class="srv-name">Q API 8082</span><span class="srv-dot" aria-hidden="true">●</span></span>
-<span class="srv unknown" id="srv-8090"><span class="srv-name">Gen API/CLI 8090</span><span class="srv-dot" aria-hidden="true">●</span></span>
+<span class="srv unknown" id="srv-8088"><span class="srv-name">Qwen 8088</span><span class="srv-dot" aria-hidden="true">â—</span></span>
+<span class="srv unknown" id="srv-8089"><span class="srv-name">BGE-M3 8089</span><span class="srv-dot" aria-hidden="true">â—</span></span>
+<span class="srv unknown" id="srv-8082"><span class="srv-name">Q API 8082</span><span class="srv-dot" aria-hidden="true">â—</span></span>
+<span class="srv unknown" id="srv-8090"><span class="srv-name">Gen API/CLI 8090</span><span class="srv-dot" aria-hidden="true">â—</span></span>
 <span class="srv-progress" id="srv-distill"><span class="srv-name">Distill kho</span><span class="srv-meter" aria-hidden="true"><span class="srv-meter__fill" id="srvDistillFill"></span></span><b class="srv-pct" id="srvDistillPct">—</b></span>
 <span class="last-update" id="srv-update" aria-hidden="true">Chưa cập nhật</span>
 </div>
@@ -2319,19 +2164,21 @@ _BROWSE_HTML = '''<!doctype html>
 <main class="layout" id="layoutRoot" tabindex="-1">
 <section class="workspace-intro" id="workspace-main" tabindex="-1" aria-labelledby="workspaceTitle"><h2 id="workspaceTitle">Bộ nhớ</h2><p id="workspaceDescription">Hỏi, tìm và rà soát tri thức đã lưu.</p></section>
 <div class="main-col">
-<section class="card" data-panel="ask" id="panel-ask"><h2>Ask — Second Brain</h2>
-<div class="form-row"><textarea id="askQ" placeholder="Ví dụ: Council routing hoạt động thế nào?"></textarea></div>
+<section class="card" data-panel="ask" id="panel-ask"><h2>H&#7887;i &#273;&#225;p &mdash; Th&#7911; th&#432;</h2>
+<div class="status-grid"><div class="status-item"><span>Truy xu&#7845;t</span><b>Th&#7911; th&#432; / pre_search</b></div><div class="status-item"><span>Model tr&#7843; l&#7901;i</span><b id="askRouteSummary">&#272;ang t&#7843;i c&#7845;u h&#236;nh...</b></div></div>
+<div class="form-row"><textarea id="askQ" placeholder="V&#237; d&#7909;: Council routing ho&#7841;t &#273;&#7897;ng th&#7871; n&#224;o?"></textarea></div>
 <div class="form-row">
-<select id="askZone"><option value="">Tất cả vùng</option></select>
-<input id="askK" type="number" value="6" min="1" max="10" title="Số nguồn ngữ cảnh">
-<select id="askBackend" title="Local = Qwen rieng tu (:8088). API = LTNAI deepseek-v4-pro (:8090). CLI = CommandCode CLI (:8090, mac dinh laguna-s-2.1-free FREE)" onchange="document.getElementById('askCcModel').style.display=this.value==='cli'?'':'none'">
-<option value="cli" selected>CLI (laguna-s-2.1-free FREE)</option>
-<option value="api">API (LTNAI deepseek-v4-pro)</option>
-<option value="local">Local (Qwen - thu cong/tat)</option>
+<select id="askZone"><option value="">T&#7845;t c&#7843; v&#249;ng</option></select>
+<input id="askK" type="number" value="6" min="1" max="10" title="S&#7889; ngu&#7891;n ng&#7919; c&#7843;nh">
+<select id="askTarget" title="Ch&#7885;n model slot &#273;&#7897;c l&#7853;p cho ph&#7847;n tr&#7843; l&#7901;i" onchange="loadAskRoute()">
+<option value="qnight" selected>Model QNight</option>
+<option value="qsleep">Model QSleep</option>
 </select>
-<select id="askCcModel" title="Model cho CLI backend">
-<option value="laguna-s-2.1-free" selected>laguna-s-2.1-free (FREE)</option>
-<option value="deepseek/deepseek-v4-pro">deepseek-v4-pro (paid)</option>
+<select id="askBackend" title="Auto d&#249;ng &#273;&#250;ng backend &#273;&#227; c&#7845;u h&#236;nh trong slot" onchange="loadAskRoute()">
+<option value="auto" selected>Auto (theo slot)</option>
+<option value="api">API</option>
+<option value="cli">CommandCode</option>
+<option value="local">Local Qwen</option>
 </select>
 <button class="btn btn-primary" onclick="doAsk()" id="askBtn">Ask</button>
 </div>
@@ -2510,7 +2357,7 @@ function _tile(label,o){o=o||{};const st=o.state||'idle';
  if(o.chip)h+='<span class="chip chip--'+(o.chipTone||'idle')+'">'+esc(o.chip)+'</span>';
  h+='</div>';
  if(o.value!=null)h+='<div class="metric-tile__value">'+o.value+'</div>';
- if(o.pct!=null){const p=Math.max(0,Math.min(100,o.pct));h+='<div class="meter'+(st==='run'?' meter--live':'')+'"><span class="meter__fill" style="width:'+p+'%"></span></div>';}
+        if(o.pct!=null){const p=Math.max(0,Math.min(100,o.pct));h+='<div class="meter'+(st==='run'?' meter--live':'')+'"><span class="meter__fill" style="--pct:'+p+'%"></span></div>';}
  if(o.sub)h+='<div class="metric-tile__sub">'+o.sub+'</div>';
  return h+'</div>';}
 function _distillHero(dist){
@@ -2590,7 +2437,7 @@ async function loadProgress(){
 }
 async function loadMode(){const d=await post('/ops_mode_status',{});const badge=document.getElementById('modebadge');if(!d.ok){badge.textContent='mode: STALE';badge.title=d.error||'mode status failed';badge.className='badge badge-warn';return;}const st=d.state||{};badge.textContent='mode: '+(st.mode||'?')+' | llama:'+(d.llama_alive?'on':'off')+(d.job_running?' | JOB':'');badge.title='';}
 async function loadDiagnostics(){const box=document.getElementById('diagSummary');const out=document.getElementById('diagOut');box.innerHTML='<div class="status-item muted">Đang kiểm tra...</div>';const d=await post('/maintenance_diagnostics',{});out.textContent=JSON.stringify(d,null,2);const coverage=d.coverage||{};const orphans=d.orphans||{};const cards=[['Trạng thái',d.status||'?'],['Raw',((d.counts||{}).raw_turns||0)],['Unknown source',((d.contamination||{}).unknown_source||0)],['Orphan total',((d.contamination||{}).orphan_total||0)]];for(const key of Object.keys(orphans)){if(orphans[key])cards.push(['orphan '+key,orphans[key]])}for(const key of Object.keys(coverage)){const m=coverage[key]||{};cards.push([key,m.ratio==null?'n/a':Math.round(m.ratio*100)+'%'])}const fk=(d.foreign_key_violations||{}).count||0;if(fk)cards.push(['FK violations',fk]);let banner='';const why=(d.failures&&d.failures.length?d.failures.join(', '):'')||d.error||((d.schema_issues||[]).join(', '));if(!d.ok||d.status==='failed'){banner='<div class="status-item qw">FAILED: '+esc(why||'integrity failure')+'</div>'}else if(d.status==='degraded'){banner='<div class="status-item qw">DEGRADED: '+esc(why||'coverage below threshold')+'</div>'}box.innerHTML=banner+cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>'}).join('')}
-async function qaLoad(){const box=document.getElementById('qaSummary');const out=document.getElementById('qaOut');box.innerHTML='<div class="status-item muted">Đang tải...</div>';const d=await post('/qagent_status',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok){box.innerHTML='<div class="status-item qw">FAIL: '+esc(d.error||d.error_name||'không rõ')+(d.hint?' — '+esc(d.hint):'')+'</div>';return}const p=d.provider||{};const sec=p.secret||{};const gw=d.gateway||{};const cards=[['Provider',(p.configured?'ĐÃ cấu hình':'chưa cấu hình')],['Model',p.model||'—'],['Key',sec.configured?('có '+(sec.fingerprint||'')):'chưa có'],['Circuit',(p.circuit||{}).state||'?'],['Gateway :8088',gw.running?('ON port '+gw.port):'off'],['Readiness',d.readiness||'?']];box.innerHTML=cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>';}).join('');const base=document.getElementById('qaBase');if(base&&p.base_url)base.value=p.base_url;await qaModels(p.model||'')}
+async function qaLoad(){const box=document.getElementById('qaSummary');const out=document.getElementById('qaOut');box.innerHTML='<div class="status-item muted">Đang tải...</div>';const d=await post('/qagent_status',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok){box.innerHTML='<div class="status-item qw">FAIL: '+esc(d.error||d.error_name||'không rõ')+(d.hint?' — '+esc(d.hint):'')+'</div>';return}const p=d.provider||{};const sec=p.secret||{};const gw=d.gateway||{};const cards=[['Provider',(p.configured?'Đã cấu hình':'chưa cấu hình')],['Model',p.model||'—'],['Key',sec.configured?('có '+(sec.fingerprint||'')):'chưa có'],['Circuit',(p.circuit||{}).state||'?'],['Gateway :8088',gw.running?('ON port '+gw.port):'off'],['Readiness',d.readiness||'?']];box.innerHTML=cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>';}).join('');const base=document.getElementById('qaBase');if(base&&p.base_url)base.value=p.base_url;await qaModels(p.model||'')}
 async function qaModels(preferred){const out=document.getElementById('qaOut');out.textContent='Đang lấy catalog...';const d=await post('/qagent_models',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok)return;const sel=document.getElementById('qaModel');const cur=preferred||sel.value;sel.innerHTML='';(d.models||[]).forEach(function(m){const o=document.createElement('option');o.value=m;o.textContent=m;sel.appendChild(o)});if(cur&&Array.from(sel.options).some(function(o){return o.value===cur}))sel.value=cur}
 async function qaSave(){if(!ToolQWorkbench.methods.validateFields(['qaBase']))return;const base=document.getElementById('qaBase').value.trim();const key=document.getElementById('qaKey').value;const model=(document.getElementById('qaModel').value||'').trim();const out=document.getElementById('qaOut');out.textContent='Đang xác thực key + kiểm tra model + probe generation (§6.1)...';const d=await post('/qagent_save',{base_url:base,key:key,model:model});document.getElementById('qaKey').value='';out.textContent=JSON.stringify(d,null,2);await qaLoad()}
 async function qaProbe(){const out=document.getElementById('qaOut');out.textContent='Đang probe catalog + generation...';const d=await post('/qagent_probe',{});out.textContent=JSON.stringify(d,null,2);await qaLoad()}
@@ -2621,7 +2468,18 @@ async function loadBrowse(){
 function _zoneMeta(z){z=String(z||'?');var m={Z1:'var(--color-graph-zone-1)',Z2:'var(--color-graph-zone-2)',Z3:'var(--color-graph-zone-3)',Z4:'var(--color-graph-zone-4)',Z5:'var(--color-graph-zone-5)',Z6:'var(--color-graph-zone-6)'};return {label:z,color:m[z]||'var(--color-muted)'};}
 function _cleanBody(s){s=String(s==null?'':s);s=s.replace(/^---[\s\S]*?---\s*/,'');s=s.replace(/<\/?[a-z_][^>]*>/gi,' ');var bs=String.fromCharCode(92);s=s.split(bs+'n').join(' ').split(bs+'r').join(' ').split(bs+'t').join(' ');s=s.replace(/\s+/g,' ').trim();return s;}
 function _relTime(iso){if(!iso)return '';var t=Date.parse(iso);if(isNaN(t))return '';var s=Math.floor((Date.now()-t)/1000);if(s<0)s=0;if(s<60)return s+'s trước';var m=Math.floor(s/60);if(m<60)return m+' phút trước';var h=Math.floor(m/60);if(h<24)return h+' giờ trước';return Math.floor(h/24)+' ngày trước';}
-function _conf(c){var pct=Math.round((Number(c)||0)*100);return '<span class="conf" title="độ tin cậy '+pct+'%"><span class="conf-track"><span class="conf-fill" style="width:'+pct+'%"></span></span>'+pct+'%</span>';}
+function _conf(c){var pct=Math.round((Number(c)||0)*100);return '<span class="conf" title="do tin cay '+pct+'%"><span class="conf-track"><span class="conf-fill" style="--pct:'+pct+'%"></span></span>'+pct+'%</span>';}
+function _note(msg){
+  /* Replaces _note(): alert blocks the UI thread, cannot be styled, and is not
+     announced predictably by screen readers. This writes into a polite live region
+     so the message is announced without stealing focus. */
+  var n=document.getElementById("uiNote");
+  if(!n){n=document.createElement("div");n.id="uiNote";n.className="ui-note";
+    n.setAttribute("role","status");n.setAttribute("aria-live","polite");
+    document.body.appendChild(n);}
+  n.textContent=String(msg||"");n.classList.add("ui-note--on");
+  clearTimeout(n._t);n._t=setTimeout(function(){n.classList.remove("ui-note--on");},4000);
+}
 function renderKnowledgeCards(rows){
  if(!rows||!rows.length)return '<div class="muted empty-hint">Chưa có tri thức.</div>';
  return '<div class="kcard-list">'+rows.map(function(r){
@@ -2693,7 +2551,7 @@ async function qpause2(){return qnightAction('/qjobs/pause','Đang tạm dừng 
 async function qresume2(){return qnightAction('/qjobs/resume','Đang tiếp tục QNight')}
 
 async function pipeBackendLoad(target){const box=document.getElementById(target+'BeStat');const d=await post('/qnight_backend',{target:target});if(!d.ok){box.innerHTML='<div class="status-item status-item--error">FAIL: '+esc(d.error||d.error_name||'?')+'</div>';return}const be=d.backend,model=(d.model_id||d.cc_model||'').trim();for(const suffix of ['Local','Api','Cli']){const el=document.getElementById(target+'Be'+suffix);if(el){const active=(suffix==='Local'&&be==='local')||(suffix==='Api'&&be==='api')||(suffix==='Cli'&&be==='cli');el.classList.toggle('btn-primary',active);el.setAttribute('aria-pressed',active?'true':'false')}}const mi=document.getElementById(target+'ModelId');if(mi&&model)mi.value=model;box.innerHTML='<div class="status-item"><span>'+esc(target.toUpperCase())+'</span><b>'+esc(be+(model?' / '+model:''))+'</b></div><div class="status-item"><span>Gateway :8090</span><b>'+(d.gen_gateway_8090_up?'Sẵn sàng':'Ngoại tuyến')+'</b></div>'+(be==='api'?'<div class="status-item"><span>API key</span><b>'+(d.api_key_configured?'Đã lưu':'Chưa có')+'</b></div>':'')}
-async function pipeBackend(target,backend){const model=(document.getElementById(target+'ModelId').value||'').trim(),key=(document.getElementById(target+'ApiKey').value||'').trim();if(backend!=='local'&&!model){alert('Nhập Model ID '+target.toUpperCase()+' trước.');return}const p={target:target,backend:backend};if(backend!=='local')p.model_id=model;if(backend==='api'&&key)p.api_key=key;const d=await post('/qnight_backend',p);const box=document.getElementById(target+'BeStat');if(!d.ok){box.innerHTML='<div class="status-item status-item--error">Không thể chuyển: '+esc(d.error||d.error_name||'?')+'</div>';return}if(key)document.getElementById(target+'ApiKey').value='';await pipeBackendLoad(target)}
+async function pipeBackend(target,backend){const model=(document.getElementById(target+'ModelId').value||'').trim(),key=(document.getElementById(target+'ApiKey').value||'').trim();if(backend!=='local'&&!model){_note('Nhập Model ID '+target.toUpperCase()+' trước.');return}const p={target:target,backend:backend};if(backend!=='local')p.model_id=model;if(backend==='api'&&key)p.api_key=key;const d=await post('/qnight_backend',p);const box=document.getElementById(target+'BeStat');if(!d.ok){box.innerHTML='<div class="status-item status-item--error">Không thể chuyển: '+esc(d.error||d.error_name||'?')+'</div>';return}if(key)document.getElementById(target+'ApiKey').value='';await pipeBackendLoad(target)}
 async function qnBackendLoad(){await Promise.all([pipeBackendLoad('qnight'),pipeBackendLoad('qsleep')])}
 async function qnBackend(b){return pipeBackend('qnight',b)}
 async function loadQjobs(){
@@ -2709,15 +2567,14 @@ async function loadQjobs(){
  for(const j of ['metadata','dedup','rerank','purge']){const p=d[j];if(p)items.push([j,p.running?(p.pct+'%'):(p.finished?'done':'idle')]);}
  _setHtml(box,items.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>';}).join(''));
 }
-loadBrowse();loadMode();loadProgress();loadQjobs();qaLoad();setInterval(loadProgress,2500);setInterval(loadQjobs,4000);loadZones();setInterval(loadZones,30000);
+loadBrowse();loadMode();loadProgress();loadQjobs();qaLoad();qnBackendLoad();loadAskRoute();setInterval(loadProgress,2500);setInterval(loadQjobs,4000);loadZones();setInterval(loadZones,30000);
 
-/* ── Data Graph 3D card (2026-07-11) ─────────────────────────────────────
+/* â”€â”€ Data Graph 3D card (2026-07-11) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
    Render-on-demand: nothing loads until Render is clicked (lazy CDN scripts,
    lazy /graph3d fetch). live 5s = poll; only re-layouts when data changed. */
 let _g3=null,_g3timer=null,_g3max=0,_g3sig='',_g3nodes=[],_g3index=-1,_g3activate=null;
 const G3STYLE=getComputedStyle(document.documentElement);
 function _g3token(name){return G3STYLE.getPropertyValue(name).trim()}
-const G3COLOR={raw:_g3token('--color-graph-source'),dp:_g3token('--color-graph-memory'),rc:_g3token('--color-graph-rag')};
 const G3KIND={raw:'Lượt nguồn',dp:'Tri thức chắt lọc',rc:'Mảnh RAG'};
 const G3FONT=_g3token('--font-ui')||'sans-serif';
 const G3LABEL=_g3token('--color-graph-label');
@@ -2738,6 +2595,7 @@ space:['https://cdn.jsdelivr.net/npm/3d-force-graph@1.80.0/dist/3d-force-graph.m
 async function _g3lib(flat){if(flat){if(!window.ForceGraph)await _g3load(G3LIBS.flat,'ForceGraph')}else{if(!window.ForceGraph3D)await _g3load(G3LIBS.space,'ForceGraph3D')}}
 async function _g3fetch(){const p={agent_id:'ui',limit:Number(document.getElementById('g3limit').value)||60};const q=document.getElementById('g3q').value.trim();const z=document.getElementById('g3zone').value;if(q)p.query=q;if(z)p.zone=z;return await post('/graph3d',p)}
 const G3ZONECOLORS=['--color-graph-zone-1','--color-graph-zone-2','--color-graph-zone-3','--color-graph-zone-4','--color-graph-zone-5','--color-graph-zone-6'].map(_g3token);
+const G3COLOR={raw:_g3token('--color-graph-source'),dp:_g3token('--color-graph-memory'),rc:_g3token('--color-graph-rag')};
 function _g3prep(d){
  /* second-brain graph chuẩn: cluster by zone (hub node như folder của Obsidian),
     size theo degree, adjacency map để panel hiện "id - id links". */
@@ -2883,24 +2741,32 @@ function g3Clear(){if(_g3timer){clearInterval(_g3timer);_g3timer=null;document.g
  const gd=document.getElementById('g3d');gd.innerHTML='';gd.onkeydown=null;gd.classList.remove('is-node-hovered');gd.setAttribute('aria-label',G3BASELABEL);
  var _gw=document.getElementById('g3wrap');_gw.style.display='none';try{_gw.classList.remove('g3-ready')}catch(e){};document.getElementById('g3stats').textContent='';const dt=document.getElementById('g3detail');dt.style.display='none';dt.innerHTML=''}
 
-/* ── Ask — Second Brain (phase 2, 2026-07-11) ──────────────────────────── */
-async function doAsk(){if(!ToolQWorkbench.methods.validateFields(['askQ','askK']))return;const q=document.getElementById('askQ').value.trim();if(!q){const st=document.getElementById('askStatus');st.textContent='Hãy nhập câu hỏi.';document.getElementById('askQ').focus();return}
+/* Ask is Librarian retrieval plus an explicit QNight/QSleep inference slot. */
+async function loadAskRoute(){
+ const target=document.getElementById('askTarget').value;
+ const be=document.getElementById('askBackend').value;
+ const summary=document.getElementById('askRouteSummary');
+ const d=await post('/qnight_backend',{target:target});
+ if(!d.ok){summary.textContent='FAIL '+(d.error_name||d.error||'route');return}
+ const configured=d.backend||'?';const model=d.model_id||d.cc_model||'?';
+ summary.textContent=target.toUpperCase()+' / '+(be==='auto'?configured:be)+' / '+model;
+}
+async function doAsk(){if(!ToolQWorkbench.methods.validateFields(['askQ','askK']))return;const q=document.getElementById('askQ').value.trim();if(!q){const st=document.getElementById('askStatus');st.textContent='Hay nhap cau hoi.';document.getElementById('askQ').focus();return}
  const btn=document.getElementById('askBtn');const st=document.getElementById('askStatus');
- btn.disabled=true;btn.textContent='Thinking...';st.textContent='fetching context + summarizing via local Qwen (may take 10-60s)...';
+ const target=document.getElementById('askTarget').value;const be=document.getElementById('askBackend').value;
+ btn.disabled=true;btn.textContent='Thinking...';st.textContent='Thu thu dang pre_search; model tra loi: '+target.toUpperCase()+' / '+be;
  document.getElementById('askOut').style.display='none';
  try{
-  const p={question:q,agent_id:'ui',top_k:Number(document.getElementById('askK').value)||6};
+  const p={question:q,agent_id:'ui',top_k:Number(document.getElementById('askK').value)||6,model_target:target,backend:be};
   const z=document.getElementById('askZone').value;if(z)p.zone=z;
-  const be=document.getElementById('askBackend').value;
-  if(be!=='local'){p.backend=be;if(be==='cli'){const m=document.getElementById('askCcModel');if(m&&m.value)p.cc_model=m.value;}}
   const d=await post('/ask',p);
-  if(!d.ok){st.innerHTML='<span class="qw">FAIL: '+esc(d.error_name||'')+' — '+esc(d.error||'')+'</span>'+(d.hint?('<br><span class="muted">'+esc(d.hint)+'</span>'):'');return}
+  if(!d.ok){st.innerHTML='<span class="qw">FAIL: '+esc(d.error_name||'')+' &mdash; '+esc(d.error||'')+'</span>'+(d.hint?('<br><span class="muted">'+esc(d.hint)+'</span>'):'');return}
   if(d.result==='no_context'){st.textContent=d.note||'no context';return}
   document.getElementById('askOut').style.display='block';
   document.getElementById('askAnswer').textContent=d.answer;
-   const src=(d.sources||[]).map(function(s){return '<span class="badge source-chip" title="'+esc(s.snippet||'')+'">['+s.n+'] '+esc(String(s.snippet||'').slice(0,44))+'…'+(s.zone?(' · '+esc(s.zone)):'')+'</span>'}).join('');
-  document.getElementById('askSources').innerHTML=src?('<div class="muted source-label">Nguồn ('+d.sources.length+') · đặt con trỏ để xem chi tiết</div>'+src):'';
-  st.textContent=(d.model||'qwen')+' · '+d.elapsed_ms+'ms'+(d.usage&&d.usage.total_tokens?(' · '+d.usage.total_tokens+' tokens'):'');
+  const src=(d.sources||[]).map(function(s){return '<span class="badge source-chip" title="'+esc(s.snippet||'')+'">['+s.n+'] '+esc(String(s.snippet||'').slice(0,44))+'...'+(s.zone?(' / '+esc(s.zone)):'')+'</span>'}).join('');
+  document.getElementById('askSources').innerHTML=src?('<div class="muted source-label">Nguon ('+d.sources.length+')</div>'+src):'';
+  st.textContent='Thu thu/pre_search / '+String(d.model_target||target).toUpperCase()+' / '+(d.backend||be)+' / '+(d.model||'?')+' / '+d.elapsed_ms+'ms'+(d.usage&&d.usage.total_tokens?(' / '+d.usage.total_tokens+' tokens'):'');
  }catch(e){st.innerHTML='<span class="qw">Error: '+esc(e.message)+'</span>'}
  finally{btn.disabled=false;btn.textContent='Ask'}}
 
@@ -3164,13 +3030,7 @@ checkServers();setInterval(checkServers,10000);
 
 
 def _ensure_review_table(conn) -> None:
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS review_queue("
-        "queue_id TEXT PRIMARY KEY, cluster_id TEXT, candidate_type TEXT, "
-        "payload_json TEXT, source_refs_json TEXT, "
-        "status TEXT NOT NULL DEFAULT 'pending', ingested_at TEXT, "
-        "decided_at TEXT, decided_by TEXT, applied_point_id INTEGER)")
-
+    ensure_schema(conn)
 
 def _default_queue_dir() -> str:
     return str(HOME / "qsleep" / "queue")
@@ -3229,6 +3089,15 @@ import re as _re_zone_name
 class Handler(BaseHTTPRequestHandler):
     server_version = "clm-librarian-api/0.1"
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        # Monitoring/proxy clients commonly probe health with HEAD. Reuse GET
+        # routing while suppressing the body so readiness checks do not report
+        # a false API disconnect (BaseHTTPRequestHandler otherwise returns 501).
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
     def _log_client_disconnect(self, exc: BaseException) -> None:
         log_event({
             "kind": "client_disconnect",

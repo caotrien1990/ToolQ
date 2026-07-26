@@ -1,4 +1,4 @@
-"""Mutating route handlers split from clm_librarian_api.
+﻿"""Mutating route handlers split from clm_librarian_api.
 
 These handlers intentionally late-bind globals from the active clm_librarian_api
 module. Q launches clm_librarian_api.py as __main__, so importing that module
@@ -9,7 +9,14 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from pathlib import Path
 from typing import Any
+
+_BIN = Path(__file__).resolve().parents[1]
+if str(_BIN) not in sys.path:
+    sys.path.insert(0, str(_BIN))
+from clm_librarian_capture import redact as _redact_secrets
+from clm_lib.schema import soft_delete_subtree
 
 
 BUILTIN_ZONES = frozenset({"Z1", "Z2", "Z3", "Z4"})
@@ -73,6 +80,7 @@ def _insert_ingest_chunk(
     prompt_hash: str,
     zone: str,
     subzone: str | None,
+    redacted: int = 0,
 ) -> tuple[bool, int]:
     """Insert one chunk idempotently, including rows created by the legacy hash."""
     row = conn.execute(
@@ -93,11 +101,11 @@ def _insert_ingest_chunk(
             conn.execute(
                 "UPDATE raw_turns SET session_id=?, project=?, source_line_start=?, "
                 "source_line_end=?, user_timestamp=?, user_prompt=?, prompt_sha256=?, "
-                "content_hash=?, status='captured', deleted_at=NULL, deleted_by=NULL, "
-                "deleted_reason=NULL, zone=?, source_type=? WHERE id=?",
+                "content_hash=?, redacted=?, status='captured', deleted_at=NULL, "
+                "deleted_by=NULL, deleted_reason=NULL, zone=?, source_type=? WHERE id=?",
                 (
                     session_id, project, int(line_start), int(line_end), created_at,
-                    text, prompt_hash, content_hash, zone, source_type, row_id,
+                    text, prompt_hash, content_hash, redacted, zone, source_type, row_id,
                 ),
             )
             inserted = True
@@ -107,11 +115,11 @@ def _insert_ingest_chunk(
             "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
             "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
             "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ?)",
+            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ?)",
             (
                 writer, session_id, project, source_path, int(line_start), int(line_end),
                 int(turn_index), created_at, text, prompt_hash, content_hash,
-                created_at, zone, source_type,
+                redacted, created_at, zone, source_type,
             ),
         )
         if cur.rowcount:
@@ -128,9 +136,9 @@ def _insert_ingest_chunk(
             if str(existing[1] or ""):
                 conn.execute(
                     "UPDATE raw_turns SET session_id=?, project=?, user_timestamp=?, "
-                    "user_prompt=?, status='captured', deleted_at=NULL, deleted_by=NULL, "
-                    "deleted_reason=NULL, zone=?, source_type=? WHERE id=?",
-                    (session_id, project, created_at, text, zone, source_type, row_id),
+                    "user_prompt=?, redacted=?, status='captured', deleted_at=NULL, "
+                    "deleted_by=NULL, deleted_reason=NULL, zone=?, source_type=? WHERE id=?",
+                    (session_id, project, created_at, text, redacted, zone, source_type, row_id),
                 )
                 inserted = True
     _upsert_zone_index(conn, row_id, zone, subzone, created_at)
@@ -151,6 +159,7 @@ def handle_filter_delete(body: dict[str, Any]) -> dict[str, Any]:
             if total == 0:
                 return {"ok": True, "result": "no_match", "affected": 0, "query": query, "raw_turn_ids": raw_ids}
             now = utc_now()
+            soft_delete_subtree(conn, raw_turn_ids=raw_ids, point_ids=targets.get("distilled_points"), actor=actor, reason=reason)
             for table, ids in targets.items():
                 if not ids:
                     continue
@@ -530,24 +539,29 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
         for i, t in enumerate(turns):
             if not isinstance(t, dict):
                 continue
-            up = str(t.get("user_prompt") or "")
-            ar = str(t.get("assistant_response") or "")
-            if not up and not ar:
+            up_raw = str(t.get("user_prompt") or "")
+            ar_raw = str(t.get("assistant_response") or "")
+            if not up_raw and not ar_raw:
                 continue
             sid_u = str(t.get("source_user_id") or "")
             sid_a = str(t.get("source_assistant_id") or "")
-            ph = _sha(up)
-            rh = _sha(ar)
+            # Hash from raw text BEFORE redaction for dedup stability
+            ph = _sha(up_raw)
+            rh = _sha(ar_raw)
             ch = _sha("|".join([writer, session_id, sid_u, sid_a, ph, rh]))
+            # Redact secrets; store redacted text but keep raw hashes for dedup
+            up, up_redacted = _redact_secrets(up_raw.strip()) if up_raw else ("", False)
+            ar, ar_redacted = _redact_secrets(ar_raw.strip()) if ar_raw else ("", False)
+            redacted_flag = 1 if (up_redacted or ar_redacted) else 0
             cur = conn.execute(
                 "INSERT OR IGNORE INTO raw_turns(writer,session_id,project,source_path,"
                 "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
                 "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
                 "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-                "VALUES(?,?,?, 'A:capture',0,0, ?,?,?, ?,?, ?,?,?,?,?, 0,'captured',?,'Z2','capture')",
+                "VALUES(?,?,?, 'A:capture',0,0, ?,?,?, ?,?, ?,?,?,?,?, ?,'captured',?,'Z2','capture')",
                 (writer, session_id, project, sid_u, sid_a, int(t.get("turn_index", i)),
                  t.get("user_timestamp"), t.get("assistant_timestamp"),
-                 up, ar, ph, rh, ch, _dt.now(_tz.utc).isoformat()))
+                 up, ar, ph, rh, ch, redacted_flag, _dt.now(_tz.utc).isoformat()))
             if cur.rowcount:
                 raw_id = int(cur.lastrowid)
                 inserted.append(raw_id)
@@ -658,6 +672,7 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                     "RawTurnsMissing",
                     db_path=str(db_path),
                 )
+            redacted_text, was_redacted = _redact_secrets(content.strip())
             inserted, row_id = _insert_ingest_chunk(
                 conn,
                 writer=writer,
@@ -669,10 +684,11 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 line_end=source_line_end,
                 turn_index=0,
                 created_at=now,
-                text=content,
+                text=redacted_text,
                 prompt_hash=prompt_hash,
                 zone=zone,
                 subzone=subzone,
+                redacted=1 if was_redacted else 0,
             )
             conn.commit()
         finally:
@@ -732,8 +748,9 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 file_now = utc_now()
                 for idx, chunk in enumerate(chunks):
                     chunk_text = chunk["content"]
+                    redacted_chunk, was_redacted = _redact_secrets(chunk_text.strip())
                     chunk_hash = hashlib.sha256(
-                        chunk_text.encode("utf-8", errors="replace")
+                        redacted_chunk.encode("utf-8", errors="replace")
                     ).hexdigest()
                     inserted, _row_id = _insert_ingest_chunk(
                         conn,
@@ -746,10 +763,11 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                         line_end=chunk["line_end"],
                         turn_index=idx,
                         created_at=file_now,
-                        text=chunk_text,
+                        text=redacted_chunk,
                         prompt_hash=chunk_hash,
                         zone=zone,
                         subzone=subzone,
+                        redacted=1 if was_redacted else 0,
                     )
                     if inserted:
                         inserted_count += 1
@@ -828,8 +846,9 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
         now = utc_now()
         for idx, chunk in enumerate(chunks):
             chunk_text = chunk["content"]
+            redacted_chunk, was_redacted = _redact_secrets(chunk_text.strip())
             chunk_hash = hashlib.sha256(
-                chunk_text.encode("utf-8", errors="replace")
+                redacted_chunk.encode("utf-8", errors="replace")
             ).hexdigest()
             inserted, row_id = _insert_ingest_chunk(
                 conn,
@@ -842,10 +861,11 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 line_end=chunk["line_end"],
                 turn_index=idx,
                 created_at=now,
-                text=chunk_text,
+                text=redacted_chunk,
                 prompt_hash=chunk_hash,
                 zone=zone,
                 subzone=subzone,
+                redacted=1 if was_redacted else 0,
             )
             if inserted:
                 last_row_id = row_id
@@ -1020,18 +1040,10 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 conn.commit()
                 return {"ok": False, "result": "error", "error_name": "DEDUP_TARGET_INVALID",
                         "error": "survivor missing/deleted or no duplicates"}
-            _now2 = datetime.now(timezone.utc).isoformat()
-            ph = ",".join("?" * len(dups))
             rag_ids = [int(rr[0]) for rr in conn.execute(
-                "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph, dups).fetchall()]
-            conn.execute("UPDATE distilled_points SET deleted_at=?, deleted_by=?, deleted_reason=? "
-                         "WHERE id IN (%s) AND deleted_at IS NULL" % ph,
-                         [_now2, actor, "dedup_merged_into_%s" % sid] + dups)
-            conn.execute("UPDATE rag_chunks SET deleted_at=?, deleted_by=?, deleted_reason=? "
-                         "WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
-                         [_now2, actor, "dedup_parent_removed"] + dups)
-            for rcid in rag_ids:
-                conn.execute("DELETE FROM rag_chunks_fts WHERE rowid=?", (rcid,))
+                "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" %
+                ",".join("?" * len(dups)), dups).fetchall()]
+            soft_delete_subtree(conn, point_ids=dups, actor=actor, reason="dedup_parent_removed")
             if merged_oc is not None:
                 conn.execute("UPDATE distilled_points SET observation_count=? WHERE id=?", (int(merged_oc), sid))
             conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?", (sid, qid))
@@ -1048,16 +1060,10 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 conn.commit()
                 return {"ok": False, "result": "error", "error_name": "PURGE_TARGET_INVALID",
                         "error": "target missing/already deleted"}
-            _now3 = datetime.now(timezone.utc).isoformat()
             _reason = str(payload.get("reason") or payload.get("kind") or "purge")[:200]
             rag_ids = [int(rr[0]) for rr in conn.execute(
                 "SELECT id FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (tid,)).fetchall()]
-            conn.execute("UPDATE distilled_points SET deleted_at=?, deleted_by=?, deleted_reason=? "
-                         "WHERE id=? AND deleted_at IS NULL", (_now3, actor, _reason, tid))
-            conn.execute("UPDATE rag_chunks SET deleted_at=?, deleted_by=?, deleted_reason=? "
-                         "WHERE point_id=? AND deleted_at IS NULL", (_now3, actor, _reason, tid))
-            for rcid in rag_ids:
-                conn.execute("DELETE FROM rag_chunks_fts WHERE rowid=?", (rcid,))
+            soft_delete_subtree(conn, point_ids=[tid], actor=actor, reason=_reason)
             conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?", (tid, qid))
             conn.commit()
             return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": tid,
@@ -1296,7 +1302,7 @@ def handle_qjobs_run_qnight(body):
 def handle_qjobs_pause(body):
     _bind_api_globals()
     """Combo-3: nhan optional 'source'. Auto-pause tu [A] (a_council_auto) KHONG ghi de
-    pause dang co cua nguon khac — manual pause phai thang auto. Manual (khong source)
+    pause dang co cua nguon khac â€” manual pause phai thang auto. Manual (khong source)
     van ghi de nhu cu."""
     try:
         src = "qjobs_pause"
@@ -1310,7 +1316,7 @@ def handle_qjobs_pause(body):
                 cur = ""
             if cur and cur != "a_council_auto":
                 return {"ok": True, "result": "qpause_signal", "paused": True,
-                        "kept_source": cur, "note": "pause nguon khac dang co — giu nguyen"}
+                        "kept_source": cur, "note": "pause nguon khac dang co â€” giu nguyen"}
         p.write_text(json.dumps({"paused_at": datetime.now(timezone.utc).isoformat(),
                                  "source": src}), encoding="utf-8")
         return {"ok": True, "result": "qpause_signal", "paused": True, "source": src}
@@ -1319,7 +1325,7 @@ def handle_qjobs_pause(body):
 
 def handle_qjobs_resume(body):
     _bind_api_globals()
-    """Combo-3: nhan optional 'only_source' — chi xoa pause neu source khop (de [A]
+    """Combo-3: nhan optional 'only_source' â€” chi xoa pause neu source khop (de [A]
     auto-resume khong xoa nham pause tay cua Anh). Khong only_source = xoa nhu cu."""
     try:
         only = ""
@@ -1334,7 +1340,7 @@ def handle_qjobs_resume(body):
                 cur = ""
             if cur != only:
                 return {"ok": True, "result": "qwake_signal", "resumed": False,
-                        "kept_source": cur, "note": "pause thuoc nguon khac — khong xoa"}
+                        "kept_source": cur, "note": "pause thuoc nguon khac â€” khong xoa"}
         if existed:
             p.unlink()
         return {"ok": True, "result": "qwake_signal", "resumed": existed}
@@ -1493,33 +1499,9 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
                 ).fetchall()
             ]
             if rt_ids:
-                now = utc_now()
                 for offset in range(0, len(rt_ids), 500):
                     batch = rt_ids[offset:offset + 500]
-                    placeholders = ",".join("?" * len(batch))
-                    conn.execute(
-                        f"UPDATE raw_turns SET deleted_at=?, deleted_by='zone_delete', "
-                        f"deleted_reason=? WHERE id IN ({placeholders})",
-                        (now, f"zone {name} deleted", *batch),
-                    )
-                    conn.execute(
-                        f"UPDATE distilled_points SET deleted_at=?, deleted_by='zone_delete', "
-                        f"deleted_reason=? WHERE raw_turn_id IN ({placeholders}) "
-                        f"AND deleted_at IS NULL",
-                        (now, f"zone {name} deleted", *batch),
-                    )
-                    conn.execute(
-                        f"UPDATE rag_chunks SET deleted_at=?, deleted_by='zone_delete', "
-                        f"deleted_reason=? WHERE raw_turn_id IN ({placeholders}) "
-                        f"AND deleted_at IS NULL",
-                        (now, f"zone {name} deleted", *batch),
-                    )
-                    conn.execute(
-                        f"DELETE FROM rag_chunks_fts WHERE rowid IN "
-                        f"(SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) "
-                        f"AND deleted_at IS NOT NULL)",
-                        batch,
-                    )
+                    soft_delete_subtree(conn, raw_turn_ids=batch, actor="zone_delete", reason=f"zone {name} deleted")
                 purged = len(rt_ids)
             if "zone_index" in tables:
                 conn.execute("DELETE FROM zone_index WHERE zone=?", (name,))
@@ -1641,22 +1623,14 @@ def handle_clear_zone(body: dict[str, Any]) -> dict[str, Any]:
         if not rt_ids:
             conn.commit()
             return {"ok": True, "zone": zone, "cleared": 0, "message": "no matching rows"}
-        now = utc_now()
         placeholders = ",".join("?" * len(rt_ids))
-        # C1 fix (2026-07-12 stress-test): zone name is bind-parameterized into
-        # deleted_reason instead of f-string interpolated — closes the SQL-injection
-        # hole where a zone value containing a quote broke the string literal.
         reason = f"zone {zone} cleared"
-        conn.execute(f"UPDATE raw_turns SET deleted_at=?, deleted_by='clear_zone', deleted_reason=? WHERE id IN ({placeholders})", [now, reason] + rt_ids)
-        conn.execute(f"UPDATE distilled_points SET deleted_at=?, deleted_by='clear_zone', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", [now, reason] + rt_ids)
-        conn.execute(f"UPDATE rag_chunks SET deleted_at=?, deleted_by='clear_zone', deleted_reason=? WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NULL", [now, reason] + rt_ids)
-        conn.execute(f"DELETE FROM zone_index WHERE zone=? AND raw_turn_id IN ({placeholders})", [zone] + rt_ids)
-        conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL)", rt_ids)
+        soft_delete_subtree(conn, raw_turn_ids=rt_ids, actor="clear_zone", reason=reason)
         cleared = len(rt_ids)
         if purge:
             # hard-delete the soft-deleted rows we just created.
             # 2026-07-11 fix: vector tables MUST be purged before their parents
-            # (rag_chunks/distilled_points/raw_turns) — the old order left
+            # (rag_chunks/distilled_points/raw_turns) â€” the old order left
             # orphan vector rows behind (96 in vector_chunks, 24 in v2 found
             # during the Q scan) and breaks once PRAGMA foreign_keys=ON.
             conn.execute(f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}))", rt_ids)
@@ -1675,8 +1649,8 @@ def handle_clear_zone(body: dict[str, Any]) -> dict[str, Any]:
     finally:
         conn.close()
 
-# ─── Q Agent proxy (2026-07-17): UI same-origin -> q_agent 8092 loopback ─────
-# Key đi 2 hop loopback trong RAM (browser->8082->8092), không ghi log/echo.
+# â”€â”€â”€ Q Agent proxy (2026-07-17): UI same-origin -> q_agent 8092 loopback â”€â”€â”€â”€â”€
+# Key Ä‘i 2 hop loopback trong RAM (browser->8082->8092), khÃ´ng ghi log/echo.
 
 def _qagent_forward(method: str, path: str, payload=None, timeout: float = 180.0):
     import json as _json
@@ -1715,6 +1689,9 @@ def handle_qagent_save(body):
     key = (body.get("key") or "").strip()
     if key:
         payload["key"] = key  # bo trong = giu key cu (write-only)
+    target = (body.get("target") or "").strip().lower()
+    if target:
+        payload["target"] = target
     return _qagent_forward("PUT", "/api/v2/provider/config", payload, timeout=240)
 
 
@@ -1735,6 +1712,26 @@ def handle_qagent_mode(body):
             out["hint"] = "Cloud ON: moi call site :8088 gio di qua gateway len LTNAI."
         return out
     if mode == "local":
+        # Q3-1: in the cloud-only build this was a foot-gun. Stopping the gateway takes
+        # :8088 (query), :8090 (generation) and :8092 (staging) down together - they are
+        # one q_agent process - and the hint told the operator to start a local Qwen that
+        # no longer exists. Retrieval simply lost its gateway with no replacement. Guard
+        # it behind the same cloud marker Q_S.bat uses, so a genuine local build can
+        # still switch by removing that flag.
+        try:
+            _cloud_only = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+        except Exception:
+            _cloud_only = False
+        if _cloud_only:
+            return {
+                "ok": False,
+                "error": ("ToolQ is running cloud-only: :8088/:8090/:8092 are one q_agent "
+                          "process and there is no local Qwen to fall back to. Delete "
+                          "qsleep/ledger/qbackend_cloud.flag first if you really want a "
+                          "local build."),
+                "error_name": "MODE_CLOUD_ONLY",
+                "ca_next_action": "keep_cloud_gateway_running",
+            }
         out = _qagent_forward("POST", "/api/v2/gateway/stop", {}, timeout=120)
         if out.get("ok"):
             out["hint"] = ("Cloud OFF. Bat lai Qwen local bang nut GPU mode (mid/full) "
@@ -1767,14 +1764,22 @@ def _read_pipeline_config(target: str) -> dict:
     if backend not in ("local", "api", "cli"):
         backend = ""
     # Migrate old installs: backend lived in qnight_backend, model in qgen_backend.
+    # Q3-3 (write side): same cloud-only guard as routes_read. A missing or corrupt
+    # backend file used to resolve to "local", pointing QNight/QSleep generation at the
+    # query gateway on a build that has no local Qwen at all.
+    try:
+        _cloud_only = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+    except Exception:
+        _cloud_only = False
+    _fallback = "api" if _cloud_only else "local"
     if not backend and target == "qsleep":
         try:
             old = _j.loads((led / _QNIGHT_BACKEND_FILE).read_text(encoding="utf-8"))
-            backend = str(old.get("backend") or "local").strip().lower()
+            backend = str(old.get("backend") or _fallback).strip().lower()
         except Exception:
-            backend = "local"
+            backend = _fallback
     if not backend:
-        backend = "local"
+        backend = _fallback
     if not model and backend in ("api", "cli"):
         try:
             old = _j.loads((led / _QGEN_BACKEND_FILE).read_text(encoding="utf-8"))
@@ -1842,7 +1847,7 @@ def handle_qnight_backend(body):
             if not base_url:
                 return {"ok": False, "result": "error", "error_name": "BASE_URL_REQUIRED",
                         "error": "LTNAI provider base URL is not configured"}
-            save_body = {"base_url": base_url, "model": model}
+            save_body = {"base_url": base_url, "model": model, "target": target}
             api_key = str(body.get("api_key") or "").strip()
             if api_key:
                 save_body["key"] = api_key
@@ -1864,10 +1869,12 @@ def handle_qnight_backend(body):
                 "note": note}
     cfg = _read_pipeline_config(target)
     backend, model = cfg["backend"], cfg["model"]
-    provider = handle_qagent_status({}) if backend == "api" else {}
-    provider_cfg = provider.get("provider") if isinstance(provider, dict) else {}
-    if not isinstance(provider_cfg, dict):
-        provider_cfg = {}
+    provider_cfg = {}
+    if backend == "api":
+        provider = _qagent_forward("GET", "/api/v2/provider/config?target=" + target)
+        provider_cfg = provider.get("provider") if isinstance(provider, dict) else {}
+        if not isinstance(provider_cfg, dict):
+            provider_cfg = {}
     gw_ok = False
     try:
         import urllib.request as _ur

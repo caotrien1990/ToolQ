@@ -1,4 +1,13 @@
 @echo off
+REM A1 guard: this build runs generation on the LTNAI cloud gateway, so a local Qwen is
+REM pure VRAM cost - a Q3_K_M 35B leaves nothing for BGE-M3 on :8089 that retrieval needs.
+REM Q_S.bat already skips start_qwen.bat on this marker; this is the last choke point for
+REM every OTHER caller (QSleep.bat, measure_vram.py, manual runs).
+REM Delete qsleep\ledger\qbackend_cloud.flag to run a genuine local build.
+if exist "%~dp0..\ledger\qbackend_cloud.flag" (
+    echo [Qwen] SKIP: cloud-only build; VRAM reserved for BGE-M3 :8089
+    exit /b 0
+)
 REM === Qwen Generative Server Launcher (HIDDEN WINDOW) ===
 set "MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
 set "EXE=C:\Users\ADMIN\llama.cpp\bin\llama-server.exe"

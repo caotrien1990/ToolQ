@@ -33,6 +33,6 @@ Ghi `audit.vNNN.json` (NNN = version của candidate):
   "overall": "pass | needs_fix"
 }
 ```
-- `overall = "pass"` CHỈ khi MỌI finding `audit_status` ∈ {pass} (không còn fail; warn cho phép tùy ngưỡng nhưng nêu rõ ở notes).
-- Có bất kỳ `fail` → `overall = "needs_fix"`.
+- `findings=[]` là vacuous-clean: bắt buộc `findings_audit=[]`, `overall="pass"`; không yêu cầu QDreamer2 tạo finding mới.
+- `overall = "pass"` CHỈ khi MỌI finding đều pass; có bất kỳ `fail` → `overall = "needs_fix"`.
 - Output CHỈ JSON hợp lệ.

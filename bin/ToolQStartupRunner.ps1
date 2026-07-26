@@ -1,0 +1,37 @@
+# FixQ-2607 - hidden launcher for the ToolQ logon startup.
+#
+# The ToolQ-AutoStart task ran `cmd.exe /c toolq_startup.bat` directly, so Task
+# Scheduler opened a visible console at every logon and kept it up for as long as
+# Q_S.bat took to bring the API, Qwen and BGE servers online. Same treatment as the
+# other ToolQ tasks: wscript -> hidden PowerShell -> child with CreateNoWindow, and
+# the output lands in a log instead of on the desktop.
+$ErrorActionPreference = "Stop"
+
+$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
+$env:CLAUDE_MEM_HOME = $MemHome
+$Bat    = Join-Path $MemHome "toolq_startup.bat"
+$LogDir = Join-Path $MemHome "logs"
+$Log    = Join-Path $LogDir "toolq_startup.log"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+$psi = [System.Diagnostics.ProcessStartInfo]::new()
+$psi.FileName               = "$env:ComSpec"
+$psi.Arguments              = '/c "' + $Bat + '"'
+$psi.WorkingDirectory       = $MemHome
+$psi.UseShellExecute        = $false
+$psi.CreateNoWindow         = $true
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError  = $true
+
+$proc = [System.Diagnostics.Process]::new()
+$proc.StartInfo = $psi
+[void]$proc.Start()
+$stdout = $proc.StandardOutput.ReadToEnd()
+$stderr = $proc.StandardError.ReadToEnd()
+$proc.WaitForExit()
+
+$stamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
+"[$stamp] toolq_startup exit=$($proc.ExitCode)" | Out-File -FilePath $Log -Append -Encoding utf8
+if ($stdout) { $stdout | Out-File -FilePath $Log -Append -Encoding utf8 }
+if ($stderr) { $stderr | Out-File -FilePath $Log -Append -Encoding utf8 }
+exit $proc.ExitCode

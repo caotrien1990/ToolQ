@@ -221,7 +221,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             st = self.provider.status()
-            self._send(200, {"ok": True, "service": "q-agent-gateway",
+            circuit_open = st.get("circuit", {}).get("state") == "open"
+            self._send(200, {"ok": not circuit_open, "service": "q-agent-gateway",
+                             "readiness": "degraded" if circuit_open else "ready",
+                             "degraded": circuit_open,
+                             "generation_unavailable": circuit_open,
                              "mode": "cloud-passthrough",
                              "model": st.get("model", ""),
                              "configured": st.get("configured", False),
@@ -270,6 +274,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             # api/cli/model per query; QNight sends no header and uses the marker.
             hdr_backend = (self.headers.get("X-QGen-Backend") or "").strip().lower()
             hdr_model = (self.headers.get("X-QGen-Model") or "").strip()
+            hdr_target = (self.headers.get("X-QGen-Target") or "").strip().lower()
             if self.allow_cli and hdr_backend in ("api", "cli"):
                 backend = hdr_backend
             elif self.allow_cli and self.root:
@@ -283,9 +288,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                                timeout=240.0)
                 model_id = "commandcode/" + primary
             else:
-                gen = self.provider.generate(clean_messages,
-                                             max_tokens=max(1, min(max_tokens, 8192)),
-                                             temperature=temperature)
+                gen = self.provider.generate(
+                    clean_messages, max_tokens=max(1, min(max_tokens, 8192)),
+                    temperature=temperature, target=hdr_target or None,
+                    requested_model=hdr_model or None)
                 content = gen["content"]
                 model_id = gen.get("model", "")
             self._send(200, {

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Distill captured Claude/Codex turns into searchable local RAG chunks.
 
 This is deliberately deterministic/extractive. It does not call an LLM and it
@@ -22,7 +22,39 @@ from pathlib import Path
 from typing import Iterable
 
 from clm_text_integrity import validate_text_integrity
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.schema import ensure_schema
+
+
+def _force_utf8_stdout() -> None:
+    """Re-wrap stdout as UTF-8 so Vietnamese output survives a cp1252 console.
+
+    This used to run unconditionally at import time, which broke ANY caller that had
+    already replaced sys.stdout - most importantly pytest. Under pytest, sys.stdout is a
+    capture object; taking its .buffer and wrapping that detaches the file pytest still
+    owns, so collection died with "ValueError: I/O operation on closed file" and the
+    WHOLE ToolQ suite reported "no tests ran". Now it only fires when stdout is a real
+    file-backed stream that is not already UTF-8, and never when a capture layer is in
+    play, so importing this module is side-effect free.
+    """
+    out = getattr(sys, "stdout", None)
+    if out is None or not hasattr(out, "buffer"):
+        return  # already replaced by a non-file-backed object (pytest capture, StringIO)
+    try:
+        if (getattr(out, "encoding", "") or "").lower().replace("-", "") == "utf8":
+            return
+        if not hasattr(out, "fileno"):
+            return
+        out.fileno()  # raises for pseudo-streams; do not touch those
+    except Exception:
+        return
+    try:
+        sys.stdout = io.TextIOWrapper(out.buffer, encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    _force_utf8_stdout()
 
 
 DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
@@ -31,8 +63,8 @@ MIN_POINT_CHARS = 24
 DEFAULT_WRITERS = ("claude", "codex", "A")  # +A: distill memory do [A] orchestrator capture (P0 bridge)
 
 # STT-29: sentence terminators now cover Vietnamese/CJK/fullwidth punctuation,
-# the ellipsis, and the semicolon — not just ASCII . ! ? and the CJK full stop.
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;。．！？；…])\s+")
+# the ellipsis, and the semicolon â€” not just ASCII . ! ? and the CJK full stop.
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;ã€‚ï¼Žï¼ï¼Ÿï¼›â€¦])\s+")
 
 # STT-44: align distill's FTS query tokenizer EXACTLY with the API's fts_query /
 # important_query_terms charset (clm_librarian_api: r"[\w./:+@#%\\-]+") so a query
@@ -41,12 +73,12 @@ SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;。．！？；…])\s+")
 API_TOKEN_CHARSET = r"[\w./:+@#%\\-]+"
 SEARCH_TOKEN_RE = re.compile(API_TOKEN_CHARSET, re.UNICODE)
 
-# ── A_Q Phase 4 Step 19 mirror: BM25 weights + quote-homoglyph strip ───────
+# â”€â”€ A_Q Phase 4 Step 19 mirror: BM25 weights + quote-homoglyph strip â”€â”€â”€â”€â”€â”€â”€
 # Keep in sync with clm_librarian_api.py (same env vars, same defaults).
 _FTS_QUOTE_HOMOGLYPHS = dict.fromkeys(
     map(ord, '\u0022\u201c\u201d\u201e\u201f\uff02\u2032\u2033\u00ab\u00bb'), None)
 def _env_float(name: str, default: str, min_value: float = None) -> float:
-    """Safe env float parse (P4 SUSPECT-1 mirror) — malformed values fall back.
+    """Safe env float parse (P4 SUSPECT-1 mirror) â€” malformed values fall back.
     P4 verify fix (STT-2/3/12 mirror): reject negative / non-finite + log fallback."""
     try:
         v = float(os.environ.get(name, default))
@@ -100,12 +132,12 @@ STOPWORDS = {
 }
 
 # STT-5: dropped bare ascii-folded forms (me/dien/chui/tuc) that collide with
-# common English ("me") and innocent Vietnamese ("diện","chùi","túc"). Real
+# common English ("me") and innocent Vietnamese ("diá»‡n","chÃ¹i","tÃºc"). Real
 # frustration guardrail preserved via accented forms + unambiguous profanity.
 ANGER_PATTERNS = [
-    r"\bbuc\b", r"\bbực\b", r"\bđiên\b", r"\bchửi\b",
-    r"\bmẹ\b", r"\bfuck\b", r"\bshit\b", r"\bwtf\b", r"\bdamn\b",
-    r"\bbitch\b", r"\bngu\b", r"\btức\b", r"\bpissed\b",
+    r"\bbuc\b", r"\bbá»±c\b", r"\bÄ‘iÃªn\b", r"\bchá»­i\b",
+    r"\bmáº¹\b", r"\bfuck\b", r"\bshit\b", r"\bwtf\b", r"\bdamn\b",
+    r"\bbitch\b", r"\bngu\b", r"\btá»©c\b", r"\bpissed\b",
 ]
 
 
@@ -155,63 +187,9 @@ def estimate_tokens(text: str) -> int:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA foreign_keys = ON")  # STT-34: enforce declared FKs
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS rag_chunks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            point_id INTEGER NOT NULL UNIQUE,
-            raw_turn_id INTEGER NOT NULL,
-            writer TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            project TEXT,
-            subject TEXT NOT NULL,
-            subtopic TEXT,
-            chunk_text TEXT NOT NULL,
-            tags_json TEXT NOT NULL,
-            source_path TEXT NOT NULL,
-            source_line_start INTEGER NOT NULL,
-            source_line_end INTEGER NOT NULL,
-            token_estimate INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(point_id) REFERENCES distilled_points(id),
-            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)
-        );
-        CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
-            chunk_text,
-            subject,
-            subtopic,
-            tags,
-            tokenize='unicode61 remove_diacritics 2'
-        );
-        CREATE TABLE IF NOT EXISTS distill_runs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            started_at TEXT NOT NULL,
-            finished_at TEXT,
-            raw_seen INTEGER NOT NULL DEFAULT 0,
-            points_created INTEGER NOT NULL DEFAULT 0,
-            chunks_indexed INTEGER NOT NULL DEFAULT 0,
-            skipped INTEGER NOT NULL DEFAULT 0,
-            mode TEXT NOT NULL
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_distilled_points_unique
-            ON distilled_points(raw_turn_id, point);
-        CREATE INDEX IF NOT EXISTS idx_rag_chunks_subject ON rag_chunks(subject);
-        CREATE INDEX IF NOT EXISTS idx_rag_chunks_project ON rag_chunks(project);
-        """
-    )
-    ensure_column(conn, "distilled_points", "observation_count", "INTEGER NOT NULL DEFAULT 1")
-    ensure_column(conn, "distilled_points", "session_ids", "TEXT NOT NULL DEFAULT '[]'")
-    ensure_column(conn, "distilled_points", "last_seen", "TEXT")
-    ensure_column(conn, "distilled_points", "tags", "TEXT NOT NULL DEFAULT '[]'")
-    ensure_column(conn, "distilled_points", "mood", "TEXT NOT NULL DEFAULT 'neutral'")
-    ensure_column(conn, "distilled_points", "priority", "INTEGER NOT NULL DEFAULT 1")
-    ensure_column(conn, "rag_chunks", "deleted_at", "TEXT")
-    ensure_column(conn, "rag_chunks", "deleted_by", "TEXT")
-    ensure_column(conn, "rag_chunks", "deleted_reason", "TEXT")
+    ensure_schema(conn)
     repair_fts(conn)
     conn.commit()
-
 
 def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -273,6 +251,15 @@ def load_raw_turns(conn: sqlite3.Connection, limit: int, include_distilled: bool
     placeholders = ",".join("?" for _ in writers)
     has_zone = "zone" in table_columns(conn, "raw_turns")
     where = f"rt.writer IN ({placeholders})"
+    # FixQ-2607 C2: exclude soft-deleted raw turns from EVERY load path.
+    # The clause below already filtered dp.deleted_at on the distilled_points side, but
+    # never tested rt.deleted_at, so a soft-deleted raw turn was still selected and
+    # distilled into fresh LIVE children. That silently resurrected deleted memory and
+    # defeated the orphan sweep in clm_folder_watcher.reconcile_orphans(). Column is
+    # detected first so this still works on a schema that predates the soft-delete
+    # migration. This applies to include_distilled too - it is outside the branch below.
+    if "deleted_at" in table_columns(conn, "raw_turns"):
+        where += " AND COALESCE(rt.deleted_at, '') = ''"
     if not include_distilled:
         # Requeue legacy/orphan rows whose status was marked distilled even though
         # no live point exists. Restrict this recovery path to Z4: other zones have
@@ -324,7 +311,7 @@ def extract_tags(text: str, subject: str) -> list[str]:
                 tags.add(needle.replace(" ", "-"))
                 tags.add(rule_subject)
     # STT-43: Unicode-aware so Vietnamese words starting with accented letters
-    # (e.g. "ổn", "ưu", "ánh") are extracted, not just ASCII a-z. First char must
+    # (e.g. "á»•n", "Æ°u", "Ã¡nh") are extracted, not just ASCII a-z. First char must
     # be a letter (not digit/underscore); STOPWORDS filtering below is unchanged.
     words = re.findall(r"[^\W\d_][\w-]{3,}", lower, flags=re.UNICODE)
     for word in words:
@@ -362,7 +349,7 @@ def score_line(line: str) -> int:
     lower = line.lower()
     score = 0
     high_signal = [
-        "đã", "cần", "nên", "không", "done", "need", "can", "xong",
+        "Ä‘Ã£", "cáº§n", "nÃªn", "khÃ´ng", "done", "need", "can", "xong",
         "must", "should", "created", "updated", "fixed", "verified",
         "risk", "schema", "index", "query", "guardrail", "workflow",
         "rag", "capture", "distill", "error", "fail",
@@ -736,7 +723,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--limit", type=int, default=200)
     parser.add_argument("--max-points-per-turn", type=int, default=10,
-                        help="Max distilled points per raw turn (default 10 — turns rich in "
+                        help="Max distilled points per raw turn (default 10 â€” turns rich in "
                              "rules/principles need >3 to avoid losing abstract-retrievable rules)")
     parser.add_argument("--include-distilled", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -748,7 +735,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     if not args.search and not args.dry_run:
-        # F022: overlap guard — a slow distill run must not stack a second one.
+        # F022: overlap guard â€” a slow distill run must not stack a second one.
         from clm_lib.runlock import acquire_singleton_lock
         if acquire_singleton_lock("distill") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "distill"}))

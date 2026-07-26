@@ -469,6 +469,7 @@ def _eligible_qsleep_rows(db_path: str, processed_raw: set[int], deferred_raw: s
         dp_cols = _table_columns(con, "distilled_points") if "distilled_points" in names else set()
         zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'UNZONED')" if "zone" in raw_cols else "'UNZONED'"
         source_expr = "COALESCE(NULLIF(TRIM(rt.source_type),''),'')" if "source_type" in raw_cols else "''"
+        created_expr = "COALESCE(NULLIF(TRIM(rt.created_at),''),'')" if "created_at" in raw_cols else "''"
         where = []
         if "deleted_at" in raw_cols:
             where.append("COALESCE(rt.deleted_at,'')=''")
@@ -479,9 +480,10 @@ def _eligible_qsleep_rows(db_path: str, processed_raw: set[int], deferred_raw: s
                 "WHERE dp.raw_turn_id=rt.id AND %s)" % dp_live
             )
         sql = (
-            "SELECT rt.id AS id, %s AS zone, %s AS source_type "
+            "SELECT rt.id AS id, %s AS zone, %s AS source_type, %s AS created_at "
             "FROM raw_turns rt %s ORDER BY rt.id" % (
-                zone_expr, source_expr, ("WHERE " + " AND ".join(where)) if where else ""
+                zone_expr, source_expr, created_expr,
+                ("WHERE " + " AND ".join(where)) if where else ""
             )
         )
         rows = []
@@ -496,6 +498,7 @@ def _eligible_qsleep_rows(db_path: str, processed_raw: set[int], deferred_raw: s
                 "id": rid,
                 "zone": str(row["zone"] or "UNZONED").strip().upper() or "UNZONED",
                 "source_type": str(row["source_type"] or ""),
+                "created_at": str(row["created_at"] or ""),
             })
         return rows
     finally:
@@ -526,6 +529,141 @@ def _parse_zone_quota(value: str | None = None) -> tuple[int, dict[str, int]]:
     return default_quota, quotas
 
 
+def candidate_score(recency: float, zone_weight: float, source_authority: float, novelty: float = 1.0) -> float:
+    """Pure value-aware score for a QSleep redistill candidate.
+
+    Formula (monotonic, multiplicative, bounded):
+        score = recency * zone_weight * source_authority * novelty
+
+    Each input is expected in roughly (0, +inf). The four factors are
+    intentionally multiplicative so a single zero/very-low signal (e.g. very
+    old + low-novelty) keeps the score low even if another factor is large
+    (e.g. high zone weight), and vice-versa.
+
+    Inputs:
+        recency:         non-negative scalar, typically an age-decay factor
+                         (1.0 = just captured, ~0.0 = very old). Caller is
+                         responsible for converting `created_at` into a
+                         decay-style scalar (see `_recency_from_created_at`).
+        zone_weight:     >=0, 1.0 = neutral zone. Higher = zone is more
+                         important. Source: existing zone system (Z1 > Z2 >
+                         Z3). Caller may pass 1.0 when zone is unknown.
+        source_authority: >=0, 1.0 = neutral source. Higher = source more
+                         trusted. Sourced from `source_type`/`zone` (e.g.
+                         'session' from claude/codex writers is more
+                         authoritative than ad-hoc 'manual').
+        novelty:         >=0, optional. 1.0 = neutral (deprioritises
+                         near-duplicates of existing points). When the BGE
+                         embedding server is unavailable, callers should
+                         pass 1.0 so the core ranking is testable without
+                         an embedding backend.
+
+    Returns:
+        float >= 0. NaN / negative inputs are clamped to 0 so the score is
+        always finite and non-negative.
+    """
+    def _clamp(x: float, lo: float = 0.0) -> float:
+        try:
+            v = float(x)
+        except (TypeError, ValueError):
+            return lo
+        if v != v:  # NaN check
+            return lo
+        return v if v > lo else lo
+
+    r = _clamp(recency)
+    z = _clamp(zone_weight)
+    a = _clamp(source_authority)
+    n = _clamp(novelty)
+    return r * z * a * n
+
+
+# Zone weight lookup. Mirrors the Z1 > Z2 > Z3 trust order already used by
+# the rerank cache (clm_qtask_rerank.ZONE_WEIGHTS). Unknown zones -> 1.0
+# (neutral) so we never punish a zone we have no information about.
+ZONE_WEIGHTS = {"Z1": 1.20, "Z2": 0.95, "Z3": 0.70}
+
+
+def _zone_weight(zone: str | None) -> float:
+    if not zone:
+        return 1.0
+    return ZONE_WEIGHTS.get(str(zone).strip().upper(), 1.0)
+
+
+# Source authority lookup. session-captured rows (claude/codex) are more
+# authoritative than ad-hoc manual rows; other source_type strings fall back
+# to neutral 1.0. This is intentionally simple: source_authority is an
+# *input* to the score, not the score itself.
+SOURCE_AUTHORITY = {
+    "session": 1.15,
+    "manual": 0.90,
+}
+
+
+def _source_authority(source_type: str | None, zone: str | None) -> float:
+    if source_type:
+        key = str(source_type).strip().lower()
+        if key in SOURCE_AUTHORITY:
+            return SOURCE_AUTHORITY[key]
+    # Fallback: trust follows the zone ladder when source_type is unknown.
+    z = (zone or "").strip().upper()
+    if z == "Z1":
+        return 1.10
+    if z == "Z2":
+        return 1.00
+    if z == "Z3":
+        return 0.85
+    return 1.0
+
+
+# Recency: half-life ~7 days, monotone decreasing in age. Returns 1.0 for
+# rows with no/invalid created_at so they still get scheduled (with neutral
+# recency rather than zeroing them out). Floor at 0.05 so ancient rows still
+# pick up the tiniest scheduling chance instead of being immortal-but-0.
+RECENCY_HALF_LIFE_DAYS = 7.0
+RECENCY_FLOOR = 0.05
+
+
+def _recency_from_created_at(created_at: str | None) -> float:
+    if not created_at:
+        return 1.0
+    from datetime import datetime, timezone
+    raw = str(created_at).strip()
+    if not raw:
+        return 1.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return 1.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        now = datetime.now(timezone.utc)
+        age_days = max(0.0, (now - dt).total_seconds() / 86400.0)
+    except Exception:
+        return 1.0
+    import math
+    decay = math.pow(0.5, age_days / RECENCY_HALF_LIFE_DAYS)
+    return max(RECENCY_FLOOR, decay)
+
+
+def _score_qsleep_row(row: dict, novelty: float = 1.0) -> float:
+    """Compose the four inputs into a final score for one eligible row.
+
+    `novelty` is optional. Pass 1.0 (default) when no embedding backend is
+    available; the core ranking is testable without BGE.
+    """
+    recency = _recency_from_created_at(row.get("created_at"))
+    zone_w = _zone_weight(row.get("zone"))
+    auth = _source_authority(row.get("source_type"), row.get("zone"))
+    return candidate_score(
+        recency=recency,
+        zone_weight=zone_w,
+        source_authority=auth,
+        novelty=novelty,
+    )
+
+
 def _select_qsleep_groups(
     db_path: str,
     processed_raw: set[int] | None = None,
@@ -533,31 +671,73 @@ def _select_qsleep_groups(
     max_groups: int = 12,
     group_size: int = 5,
     zone_quota: str | None = None,
+    novelty_by_raw: dict[int, float] | None = None,
 ) -> dict:
+    """Pick value-aware QSleep groups.
+
+    The existing **zone-fairness structure is preserved**: we still round-robin
+    across zones in `OrderedDict` insertion order with a per-zone quota, so
+    no zone is starved. The change vs. the prior pure-id-order version is
+    that within each zone we *rank eligible rows by `candidate_score` first*
+    (score = recency * zone_weight * source_authority * novelty), then
+    chunk the highest-value rows into `group_size` groups.
+
+    `novelty_by_raw` is optional. When omitted (or when a raw id is
+    missing from the map) the novelty factor defaults to 1.0, so the core
+    scheduler is testable without a BGE/embedding backend.
+    """
     from collections import OrderedDict, deque
     processed_raw = processed_raw or set()
     deferred_raw = deferred_raw or set()
+    novelty_by_raw = novelty_by_raw or {}
     rows = _eligible_qsleep_rows(db_path, processed_raw, deferred_raw)
-    by_zone = OrderedDict()
+    by_zone: "OrderedDict[str, list[dict]]" = OrderedDict()
     for row in rows:
-        by_zone.setdefault(row["zone"], deque()).append(row["id"])
-    eligible_by_zone = {zone: len(ids) for zone, ids in by_zone.items()}
+        by_zone.setdefault(row["zone"], []).append(row)
+    # Q-6 value-aware rank: sort each zone's eligible rows by score DESC
+    # (tie-break: id ASC for determinism). We carry the full row so the
+    # returned groups preserve zone metadata and so future fields can
+    # surface into the scheduler.
+    for zone, zone_rows in by_zone.items():
+        def _key(r: dict) -> tuple[float, int]:
+            nov = float(novelty_by_raw.get(r["id"], 1.0))
+            return (-_score_qsleep_row(r, novelty=nov), r["id"])
+        zone_rows.sort(key=_key)
+    eligible_by_zone = {zone: len(items) for zone, items in by_zone.items()}
+    # Deques now drain highest-score-first per zone.
+    by_zone_deques = {zone: deque(items) for zone, items in by_zone.items()}
     group_size = max(1, min(50, int(group_size or 5)))
     max_groups = max(0, int(max_groups or 0))
     quota_default, quota_by_zone = _parse_zone_quota(zone_quota)
     groups = []
-    while len(groups) < max_groups and any(by_zone.values()):
+    # Track per-zone selected id sequence (debug/test surface).
+    selection_order: list[tuple[str, int, float]] = []
+    while len(groups) < max_groups and any(by_zone_deques.values()):
         made_progress = False
-        for zone in list(by_zone.keys()):
+        for zone in list(by_zone_deques.keys()):
             quota = quota_by_zone.get(zone, quota_default)
             for _ in range(quota):
-                if not by_zone[zone]:
+                if not by_zone_deques[zone]:
                     break
-                raw_ids = []
-                while by_zone[zone] and len(raw_ids) < group_size:
-                    raw_ids.append(by_zone[zone].popleft())
-                if raw_ids:
-                    groups.append({"zone": zone, "raw_ids": raw_ids})
+                raw_items: list[dict] = []
+                while by_zone_deques[zone] and len(raw_items) < group_size:
+                    raw_items.append(by_zone_deques[zone].popleft())
+                if raw_items:
+                    raw_ids = [item["id"] for item in raw_items]
+                    top_score = _score_qsleep_row(
+                        raw_items[0],
+                        novelty=float(novelty_by_raw.get(raw_items[0]["id"], 1.0)),
+                    )
+                    groups.append({
+                        "zone": zone,
+                        "raw_ids": raw_ids,
+                        "top_score": top_score,
+                    })
+                    for item in raw_items:
+                        nov = float(novelty_by_raw.get(item["id"], 1.0))
+                        selection_order.append(
+                            (zone, item["id"], _score_qsleep_row(item, novelty=nov))
+                        )
                     made_progress = True
                 if len(groups) >= max_groups:
                     break
@@ -578,6 +758,7 @@ def _select_qsleep_groups(
         "zone_quota_default": quota_default,
         "zone_quotas": quota_by_zone,
         "group_size": group_size,
+        "selection_order": selection_order,
     }
 
 

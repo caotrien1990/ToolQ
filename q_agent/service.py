@@ -150,13 +150,17 @@ class QAgentService:
 
     def status(self) -> dict[str, Any]:
         prov = self.provider.status()
+        circuit_open = prov.get("circuit", {}).get("state") == "open"
         backlog = self.jobs.backlog()
         running = [j["id"] for j in self.jobs.list(status=RUNNING, limit=5)]
         bge = self.bge_probe()
         return {
             "api_version": API_VERSION,
             "core_version": __version__,
-            "readiness": self.preflight_report.get("readiness", "unknown"),
+            "readiness": ("degraded" if circuit_open else
+                          self.preflight_report.get("readiness", "unknown")),
+            "degraded": circuit_open,
+            "generation_unavailable": circuit_open or self.generation_paused,
             "state_version": self.config_store.state_version(),
             "provider": prov,
             "pipeline": {
@@ -168,16 +172,12 @@ class QAgentService:
                 "retry_wait": backlog.get(RETRY_WAIT, 0),
             },
             "bge": {"expected_dimension": BGE_EXPECTED_DIM, **bge},
-            "gateway": {
-                "running": self.gateway_server is not None,
-                "port": (self.gateway_server.server_address[1]
-                         if self.gateway_server is not None else None),
-            },
-            "gen_gateway": {
-                "running": self.gen_gateway_server is not None,
-                "port": (self.gen_gateway_server.server_address[1]
-                         if self.gen_gateway_server is not None else None),
-            },
+            "gateway": {"running": self.gateway_server is not None,
+                        "port": (self.gateway_server.server_address[1]
+                                 if self.gateway_server is not None else None)},
+            "gen_gateway": {"running": self.gen_gateway_server is not None,
+                            "port": (self.gen_gateway_server.server_address[1]
+                                     if self.gen_gateway_server is not None else None)},
             "fallback": (self.fallback.status() if self.fallback
                          else {"state": "unavailable"}),
             "database": {"ok": True, "path": str(self.jobs.db_path)},

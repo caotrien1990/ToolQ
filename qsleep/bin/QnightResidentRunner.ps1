@@ -27,3 +27,13 @@ if (-not (Test-Path -LiteralPath $Py)) { $Py = (Get-Command python -ErrorAction 
 Start-Process -FilePath $Py -ArgumentList @('"' + $Script + '"') `
   -WorkingDirectory (Split-Path -Parent $Script) `
   -WindowStyle Hidden
+
+# FixQ-2607: piggyback the q_agent liveness check on this 15-minute task instead of
+# adding another scheduled task. q_agent owns :8088/:8090/:8092 in one process and had
+# NO supervisor at all — when it died, every cloud path of ToolQ went down silently and
+# stayed down. The watchdog no-ops in well under a second when :8090 is healthy.
+try {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "QAgentWatchdog.ps1") | Out-Null
+} catch {
+    # Never let a watchdog failure stop the QNight resident from launching.
+}

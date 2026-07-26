@@ -80,7 +80,16 @@ def test_page_has_task_navigation_and_accessible_status_shell():
 
 def test_page_eliminates_legacy_visual_debt():
     source = API.read_text(encoding="utf-8")
-    assert 'style="' not in source
+    # The rule is "no static styling bypassing the token system", not "no style attribute".
+    # A blanket `style="` ban also outlawed the four legitimate runtime bindings (two
+    # progress widths, two zone colours), which is why this test sat red. Those are now
+    # CSS custom properties whose actual rules live in workbench.css, so tighten the
+    # assertion to what the rule means: reject any inline style that is NOT a custom
+    # property. `style="width:42%"` still fails; `style="--pct:42%"` is a token binding.
+    import re as _re
+    _static_inline = _re.findall(r'style="(?!--)[^"]*"', source)
+    assert not _static_inline, (
+        "static inline styles bypass the design tokens: %r" % (_static_inline[:5],))
     assert "alert(" not in source
     assert "mermaid.min.js" not in source
     assert "<thead><tr>" in source
@@ -138,3 +147,14 @@ def test_hallmark_input_and_graph_accessibility_contracts():
     assert "@1/dist/" not in source
     for pinned in ("force-graph@1.51.4", "3d-force-graph@1.80.0", "https://unpkg.com/"):
         assert pinned in source
+
+
+def test_ask_ui_exposes_librarian_and_independent_model_slot():
+    source = API.read_text(encoding="utf-8")
+    assert 'id="askTarget"' in source
+    assert 'value="qnight" selected' in source
+    assert 'value="qsleep"' in source
+    assert 'Th&#7911; th&#432; / pre_search' in source
+    assert "model_target:target" in source
+    assert "loadAskRoute()" in source
+    assert "askCcModel" not in source

@@ -1,0 +1,122 @@
+﻿"""Canonical SQLite schema and lineage-deletion primitives for ToolQ."""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from typing import Iterable
+
+SCHEMA_VERSION = 2026072502
+
+TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS file_state(path TEXT PRIMARY KEY, writer TEXT NOT NULL, size INTEGER NOT NULL, mtime_epoch REAL NOT NULL, line_count INTEGER NOT NULL, last_seen_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS raw_turns(id INTEGER PRIMARY KEY AUTOINCREMENT, writer TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT, source_path TEXT NOT NULL, source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, source_user_id TEXT, source_assistant_id TEXT, turn_index INTEGER NOT NULL DEFAULT 0, user_timestamp TEXT, assistant_timestamp TEXT, user_prompt TEXT NOT NULL DEFAULT '', assistant_response TEXT NOT NULL DEFAULT '', prompt_sha256 TEXT NOT NULL DEFAULT '', response_sha256 TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL UNIQUE, redacted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'captured', created_at TEXT NOT NULL, zone TEXT DEFAULT 'Z3', source_type TEXT DEFAULT 'manual', deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
+CREATE TABLE IF NOT EXISTS distilled_points(id INTEGER PRIMARY KEY AUTOINCREMENT, raw_turn_id INTEGER NOT NULL, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, point TEXT NOT NULL, point_type TEXT NOT NULL DEFAULT 'candidate', confidence REAL NOT NULL DEFAULT 0.5, evidence_snippet TEXT, verify_status TEXT NOT NULL DEFAULT 'pending', rag_indexed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, observation_count INTEGER NOT NULL DEFAULT 1, session_ids TEXT NOT NULL DEFAULT '[]', last_seen TEXT, tags TEXT NOT NULL DEFAULT '[]', mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, suggested_subjects TEXT, qwen_verify_status TEXT, vector_eligible INTEGER NOT NULL DEFAULT 0, verify_source TEXT, qwen_score REAL, qwen_scored_at TEXT, migration_batch_id TEXT, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
+CREATE TABLE IF NOT EXISTS rag_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, writer TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', project TEXT, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, chunk_text TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', source_path TEXT NOT NULL DEFAULT '', source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, token_estimate INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
+CREATE TABLE IF NOT EXISTS vector_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id));
+CREATE TABLE IF NOT EXISTS vector_chunks_v2(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model));
+CREATE TABLE IF NOT EXISTS vector_chunks_semantic(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER, embedding BLOB, dim INTEGER NOT NULL DEFAULT 0, model_version TEXT, model TEXT, vector_blob BLOB, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model_version));
+CREATE TABLE IF NOT EXISTS memory_tags(id INTEGER PRIMARY KEY AUTOINCREMENT, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, tag TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, UNIQUE(point_id, tag));
+CREATE TABLE IF NOT EXISTS zone_index(raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT, ingested_at TEXT NOT NULL, PRIMARY KEY(raw_turn_id, zone));
+CREATE TABLE IF NOT EXISTS zones(name TEXT PRIMARY KEY, description TEXT, subzones_json TEXT NOT NULL DEFAULT '[]', auto_update INTEGER NOT NULL DEFAULT 0, rank INTEGER NOT NULL DEFAULT 9, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watched_folders(path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL, subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1, auto_delete_after_hours INTEGER, added_at TEXT NOT NULL, last_scanned_at TEXT);
+CREATE TABLE IF NOT EXISTS rule_bridge_index(id INTEGER PRIMARY KEY AUTOINCREMENT, source_path TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, sha256 TEXT NOT NULL, mtime_epoch REAL NOT NULL, size INTEGER NOT NULL, indexed_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS distill_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT, raw_seen INTEGER NOT NULL DEFAULT 0, points_created INTEGER NOT NULL DEFAULT 0, chunks_indexed INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS filter_events(id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, action TEXT NOT NULL, actor TEXT, reason TEXT, query TEXT, match_json TEXT, affected_json TEXT, affected_count INTEGER DEFAULT 0, created_at TEXT NOT NULL, undone_at TEXT, undone_by TEXT);
+CREATE TABLE IF NOT EXISTS review_queue(queue_id TEXT PRIMARY KEY, candidate_type TEXT, target_id INTEGER, payload_json TEXT, source_refs_json TEXT, status TEXT NOT NULL DEFAULT 'pending', ingested_at TEXT, decided_at TEXT, decided_by TEXT, applied_point_id INTEGER);
+CREATE TABLE IF NOT EXISTS retrieval_log(id INTEGER PRIMARY KEY AUTOINCREMENT, point_id INTEGER NOT NULL, query TEXT NOT NULL DEFAULT '', rank INTEGER NOT NULL DEFAULT 0, used INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL);
+"""
+
+INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_raw_turns_writer_session ON raw_turns(writer, session_id);
+CREATE INDEX IF NOT EXISTS idx_raw_turns_status ON raw_turns(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_distilled_points_unique ON distilled_points(raw_turn_id, point);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_subject ON rag_chunks(subject);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_project ON rag_chunks(project);
+CREATE INDEX IF NOT EXISTS idx_vector_chunks_model ON vector_chunks(model);
+CREATE INDEX IF NOT EXISTS idx_vector_chunks_v2_model ON vector_chunks_v2(model);
+CREATE INDEX IF NOT EXISTS idx_vcs_chunk_model ON vector_chunks_semantic(chunk_id, model_version);
+CREATE INDEX IF NOT EXISTS idx_zone_index_raw ON zone_index(raw_turn_id);
+CREATE INDEX IF NOT EXISTS idx_zone_index_zone_subzone ON zone_index(zone, subzone);
+CREATE INDEX IF NOT EXISTS idx_watched_folders_zone ON watched_folders(zone);
+CREATE INDEX IF NOT EXISTS idx_rule_bridge_scope ON rule_bridge_index(scope);
+CREATE INDEX IF NOT EXISTS idx_filter_events_action ON filter_events(action);
+CREATE INDEX IF NOT EXISTS idx_filter_events_created ON filter_events(created_at);
+"""
+
+COLUMNS = {
+    "raw_turns": {"writer": "TEXT NOT NULL DEFAULT 'codex'", "session_id": "TEXT NOT NULL DEFAULT ''", "status": "TEXT NOT NULL DEFAULT 'captured'", "zone": "TEXT DEFAULT 'Z3'", "source_type": "TEXT DEFAULT 'manual'", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+    "distilled_points": {"point": "TEXT NOT NULL DEFAULT ''", "observation_count": "INTEGER NOT NULL DEFAULT 1", "session_ids": "TEXT NOT NULL DEFAULT '[]'", "last_seen": "TEXT", "tags": "TEXT NOT NULL DEFAULT '[]'", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "suggested_subjects": "TEXT", "qwen_verify_status": "TEXT", "vector_eligible": "INTEGER NOT NULL DEFAULT 0", "verify_source": "TEXT", "qwen_score": "REAL", "qwen_scored_at": "TEXT", "migration_batch_id": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT", "retrieval_hits": "INTEGER NOT NULL DEFAULT 0", "last_retrieved_at": "TEXT"},
+    "rag_chunks": {"point_id": "INTEGER", "writer": "TEXT NOT NULL DEFAULT ''", "session_id": "TEXT NOT NULL DEFAULT ''", "project": "TEXT", "subject": "TEXT NOT NULL DEFAULT ''", "subtopic": "TEXT", "chunk_text": "TEXT NOT NULL DEFAULT ''", "tags_json": "TEXT NOT NULL DEFAULT '[]'", "source_path": "TEXT NOT NULL DEFAULT ''", "source_line_start": "INTEGER NOT NULL DEFAULT 0", "source_line_end": "INTEGER NOT NULL DEFAULT 0", "token_estimate": "INTEGER NOT NULL DEFAULT 0", "created_at": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+    "vector_chunks": {"chunk_id": "INTEGER", "model": "TEXT", "point_id": "INTEGER", "raw_turn_id": "INTEGER", "dim": "INTEGER", "vector_blob": "BLOB", "text_sha256": "TEXT", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+    "vector_chunks_v2": {"chunk_id": "INTEGER", "model": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+    "vector_chunks_semantic": {"point_id": "INTEGER", "embedding": "BLOB", "dim": "INTEGER NOT NULL DEFAULT 0", "model_version": "TEXT", "model": "TEXT", "vector_blob": "BLOB", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+}
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(TABLE_SQL)
+    for table, definitions in COLUMNS.items():
+        existing = {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
+        for column, definition in definitions.items():
+            if column not in existing:
+                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {definition}')
+    conn.executescript(INDEX_SQL)
+    try:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(chunk_text, subject, subtopic, tags, tokenize='unicode61 remove_diacritics 2')")
+    except sqlite3.OperationalError as exc:
+        if "fts5" not in str(exc).lower():
+            raise
+    conn.execute("INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES(?, ?)", (SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()))
+
+def _ids(values: Iterable[int] | None) -> list[int]:
+    return sorted({int(value) for value in (values or ())})
+
+def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | None = None, point_ids: Iterable[int] | None = None, *, actor: str, reason: str) -> dict[str, int]:
+    raw_ids = _ids(raw_turn_ids)
+    points = set(_ids(point_ids))
+    if raw_ids:
+        ph = ",".join("?" for _ in raw_ids)
+        points.update(int(row[0]) for row in conn.execute(f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({ph})", raw_ids))
+    point_list = sorted(points)
+    chunks = []
+    if raw_ids:
+        ph = ",".join("?" for _ in raw_ids)
+        chunks = [int(row[0]) for row in conn.execute(f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({ph})", raw_ids)]
+    elif point_list:
+        ph = ",".join("?" for _ in point_list)
+        chunks = [int(row[0]) for row in conn.execute(f"SELECT id FROM rag_chunks WHERE point_id IN ({ph})", point_list)]
+    now = datetime.now(timezone.utc).isoformat()
+    counts = {}
+    def tombstone(table, where, params):
+        cur = conn.execute(f"UPDATE {table} SET deleted_at=?, deleted_by=?, deleted_reason=? WHERE deleted_at IS NULL AND {where}", [now, actor, reason, *params])
+        counts[table] = max(0, int(cur.rowcount or 0))
+    if raw_ids:
+        ph = ",".join("?" for _ in raw_ids); tombstone("raw_turns", f"id IN ({ph})", raw_ids)
+    if point_list:
+        ph = ",".join("?" for _ in point_list); tombstone("distilled_points", f"id IN ({ph})", point_list)
+    if chunks:
+        ph = ",".join("?" for _ in chunks)
+        tombstone("rag_chunks", f"id IN ({ph})", chunks)
+        for table in ("vector_chunks", "vector_chunks_v2"):
+            table_cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+            if raw_ids and "raw_turn_id" in table_cols:
+                raw_ph = ",".join("?" for _ in raw_ids)
+                if "chunk_id" in table_cols:
+                    tombstone(table, f"chunk_id IN ({ph}) OR raw_turn_id IN ({raw_ph})", [*chunks, *raw_ids])
+                else:
+                    tombstone(table, f"raw_turn_id IN ({raw_ph})", raw_ids)
+            elif "chunk_id" in table_cols:
+                tombstone(table, f"chunk_id IN ({ph})", chunks)
+        tombstone("vector_chunks_semantic", f"chunk_id IN ({ph})", chunks)
+        try: conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN ({ph})", chunks)
+        except sqlite3.OperationalError: pass
+    if raw_ids:
+        ph = ",".join("?" for _ in raw_ids); conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({ph})", raw_ids)
+    counts["total"] = sum(counts.values())
+    return counts
+
+
+
+
+

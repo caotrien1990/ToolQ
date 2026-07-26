@@ -185,7 +185,10 @@ def test_apply_ttl_cleans_only_expired_rows_lineage(
     ).fetchone()
     assert raw["deleted_at"] is not None
     assert raw["deleted_by"] == "folder_watcher"
-    assert raw["deleted_reason"] == "folder_watcher: TTL 1h expired"
+    # apply_ttl() only retires rows whose source file is gone (TTL is the retention
+    # fallback for missing sources, not a timer on live files), and the reason string
+    # says so. The assertion below still expected the older message.
+    assert raw["deleted_reason"] == "folder_watcher: TTL 1h expired and source missing"
 
     for table in (
         "distilled_points",
@@ -199,7 +202,7 @@ def test_apply_ttl_cleans_only_expired_rows_lineage(
         ).fetchone()
         assert expired_row["deleted_at"] is not None, table
         assert expired_row["deleted_by"] == "folder_watcher", table
-        assert expired_row["deleted_reason"] == "folder_watcher: TTL 1h expired", table
+        assert expired_row["deleted_reason"] == "folder_watcher: TTL 1h expired and source missing", table
         assert ttl_db.execute(
             f"SELECT deleted_at FROM {table} WHERE id=20"
         ).fetchone()[0] is None, table

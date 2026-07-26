@@ -70,6 +70,7 @@ class AnswerService:
         citations = [{
             "source_id": by_n[n]["source_id"],
             "chunk_id": by_n[n]["chunk_id"],
+            "source_ref": by_n[n].get("source_ref", ""),
             "quote": by_n[n]["quote"][:300],
             "score": by_n[n]["score"],
         } for n in used]

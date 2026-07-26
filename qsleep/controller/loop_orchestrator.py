@@ -26,6 +26,13 @@ def _hidden_process_flags():
             getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0
 
 
+def _display_now() -> datetime:
+    """Local wall-clock time used only by the operation-tab log display."""
+    return datetime.now().astimezone()
+
+
+def _display_clock() -> str:
+    return _display_now().strftime('%H:%M:%S')
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -67,7 +74,7 @@ def _log_event(run_dir: Path, event: str, **fields) -> None:
         bits.extend(f'{k}={str(v)[:160]}' for k, v in fields.items())
         with open(_led / 'qsleep.log', 'a', encoding='utf-8') as _f:
             _f.write('[%s] %s%s' % (
-                datetime.utcnow().strftime('%H:%M:%S'), ' '.join(bits), chr(10)))
+                _display_clock(), ' '.join(bits), chr(10)))
     except Exception:
         pass
 
@@ -188,6 +195,56 @@ def _get_grounded_ids(run_dir: Path) -> list:
     _persist_grounded_ids(run_dir, resolved)
     return resolved
 
+_DEFAULT_API_CONTEXT_TOKENS = 3000
+_DEFAULT_FRONT_TIER_CONTEXT_MULTIPLIER = 3
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def _api_prompt_with_context(prompt: str, task: dict, run_dir: Path) -> str:
+    """Inline bounded QSleep artifacts for API models, which cannot read local paths."""
+    base_tokens = _positive_int_env('QSLEEP_API_CONTEXT_BASE_TOKENS',
+                                    _DEFAULT_API_CONTEXT_TOKENS)
+    multiplier = _positive_int_env('QSLEEP_FRONT_TIER_CONTEXT_MULTIPLIER',
+                                   _DEFAULT_FRONT_TIER_CONTEXT_MULTIPLIER)
+    char_budget = base_tokens * multiplier * 4
+    parts = []
+    artifact_fields = (
+        ('RAW_PACKET', 'raw_packet_path'),
+        ('CURRENT_CANDIDATE', 'candidate_path'),
+        ('CURRENT_CANDIDATE', 'current_candidate_path'),
+        ('CURRENT_AUDIT', 'audit_path'),
+    )
+    root = run_dir.resolve()
+    seen = set()
+    for label, field in artifact_fields:
+        raw_path = task.get(field)
+        if not raw_path:
+            continue
+        path = Path(str(raw_path)).resolve()
+        try:
+            allowed = os.path.commonpath((str(root), str(path))) == str(root)
+        except ValueError:
+            allowed = False
+        if not allowed or path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        text = path.read_text(encoding='utf-8')
+        parts.append('=== %s CONTENT ===\n%s' % (label, text))
+    if not parts:
+        return prompt
+    context = '\n\n'.join(parts)
+    context = _truncate_middle(context, char_budget)
+    return prompt + '\n\n=== INLINE QSleep CONTEXT (front-tier x%d; max_tokens=%d) ===\n%s' % (
+        multiplier, base_tokens * multiplier, context)
+
+
 def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     """Run API-selected model through the OpenAI-compatible qgen gateway."""
     import urllib.request
@@ -195,12 +252,14 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
                             else 'QSLEEP_DISTILL_MODEL', '').strip())
     task = _extract_task_from_prompt(prompt)
     output_file = str(task.get('output_file') or ('%s.json' % phase))
-    payload = {'model': model, 'messages': [{'role': 'user', 'content': prompt}],
+    api_prompt = _api_prompt_with_context(prompt, task, run_dir)
+    payload = {'model': model, 'messages': [{'role': 'user', 'content': api_prompt}],
                'temperature': 0.0, 'max_tokens': 8192}
     req = urllib.request.Request(
         os.environ.get('QSLEEP_MODEL_URL', 'http://127.0.0.1:8090/v1/chat/completions'),
         data=json.dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json', 'X-QGen-Backend': 'api'}, method='POST')
+        headers={'Content-Type': 'application/json', 'X-QGen-Backend': 'api',
+                 'X-QGen-Target': 'qsleep', 'X-QGen-Model': model}, method='POST')
     with urllib.request.urlopen(req, timeout=max(60, min(int(timeout), 1800))) as resp:
         reply = json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content']
     data = _extract_json_object(reply)
@@ -210,7 +269,10 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     if not ok:
         raise RuntimeError('api_schema_invalid: %s' % '; '.join(errs)[:240])
     _write_json(run_dir / output_file, data)
-    _log_event(run_dir, 'api_done', phase=phase, model=model, output=output_file)
+    _log_event(run_dir, 'api_done', phase=phase, model=model, output=output_file,
+               prompt_chars=len(api_prompt), context_multiplier=_positive_int_env(
+                   'QSLEEP_FRONT_TIER_CONTEXT_MULTIPLIER',
+                   _DEFAULT_FRONT_TIER_CONTEXT_MULTIPLIER))
     return subprocess.CompletedProcess(['api', phase], 0, reply[:2000], '')
 
 def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'hermes'):
@@ -617,7 +679,7 @@ def _update_meta(run_dir: Path, **kwargs) -> dict:
         _os.replace(str(_tmp), str(_led / 'qsleep_progress.json'))
         with open(_led / 'qsleep.log', 'a', encoding='utf-8') as _f:
             _f.write('[%s] step=%s cluster=%s loop=%s%s' % (
-                datetime.utcnow().strftime('%H:%M:%S'), _st, str(meta.get('cluster_id'))[:28], meta.get('loop_count'), chr(10)))
+                _display_clock(), _st, str(meta.get('cluster_id'))[:28], meta.get('loop_count'), chr(10)))
     except Exception:
         pass
     return meta
@@ -748,8 +810,13 @@ def step_qdreamer1(run_dir: Path, candidate_path: Path,
             entry['audit_status'] = 'pass'
             entry['notes'] = 'grounded + evidence matched'
     fa = audit.get('findings_audit', [])
-    audit['overall'] = 'needs_fix' if any(
-        e.get('audit_status') == 'fail' for e in fa) else ('pass' if fa else 'needs_fix')
+    if not findings:
+        audit['findings_audit'] = []
+        audit['overall'] = 'pass'
+        audit['terminal_reason'] = 'no_actionable_findings'
+    else:
+        audit['overall'] = 'needs_fix' if any(
+            e.get('audit_status') == 'fail' for e in fa) else 'pass'
     _write_json_atomic(out, audit)
     _update_meta(run_dir, latest_audit=str(out), status='qdre1_done')
     return out

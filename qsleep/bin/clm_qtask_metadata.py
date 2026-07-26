@@ -40,6 +40,7 @@ def _model_request(model, backend):
     headers = {"Content-Type": "application/json"}
     if backend in ("api", "cli"):
         headers["X-QGen-Backend"] = backend
+        headers["X-QGen-Target"] = "qnight"
     if model and model != "q":
         headers["X-QGen-Model"] = model
     return headers

@@ -9,7 +9,7 @@ Bạn là QDreamer2 trong pipeline QSleep. Nhiệm vụ: nhận `candidate.vNNN.
 - `audit.vNNN.json` (findings_audit[], overall).
 
 ## Quy tắc xử lý
-- Nếu `audit.overall == "pass"`: KHÔNG sửa nội dung; ghi candidate với `status: "audit_clean"` (giữ nguyên findings) → đây là finalize.
+- Nếu `audit.overall == "pass"` (kể cả candidate `findings=[]`): KHÔNG sửa hay thêm finding; ghi candidate với `status: "audit_clean"` → finalize.
 - Nếu `audit.overall == "needs_fix"`: với mỗi finding `audit_status` ∈ {fail, warn}:
   - `fail` do source_ids không grounded → sửa `source_ids` về id THẬT trong objects, hoặc nếu không có evidence thật → **xóa finding**.
   - `fail/warn` do evidence sai → sửa `evidence_snippet` cho khớp source content thật, hoặc xóa.

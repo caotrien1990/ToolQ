@@ -123,21 +123,13 @@ def ensure_run_scope(runs_dir: str, run_id: str) -> Path:
 
 # ── Write raw_packet ───────────────────────────────────────────────────
 
-# token_budget: cap so object/cum de prompt QRemer bounded (CPU-KV prompt-processing
-# cham voi cum lon). source_ids van ⊆ grounded set day du cua machine_report.
-MAX_RAW_TURNS = 5
-MAX_DISTILLED = 8
-MAX_RAG = 8
+# Front-tier QSleep receives 3x the prior content breadth and token budget.
+MAX_RAW_TURNS = 15
+MAX_DISTILLED = 24
+MAX_RAG = 24
 
-# token_budget (token cap layer): per-packet token cap env-gated
-# QSLEEP_RAW_PACKET_MAX_TOKENS (default 3000) chong SINGLE-PACKET overflow khi goi
-# Hermes (diagnostic 3Q.3: fail ~4864-5270 token tren 1 packet). Ap dung SAU
-# _trim_objects (count caps 5/8/8 giu nguyen). Estimate = chars/4 heuristic
-# (json-serialized packet) vi QSleep khong co token estimator chuan
-# (rag.token_estimate la field Q-backend, khong unified). Drop lowest-priority object
-# (rag_chunks -> distilled_points -> raw_turns) cho den khi packet <= cap;
-# behavior identical khi packet da <= cap.
-_DEFAULT_PACKET_MAX_TOKENS = 3000  # 3000 per SCAN_DATA_REPORT 4.2: observed failures 4864-5270 total, content ~3751; 5000 never trimmed
+# Per-packet token cap remains configurable; default is 3x the former 3000-token cap.
+_DEFAULT_PACKET_MAX_TOKENS = 9000
 
 
 def _estimate_packet_tokens(objects: Any) -> int:
