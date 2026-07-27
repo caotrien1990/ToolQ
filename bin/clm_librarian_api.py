@@ -1937,9 +1937,12 @@ def should_pre_search(body: dict[str, Any]) -> tuple[bool, str, str, list[str], 
     if heuristic_needed:
         fallback = {"available": False, "mode": "heuristic", "decision": "search", "reason": gatekeeper.get("reason", "llm_unavailable")}
         return True, memory_query[:MAX_QUERY_CHARS], "heuristic_data_gathering_gate", chunks, fallback
-    reason = "planned_action_not_data_gathering" if planned_action else "not_data_gathering"
-    fallback = {"available": False, "mode": "heuristic", "decision": "no", "reason": gatekeeper.get("reason", "llm_unavailable")}
-    return False, memory_query[:MAX_QUERY_CHARS], reason, chunks, fallback
+    # CHURN2707: both gatekeepers unavailable (e.g. missing_openrouter_api_key) must NOT
+    # block memory retrieval — that made /ask always return no_context ("không tìm thấy
+    # câu trả lời") even when the memory clearly has hits. Fail OPEN to search: when the
+    # gatekeeper cannot decide, retrieve (relevance scoring still filters the hits).
+    fallback = {"available": False, "mode": "heuristic", "decision": "search", "reason": gatekeeper.get("reason", "llm_unavailable")}
+    return True, memory_query[:MAX_QUERY_CHARS], "heuristic_fail_open_search", chunks, fallback
 
 
 
