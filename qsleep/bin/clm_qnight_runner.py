@@ -5,6 +5,67 @@ Usage: python clm_qnight_runner.py [--skip-qsleep] [--p2-llm] [--release-after]
        [--qsleep-max N] [--qsleep-max-audit-fails N] [--qsleep-hermes-timeout-sec N]
 """
 import argparse, json, os, subprocess, sys, time, urllib.request
+try:
+    from urllib.request import build_opener, Request as _URLRequest
+    from urllib.error import URLError as _URLError, HTTPError as _HTTPError
+    from http.client import HTTPConnection as _HTTPConnection
+    _KEEPALIVE_AVAILABLE = True
+except Exception:
+    _KEEPALIVE_AVAILABLE = False
+
+
+_KA_HOST = ("127.0.0.1", 8082)
+_KA_CONN = None  # type: ignore[var-annotated]
+
+
+def _ka_reset() -> None:
+    global _KA_CONN
+    try:
+        if _KA_CONN is not None:
+            try:
+                _KA_CONN.close()
+            except Exception:
+                pass
+    finally:
+        _KA_CONN = None
+
+
+def _ka_post(url: str, body: bytes, timeout: float) -> bytes:
+    """POST a JSON body to 127.0.0.1:8082 reusing one HTTPConnection across the cycle.
+
+    Falls back to fresh urllib.urlopen if keep-alive is unavailable or the
+    server closes the socket. Returns response body bytes.
+    """
+    global _KA_CONN
+    if not _KEEPALIVE_AVAILABLE or not url.startswith("http://127.0.0.1:8082"):
+        req = urllib.request.Request(url, data=body,
+                                     headers={"Content-Type": "application/json"},
+                                     method="POST")
+        return urllib.request.urlopen(req, timeout=timeout).read()
+    host, _, port = url[len("http://"):].partition("/")
+    h, p = host.split(":")
+    path = "/" + port
+    headers = {"Content-Type": "application/json",
+               "Content-Length": str(len(body)),
+               "Connection": "keep-alive"}
+    if _KA_CONN is None or _KA_CONN.sock is None:
+        _KA_CONN = _HTTPConnection(h, int(p), timeout=timeout)
+    try:
+        _KA_CONN.request("POST", path, body=body, headers=headers)
+        resp = _KA_CONN.getresponse()
+        try:
+            data = resp.read()
+        finally:
+            resp.close()
+    except Exception:
+        _ka_reset()
+        req = urllib.request.Request(url, data=body,
+                                     headers={"Content-Type": "application/json"},
+                                     method="POST")
+        return urllib.request.urlopen(req, timeout=timeout).read()
+    if resp.getheader("Connection", "").lower() == "close":
+        _ka_reset()
+    return data
 from datetime import datetime, timezone
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -892,10 +953,8 @@ def main():
     # Now: retry with backoff, verify the mode took, fail CLOSED for non-'mid'
     # targets; 'mid' (the safe profile) proceeds with a loud degraded note.
     def _ops_call(path, body, timeout):
-        req = urllib.request.Request(
-            "http://127.0.0.1:8082" + path, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        return json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode())
+        return json.loads(_ka_post("http://127.0.0.1:8082" + path,
+                                  json.dumps(body).encode(), timeout).decode())
 
     _mode_ok, _mode_err = False, None
     for _delay in (0, 5, 15):
@@ -998,9 +1057,8 @@ def main():
                    "p4_purge": "purge_candidate"}[name]
             try:
                 _b = json.dumps({"candidate_type": _ct, "limit": 5000}).encode("utf-8")
-                _rq = urllib.request.Request("http://127.0.0.1:8082/qjobs/apply_all", data=_b,
-                        headers={"Content-Type": "application/json"}, method="POST")
-                results[name + "_apply"] = urllib.request.urlopen(_rq, timeout=600).read().decode("utf-8", "replace")[-200:]
+                results[name + "_apply"] = _ka_post("http://127.0.0.1:8082/qjobs/apply_all",
+                                                    _b, 600).decode("utf-8", "replace")[-200:]
             except Exception as _e:
                 results[name + "_apply"] = "apply err: %s" % str(_e)[:120]
                 _state({"running": False, "failed": True, "failed_at": name + "_apply",

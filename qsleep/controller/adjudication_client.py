@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from http.client import HTTPConnection
 from typing import Any, Dict
 from urllib import request
 from urllib.error import URLError
@@ -53,15 +55,9 @@ def adjudicate(
 
     url = f"{base_url.rstrip('/')}/librarian_adjudication"
 
+    raw: Dict[str, Any]
     try:
-        req = request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with request.urlopen(req, timeout=120) as resp:
-            raw: Dict[str, Any] = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = _ka_post_json(url, body, timeout=120)
     except (URLError, OSError, json.JSONDecodeError) as exc:
         return {
             "ok": False,
@@ -88,3 +84,60 @@ def adjudicate(
         result["note"] = note
 
     return result
+
+
+# ── keep-alive (CHURN2707 Q1) ────────────────────────────────────────
+# urllib builds a fresh TCP connection per call -> 12-18 NEW TCP/cycle.
+# Reuse one HTTPConnection to 127.0.0.1:8082 across the lifetime of the
+# process; fall back to a fresh urllib call if the server closes the
+# socket or the host:port is not the loopback librarian.
+_KA_LOCK = threading.Lock()
+_KA_POOL: Dict[str, HTTPConnection] = {}
+
+
+def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
+    if not url.startswith("http://127.0.0.1:") and not url.startswith("http://localhost:"):
+        req = request.Request(url, data=body,
+                             headers={"Content-Type": "application/json"},
+                             method="POST")
+        with request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    # Parse http://host:port/path
+    rest = url[len("http://"):]
+    host_port, _, _path = rest.partition("/")
+    host, _, port_s = host_port.partition(":")
+    port = int(port_s) if port_s else 80
+    path = "/" + _path
+    with _KA_LOCK:
+        conn = _KA_POOL.get(f"{host}:{port}")
+        if conn is None or conn.sock is None:
+            conn = HTTPConnection(host, port, timeout=timeout)
+            _KA_POOL[f"{host}:{port}"] = conn
+        try:
+            conn.request("POST", path, body=body,
+                         headers={"Content-Type": "application/json",
+                                  "Content-Length": str(len(body)),
+                                  "Connection": "keep-alive"})
+            resp = conn.getresponse()
+            try:
+                data = resp.read()
+            finally:
+                resp.close()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _KA_POOL.pop(f"{host}:{port}", None)
+            req = request.Request(url, data=body,
+                                 headers={"Content-Type": "application/json"},
+                                 method="POST")
+            with request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8", errors="replace"))
+        if resp.getheader("Connection", "").lower() == "close":
+            try:
+                conn.close()
+            except Exception:
+                pass
+            _KA_POOL.pop(f"{host}:{port}", None)
+    return json.loads(data.decode("utf-8", errors="replace"))

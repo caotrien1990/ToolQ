@@ -16,6 +16,7 @@ import re
 import sqlite3
 import sys
 import time
+import threading
 import traceback
 import types
 import uuid
@@ -26,6 +27,16 @@ from typing import Any
 from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import urlparse
+
+# Process-local cloud gatekeeper circuit breaker. A single probe is admitted
+# after the open interval; concurrent requests keep using the local fallback.
+GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD = 3
+GATEKEEPER_CIRCUIT_OPEN_SEC = 30.0
+GATEKEEPER_CIRCUIT_HALF_OPEN_COOLDOWN_SEC = 30.0
+_GATEKEEPER_CIRCUIT_LOCK = threading.Lock()
+_GATEKEEPER_CIRCUIT_FAILURES = 0
+_GATEKEEPER_CIRCUIT_OPENED_UNTIL = 0.0
+_GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = False
 if not str(getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "").startswith("utf8"):
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
@@ -324,7 +335,54 @@ def load_settings() -> dict[str, Any]:
         return {}
 
 
+def _gatekeeper_circuit_enter() -> tuple[bool, str]:
+    global _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+    now = time.monotonic()
+    with _GATEKEEPER_CIRCUIT_LOCK:
+        if now < _GATEKEEPER_CIRCUIT_OPENED_UNTIL:
+            return False, "gatekeeper_circuit_open"
+        if _GATEKEEPER_CIRCUIT_FAILURES >= GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD:
+            if not _GATEKEEPER_CIRCUIT_OPENED_UNTIL:
+                return False, "gatekeeper_circuit_open"
+            if _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT:
+                return False, "gatekeeper_circuit_half_open"
+            _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = True
+            return True, "half_open_probe"
+        return True, "closed"
+
+
+def _gatekeeper_circuit_succeed() -> None:
+    global _GATEKEEPER_CIRCUIT_FAILURES, _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+    with _GATEKEEPER_CIRCUIT_LOCK:
+        _GATEKEEPER_CIRCUIT_FAILURES = 0
+        _GATEKEEPER_CIRCUIT_OPENED_UNTIL = 0.0
+        _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = False
+
+
+def _gatekeeper_circuit_fail() -> None:
+    global _GATEKEEPER_CIRCUIT_FAILURES, _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+    with _GATEKEEPER_CIRCUIT_LOCK:
+        _GATEKEEPER_CIRCUIT_FAILURES += 1
+        _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = False
+        if _GATEKEEPER_CIRCUIT_FAILURES >= GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD:
+            _GATEKEEPER_CIRCUIT_OPENED_UNTIL = time.monotonic() + GATEKEEPER_CIRCUIT_OPEN_SEC
+
+
+def _gatekeeper_timeout_s() -> float:
+    return max(0.1, _env_float("CLM_LIBRARIAN_GATEKEEPER_TIMEOUT_SEC", GATEKEEPER_TIMEOUT_SEC))
+
+
+def _gatekeeper_breaker_threshold() -> int:
+    try:
+        return max(1, int(os.environ.get("CLM_LIBRARIAN_GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD", GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD)))
+    except (TypeError, ValueError):
+        return GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD
+
+
 def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
+    global GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD, GATEKEEPER_CIRCUIT_OPEN_SEC
+    GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD = _gatekeeper_breaker_threshold()
+    GATEKEEPER_CIRCUIT_OPEN_SEC = max(0.1, _env_float("CLM_LIBRARIAN_GATEKEEPER_CIRCUIT_OPEN_SEC", 30.0))
     settings = load_settings()
     api_key = (
         os.environ.get("CLM_LIBRARIAN_GATEKEEPER_API_KEY")
@@ -378,8 +436,11 @@ def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
         },
         method="POST",
     )
+    allowed, circuit_state = _gatekeeper_circuit_enter()
+    if not allowed:
+        return {"available": False, "mode": "fallback", "decision": "", "reason": circuit_state}
     try:
-        with urlrequest.urlopen(req, timeout=GATEKEEPER_TIMEOUT_SEC) as response:
+        with urlrequest.urlopen(req, timeout=_gatekeeper_timeout_s()) as response:
             data = json.loads(response.read().decode("utf-8", errors="replace"))
         content = data.get("choices", [{}])[0].get("message", {}).get("content")
         if not isinstance(content, str) or not content.strip():
@@ -390,6 +451,7 @@ def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
             decision = "search" if SEARCH_ACTION_RE.search(gate_text) else "no"
         query = clean_space(parsed.get("query") or memory_query)[:MAX_QUERY_CHARS]
         reason = clean_space(parsed.get("reason") or "llm_gatekeeper")
+        _gatekeeper_circuit_succeed()
         return {
             "available": True,
             "mode": "openrouter",
@@ -399,7 +461,8 @@ def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
             "reason": reason[:240],
         }
     except (urlerror.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        log_event({"kind": "gatekeeper_error", "mode": "openrouter", "model": model, "error": str(exc)[:500]})
+        _gatekeeper_circuit_fail()
+        log_event({"kind": "gatekeeper_error", "mode": "openrouter", "model": model, "circuit_state": circuit_state, "error": str(exc)[:500]})
         return {"available": False, "mode": "fallback", "decision": "", "reason": f"gatekeeper_error: {type(exc).__name__}"}
 
 
@@ -3088,6 +3151,7 @@ import re as _re_zone_name
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "clm-librarian-api/0.1"
+    protocol_version = "HTTP/1.1"
 
     def do_HEAD(self) -> None:  # noqa: N802
         # Monitoring/proxy clients commonly probe health with HEAD. Reuse GET
@@ -3121,7 +3185,9 @@ class Handler(BaseHTTPRequestHandler):
             for name, value in (extra_headers or {}).items():
                 self.send_header(name, value)
             self.end_headers()
-            self.wfile.write(raw)
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(raw)
+            self.wfile.flush()
             return True
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
             self._log_client_disconnect(exc)
@@ -3234,9 +3300,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_html(200, _BROWSE_HTML)
             return
         if path in ("/zones", "/ui/zones_page"):
-            self.send_response(302)
-            self.send_header("Location", "/")
-            self.end_headers()
+            self._write_response(302, b"", "text/plain; charset=utf-8", {"Location": "/"})
             return
         if path == "/ui/zones":
             self._send(200, handle_ui_zones())
