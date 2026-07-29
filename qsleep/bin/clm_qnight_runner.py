@@ -362,7 +362,7 @@ def _maintenance(db):
             con.execute("DELETE FROM rag_chunks_fts")
             con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
                         "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                        "COALESCE(tags_json,'') FROM rag_chunks WHERE deleted_at IS NULL")
+                        "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks WHERE deleted_at IS NULL")
         else:
             con.execute("DELETE FROM rag_chunks_fts WHERE rowid IN ("
                         "SELECT f.rowid FROM rag_chunks_fts f "
@@ -377,11 +377,11 @@ def _maintenance(db):
                     con.execute("DELETE FROM rag_chunks_fts WHERE rowid=?", (rcid,))
                 con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
                             "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                            "COALESCE(tags_json,'') FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
+                            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
                             cleaned_pids)
             con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
                         "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                        "COALESCE(tags_json,'') FROM rag_chunks r "
+                        "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks r "
                         "WHERE r.deleted_at IS NULL AND r.id NOT IN (SELECT rowid FROM rag_chunks_fts)")
         con.commit()
         fts = con.execute("SELECT COUNT(*) FROM rag_chunks_fts").fetchone()[0]

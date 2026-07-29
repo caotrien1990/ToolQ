@@ -236,13 +236,13 @@ def repair_fts(conn: sqlite3.Connection) -> None:
     if count != chunk_count or stale_count:
         conn.execute("DELETE FROM rag_chunks_fts")
         rows = conn.execute(
-            f"SELECT id, chunk_text, subject, COALESCE(subtopic, ''), tags_json "
+            f"SELECT id, chunk_text, subject, COALESCE(subtopic, ''), COALESCE(tags_json,''), COALESCE(aliases_json,'') "
             f"FROM rag_chunks WHERE {live_where} ORDER BY id"
         ).fetchall()
         for row in rows:
             conn.execute(
                 "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) VALUES (?, ?, ?, ?, ?)",
-                (row[0], row[1], row[2], row[3], row[4]),
+                (row[0], row[1], row[2], row[3], (row[4] or '') + ' ' + (row[5] or '')),
             )
 
 

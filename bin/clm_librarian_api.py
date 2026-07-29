@@ -783,7 +783,7 @@ def _rebuild_rag_fts(conn: sqlite3.Connection, force_full: bool = False) -> dict
         conn.execute("DELETE FROM rag_chunks_fts")
         conn.execute(
             "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), COALESCE(tags_json,'') "
+            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
             "FROM rag_chunks WHERE deleted_at IS NULL"
         )
         total = conn.execute("SELECT COUNT(*) FROM rag_chunks_fts").fetchone()[0]
@@ -793,7 +793,7 @@ def _rebuild_rag_fts(conn: sqlite3.Connection, force_full: bool = False) -> dict
         "OR f.chunk_text <> COALESCE(r.chunk_text,'') "
         "OR f.subject <> COALESCE(r.subject,'') "
         "OR f.subtopic <> COALESCE(r.subtopic,'') "
-        "OR f.tags <> COALESCE(r.tags_json,'')"
+        "OR f.tags <> COALESCE(r.tags_json,'') || ' ' || COALESCE(r.aliases_json,'')"
     )
     stale = conn.execute(
         "SELECT COUNT(*) FROM rag_chunks_fts f "
@@ -812,7 +812,7 @@ def _rebuild_rag_fts(conn: sqlite3.Connection, force_full: bool = False) -> dict
     if delta:
         conn.execute(
             "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), COALESCE(tags_json,'') "
+            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
             "FROM rag_chunks r "
             "WHERE r.deleted_at IS NULL AND r.id NOT IN (SELECT rowid FROM rag_chunks_fts)"
         )

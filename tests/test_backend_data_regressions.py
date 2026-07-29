@@ -766,3 +766,19 @@ def test_ask_rejects_unknown_model_slot():
     result = mod.handle_ask({"question": "test", "model_target": "other"})
     assert result["ok"] is False
     assert result["error_name"] == "ASK_TARGET_INVALID"
+
+
+def test_fts_rebuild_paths_index_aliases_not_just_tags():
+    # P6 Phase-1 #2: every FTS rebuild/re-index path must fold aliases_json into
+    # the FTS `tags` column. Otherwise a rebuild (full/incremental/distill/qnight)
+    # silently drops the aliases metadata_enrich indexed, so "same meaning, other
+    # words" search misses. Pin the alias-aware rebuild in each source of truth.
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    api = (root / "bin" / "clm_librarian_api.py").read_text(encoding="utf-8")
+    qn = (root / "qsleep" / "bin" / "clm_qnight_runner.py").read_text(encoding="utf-8")
+    ds = (root / "bin" / "clm_librarian_distill.py").read_text(encoding="utf-8")
+    assert api.count("|| ' ' || COALESCE(aliases_json,'')") >= 2
+    assert "COALESCE(r.aliases_json,'')" in api  # stale-detection stays in sync
+    assert qn.count("|| ' ' || COALESCE(aliases_json,'')") >= 3
+    assert "COALESCE(aliases_json,'')" in ds and "(row[5] or '')" in ds
