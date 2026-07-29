@@ -157,13 +157,16 @@ def _hybrid_retrieve(
     trace.setdefault("channels", {})
     trace.setdefault("stage_ms", {})
     trace.setdefault("semantic_errors", [])
-    try:
-        from clm_query_expand import build_search_branches
-        branches = build_search_branches(query)
-    except Exception:
-        branches = [("raw", query, 1.0)]
-    if not branches:
-        branches = [("raw", query, 1.0)]
+    # Expansion ON by default. A/B on 70 golden queries: expansion was neutral-to-
+    # slightly-helpful (+1.4pt @5 vs raw-only), so the audit's "expansion hurts" did
+    # not generalize here. Set CLM_QUERY_EXPAND=0 to force the raw query only.
+    branches = [("raw", query, 1.0)]
+    if os.environ.get("CLM_QUERY_EXPAND", "1") == "1":
+        try:
+            from clm_query_expand import build_search_branches
+            branches = build_search_branches(query) or branches
+        except Exception:
+            pass
     trace["mode"] = "hybrid_rrf"
     trace["branches"] = [
         {"name": name, "weight": weight, "expanded": name != "raw"}
@@ -286,7 +289,7 @@ def _hybrid_retrieve(
         # local Qwen3 reranker so the final ordering reflects true relevance. Capped
         # to _RERANK_TOPN to bound latency + GPU contention with BGE (:8089); if the
         # service is down/slow rerank() returns None and the RRF order stands.
-        _RERANK_TOPN = 24
+        _RERANK_TOPN = 50
         try:
             from clm_lib.rerank import rerank as _online_rerank
             _cand = hits[:_RERANK_TOPN]
@@ -300,7 +303,7 @@ def _hybrid_retrieve(
                     "WHERE id IN (" + _ph + ")", _b,
                 ).fetchall():
                     _rtext[int(_row[0])] = _row[1]
-            _docs = [_rtext.get(int(h["id"]), "") for h in _cand]
+            _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
             _rstart = time.perf_counter()
             _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=4.0)
             trace["stage_ms"]["online_rerank"] = round(
