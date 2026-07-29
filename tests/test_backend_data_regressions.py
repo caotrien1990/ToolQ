@@ -782,3 +782,17 @@ def test_fts_rebuild_paths_index_aliases_not_just_tags():
     assert "COALESCE(r.aliases_json,'')" in api  # stale-detection stays in sync
     assert qn.count("|| ' ' || COALESCE(aliases_json,'')") >= 3
     assert "COALESCE(aliases_json,'')" in ds and "(row[5] or '')" in ds
+
+
+def test_finalize_ranking_prefers_online_reranker_score():
+    # P6 Phase-2 wiring: when the local Qwen3 reranker scored the candidates its
+    # relevance score dominates the final ordering (RRF + literal boosts become
+    # tie-breakers), and _hybrid_retrieve actually calls the online reranker.
+    mod = load_module("routes_read_rerank_test", "clm_lib/routes_read.py")
+    hits = [
+        {"id": 1, "rrf_score": 0.9, "raw_turn_id": 11, "online_rerank_score": 0.10},
+        {"id": 2, "rrf_score": 0.1, "raw_turn_id": 12, "online_rerank_score": 0.99},
+    ]
+    out = mod._finalize_hit_ranking(hits, "capital of China", top_k=2)
+    assert [h["id"] for h in out] == [2, 1]
+    assert "_online_rerank(" in inspect.getsource(mod._hybrid_retrieve)

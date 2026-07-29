@@ -281,6 +281,38 @@ def _hybrid_retrieve(
                 )
         except Exception:
             pass
+
+        # Online reranker (fail-open): re-score the fused candidates with the
+        # local Qwen3 reranker so the final ordering reflects true relevance; if
+        # the service is down rerank() returns None and the RRF order stands.
+        try:
+            from clm_lib.rerank import rerank as _online_rerank
+            _rtext: dict[int, str] = {}
+            _rids = [int(h["id"]) for h in hits]
+            for _off in range(0, len(_rids), 500):
+                _b = _rids[_off:_off + 500]
+                _ph = ",".join("?" * len(_b))
+                for _row in conn.execute(
+                    "SELECT id, COALESCE(chunk_text,'') FROM rag_chunks "
+                    "WHERE id IN (" + _ph + ")", _b,
+                ).fetchall():
+                    _rtext[int(_row[0])] = _row[1]
+            _docs = [_rtext.get(int(h["id"]), "") for h in hits]
+            _rstart = time.perf_counter()
+            _ranked = _online_rerank(query, _docs, top_n=len(_docs))
+            trace["stage_ms"]["online_rerank"] = round(
+                (time.perf_counter() - _rstart) * 1000, 3
+            )
+            if _ranked:
+                for _pos, (_oi, _sc) in enumerate(_ranked):
+                    if 0 <= _oi < len(hits):
+                        hits[_oi]["online_rerank_score"] = round(float(_sc), 6)
+                        hits[_oi]["online_rerank_pos"] = _pos
+                trace["reranker"] = {"applied": True, "n": len(_ranked)}
+            else:
+                trace["reranker"] = {"applied": False}
+        except Exception:
+            trace["reranker"] = {"applied": False}
         zone_start = time.perf_counter()
         hits = filter_hits_by_zone(conn, hits, zones, subzones)
         trace["stage_ms"]["zone_filter"] = round(
@@ -384,6 +416,11 @@ def _finalize_hit_ranking(
         identifier_hits = [identifier for identifier in identifiers if identifier in haystack]
         rerank_rank = int(hit.get("rerank_rank") or 0)
         rank_score = float(hit.get("rrf_score") or 0.0)
+        online_rerank = hit.get("online_rerank_score")
+        if online_rerank is not None:
+            # Local Qwen3 reranker is the dominant relevance signal when present
+            # (0..1); RRF order and literal boosts act as tie-breakers below.
+            rank_score += float(online_rerank)
         rank_score += 0.018 * len(phrase_hits)
         rank_score += 0.006 * len(identifier_hits)
         if rerank_rank > 0:

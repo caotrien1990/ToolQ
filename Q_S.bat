@@ -104,6 +104,10 @@ call "%Q_HOME%\qsleep\bin\start_bge_m3.bat" >> "%Q_LOG%" 2>&1
 set "BGE_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] bge identity health exit=%BGE_RC% >> "%Q_LOG%"
 
+REM Reranker (soft - fail-isolated; a dead reranker must NOT fail Q or BGE/API)
+call "%Q_HOME%\qsleep\bin\start_reranker.bat" >> "%Q_LOG%" 2>&1
+set "RERANK_RC=%ERRORLEVEL%"
+echo [%DATE% %TIME%] [Q:S] reranker identity health exit=%RERANK_RC% >> "%Q_LOG%"
 REM Q Agent staging (soft — khong chan composite RC; loi chi ghi log)
 call "%Q_HOME%\qsleep\bin\start_qagent.bat" >> "%Q_LOG%" 2>&1
 set "QAGENT_RC=%ERRORLEVEL%"
