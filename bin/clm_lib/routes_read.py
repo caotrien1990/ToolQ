@@ -282,13 +282,16 @@ def _hybrid_retrieve(
         except Exception:
             pass
 
-        # Online reranker (fail-open): re-score the fused candidates with the
-        # local Qwen3 reranker so the final ordering reflects true relevance; if
-        # the service is down rerank() returns None and the RRF order stands.
+        # Online reranker (fail-open): re-score the TOP fused candidates with the
+        # local Qwen3 reranker so the final ordering reflects true relevance. Capped
+        # to _RERANK_TOPN to bound latency + GPU contention with BGE (:8089); if the
+        # service is down/slow rerank() returns None and the RRF order stands.
+        _RERANK_TOPN = 24
         try:
             from clm_lib.rerank import rerank as _online_rerank
+            _cand = hits[:_RERANK_TOPN]
             _rtext: dict[int, str] = {}
-            _rids = [int(h["id"]) for h in hits]
+            _rids = [int(h["id"]) for h in _cand]
             for _off in range(0, len(_rids), 500):
                 _b = _rids[_off:_off + 500]
                 _ph = ",".join("?" * len(_b))
@@ -297,22 +300,23 @@ def _hybrid_retrieve(
                     "WHERE id IN (" + _ph + ")", _b,
                 ).fetchall():
                     _rtext[int(_row[0])] = _row[1]
-            _docs = [_rtext.get(int(h["id"]), "") for h in hits]
+            _docs = [_rtext.get(int(h["id"]), "") for h in _cand]
             _rstart = time.perf_counter()
-            _ranked = _online_rerank(query, _docs, top_n=len(_docs))
+            _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=4.0)
             trace["stage_ms"]["online_rerank"] = round(
                 (time.perf_counter() - _rstart) * 1000, 3
             )
             if _ranked:
                 for _pos, (_oi, _sc) in enumerate(_ranked):
-                    if 0 <= _oi < len(hits):
-                        hits[_oi]["online_rerank_score"] = round(float(_sc), 6)
-                        hits[_oi]["online_rerank_pos"] = _pos
+                    if 0 <= _oi < len(_cand):
+                        _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
+                        _cand[_oi]["online_rerank_pos"] = _pos
                 trace["reranker"] = {"applied": True, "n": len(_ranked)}
             else:
-                trace["reranker"] = {"applied": False}
-        except Exception:
-            trace["reranker"] = {"applied": False}
+                import clm_lib.rerank as _rmod
+                trace["reranker"] = {"applied": False, "reason": getattr(_rmod, "_last_error", None), "ndocs": len(_docs)}
+        except Exception as _rex:
+            trace["reranker"] = {"applied": False, "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150]}
         zone_start = time.perf_counter()
         hits = filter_hits_by_zone(conn, hits, zones, subzones)
         trace["stage_ms"]["zone_filter"] = round(

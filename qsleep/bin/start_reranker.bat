@@ -28,7 +28,7 @@ if not errorlevel 1 (
 )
 
 echo [reranker] Starting expected model hidden via PowerShell...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%RERANK_EXE%" -ModelPath "%RERANK_MODEL%" -Port 8091 -Ngl 99 -Ctx 4096 -FitTarget "1024" -ExtraArgs "--reranking --pooling rank --embd-normalize -1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%RERANK_EXE%" -ModelPath "%RERANK_MODEL%" -Port 8091 -Ngl 99 -Ctx 4096 -ExtraArgs "--reranking --pooling rank --embd-normalize -1 -b 4096 -ub 4096"
 if errorlevel 1 (
     echo [reranker] ERROR: Launcher returned exit=%ERRORLEVEL%
     exit /b 1

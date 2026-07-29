@@ -87,9 +87,11 @@ def rerank(query, documents, top_n=None, timeout=2.0):
     response, malformed JSON, ...). This function never raises: callers are
     expected to fall back to their existing ordering when None is returned.
     """
+    global _last_error
     if not documents:
         return []
     if not _admit():
+        _last_error = "circuit_open"
         return None
 
     payload = {
@@ -112,11 +114,13 @@ def rerank(query, documents, top_n=None, timeout=2.0):
             status = getattr(resp, "status", 200)
             raw = resp.read()
         if status != 200:
+            _last_error = f"http_{status}"
             _record_failure()
             return None
         parsed = json.loads(raw.decode("utf-8"))
         results = parsed.get("results")
         if not isinstance(results, list):
+            _last_error = "results_not_list"
             _record_failure()
             return None
         ranked = []
@@ -132,8 +136,10 @@ def rerank(query, documents, top_n=None, timeout=2.0):
         if top_n is not None:
             ranked = ranked[:top_n]
         _record_success()
+        _last_error = None
         return ranked
-    except Exception:
+    except Exception as exc:
+        _last_error = f"{type(exc).__name__}: {exc}"[:200]
         _record_failure()
         return None
 
