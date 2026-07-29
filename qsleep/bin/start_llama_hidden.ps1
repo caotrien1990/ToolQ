@@ -1,9 +1,11 @@
-﻿param(
+param(
     [string]$ExePath,
     [string]$ModelPath,
     [int]$Port,
     [int]$Ngl = 40,
-    [string]$ExtraArgs = ""
+    [string]$ExtraArgs = "",
+    [int]$Ctx = 32768,
+    [string]$FitTarget = ""
 )
 
 # Build argument list với proper escaping
@@ -11,7 +13,7 @@ $argList = @(
     "-m", "`"$ModelPath`"",
     "--host", "127.0.0.1",
     "--port", "$Port",
-    "-c", "32768",
+    "-c", "$Ctx",
     "-ngl", "$Ngl",
     "--cache-ram", "0"
 )
@@ -29,6 +31,11 @@ if ($env:CPU_MOE -eq "1") {
 if ($ExtraArgs) {
     $extraArray = $ExtraArgs -split '\s+'
     $argList += $extraArray
+}
+
+# Optional GPU-fit hint (appended after ExtraArgs handling)
+if ($FitTarget) {
+    $argList += "--fit-target", "$FitTarget"
 }
 
 # Start process hidden
