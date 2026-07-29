@@ -133,6 +133,162 @@ def _scoped_candidate_limit(
     return max(top_k, int((row or [0])[0] or 0))
 
 
+def _hybrid_retrieve(
+    conn: Any,
+    query: str,
+    top_k: int,
+    zones: list[str],
+    subzones: list[str] | None,
+    candidate_k: int,
+    trace: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Shared hybrid-retrieval core for /query and /pre_search.
+
+    Multi-branch (raw + expansion) search across schema/fts/hash-vector plus the
+    live-chain semantic channel, fused with weighted RRF, then the P3 rerank
+    cache, zone filter, and final ranking. Both endpoints call this so
+    /pre_search and /query never disagree for the same question. When *trace*
+    is provided it is filled in place with per-branch/channel timing and counts.
+    """
+    if trace is None:
+        trace = {}
+    trace.setdefault("candidate_k", candidate_k)
+    trace.setdefault("final_top_k", top_k)
+    trace.setdefault("channels", {})
+    trace.setdefault("stage_ms", {})
+    trace.setdefault("semantic_errors", [])
+    try:
+        from clm_query_expand import build_search_branches
+        branches = build_search_branches(query)
+    except Exception:
+        branches = [("raw", query, 1.0)]
+    if not branches:
+        branches = [("raw", query, 1.0)]
+    trace["mode"] = "hybrid_rrf"
+    trace["branches"] = [
+        {"name": name, "weight": weight, "expanded": name != "raw"}
+        for name, _branch_query, weight in branches
+    ]
+
+    hit_lists: list[list[dict[str, Any]]] = []
+    weights: list[float] = []
+    labels: list[str] = []
+    channel_weights = {
+        "schema": 1.15,
+        "fts": 1.0,
+        "hash_vector": 0.9,
+        "semantic": 1.0,
+    }
+    for branch_name, branch_query, branch_weight in branches:
+        branch_channels = (
+            ("schema", schema_hint_fast_path)
+            if branch_name == "raw"
+            else None
+        )
+        call_specs: list[tuple[str, Any]] = []
+        if branch_channels is not None:
+            call_specs.append(branch_channels)
+        call_specs.extend([
+            ("fts", fts_query),
+            ("hash_vector", vector_query),
+        ])
+        for channel_name, search_fn in call_specs:
+            stage_start = time.perf_counter()
+            channel_hits = search_fn(conn, branch_query, candidate_k)
+            stage_key = f"{branch_name}.{channel_name}"
+            trace["stage_ms"][stage_key] = round(
+                (time.perf_counter() - stage_start) * 1000, 3
+            )
+            trace["channels"][stage_key] = len(channel_hits)
+            hit_lists.append(channel_hits)
+            weights.append(branch_weight * channel_weights[channel_name])
+            labels.append(stage_key)
+
+        stage_start = time.perf_counter()
+        semantic_hits, semantic_error = _semantic_hits(
+            conn, branch_query, candidate_k
+        )
+        stage_key = f"{branch_name}.semantic"
+        trace["stage_ms"][stage_key] = round(
+            (time.perf_counter() - stage_start) * 1000, 3
+        )
+        trace["channels"][stage_key] = len(semantic_hits)
+        if semantic_error:
+            trace["semantic_errors"].append({
+                "branch": branch_name,
+                "error": semantic_error,
+            })
+        hit_lists.append(semantic_hits)
+        weights.append(branch_weight * channel_weights["semantic"])
+        labels.append(stage_key)
+
+    try:
+        from clm_lib.embed import rrf_fuse as _rrf_fuse
+        fuse_start = time.perf_counter()
+        hits = _rrf_fuse(
+            *hit_lists,
+            k=60,
+            top_k=candidate_k,
+            weights=weights,
+            labels=labels,
+        )
+        trace["stage_ms"]["rrf"] = round(
+            (time.perf_counter() - fuse_start) * 1000, 3
+        )
+    except Exception as fuse_exc:
+        trace["rrf_fallback"] = (
+            f"{type(fuse_exc).__name__}: {fuse_exc}"
+        )
+        hits = merge_hits(*hit_lists, top_k=candidate_k)
+    if hits:
+        try:
+            _hid = [int(h["id"]) for h in hits]
+            _asc: dict[int, Any] = {}
+            for _off in range(0, len(_hid), 500):
+                _batch = _hid[_off:_off + 500]
+                _ph = ",".join("?" * len(_batch))
+                _asc.update({
+                    int(r[0]): r[1]
+                    for r in conn.execute(
+                        "SELECT r.id, d.assist_score FROM rag_chunks r "
+                        "LEFT JOIN distilled_points d ON d.id = r.point_id "
+                        "WHERE r.id IN (" + _ph + ")", _batch,
+                    ).fetchall()
+                })
+            for _h in hits:
+                _h["assist_score"] = _asc.get(int(_h["id"]))
+        except Exception:
+            pass
+        try:
+            import hashlib as _hl
+            _qsha = _hl.sha256(query.encode("utf-8")).hexdigest()
+            _rr = {int(r[0]): int(r[1]) for r in conn.execute(
+                "SELECT chunk_id, rank FROM rerank_cache WHERE query_sha256=? "
+                "AND created_at > datetime('now','-24 hours')", (_qsha,),
+            ).fetchall()}
+            if _rr:
+                for _h in hits:
+                    _rk = _rr.get(int(_h["id"]))
+                    if _rk:
+                        _h["score"] = round(
+                            0.6 * float(_h.get("score") or 0.0)
+                            + 0.4 * (1.0 / max(_rk, 1)), 4,
+                        )
+                        _h["rerank_rank"] = _rk
+                hits.sort(
+                    key=lambda h: (h.get("score", 0.0), h.get("priority", 1)),
+                    reverse=True,
+                )
+        except Exception:
+            pass
+        zone_start = time.perf_counter()
+        hits = filter_hits_by_zone(conn, hits, zones, subzones)
+        trace["stage_ms"]["zone_filter"] = round(
+            (time.perf_counter() - zone_start) * 1000, 3
+        )
+        hits = _finalize_hit_ranking(hits, query, top_k)
+    return hits
+
 def _semantic_hits(
     conn: Any,
     query: str,
@@ -651,20 +807,9 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             if query_is_latest_responses(query):
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
             else:
-                hit_groups: list[list[dict[str, Any]]] = []
-                for chunk in chunks or [query]:
-                    schema_hits = schema_hint_fast_path(conn, chunk, candidate_k)
-                    fts_hits = fts_query(conn, chunk, candidate_k)
-                    vec_hits = vector_query(conn, chunk, candidate_k)
-                    hit_groups.append(
-                        merge_hits(schema_hits, fts_hits, vec_hits, top_k=candidate_k)
-                    )
-                hits = filter_hits_by_zone(
-                    conn,
-                    merge_hits(*hit_groups, top_k=candidate_k),
-                    zones,
-                    subzones,
-                )[:top_k]
+                hits = _hybrid_retrieve(
+                    conn, query, top_k, zones, subzones, candidate_k
+                )
             # Q-4 (2026-07-12): pre_search hits carry the same enrichment
             # contract as /query (snippet_clean, source_friendly, zone, ts).
             try:
@@ -763,136 +908,9 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
                 retrieval_trace["mode"] = "latest_responses"
             else:
-                try:
-                    from clm_query_expand import build_search_branches
-                    branches = build_search_branches(query)
-                except Exception:
-                    branches = [("raw", query, 1.0)]
-                if not branches:
-                    branches = [("raw", query, 1.0)]
-                retrieval_trace["mode"] = "hybrid_rrf"
-                retrieval_trace["branches"] = [
-                    {"name": name, "weight": weight, "expanded": name != "raw"}
-                    for name, _branch_query, weight in branches
-                ]
-
-                hit_lists: list[list[dict[str, Any]]] = []
-                weights: list[float] = []
-                labels: list[str] = []
-                channel_weights = {
-                    "schema": 1.15,
-                    "fts": 1.0,
-                    "hash_vector": 0.9,
-                    "semantic": 1.0,
-                }
-                for branch_name, branch_query, branch_weight in branches:
-                    branch_channels = (
-                        ("schema", schema_hint_fast_path)
-                        if branch_name == "raw"
-                        else None
-                    )
-                    call_specs: list[tuple[str, Any]] = []
-                    if branch_channels is not None:
-                        call_specs.append(branch_channels)
-                    call_specs.extend([
-                        ("fts", fts_query),
-                        ("hash_vector", vector_query),
-                    ])
-                    for channel_name, search_fn in call_specs:
-                        stage_start = time.perf_counter()
-                        channel_hits = search_fn(conn, branch_query, candidate_k)
-                        stage_key = f"{branch_name}.{channel_name}"
-                        retrieval_trace["stage_ms"][stage_key] = round(
-                            (time.perf_counter() - stage_start) * 1000, 3
-                        )
-                        retrieval_trace["channels"][stage_key] = len(channel_hits)
-                        hit_lists.append(channel_hits)
-                        weights.append(branch_weight * channel_weights[channel_name])
-                        labels.append(stage_key)
-
-                    stage_start = time.perf_counter()
-                    semantic_hits, semantic_error = _semantic_hits(
-                        conn, branch_query, candidate_k
-                    )
-                    stage_key = f"{branch_name}.semantic"
-                    retrieval_trace["stage_ms"][stage_key] = round(
-                        (time.perf_counter() - stage_start) * 1000, 3
-                    )
-                    retrieval_trace["channels"][stage_key] = len(semantic_hits)
-                    if semantic_error:
-                        retrieval_trace["semantic_errors"].append({
-                            "branch": branch_name,
-                            "error": semantic_error,
-                        })
-                    hit_lists.append(semantic_hits)
-                    weights.append(branch_weight * channel_weights["semantic"])
-                    labels.append(stage_key)
-
-                try:
-                    from clm_lib.embed import rrf_fuse as _rrf_fuse
-                    fuse_start = time.perf_counter()
-                    hits = _rrf_fuse(
-                        *hit_lists,
-                        k=60,
-                        top_k=candidate_k,
-                        weights=weights,
-                        labels=labels,
-                    )
-                    retrieval_trace["stage_ms"]["rrf"] = round(
-                        (time.perf_counter() - fuse_start) * 1000, 3
-                    )
-                except Exception as fuse_exc:
-                    retrieval_trace["rrf_fallback"] = (
-                        f"{type(fuse_exc).__name__}: {fuse_exc}"
-                    )
-                    hits = merge_hits(*hit_lists, top_k=candidate_k)
-                if hits:
-                    try:
-                        _hid = [int(h["id"]) for h in hits]
-                        _asc: dict[int, Any] = {}
-                        for _off in range(0, len(_hid), 500):
-                            _batch = _hid[_off:_off + 500]
-                            _ph = ",".join("?" * len(_batch))
-                            _asc.update({
-                                int(r[0]): r[1]
-                                for r in conn.execute(
-                                    "SELECT r.id, d.assist_score FROM rag_chunks r "
-                                    "LEFT JOIN distilled_points d ON d.id = r.point_id "
-                                    "WHERE r.id IN (" + _ph + ")", _batch,
-                                ).fetchall()
-                            })
-                        for _h in hits:
-                            _h["assist_score"] = _asc.get(int(_h["id"]))
-                    except Exception:
-                        pass
-                    try:
-                        import hashlib as _hl
-                        _qsha = _hl.sha256(query.encode("utf-8")).hexdigest()
-                        _rr = {int(r[0]): int(r[1]) for r in conn.execute(
-                            "SELECT chunk_id, rank FROM rerank_cache WHERE query_sha256=? "
-                            "AND created_at > datetime('now','-24 hours')", (_qsha,),
-                        ).fetchall()}
-                        if _rr:
-                            for _h in hits:
-                                _rk = _rr.get(int(_h["id"]))
-                                if _rk:
-                                    _h["score"] = round(
-                                        0.6 * float(_h.get("score") or 0.0)
-                                        + 0.4 * (1.0 / max(_rk, 1)), 4,
-                                    )
-                                    _h["rerank_rank"] = _rk
-                            hits.sort(
-                                key=lambda h: (h.get("score", 0.0), h.get("priority", 1)),
-                                reverse=True,
-                            )
-                    except Exception:
-                        pass
-                    zone_start = time.perf_counter()
-                    hits = filter_hits_by_zone(conn, hits, zones, subzones)
-                    retrieval_trace["stage_ms"]["zone_filter"] = round(
-                        (time.perf_counter() - zone_start) * 1000, 3
-                    )
-                    hits = _finalize_hit_ranking(hits, query, top_k)
+                hits = _hybrid_retrieve(
+                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
+                )
             hits = enrich_query_hits(conn, query, hits)
         _record_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(query, top_k)

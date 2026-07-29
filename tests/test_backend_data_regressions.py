@@ -433,6 +433,18 @@ def test_read_routes_never_open_writer_and_scoped_search_expands_before_limit():
     assert mod._scoped_candidate_limit(conn, 3, ["Z1"], []) == 20
 
 
+def test_pre_search_and_query_share_hybrid_retrieval_core():
+    # P6 unify: /pre_search and /query MUST retrieve through the same engine so
+    # they never disagree for the same question. Both delegate to
+    # _hybrid_retrieve (multi-branch + live-chain semantic + weighted RRF +
+    # rerank cache + finalize); the old per-chunk merge_hits fan-out is gone.
+    mod = load_module("routes_read_unify_test", "clm_lib/routes_read.py")
+    pre = inspect.getsource(mod.handle_pre_search)
+    qry = inspect.getsource(mod.handle_query)
+    assert "_hybrid_retrieve(" in pre
+    assert "_hybrid_retrieve(" in qry
+    assert "hit_groups" not in pre
+    assert callable(mod._hybrid_retrieve)
 def test_ask_propagates_retrieval_error_and_uses_hit_id_as_chunk_id():
     mod = load_module("routes_read_ask_test", "clm_lib/routes_read.py")
     mod._bind_api_globals = lambda: None
