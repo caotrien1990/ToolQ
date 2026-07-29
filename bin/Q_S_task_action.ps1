@@ -42,13 +42,21 @@ try {
 
   Log 'invoked (HighIL single-flight kill+relaunch)'
 
-  # Kill every current listener on 8082. Merge the native API and netstat
-  # fallback, then de-duplicate so one PID is never killed twice.
+  # Restart scope: the librarian API owns :8082; the q_agent staging API owns
+  # :8088 (gateway) / :8090 (health) / :8092 (staging). Killing only the 8082
+  # listener used to leave the old pythonw q_agent process (one PID holds all
+  # three ports) alive, so q_agent code/config changes never got loaded.
+  $restartPorts = @(8082, 8088, 8090, 8092)
+
+  # Kill every current listener on the restart ports. Merge the native API and
+  # netstat fallback, then de-duplicate so one PID is never killed twice.
   $pids = New-Object System.Collections.Generic.List[int]
-  Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty OwningProcess |
-    ForEach-Object { if ($_ -and $_ -ne 0) { $pids.Add([int]$_) } }
-  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':8082\s')) {
+  foreach ($port in $restartPorts) {
+    Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty OwningProcess |
+      ForEach-Object { if ($_ -and $_ -ne 0) { $pids.Add([int]$_) } }
+  }
+  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':(8082|8088|8090|8092)\s')) {
     $cols = ($line.ToString().Trim() -split '\s+')
     if ($cols.Length -ge 4 -and $cols[3] -eq 'LISTENING') {
       $pidValue = $cols[-1]
@@ -59,23 +67,26 @@ try {
   }
 
   $owners = $pids | Sort-Object -Unique
-  Log "8082 listeners found: $($owners -join ', ')"
+  Log "restart-port listeners found: $($owners -join ', ')"
   foreach ($ownerPid in $owners) {
     try {
       Stop-Process -Id $ownerPid -Force -ErrorAction Stop
-      Log "killed PID $ownerPid on 8082"
+      Log "killed PID $ownerPid (restart ports)"
     } catch {
       Log "kill PID $ownerPid failed: $($_.Exception.Message)"
     }
   }
   Start-Sleep -Milliseconds 600
 
-  $remaining = @(
-    Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue |
-      Select-Object -ExpandProperty OwningProcess -Unique
-  )
-  if ($remaining.Count -gt 0) {
-    Log "FATAL 8082 still owned after kill: $($remaining -join ', ')"
+  $remaining = New-Object System.Collections.Generic.List[int]
+  foreach ($port in $restartPorts) {
+    Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty OwningProcess |
+      ForEach-Object { if ($_ -and $_ -ne 0) { $remaining.Add([int]$_) } }
+  }
+  $leftover = @($remaining | Sort-Object -Unique)
+  if ($leftover.Count -gt 0) {
+    Log "FATAL restart ports still owned after kill: $($leftover -join ', ')"
     exit 4
   }
 

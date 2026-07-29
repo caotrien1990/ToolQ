@@ -415,6 +415,17 @@ class ProviderService:
         secret_store.protect(key)
         new_cfg = cfg_store.save({"base_url": base_url, "model": model})
         self._breaker(target).record_success()
-        return {"saved": True, "target": target or "default", "model": model,
-                "base_url": base_url, "state_version": new_cfg["state_version"],
-                "secret": secret_store.metadata()}
+        # Only qnight owns the gateway/default slot. Qsleep has an independent
+        # audit model and must never overwrite qnight/default credentials or model.
+        synced_default = False
+        default_state_version = None
+        if target == 'qnight':
+            self.secret_store.protect(key)
+            default_cfg = self.config_store.save({'base_url': base_url, 'model': model})
+            self.breaker.record_success()
+            synced_default = True
+            default_state_version = default_cfg['state_version']
+        return {'saved': True, 'target': target or 'default', 'model': model,
+                'base_url': base_url, 'state_version': new_cfg['state_version'],
+                'secret': secret_store.metadata(), 'synced_default': synced_default,
+                'default_state_version': default_state_version}

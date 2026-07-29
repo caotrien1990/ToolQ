@@ -57,6 +57,14 @@ def test_benchmark_runner_locks_latest_batch():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     mod.init_table(conn)
+    conn.executescript(
+        """
+        CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, raw_turn_id INTEGER);
+        CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, point_id INTEGER, raw_turn_id INTEGER);
+        INSERT INTO distilled_points VALUES(1,1),(2,2);
+        INSERT INTO rag_chunks VALUES(10,1,1),(20,2,2);
+        """
+    )
     conn.executemany(
         f"INSERT INTO {mod.REAL_TABLE}(query_text,expected_point_ids,qtype,source_point_id,built_at,batch_id) "
         "VALUES(?,?,?,?,?,?)",
@@ -66,14 +74,245 @@ def test_benchmark_runner_locks_latest_batch():
         ],
     )
     conn.commit()
-    mod.hybrid_search = lambda query, top_k, api: [{"point_id": 2, "id": 20}]
+    mod.source_provenance = lambda _conn, point_id: {
+        "point_id": point_id, "raw_turn_id": point_id, "source_traceable": True,
+    }
+    mod.hybrid_search_with_status = lambda query, top_k, api: {
+        "ok": True, "hits": [{"point_id": 2, "id": 20}],
+        "url": api, "tried": [api], "error": None,
+    }
 
-    result = mod.run_benchmark(conn, k=5)
+    latest = mod.run_benchmark(conn, k=5)
+    explicit = mod.run_benchmark(conn, k=5, batch_id="old-batch")
 
-    assert result["batch_id"] == "new-batch"
-    assert result["n_queries"] == 1
-    assert result["per_query"][0]["query_text"] == "new"
+    assert latest["batch_id"] == "new-batch"
+    assert latest["n_queries"] == 1
+    assert latest["per_query"][0]["query_text"] == "new"
+    assert explicit["batch_id"] == "old-batch"
+    assert explicit["per_query"][0]["query_text"] == "old"
     conn.close()
+
+def _seed_raw_grounded_benchmark(conn: sqlite3.Connection, count: int = 5) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE raw_turns(
+          id INTEGER PRIMARY KEY, user_prompt TEXT, assistant_response TEXT,
+          prompt_sha256 TEXT, response_sha256 TEXT, content_hash TEXT,
+          redacted INTEGER, deleted_at TEXT
+        );
+        CREATE TABLE distilled_points(
+          id INTEGER PRIMARY KEY, raw_turn_id INTEGER, subject TEXT, point TEXT,
+          subtopic TEXT, evidence_snippet TEXT, qwen_verify_status TEXT, deleted_at TEXT
+        );
+        CREATE TABLE rag_chunks(
+          id INTEGER PRIMARY KEY, point_id INTEGER, raw_turn_id INTEGER,
+          chunk_text TEXT, deleted_at TEXT
+        );
+        """
+    )
+    for index in range(1, count + 1):
+        raw_text = (f"shared{index} anchor{index} detail{index} "
+                    + (f"context{index} " * 30))
+        point_text = (f"shared{index} anchor{index} detail{index} "
+                      + (f"context{index} " * 35))
+        conn.execute(
+            "INSERT INTO raw_turns VALUES(?,?,?,?,?,?,?,?)",
+            (index, raw_text, raw_text, f"p{index}", f"r{index}",
+             f"content{index}", 0, None),
+        )
+        conn.execute(
+            "INSERT INTO distilled_points VALUES(?,?,?,?,?,?,?,?)",
+            (index, index, f"subject{index}", point_text, f"sub{index}",
+             f"shared{index} anchor{index}", "semantic_verified", None),
+        )
+        conn.execute(
+            "INSERT INTO rag_chunks VALUES(?,?,?,?,?)",
+            (100 + index, index, index, point_text, None),
+        )
+    conn.commit()
+
+
+def test_benchmark_build_is_exact_five_raw_grounded_and_history_preserving():
+    mod = load_module("real_query_benchmark_build_test", "clm_real_query_benchmark.py")
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    mod.init_table(conn)
+    _seed_raw_grounded_benchmark(conn, 5)
+    conn.execute(
+        f"INSERT INTO {mod.REAL_TABLE}(query_text,expected_point_ids,qtype,source_point_id,built_at,batch_id) "
+        "VALUES(?,?,?,?,?,?)",
+        ("history", "[999]", "paraphrase", 999, "old", "old-batch"),
+    )
+    conn.commit()
+
+    built = mod.build_real_set(conn)
+    rows = conn.execute(
+        f"SELECT expected_point_ids,qtype,source_point_id FROM {mod.REAL_TABLE} "
+        "WHERE batch_id=? ORDER BY id", (built["batch_id"],),
+    ).fetchall()
+
+    assert built["built"] == 5
+    assert built["history_before"] == 1 and built["history_after"] == 6
+    assert built["history_preserved"] is True
+    assert [row["qtype"] for row in rows] == [
+        "paraphrase", "paraphrase", "fill_blank", "fill_blank", "ambiguous",
+    ]
+    assert all(json.loads(row["expected_point_ids"]) == [row["source_point_id"]]
+               for row in rows)
+    assert all(len(words) >= 2 for words in built["shared_keywords"])
+    assert conn.execute(
+        f"SELECT COUNT(*) FROM {mod.REAL_TABLE} WHERE batch_id='old-batch'"
+    ).fetchone()[0] == 1
+    conn.close()
+
+    insufficient = sqlite3.connect(":memory:")
+    insufficient.row_factory = sqlite3.Row
+    mod.init_table(insufficient)
+    _seed_raw_grounded_benchmark(insufficient, 4)
+    try:
+        mod.build_real_set(insufficient)
+    except RuntimeError as exc:
+        assert "insufficient fresh raw-grounded candidates" in str(exc)
+    else:
+        raise AssertionError("insufficient benchmark candidates must fail loud")
+    assert insufficient.execute(f"SELECT COUNT(*) FROM {mod.REAL_TABLE}").fetchone()[0] == 0
+    insufficient.close()
+
+
+def test_benchmark_repeats_separate_api_errors_exact_and_same_raw():
+    mod = load_module("real_query_benchmark_repeat_test", "clm_real_query_benchmark.py")
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    mod.init_table(conn)
+    _seed_raw_grounded_benchmark(conn, 5)
+    built = mod.build_real_set(conn)
+    query_rows = conn.execute(
+        f"SELECT query_text,source_point_id FROM {mod.REAL_TABLE} WHERE batch_id=?",
+        (built["batch_id"],),
+    ).fetchall()
+    sibling_by_query = {}
+    for query_row in query_rows:
+        source_id = int(query_row["source_point_id"])
+        sibling_id = 1000 + source_id
+        raw_id = source_id
+        point_text = f"sibling for source {source_id} " + ("detail " * 40)
+        conn.execute(
+            "INSERT INTO distilled_points VALUES(?,?,?,?,?,?,?,?)",
+            (sibling_id, raw_id, "sibling", point_text, "sub", "evidence",
+             "semantic_verified", None),
+        )
+        chunk_id = 2000 + source_id
+        conn.execute("INSERT INTO rag_chunks VALUES(?,?,?,?,?)",
+                     (chunk_id, sibling_id, raw_id, point_text, None))
+        sibling_by_query[query_row["query_text"]] = (sibling_id, chunk_id)
+    conn.commit()
+    calls = {"count": 0}
+
+    def fake_search(query, top_k, api):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return {"ok": False, "hits": [], "url": None,
+                    "tried": [api], "error": "timeout"}
+        sibling_id, chunk_id = sibling_by_query[query]
+        return {"ok": True, "hits": [{"point_id": sibling_id, "id": chunk_id}],
+                "url": api, "tried": [api], "error": None}
+
+    mod.hybrid_search_with_status = fake_search
+    result = mod.run_benchmark(conn, k=5, batch_id=built["batch_id"], repeats=3)
+
+    assert result["n_attempts"] == 15 and calls["count"] == 15
+    assert result["api_error_count"] == 1
+    assert result["retrieval_miss_count"] == 14
+    assert result["end_to_end_failure_count"] == 15
+    assert len(result["api_failures"]) == 1
+    assert all(item["status"] == "ok" for item in result["retrieval_misses"])
+    assert result["successful_only"]["recall_at_5"] == 0.0
+    assert result["successful_only"]["same_raw_hit_at_5"] == 1.0
+    assert mod.run_benchmark(conn, use_api=False)["error_name"] == "DIRECT_MODE_UNSUPPORTED"
+    conn.close()
+
+def test_apply_all_terminal_rejects_stale_targets_and_fails_retryable_errors(tmp_path):
+    from datetime import datetime, timezone
+
+    mod = load_module('routes_write_review_queue_test', 'clm_lib/routes_write.py')
+    db = tmp_path / 'review.db'
+    conn = sqlite3.connect(db)
+    conn.execute('CREATE TABLE review_queue (queue_id TEXT PRIMARY KEY, cluster_id TEXT, candidate_type TEXT, payload_json TEXT, source_refs_json TEXT, status TEXT, ingested_at TEXT, decided_at TEXT, decided_by TEXT, applied_point_id INTEGER)')
+    conn.execute('CREATE TABLE distilled_points (id INTEGER PRIMARY KEY, deleted_at TEXT)')
+    rows = [
+        ('stale-1', 'metadata_enrich', json.dumps({'target_id': 91}), '[]', 'pending', '2026-01-01'),
+        ('stale-2', 'metadata_enrich', json.dumps({'target_id': 92}), '[]', 'pending', '2026-01-02'),
+    ]
+    conn.executemany('INSERT INTO review_queue(queue_id,candidate_type,payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?,?)', rows)
+    conn.commit()
+    conn.close()
+
+    logs = []
+    mod._bind_api_globals = lambda: None
+    mod.connect = lambda: sqlite3.connect(db)
+    mod._ensure_review_table = lambda _conn: None
+    mod.datetime = datetime
+    mod.timezone = timezone
+    mod.json = json
+    mod._apply_log = logs.append
+
+    result = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10})
+    assert result['ok'] is True
+    assert result['applied'] == 0 and result['rejected'] == 2 and result['failed'] == 0
+    conn = sqlite3.connect(db)
+    assert conn.execute('SELECT DISTINCT status FROM review_queue').fetchall() == [('rejected',)]
+    conn.execute('UPDATE review_queue SET status=?', ('pending',))
+    conn.commit()
+    conn.close()
+    mod.handle_review_apply = lambda _body: {'ok': False, 'error_name': 'SQLITE_BUSY'}
+    retryable = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10})
+    assert retryable['ok'] is False
+    assert retryable['failed'] == 2
+    assert retryable['error_name'] == 'APPLY_ALL_FAILED'
+
+def test_model_sync_watchdog_converges_atomically_and_fails_loud(tmp_path):
+    mod = load_module('model_sync_watchdog_test', '../qsleep/bin/model_sync_watchdog.py')
+    home = tmp_path / 'toolq'
+    ledger = home / 'qsleep' / 'ledger'
+    state = home / 'q_agent' / 'state'
+    ledger.mkdir(parents=True)
+    state.mkdir(parents=True)
+    mod.HOME = home
+    mod.LED = ledger
+    mod.STATE_DIR = state
+    mod.LOG_FILE = ledger / 'watchdog.log'
+    mod.QNIGHT_BACKEND = ledger / 'qnight_backend.json'
+    mod.QSLEEP_BACKEND = ledger / 'qsleep_backend.json'
+    mod.QGEN_BACKEND = ledger / 'qgen_backend.json'
+    mod.CFG_QNIGHT = state / 'config.qnight.json'
+    mod.CFG_QSLEEP = state / 'config.qsleep.json'
+    mod.CFG_DEFAULT = state / 'config.json'
+
+    def write(path, data):
+        path.write_text(json.dumps(data), encoding='utf-8')
+
+    write(mod.QNIGHT_BACKEND, {'backend': 'api', 'model': 'night-new'})
+    write(mod.QSLEEP_BACKEND, {'backend': 'api', 'model': 'sleep-new'})
+    write(mod.QGEN_BACKEND, {'backend': 'api', 'model': 'night-old'})
+    base = {'base_url': 'https://api.example.com/v1', 'state_version': 4}
+    write(mod.CFG_QNIGHT, dict(base, model='night-old'))
+    write(mod.CFG_QSLEEP, dict(base, model='sleep-old'))
+    write(mod.CFG_DEFAULT, dict(base, model='default-old'))
+
+    assert mod.main() == 0
+    qnight = json.loads(mod.CFG_QNIGHT.read_text(encoding='utf-8'))
+    qsleep = json.loads(mod.CFG_QSLEEP.read_text(encoding='utf-8'))
+    default = json.loads(mod.CFG_DEFAULT.read_text(encoding='utf-8'))
+    qgen = json.loads(mod.QGEN_BACKEND.read_text(encoding='utf-8'))
+    assert (qnight['model'], default['model'], qgen['model']) == ('night-new', 'night-new', 'night-new')
+    assert qsleep['model'] == 'sleep-new'
+    assert (qnight['state_version'], qsleep['state_version'], default['state_version']) == (5, 5, 5)
+    assert mod.main() == 0
+    assert json.loads(mod.CFG_DEFAULT.read_text(encoding='utf-8'))['state_version'] == 5
+
+    mod.QNIGHT_BACKEND.unlink()
+    assert mod._run() == 1
+
 
 def create_ingest_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
@@ -185,7 +424,12 @@ def test_read_routes_never_open_writer_and_scoped_search_expands_before_limit():
         "INSERT INTO rag_chunks(id,deleted_at) VALUES(?,NULL)",
         [(idx,) for idx in range(1, 21)],
     )
-    assert mod._scoped_candidate_limit(conn, 3, [], []) == 3
+    # Unscoped search deliberately expands to the candidate floor
+    # (CLM_QUERY_CANDIDATE_K, default 50) so RRF/rerank can still recover a
+    # relevant rank-12 memory; cutting every channel at the small requested
+    # top_k was the Recall@5=0.40 regression this P6 upgrade fixes.
+    assert mod._scoped_candidate_limit(conn, 3, [], []) == 50
+    # Scoped search bounds to the live chunk count so a rare/old zone is not starved.
     assert mod._scoped_candidate_limit(conn, 3, ["Z1"], []) == 20
 
 

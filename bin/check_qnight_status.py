@@ -44,20 +44,23 @@ print(f"  {vc}/{rc} = {pct:.1f}% vectorized")
 
 print("\n=== 6. RERANK_CACHE ===")
 try:
-    cur = conn.execute("SELECT COUNT(*) FROM rerank_cache")
-    rc = cur.fetchone()[0]
-    cur = conn.execute("SELECT MAX(cached_at) FROM rerank_cache")
-    latest = cur.fetchone()[0]
-    print(f"  entries: {rc} | latest: {latest}")
+    cur = conn.execute(
+        "SELECT COUNT(*), COUNT(DISTINCT query_sha256), MAX(created_at) FROM rerank_cache"
+    )
+    entries, queries, latest = cur.fetchone()
+    print(f"  entries: {entries} | queries: {queries} | latest: {latest}")
 except Exception as e:
     print(f"  {e}")
 
 print("\n=== 7. FILTER_EVENTS (last 5) ===")
 try:
-    cur = conn.execute("SELECT id, query_text, created_at, hit_count FROM filter_events ORDER BY id DESC LIMIT 5")
+    cur = conn.execute(
+        "SELECT id, query, created_at, affected_count, action "
+        "FROM filter_events ORDER BY id DESC LIMIT 5"
+    )
     for row in cur:
-        q = (row[1] or '')[:40]
-        print(f"  id={row[0]:5} | {q:40} | {row[2]} | hits={row[3]}")
+        q = (row[1] or "")[:40]
+        print(f"  id={row[0]:5} | {q:40} | {row[2]} | affected={row[3]} | {row[4]}")
 except Exception as e:
     print(f"  {e}")
 

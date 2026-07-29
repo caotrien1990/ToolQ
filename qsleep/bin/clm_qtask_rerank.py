@@ -23,6 +23,13 @@ from clm_qnight_common import QNightJob, other_job_running, DEFAULT_DB, DEFAULT_
 
 WORD = re.compile(r"\w{3,}", re.UNICODE)
 ZONE_WEIGHTS = {"Z1": 1.0, "Z2": 0.8, "Z3": 0.6}
+QUERY_LOG_MAX_BYTES = 4 * 1024 * 1024
+
+
+class P3Error(RuntimeError):
+    def __init__(self, error_name, message):
+        super().__init__(message)
+        self.error_name = error_name
 
 
 def ensure_cache(conn):
@@ -108,8 +115,8 @@ def candidates(conn, q, n):
         )
     try:
         return [(int(r[0]), r[1], r[2], r[3]) for r in conn.execute(sql, (m, n)).fetchall()]
-    except Exception:
-        return []
+    except sqlite3.Error as exc:
+        raise P3Error("FTS_QUERY_FAILED", "FTS candidate query failed: %s" % str(exc)[:240]) from exc
 
 
 def rank_qwen(url, q, frags, timeout=120):
@@ -123,7 +130,7 @@ def rank_qwen(url, q, frags, timeout=120):
     model = (os.environ.get("QNIGHT_MODEL", "").strip()
              or os.environ.get("QSLEEP_DISTILL_MODEL", "").strip() or "q")
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
-                       "max_tokens": 64, "temperature": 0,
+                       "max_tokens": 1024, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     backend = (os.environ.get("QNIGHT_BACKEND", "").strip().lower()
@@ -131,75 +138,144 @@ def rank_qwen(url, q, frags, timeout=120):
     if backend in ("api", "cli"):
         headers["X-QGen-Backend"] = backend
         headers["X-QGen-Target"] = ("qnight" if os.environ.get("QNIGHT_MODEL", "").strip() else "qsleep")
-    if model != "q":
+    if backend != "api" and model != "q":
         headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")
     try:
         response = _u.urlopen(req, timeout=timeout)
     except _ue.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:240]
-        raise RuntimeError("gateway HTTP %s: %s" % (exc.code, detail)) from exc
-    txt = json.loads(response.read().decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
-    m = re.search(r"\[[\d,\s]*\]", txt)
-    if not m:
-        return None
+        raise P3Error("GATEWAY_REQUEST_FAILED", "gateway HTTP %s: %s" % (exc.code, detail)) from exc
+    except (_ue.URLError, TimeoutError, OSError) as exc:
+        raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: %s" % str(exc)[:240]) from exc
     try:
-        order = json.loads(m.group(0))
-    except Exception:
-        return None
-    out = {}
-    rank = 1
+        payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        txt = payload["choices"][0]["message"]["content"]
+        if not isinstance(txt, str):
+            raise TypeError("message content is not text")
+    except Exception as exc:
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "invalid gateway response: %s" % str(exc)[:240]) from exc
+    match = re.search(r"\[[\d,\s]*\]", txt)
+    if not match:
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway response has no rank array")
+    try:
+        order = json.loads(match.group(0))
+    except Exception as exc:
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway rank array is invalid") from exc
+    if not isinstance(order, list):
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway rank payload is not an array")
+    valid_indices = []
+    seen_indices = set()
     for idx in order:
-        if isinstance(idx, int) and idx in idmap and idmap[idx] not in out:
-            out[idmap[idx]] = rank
-            rank += 1
-    return out or None
+        if type(idx) is int and idx in idmap and idx not in seen_indices:
+            valid_indices.append(idx)
+            seen_indices.add(idx)
+    if frags and not valid_indices:
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway rank array has no valid candidate index")
+    valid_indices.extend(idx for idx in range(len(frags)) if idx not in seen_indices)
+    return {idmap[idx]: rank for rank, idx in enumerate(valid_indices, start=1)}
+
+
+def load_query_clusters_snapshot(extra_query, limit, max_log_bytes=QUERY_LOG_MAX_BYTES):
+    """Load a stable, bounded newest-first query-log snapshot with audit metadata."""
+    limit = max(0, int(limit))
+    max_log_bytes = max(1, int(max_log_bytes))
+    qlog = LEDGER / "query_log.jsonl"
+    watermark = 0
+    window_start = 0
+    snapshot = b""
+    if qlog.exists():
+        try:
+            with open(qlog, "rb") as fh:
+                watermark = int(os.fstat(fh.fileno()).st_size)
+                requested_start = max(0, watermark - max_log_bytes)
+                read_start = max(0, requested_start - 1)
+                fh.seek(read_start)
+                snapshot = fh.read(watermark - read_start)
+            if requested_start:
+                previous_byte = snapshot[:1]
+                snapshot = snapshot[1:]
+                window_start = requested_start
+                if previous_byte != b"\n":
+                    newline = snapshot.find(b"\n")
+                    if newline < 0:
+                        window_start = watermark
+                        snapshot = b""
+                    else:
+                        snapshot = snapshot[newline + 1:]
+                        window_start += newline + 1
+        except FileNotFoundError:
+            watermark = 0
+            window_start = 0
+            snapshot = b""
+
+    batch_seed = ("%d:%d:" % (watermark, window_start)).encode("ascii") + snapshot
+    audit = {
+        "batch_id": "p3-%s" % hashlib.sha256(batch_seed).hexdigest()[:20],
+        "watermark_bytes": watermark,
+        "window_start_bytes": window_start,
+        "scanned_lines": 0,
+        "hash_mismatches": 0,
+        "max_log_bytes": max_log_bytes,
+    }
+    seen = {}
+    if extra_query and limit:
+        qid = hashlib.sha256(extra_query.encode("utf-8")).hexdigest()
+        seen[qid] = extra_query
+
+    if len(seen) < limit:
+        for raw_line in reversed(snapshot.splitlines()):
+            audit["scanned_lines"] += 1
+            try:
+                entry = json.loads(raw_line.decode("utf-8"))
+                query = entry.get("query")
+                hits = int(entry.get("hits") or 0)
+            except Exception:
+                continue
+            if not isinstance(query, str) or not query or hits < 1:
+                continue
+            qid = hashlib.sha256(query.encode("utf-8")).hexdigest()
+            if str(entry.get("query_sha256") or "") != qid:
+                audit["hash_mismatches"] += 1
+            if qid not in seen:
+                seen[qid] = query
+                if len(seen) >= limit:
+                    break
+    return dict(seen), audit
 
 
 def load_query_clusters(extra_query, limit):
-    seen = {}
-    qlog_ts = {}
-    if extra_query:
-        qid = hashlib.sha256(extra_query.encode("utf-8")).hexdigest()
-        seen[qid] = extra_query
-        qlog_ts[qid] = datetime.now(timezone.utc).isoformat()
-    qlog = LEDGER / "query_log.jsonl"
-    if qlog.exists():
-        for line_no, line in enumerate(open(qlog, encoding="utf-8")):
-            try:
-                d = json.loads(line)
-                qid = d.get("query_sha256")
-                if d.get("query") and qid and int(d.get("hits") or 0) >= 1:
-                    seen[qid] = d["query"]
-                    qlog_ts[qid] = d.get("ts") or d.get("timestamp") or d.get("created_at") or "%012d" % line_no
-            except Exception:
-                pass
-    items = sorted(seen.items(), key=lambda entry: qlog_ts.get(entry[0], ""), reverse=True)[:limit]
-    return dict(items)
+    """Backward-compatible cluster-only wrapper."""
+    clusters, _audit = load_query_clusters_snapshot(extra_query, limit)
+    return clusters
 
 
 def make_process_fn(url, clusters, top_n, job):
     def process(conn, cid):
         q = clusters.get(cid)
-        frags = candidates(conn, q, top_n)
-        if len(frags) < 2:
-            return [], {"skipped": "frags<2"}
         try:
+            frags = candidates(conn, q, top_n)
+            if len(frags) < 2:
+                return [], {"skipped": "frags<2"}
             ranked = rank_qwen(url, q, frags)
-        except Exception as e:
-            job.log("qwen err %s" % str(e)[:40])
-            ranked = None
-        if not ranked:
-            return [], {"fail": 1}
-        zones = {int(ch): zone for ch, _text, zone, _subzone in frags}
-        ranked = apply_zone_weights(ranked, zones)
-        ensure_cache(conn)
-        conn.execute("DELETE FROM rerank_cache WHERE query_sha256=?", (cid,))
-        now = datetime.now(timezone.utc).isoformat()
-        for ch, rk in ranked.items():
-            conn.execute("INSERT OR REPLACE INTO rerank_cache(query_sha256,chunk_id,rank,created_at) "
-                         "VALUES(?,?,?,?)", (cid, ch, rk, now))
-        conn.commit()
+            expected_ids = {int(row[0]) for row in frags}
+            if set(ranked) != expected_ids or sorted(ranked.values()) != list(range(1, len(frags) + 1)):
+                raise P3Error(
+                    "GATEWAY_RESPONSE_INVALID",
+                    "gateway ranking is not a full candidate permutation",
+                )
+            zones = {int(ch): zone for ch, _text, zone, _subzone in frags}
+            ranked = apply_zone_weights(ranked, zones)
+            ensure_cache(conn)
+            conn.execute("DELETE FROM rerank_cache WHERE query_sha256=?", (cid,))
+            now = datetime.now(timezone.utc).isoformat()
+            for ch, rk in ranked.items():
+                conn.execute("INSERT OR REPLACE INTO rerank_cache(query_sha256,chunk_id,rank,created_at) "
+                             "VALUES(?,?,?,?)", (cid, ch, rk, now))
+            conn.commit()
+        except Exception as exc:
+            job.log("rerank err %s" % str(exc)[:160])
+            raise
         job.log("ranked '%s' -> %d frags" % (q[:40], len(ranked)))
         return [{"query_sha256": cid, "query": q[:80], "ranked": len(ranked)}], {"ranked": len(ranked)}
     return process
@@ -209,25 +285,57 @@ def main():
     ap.add_argument("--query", default="")
     ap.add_argument("--limit-queries", type=int, default=200)
     ap.add_argument("--top-n", type=int, default=8)
+    ap.add_argument("--max-log-bytes", type=int, default=QUERY_LOG_MAX_BYTES)
     ap.add_argument("--db", default=DEFAULT_DB)
     ap.add_argument("--model-url", default=DEFAULT_URL)
     ap.add_argument("--release-after", action="store_true")
     args = ap.parse_args()
     busy = other_job_running("rerank")
     if busy:
-        print(json.dumps({"ok": False, "skipped": "job_running:%s" % busy}))
-        return
-    clusters = load_query_clusters(args.query, args.limit_queries)
+        print(json.dumps({"ok": False, "job": "rerank", "error_name": "JOB_RUNNING",
+                          "error": "job_running:%s" % busy}))
+        return 1
+    clusters, query_audit = load_query_clusters_snapshot(
+        args.query, args.limit_queries, max_log_bytes=args.max_log_bytes
+    )
     if not clusters:
-        print(json.dumps({"ok": True, "ranked": 0, "note": "no queries (need query_log or --query)"}))
-        return
+        print(json.dumps({"ok": True, "ranked": 0,
+                          "note": "no queries (need query_log or --query)",
+                          "query_snapshot": query_audit}))
+        return 0
     job = QNightJob("rerank", db=args.db)
     try:
-        res = job.run_clusters(sorted(clusters.keys()), make_process_fn(args.model_url, clusters, args.top_n, job),
-                               track_processed=False)
+        try:
+            res = job.run_clusters(
+                sorted(clusters.keys()),
+                make_process_fn(args.model_url, clusters, args.top_n, job),
+                track_processed=False,
+            )
+        except Exception as exc:
+            error_name = getattr(exc, "error_name", "RERANK_FAILED")
+            error_text = str(exc)[:500]
+            job.set_progress({
+                "running": False,
+                "job": "rerank",
+                "failed": True,
+                "finished": False,
+                "error_name": error_name,
+                "error": error_text,
+                "updated_at": time.time(),
+            })
+            print(json.dumps({
+                "ok": False,
+                "job": "rerank",
+                "error_name": error_name,
+                "error": error_text,
+                "query_snapshot": query_audit,
+            }, ensure_ascii=False))
+            return 1
     finally:
         job.cleanup(release_after=args.release_after)
+    res["query_snapshot"] = query_audit
     print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":

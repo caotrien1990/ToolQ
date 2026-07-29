@@ -1,4 +1,4 @@
-﻿"""Mutating route handlers split from clm_librarian_api.
+"""Mutating route handlers split from clm_librarian_api.
 
 These handlers intentionally late-bind globals from the active clm_librarian_api
 module. Q launches clm_librarian_api.py as __main__, so importing that module
@@ -981,27 +981,43 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             tid = payload.get("target_id")
             subs = payload.get("suggested_subjects") or []
             tags = payload.get("suggested_tags") or []
+            aliases = [
+                str(value).strip()[:160]
+                for value in (payload.get("suggested_aliases") or [])
+                if str(value).strip()
+            ][:24]
             conf = payload.get("suggested_confidence")
             ok_target = bool(tid) and conn.execute(
                 "SELECT 1 FROM distilled_points WHERE id=? AND COALESCE(deleted_at,'')=''", (tid,)).fetchone()
             if not ok_target:
-                conn.execute("UPDATE review_queue SET status='pending', decided_at=NULL, decided_by=NULL "
-                             "WHERE queue_id=?", (qid,))
+                conn.execute('UPDATE review_queue SET status=? WHERE queue_id=?', ('rejected', qid))
                 conn.commit()
-                return {"ok": False, "result": "error", "error_name": "TARGET_NOT_FOUND",
-                        "error": "metadata target_id missing/deleted"}
+                return {'ok': False, 'result': 'error', 'error_name': 'TARGET_NOT_FOUND',
+                        'error': 'metadata target_id missing/deleted', 'terminal': True,
+                        'status': 'rejected'}
             try:
                 conn.execute("ALTER TABLE distilled_points ADD COLUMN suggested_subjects TEXT")
             except Exception:
                 pass
+            try:
+                conn.execute("ALTER TABLE distilled_points ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'")
+            except Exception:
+                pass
+            try:
+                conn.execute("ALTER TABLE rag_chunks ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'")
+            except Exception:
+                pass
             new_subject = str(subs[0]) if subs else None
             tags_js = json.dumps(tags, ensure_ascii=False) if tags else None
+            aliases_js = json.dumps(aliases, ensure_ascii=False) if aliases else None
             sets, params = [], []
             if new_subject:
                 sets.append("subject=?"); params.append(new_subject)
                 sets.append("suggested_subjects=?"); params.append(json.dumps(subs, ensure_ascii=False))
             if tags_js:
                 sets.append("tags=?"); params.append(tags_js)
+            if aliases_js:
+                sets.append("aliases=?"); params.append(aliases_js)
             if conf is not None:
                 sets.append("confidence=?"); params.append(float(conf))
             sets.append("verify_status=?"); params.append("metadata_reviewed")
@@ -1015,6 +1031,8 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     rsets.append("subject=?"); rparams.append(new_subject)
                 if tags_js:
                     rsets.append("tags_json=?"); rparams.append(tags_js)
+                if aliases_js:
+                    rsets.append("aliases_json=?"); rparams.append(aliases_js)
                 if rsets:
                     rparams.append(rcid)
                     conn.execute("UPDATE rag_chunks SET " + ", ".join(rsets) + " WHERE id=?", rparams)
@@ -1022,11 +1040,13 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 conn.execute(
                     "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
                     "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
-                    "COALESCE(tags_json,'') FROM rag_chunks WHERE id=? AND deleted_at IS NULL", (rcid,))
+                    "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                    "FROM rag_chunks WHERE id=? AND deleted_at IS NULL", (rcid,))
             conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?", (tid, qid))
             conn.commit()
             return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": tid,
                     "mode": "metadata_enrich", "rag_chunks_updated": len(rag_ids),
+                    "aliases_indexed": len(aliases),
                     "verify_status": "metadata_reviewed"}
         if row[2] == "dedup_merge":
             sid = payload.get("survivor_id")
@@ -1035,11 +1055,11 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             ok_sur = bool(sid) and conn.execute(
                 "SELECT 1 FROM distilled_points WHERE id=? AND COALESCE(deleted_at,'')=''", (sid,)).fetchone()
             if not ok_sur or not dups:
-                conn.execute("UPDATE review_queue SET status='pending', decided_at=NULL, decided_by=NULL "
-                             "WHERE queue_id=?", (qid,))
+                conn.execute('UPDATE review_queue SET status=? WHERE queue_id=?', ('rejected', qid))
                 conn.commit()
-                return {"ok": False, "result": "error", "error_name": "DEDUP_TARGET_INVALID",
-                        "error": "survivor missing/deleted or no duplicates"}
+                return {'ok': False, 'result': 'error', 'error_name': 'DEDUP_TARGET_INVALID',
+                        'error': 'survivor missing/deleted or no duplicates', 'terminal': True,
+                        'status': 'rejected'}
             rag_ids = [int(rr[0]) for rr in conn.execute(
                 "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" %
                 ",".join("?" * len(dups)), dups).fetchall()]
@@ -1055,11 +1075,11 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             ok_t = bool(tid) and conn.execute(
                 "SELECT 1 FROM distilled_points WHERE id=? AND COALESCE(deleted_at,'')=''", (tid,)).fetchone()
             if not ok_t:
-                conn.execute("UPDATE review_queue SET status='pending', decided_at=NULL, decided_by=NULL "
-                             "WHERE queue_id=?", (qid,))
+                conn.execute('UPDATE review_queue SET status=? WHERE queue_id=?', ('rejected', qid))
                 conn.commit()
-                return {"ok": False, "result": "error", "error_name": "PURGE_TARGET_INVALID",
-                        "error": "target missing/already deleted"}
+                return {'ok': False, 'result': 'error', 'error_name': 'PURGE_TARGET_INVALID',
+                        'error': 'target missing/already deleted', 'terminal': True,
+                        'status': 'rejected'}
             _reason = str(payload.get("reason") or payload.get("kind") or "purge")[:200]
             rag_ids = [int(rr[0]) for rr in conn.execute(
                 "SELECT id FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (tid,)).fetchall()]
@@ -1367,19 +1387,28 @@ def handle_qjobs_apply_all(body):
             "ORDER BY ingested_at LIMIT ?", (ct, limit)).fetchall()]
     finally:
         conn.close()
-    applied = failed = 0
-    _apply_log("apply_all START type=%s n=%d" % (ct, len(qids)))
+    applied = rejected = failed = 0
+    _apply_log('apply_all START type=%s n=%d' % (ct, len(qids)))
     for qid in qids:
-        res = handle_review_apply({"queue_id": qid, "actor": "apply_all"})
-        if res.get("ok"):
+        res = handle_review_apply({'queue_id': qid, 'actor': 'apply_all'})
+        if res.get('ok'):
             applied += 1
-            _apply_log("APPLIED %s point=%s mode=%s" % (qid, res.get("applied_point_id"), res.get("mode")))
+            _apply_log('APPLIED %s point=%s mode=%s' % (qid, res.get('applied_point_id'), res.get('mode')))
+        elif res.get('terminal') and res.get('status') == 'rejected':
+            rejected += 1
+            _apply_log('REJECTED %s %s' % (qid, res.get('error_name')))
         else:
             failed += 1
-            _apply_log("FAIL %s %s" % (qid, res.get("error_name")))
-    _apply_log("apply_all DONE type=%s applied=%d failed=%d" % (ct, applied, failed))
-    return {"ok": True, "result": "apply_all", "candidate_type": ct,
-            "applied": applied, "failed": failed, "total": len(qids)}
+            _apply_log('FAIL %s %s' % (qid, res.get('error_name')))
+    ok = failed == 0
+    _apply_log('apply_all DONE type=%s applied=%d rejected=%d failed=%d'
+               % (ct, applied, rejected, failed))
+    result = {'ok': ok, 'result': 'apply_all', 'candidate_type': ct,
+              'applied': applied, 'rejected': rejected, 'failed': failed, 'total': len(qids)}
+    if failed:
+        result.update({'error_name': 'APPLY_ALL_FAILED',
+                       'error': 'one or more candidates remain retryable failures'})
+    return result
 
 def handle_zone_create(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
@@ -1696,7 +1725,11 @@ def handle_qagent_save(body):
 
 
 def handle_qagent_probe(body):
-    return _qagent_forward("POST", "/api/v2/provider/probe", {}, timeout=240)
+    payload = {}
+    target = str((body or {}).get('target') or '').strip().lower() if isinstance(body, dict) else ''
+    if target:
+        payload['target'] = target
+    return _qagent_forward('POST', '/api/v2/provider/probe', payload, timeout=240)
 
 
 def handle_qagent_mode(body):
@@ -1743,9 +1776,15 @@ def handle_qagent_mode(body):
 # --- QNight/QSleep backend selectors: independent local / api / cli ----------
 _QNIGHT_BACKEND_FILE = "qnight_backend.json"
 _QSLEEP_BACKEND_FILE = "qsleep_backend.json"
-_QGEN_BACKEND_FILE = "qgen_backend.json"  # Ask/query selection; kept independent
+_QGEN_BACKEND_FILE = "qgen_backend.json"  # Ask/heartbeat/gateway fallback; dong bo theo qnight
 _GEN_GATEWAY_URL = "http://127.0.0.1:8090/v1/chat/completions"
 _LOCAL_QWEN_URL = "http://127.0.0.1:8088/v1/chat/completions"
+
+def _write_pipeline_marker(path, payload):
+    import json as _j
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(_j.dumps(payload, ensure_ascii=False), encoding='utf-8')
+    os.replace(tmp, path)
 
 
 def _read_pipeline_config(target: str) -> dict:
@@ -1839,11 +1878,12 @@ def handle_qnight_backend(body):
             return {"ok": False, "result": "error", "error_name": "MODEL_ID_REQUIRED",
                     "error": "model_id is required for api/cli"}
         if backend == "api":
-            status = handle_qagent_status({})
-            provider = status.get("provider") if isinstance(status, dict) else {}
+            provider_status = _qagent_forward(
+                'GET', '/api/v2/provider/config?target=' + target)
+            provider = provider_status.get('provider') if isinstance(provider_status, dict) else {}
             if not isinstance(provider, dict):
                 provider = {}
-            base_url = str(body.get("base_url") or provider.get("base_url") or status.get("base_url") or "").strip()
+            base_url = str(body.get('base_url') or provider.get('base_url') or '').strip()
             if not base_url:
                 return {"ok": False, "result": "error", "error_name": "BASE_URL_REQUIRED",
                         "error": "LTNAI provider base URL is not configured"}
@@ -1857,8 +1897,11 @@ def handle_qnight_backend(body):
         led.mkdir(parents=True, exist_ok=True)
         stamp = now_iso() if "now_iso" in globals() else ""
         filename = _QSLEEP_BACKEND_FILE if target == "qsleep" else _QNIGHT_BACKEND_FILE
-        (led / filename).write_text(_j.dumps({"backend": backend, "model": model,
-                                               "updated_at": stamp}, ensure_ascii=False), encoding="utf-8")
+        marker = {'backend': backend, 'model': model, 'updated_at': stamp}
+        _write_pipeline_marker(led / filename, marker)
+        if target == 'qnight':
+            # qgen owns Ask/heartbeat/gateway fallback and follows qnight only.
+            _write_pipeline_marker(led / _QGEN_BACKEND_FILE, dict(marker))
         note = {"local": "Qwen local :8088",
                 "api": "API %s via :8090" % model,
                 "cli": "CommandCode %s via :8090" % model}[backend]

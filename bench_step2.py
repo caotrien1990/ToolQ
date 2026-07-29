@@ -49,16 +49,16 @@ for i, row in enumerate(rows):
 print()
 print('=== STEP 2d: RERANK_CACHE ===')
 try:
-    c.execute('SELECT COUNT(*) FROM rerank_cache')
-    rows = c.fetchone()[0]
+    c.execute('SELECT COUNT(*), COUNT(DISTINCT query_sha256), MAX(created_at) FROM rerank_cache')
+    rows, queries, latest = c.fetchone()
     print(f'rerank_rows: {rows}')
-    c.execute('SELECT COUNT(DISTINCT query_sha256) FROM rerank_cache')
-    q = c.fetchone()[0]
-    print(f'distinct_queries: {q}')
-    c.execute('SELECT query_sha256, hit_count, reranked_count FROM rerank_cache LIMIT 3')
-    for r in c.fetchall():
-        sha = r[0][:16] if r[0] else '?'
-        print(f'  sha={sha}, hits={r[1]}, reranked={r[2]}')
+    print(f'distinct_queries: {queries}')
+    print(f'latest_created_at: {latest}')
+    c.execute('SELECT query_sha256, COUNT(*), MAX(created_at) FROM rerank_cache '
+              'GROUP BY query_sha256 ORDER BY MAX(created_at) DESC LIMIT 3')
+    for sha_value, fragment_count, created_at in c.fetchall():
+        sha = sha_value[:16] if sha_value else '?'
+        print(f'  sha={sha}, fragments={fragment_count}, latest={created_at}')
 except Exception as e:
     print(f'rerank_cache: {e}')
 

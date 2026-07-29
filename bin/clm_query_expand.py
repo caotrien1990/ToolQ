@@ -45,14 +45,10 @@ _EXPANSIONS: dict[str, str] = {
 _WORD_RE = re.compile(r"[A-Za-z_]+|\[a\]", re.IGNORECASE)
 
 
-def expand_query(query: str, *, max_extra_terms: int = 24) -> str:
-    """Return query augmented with domain synonyms (original terms kept first).
-
-    Deterministic, dependency-free. Appends at most ``max_extra_terms`` unique
-    new terms so the expanded query stays bounded.
-    """
+def expansion_terms(query: str, *, max_extra_terms: int = 12) -> list[str]:
+    """Return bounded domain terms without mutating the user's raw query."""
     if not query or not query.strip():
-        return query
+        return []
     seen = {t.lower() for t in _WORD_RE.findall(query)}
     extra: list[str] = []
     for tok in _WORD_RE.findall(query):
@@ -68,9 +64,32 @@ def expand_query(query: str, *, max_extra_terms: int = 24) -> str:
                     break
         if len(extra) >= max_extra_terms:
             break
+    return extra
+
+
+def expand_query(query: str, *, max_extra_terms: int = 12) -> str:
+    """Return the legacy combined query for backward-compatible callers."""
+    extra = expansion_terms(query, max_extra_terms=max_extra_terms)
     if not extra:
         return query
     return query.strip() + " " + " ".join(extra)
+
+
+def build_search_branches(query: str) -> list[tuple[str, str, float]]:
+    """Build independent retrieval branches.
+
+    The raw branch always remains authoritative. Domain expansion is an
+    additional, deliberately low-weight recall branch; it never overwrites the
+    raw text sent to FTS, hash-vector, or semantic search.
+    """
+    raw = (query or "").strip()
+    if not raw:
+        return []
+    branches: list[tuple[str, str, float]] = [("raw", raw, 1.0)]
+    extra = expansion_terms(raw)
+    if extra:
+        branches.append(("domain_expansion", raw + " " + " ".join(extra), 0.25))
+    return branches
 
 
 def expand_for_search(query: str) -> str:

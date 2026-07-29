@@ -194,6 +194,13 @@ def run_one_cluster(
                 "idempotency_key": idempotency_key,
                 "approved": len(adj.get("approved_candidates", [])),
                 "risk": adj.get("hallucination_risk", "unknown"),
+                # Model fingerprint per cluster (benchmark audit 2026-07-28):
+                # runner/resident export QSLEEP_DISTILL_BACKEND + QSLEEP_DISTILL_MODEL
+                # (api/cli/local backends); legacy local runs fall back to QNIGHT_MODEL.
+                "backend": (os.environ.get("QSLEEP_DISTILL_BACKEND")
+                            or os.environ.get("QNIGHT_BACKEND") or "local"),
+                "model": (os.environ.get("QSLEEP_DISTILL_MODEL")
+                          or os.environ.get("QNIGHT_MODEL") or ""),
                 "completed_at": time.time(),
             }
             with open(processed_path, "a", encoding="utf-8") as f:

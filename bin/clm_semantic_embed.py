@@ -1,4 +1,4 @@
-﻿"""Semantic embedding index for librarian.db using bge-m3 via HTTP embedding server.
+"""Semantic embedding index for librarian.db using bge-m3 via HTTP embedding server.
 
 Stores float32 embeddings in vector_chunks_semantic table. Uses dot product
 for cosine similarity (embeddings are L2-normalized by the server).
@@ -374,16 +374,24 @@ def select_live_point_vectors(
     point_ids: Iterable[int] | None = None,
     model_version: str = MODEL_VERSION,
 ) -> list[sqlite3.Row]:
-    """Return (point_id, embedding) for LIVE distilled_points with a stored
-    semantic vector. Used by index() to build the candidate_vecs argument for
-    find_near_duplicate. Honors the same live-chain guard as
-    select_live_semantic_rows (defense-in-depth, Q-3 lineage).
+    """Return trusted maintenance vectors used for duplicate/contradiction work.
+
+    Retrieval coverage can include a broader non-rejected corpus, but only
+    ``vector_eligible`` points may influence canonical merge/adjudication.
+    Honors the same live-chain guard as select_live_semantic_rows.
     """
     ids: list[int] = [int(p) for p in (point_ids or []) if p is not None]
     if point_ids is not None and not ids:
         return []
     where_extra = ""
     params: list[Any] = [model_version]
+    point_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")
+    }
+    maintenance_filter = (
+        "AND COALESCE(dp.vector_eligible, 0) = 1"
+        if "vector_eligible" in point_columns else ""
+    )
     if ids:
         ph = ",".join("?" for _ in ids)
         where_extra = f" AND dp.id IN ({ph})"
@@ -400,6 +408,7 @@ def select_live_point_vectors(
           AND rc.deleted_at IS NULL
           AND dp.deleted_at IS NULL
           AND rt.deleted_at IS NULL
+          {maintenance_filter}
           {where_extra}
         """,
         params,
@@ -411,17 +420,35 @@ def select_live_point_vectors(
 # ---------------------------------------------------------------------------
 
 def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION) -> list[sqlite3.Row]:
-    sql = """
-        SELECT r.id AS chunk_id, r.point_id, r.chunk_text
+    point_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")
+    }
+    eligible_expr = (
+        "COALESCE(dp.vector_eligible, 0)"
+        if "vector_eligible" in point_columns else "1"
+    )
+    trust_filters: list[str] = []
+    if "qwen_verify_status" in point_columns:
+        trust_filters.append(
+            "AND COALESCE(dp.qwen_verify_status, '') NOT IN ('rejected', 'quarantine')"
+        )
+    if "verify_status" in point_columns:
+        trust_filters.append(
+            "AND COALESCE(dp.verify_status, '') NOT IN ('rejected', 'quarantine')"
+        )
+    sql = f"""
+        SELECT r.id AS chunk_id, r.point_id, r.chunk_text,
+               {eligible_expr} AS vector_eligible
         FROM rag_chunks r
         JOIN distilled_points dp ON dp.id = r.point_id
         JOIN raw_turns rt ON rt.id = r.raw_turn_id
         LEFT JOIN vector_chunks_semantic v
             ON v.chunk_id = r.id AND v.model_version = ?
-        WHERE dp.vector_eligible = 1
-          AND r.deleted_at IS NULL
+        WHERE r.deleted_at IS NULL
           AND dp.deleted_at IS NULL
           AND rt.deleted_at IS NULL
+          {' '.join(trust_filters)}
+          AND LENGTH(TRIM(COALESCE(r.chunk_text, ''))) > 0
           AND v.id IS NULL
         ORDER BY r.id ASC
     """
@@ -440,61 +467,70 @@ def index(
     model_version: str = MODEL_VERSION,
 ) -> dict[str, object]:
     ensure_table(conn)
-    pending = select_pending(conn, model_version)
-    if limit:
-        pending = pending[:limit]
+    all_pending = select_pending(conn, model_version)
+    pending_total = len(all_pending)
+    pending = all_pending[:limit] if limit else all_pending
 
     stats: dict[str, object] = {
         "pending": len(pending),
+        "pending_total": pending_total,
+        "selected": len(pending),
+        "attempted": 0,
         "encoded": 0,
         "inserted": 0,
+        "retrieval_only_indexed": 0,
         "merged": 0,
         "errors": 0,
         "contradictions_flagged": 0,
         "dry_run": not apply,
     }
 
-    # FixA2507 Q-7: load the full set of LIVE point vectors once per run so each
-    # new chunk can ask find_near_duplicate() in O(N) WITHOUT an extra DB hit
-    # per chunk. Small in practice (10k points * 1024-d float32 ~= 40 MB);
-    # well within the scheduled-run memory budget. The candidate set is
-    # refreshed AFTER each successful merge/insert so a run that emits many
-    # new vectors can still find a near-duplicate against any vector it just
-    # added.
+    # Load LIVE candidates once, then extend it after every successful insert.
     live_point_rows = select_live_point_vectors(conn, model_version=model_version)
     candidate_vecs: list[tuple[int, Any]] = [
         (int(r["point_id"]), r["embedding"]) for r in live_point_rows
     ]
 
     for row in pending:
+        stats["attempted"] = int(stats["attempted"]) + 1
+        savepoint_open = False
         try:
             vec = embed_text(row["chunk_text"], model_url)
             blob = vec.tobytes()
             assert len(blob) == DIM * 4, f"blob size mismatch: {len(blob)}"
             stats["encoded"] = int(stats["encoded"]) + 1
             if apply:
-                # Q-7: if this new vector is a near-duplicate of an existing
-                # LIVE point, increment that point's observation_count and
-                # stamp last_seen INSTEAD of inserting a fresh vector + chunk
-                # lineage. Reuses the same observation_count plumbing the
-                # reviewed dedup-merge path uses (clm_lib/routes_write.py
-                # dedup_merge branch + clm_qtask_dedup.py).
-                dup_pid = find_near_duplicate(vec, candidate_vecs)
-                if dup_pid is not None and int(dup_pid) != int(row["point_id"]):
-                    merge_into_existing(conn, int(dup_pid), actor="q7_near_dup_merge")
-                    stats["merged"] = int(stats["merged"]) + 1
-                    continue
-                # Q-9: same-topic band [0.85, 0.93) -> SUSPECTED contradiction
-                # (not near-dup). Mark the NEW point + every suspect with
-                # verify_status='needs_adjudication' so the QSleep auditor
-                # can adjudicate. Pure topic-overlap flag; true semantic
-                # contradiction judgement is QSleep's job (deferred).
-                suspect_ids = detect_potential_contradiction(vec, candidate_vecs)
-                suspect_ids = [int(s) for s in suspect_ids if int(s) != int(row["point_id"])]
-                if suspect_ids:
-                    all_ids = sorted(set(suspect_ids + [int(row["point_id"])]))
-                    flag_for_adjudication(conn, all_ids, actor="q9_contradiction_flag")
-                    stats["contradictions_flagged"] = int(stats["contradictions_flagged"]) + len(all_ids)
+                conn.execute("SAVEPOINT semantic_index_row")
+                savepoint_open = True
+                maintenance_eligible = bool(int(row["vector_eligible"] or 0))
+                if maintenance_eligible:
+                    dup_pid = find_near_duplicate(vec, candidate_vecs)
+                    if dup_pid is not None and int(dup_pid) != int(row["point_id"]):
+                        disposed_at = utc_now()
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO vector_chunks_semantic
+                                (chunk_id, point_id, embedding, dim, model_version, created_at,
+                                 deleted_at, deleted_by, deleted_reason)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (row["chunk_id"], row["point_id"], blob, DIM, model_version,
+                             disposed_at, disposed_at, "q7_near_dup_merge",
+                             "near_duplicate_of:%s" % int(dup_pid)),
+                        )
+                        if int(cur.rowcount > 0):
+                            merge_into_existing(conn, int(dup_pid), actor="q7_near_dup_merge")
+                            stats["merged"] = int(stats["merged"]) + 1
+                        conn.execute("RELEASE SAVEPOINT semantic_index_row")
+                        savepoint_open = False
+                        continue
+
+                    suspect_ids = detect_potential_contradiction(vec, candidate_vecs)
+                    suspect_ids = [int(s) for s in suspect_ids if int(s) != int(row["point_id"])]
+                    if suspect_ids:
+                        all_ids = sorted(set(suspect_ids + [int(row["point_id"])]))
+                        flag_for_adjudication(conn, all_ids, actor="q9_contradiction_flag")
+                        stats["contradictions_flagged"] = int(stats["contradictions_flagged"]) + len(all_ids)
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO vector_chunks_semantic
@@ -505,18 +541,32 @@ def index(
                 )
                 inserted_now = int(cur.rowcount > 0)
                 stats["inserted"] = int(stats["inserted"]) + inserted_now
-                if inserted_now:
-                    # Refresh candidate set so subsequent chunks in this batch
-                    # can match against vectors we just wrote.
+                if inserted_now and maintenance_eligible:
                     candidate_vecs.append((int(row["point_id"]), blob))
+                elif inserted_now:
+                    stats["retrieval_only_indexed"] = int(stats["retrieval_only_indexed"]) + 1
+                conn.execute("RELEASE SAVEPOINT semantic_index_row")
+                savepoint_open = False
         except Exception as exc:
+            if savepoint_open:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT semantic_index_row")
+                    conn.execute("RELEASE SAVEPOINT semantic_index_row")
+                except Exception:
+                    conn.rollback()
             stats["errors"] = int(stats["errors"]) + 1
             print(f"[WARN] chunk_id={row['chunk_id']} error: {exc}", file=sys.stderr)
             continue
 
     if apply:
         conn.commit()
-
+        remaining = len(select_pending(conn, model_version))
+    else:
+        remaining = pending_total
+    stats["remaining"] = remaining
+    stats["drained"] = remaining == 0 and int(stats["errors"]) == 0
+    stats["incomplete"] = not bool(stats["drained"])
+    stats["ok"] = int(stats["errors"]) == 0
     return stats
 
 
@@ -578,26 +628,51 @@ def semantic_search(
 # 5b. RRF (Reciprocal Rank Fusion) helper
 # ---------------------------------------------------------------------------
 
-def rrf_fuse(*hit_lists: list[dict[str, object]], k: int = 60, top_k: int = 5) -> list[dict[str, object]]:
+def rrf_fuse(
+    *hit_lists: list[dict[str, object]],
+    k: int = 60,
+    top_k: int = 5,
+    weights: list[float] | tuple[float, ...] | None = None,
+    labels: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, object]]:
     """Reciprocal Rank Fusion across multiple hit lists.
 
     Each hit must have an ``id`` (chunk_id) and ``score`` field.
     Returns fused list sorted by RRF score, capped at *top_k*.
+
+    ``weights`` lets a high-precision raw-query branch outrank a noisier query
+    expansion branch without discarding the latter's recall. ``labels`` are
+    surfaced in ``channel_ranks`` and ``rrf_contributions`` so production
+    traces can explain why a memory reached the final list.
 
     P0 surface (2026-07-14): RRF raw values (~1/(k+rank) â‰ˆ 0.016) used to
     overwrite lexical/vector scores and trip WEAK_HIT_SCORE_THRESHOLD (0.35)
     even for usable dialog. Keep RRF for *ordering* only; surface the best
     original list score as ``score`` so /query gate matches /pre_search scale.
     """
+    if weights is None:
+        weights = tuple(1.0 for _ in hit_lists)
+    if labels is None:
+        labels = tuple(f"channel_{idx + 1}" for idx in range(len(hit_lists)))
+    if len(weights) != len(hit_lists) or len(labels) != len(hit_lists):
+        raise ValueError("weights and labels must match the number of hit lists")
+
     rrf_scores: dict[int, float] = {}
     best_orig: dict[int, float] = {}
     hit_lookup: dict[int, dict[str, object]] = {}
-    for hits in hit_lists:
+    channel_ranks: dict[int, dict[str, int]] = {}
+    contributions: dict[int, dict[str, float]] = {}
+    for list_idx, hits in enumerate(hit_lists):
+        weight = max(0.0, float(weights[list_idx]))
+        label = str(labels[list_idx])
         ranked = sorted(hits, key=lambda h: float(h.get("score", 0)), reverse=True)
         for rank, hit in enumerate(ranked, start=1):
             hid = int(hit["id"])
             orig = float(hit.get("score") or 0.0)
-            rrf_scores[hid] = rrf_scores.get(hid, 0.0) + 1.0 / (k + rank)
+            contribution = weight / (k + rank)
+            rrf_scores[hid] = rrf_scores.get(hid, 0.0) + contribution
+            channel_ranks.setdefault(hid, {})[label] = rank
+            contributions.setdefault(hid, {})[label] = round(contribution, 8)
             if hid not in best_orig or orig > best_orig[hid]:
                 best_orig[hid] = orig
             prev = hit_lookup.get(hid)
@@ -607,6 +682,8 @@ def rrf_fuse(*hit_lists: list[dict[str, object]], k: int = 60, top_k: int = 5) -
     for hid, rrf_score in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True):
         h = dict(hit_lookup[hid])
         h["rrf_score"] = round(rrf_score, 6)
+        h["channel_ranks"] = channel_ranks.get(hid, {})
+        h["rrf_contributions"] = contributions.get(hid, {})
         # Prefer original quality score for hit_gate / UI; fall back to scaled RRF.
         orig = best_orig.get(hid, 0.0)
         if orig > 0:
@@ -637,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     conn = sqlite3.connect(args.db)
     conn.row_factory = sqlite3.Row
+    exit_code = 0
     try:
         ensure_table(conn)
         if args.search:
@@ -645,11 +723,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.index:
             stats = index(conn, apply=args.apply, limit=args.limit, model_url=args.model_url)
             print(json.dumps(stats, ensure_ascii=False, indent=2))
+            if stats.get("ok") is not True:
+                exit_code = 1
         else:
             print(json.dumps({"info": "use --index or --search", "db": args.db}))
     finally:
         conn.close()
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

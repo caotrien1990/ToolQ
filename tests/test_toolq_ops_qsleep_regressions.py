@@ -124,7 +124,49 @@ class DurableStateTests(unittest.TestCase):
             self.assertEqual(attempts["count"], 2)
             self.assertFalse(lease.exists())
 
+    def test_busy_cluster_lease_is_incomplete_not_success(self) -> None:
+        class BusyLease:
+            def acquire(self, *_args, **_kwargs):
+                return False
+
+            def release(self, *_args, **_kwargs):
+                raise AssertionError('busy lease must not be released by this job')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / 'test.db'
+            sqlite3.connect(db).close()
+            job = __import__('clm_qnight_common').QNightJob('metadata', db=str(db), ledger=root / 'ledger', queue=root / 'queue')
+            job.lease = BusyLease()
+            try:
+                result = job.run_clusters(['cluster-1'], lambda _conn, _cid: ([], {}),
+                                          track_processed=False)
+            finally:
+                job.cleanup()
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['error_name'], 'LEASE_BUSY')
+            self.assertEqual(result['lease_busy'], 1)
+            self.assertTrue(result['incomplete'])
 class QNightModelRoutingTests(unittest.TestCase):
+    def test_metadata_routes_api_by_target_but_cli_by_explicit_model(self) -> None:
+        import importlib.util
+        module_path = ROOT / 'qsleep' / 'bin' / 'clm_qtask_metadata.py'
+        spec = importlib.util.spec_from_file_location('clm_qtask_metadata_test', module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        api_headers = module._model_request('deepseek-v4-flash', 'api')
+        self.assertEqual(api_headers['X-QGen-Target'], 'qnight')
+        self.assertNotIn('X-QGen-Model', api_headers)
+        cli_headers = module._model_request('laguna-s-2.1-free', 'cli')
+        self.assertEqual(cli_headers['X-QGen-Model'], 'laguna-s-2.1-free')
+
+    def test_apply_result_parser_fails_loud(self) -> None:
+        good = qnight._parse_apply_result(json.dumps({'ok': True, 'failed': 0, 'rejected': 2}))
+        self.assertEqual(good['rejected'], 2)
+        with self.assertRaises(RuntimeError):
+            qnight._parse_apply_result(json.dumps({'ok': False, 'failed': 1}))
+        with self.assertRaises(RuntimeError):
+            qnight._parse_apply_result('not-json')
     def test_rerank_forwards_selected_backend_and_model(self) -> None:
         import importlib.util
         import os

@@ -114,16 +114,26 @@ def _run_capture_tree(cmd, timeout, env=None):
         return "oserror", "", str(exc), "kick_oserror:%s" % str(exc)[:160]
 
 def _phase_failed(result):
-    text = str(result or "").strip().lower()
-    if not text or text.startswith("err:"):
-        return True
-    if text.startswith("ok:") or text.startswith("skip:"):
-        return False
-    try:
-        payload = _parse_json(text)
-    except Exception:
-        payload = {}
-    return payload.get("ok") is False or payload.get("error") is not None
+    payload = _normalize_phase_result(result)
+    return payload.get("ok") is not True or payload.get("error") is not None
+
+
+def _normalize_phase_result(result):
+    """Normalize every phase result before pause, failure, apply, or completion gates."""
+    if isinstance(result, dict):
+        return dict(result)
+    text = str(result or "").strip()
+    lowered = text.lower()
+    if not text:
+        return {"ok": False, "error": "empty_phase_result"}
+    if lowered.startswith("err:"):
+        return {"ok": False, "error": text[:1000]}
+    if lowered.startswith("ok:") or lowered.startswith("skip:"):
+        return {"ok": True, "note": text[:1000]}
+    payload = _parse_json(text)
+    if not isinstance(payload, dict) or "ok" not in payload:
+        return {"ok": False, "error": "invalid_phase_result", "raw": text[-1000:]}
+    return payload
 
 
 def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec=14400):
@@ -142,10 +152,11 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
         rc = proc.poll()
         if rc is not None:
             out, err = proc.communicate()
-            tail = (out or err or "").strip()[-300:]
+            output = (out or "").strip()[-16000:]
+            err_tail = (err or out or "").strip()[-4000:]
             if rc != 0:
-                return "err: exit=%s %s" % (rc, tail)
-            return tail or "ok: exit=0"
+                return "err: exit=%s %s" % (rc, err_tail)
+            return output or "ok: exit=0"
         try:
             with open(prog_file, encoding="utf-8") as f:
                 d = json.load(f)
@@ -270,6 +281,8 @@ def _state(d):
         status = "paused"
     elif d.get("finished"):
         status = "completed"
+    elif d.get("incomplete") or d.get("partial"):
+        status = "partial"
     elif running:
         status = "running"
     else:
@@ -277,8 +290,10 @@ def _state(d):
     phase = str(d.get("current") or d.get("failed_at") or d.get("stopped_before") or "idle")
     merged = dict(previous)
     if running or d.get("finished"):
-        # A resumed/completed run must not inherit terminal flags from an earlier failure.
-        for key in ("failed", "failed_at", "error", "finished", "finished_at", "paused", "stopped_before"):
+        # A resumed/completed run must not inherit terminal flags from an earlier stop.
+        for key in ("failed", "failed_at", "error", "finished", "finished_at",
+                    "paused", "stopped_before", "partial", "incomplete",
+                    "top_level_exception"):
             merged.pop(key, None)
     merged.update(d)
     merged.update(state_envelope(
@@ -295,7 +310,20 @@ def _parse_json(txt):
         a = txt.index("{"); b = txt.rindex("}") + 1
         return json.loads(txt[a:b])
     except Exception:
-        return {"raw": (txt or "")[-120:]}
+        return {'raw': (txt or '')[-120:]}
+
+
+def _parse_apply_result(txt):
+    payload = _parse_json(txt)
+    if not isinstance(payload, dict) or 'ok' not in payload or 'failed' not in payload:
+        raise RuntimeError('apply_all returned invalid JSON')
+    try:
+        failed = int(payload.get('failed') or 0)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError('apply_all returned invalid failed count') from exc
+    if payload.get('ok') is not True or failed:
+        raise RuntimeError('apply_all failed: %s' % str(payload)[:300])
+    return payload
 
 
 def _maintenance(db):
@@ -366,33 +394,38 @@ def _maintenance(db):
 
 
 def _embed_pending(db):
-    """BGE M3 embed pending vector_chunks_semantic (Phase 4 demo 2026-07-06).
-    Chay sau P1-P4 + QSleep redistill -> bat ki distilled_point moi duoc qwen verify
-    (vector_eligible=1) se co vector BGE M3. Fail-open: loi embed -> bo qua, khong block QNight."""
-    import sqlite3 as _sq
+    """Embed pending semantic vectors and return drain-aware, fail-loud telemetry."""
     import sys as _sys
     bin_dir = HOME / "bin"
     embed_script = bin_dir / "clm_semantic_embed.py"
     if not embed_script.exists():
-        return {"ok": False, "error": "clm_semantic_embed.py not found", "pending": 0}
+        return {"ok": False, "error": "clm_semantic_embed.py not found", "pending_total": 0}
     try:
         out = subprocess.run(
             [_sys.executable, str(embed_script), "--db", db, "--index", "--apply", "--limit", "5000"],
             capture_output=True, text=True, timeout=1800,
             creationflags=_hidden_process_flags(),
         )
+        stats = _parse_json(out.stdout or "")
+        required = ("errors", "pending_total", "remaining", "incomplete", "drained")
+        if not isinstance(stats, dict) or any(key not in stats for key in required):
+            return {"ok": False, "error": "embed_invalid_json_or_schema",
+                    "returncode": out.returncode, "raw_stdout": (out.stdout or "")[-1000:],
+                    "stderr": (out.stderr or "")[-500:]}
         try:
-            stats = json.loads((out.stdout or "").strip().split("\n")[-1] if out.stdout else "{}")
-        except Exception:
-            stats = {"raw_stdout": (out.stdout or "")[-200:]}
-        stats["ok"] = out.returncode == 0
-        if out.returncode != 0:
-            stats["error"] = (out.stderr or "")[-200:]
+            errors = int(stats.get("errors") or 0)
+        except (TypeError, ValueError):
+            errors = 1
+            stats["error"] = "embed_invalid_errors_count"
+        stats["ok"] = out.returncode == 0 and errors == 0
+        stats["returncode"] = out.returncode
+        if not stats["ok"]:
+            stats["error"] = stats.get("error") or (out.stderr or "embed_failed")[-500:]
         return stats
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "embed timeout 1800s", "pending": -1}
+        return {"ok": False, "error": "embed timeout 1800s", "pending_total": -1}
     except Exception as exc:
-        return {"ok": False, "error": "embed err: %s" % str(exc)[:160], "pending": -1}
+        return {"ok": False, "error": "embed err: %s" % str(exc)[:160], "pending_total": -1}
 
 
 def _json_dict(path: Path) -> dict:
@@ -860,12 +893,17 @@ def run_qsleep_loop(max_clusters):
     except Exception:
         pass
     detail = []
-    processed = []; skipped = 0; errors = 0; tried = 0
+    processed = []
+    skipped = 0
+    errors = 0
+    tried = 0
+    paused = False
     for group in groups:
         g = group["raw_ids"]
         if len(processed) >= max_clusters or tried >= max_clusters:
             break
         if qpause_requested():
+            paused = True
             break
         tried += 1
         env["QSLEEP_RAW_IDS"] = ",".join(str(x) for x in g)
@@ -881,13 +919,15 @@ def run_qsleep_loop(max_clusters):
         except Exception as e:
             res = {"error": str(e)[:100]}
             code, stdout, stderr = None, "", ""
-        rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown", "cluster_id": res.get("cluster_id")}
+        rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown",
+               "cluster_id": res.get("cluster_id")}
         if res.get("ok"):
             processed.append(res.get("cluster_id"))
             rec["result"] = "ok"
         elif res.get("error"):
             errors += 1
-            rec["result"] = "error"; rec["error"] = res.get("error")
+            rec["result"] = "error"
+            rec["error"] = res.get("error")
             _defer_group(failed_path, g, res.get("error"))
         else:
             skipped += 1
@@ -899,14 +939,21 @@ def run_qsleep_loop(max_clusters):
             rec["stdout_tail"] = (stdout or "")[-240:]
             rec["stderr_tail"] = (stderr or "")[-240:]
         detail.append(rec)
+    pending_total = int(selection.get("eligible_groups_total", 0) or 0)
+    remaining = max(0, pending_total - len(processed))
+    drained = remaining == 0 and errors == 0 and skipped == 0
     result = {"processed_clusters": processed, "new": len(processed), "skipped": skipped,
-              "errors": errors, "groups_tried": tried,
-              "unprocessed_groups_total": selection.get("eligible_groups_total", 0),
+              "errors": errors, "groups_tried": tried, "pending_total": pending_total,
+              "remaining": remaining, "drained": drained, "incomplete": not drained,
+              "paused": paused, "unprocessed_groups_total": pending_total,
               "backend": distill_backend, "model": distill_model, "detail": detail,
               "scheduler": {k: selection[k] for k in (
                   "eligible_raw_total", "eligible_by_zone", "selected_by_zone",
                   "zone_quota_default", "zone_quotas", "group_size")}}
-    if tried and not processed and (errors + skipped) == tried:
+    if errors:
+        result["ok"] = False
+        result["error"] = "qsleep_group_errors:%d" % errors
+    elif tried and not processed and skipped == tried:
         result["ok"] = False
         result["error"] = "qsleep_all_groups_failed"
     else:
@@ -982,10 +1029,10 @@ def main():
             print(json.dumps({"ok": False, "error": "gpu_mode_switch_failed",
                               "detail": _mode_err, "target_mode": args.gpu_mode}))
             return 2
-    seq = list(jobs) + [("p5_embed", None), ("maintenance", None)] + ([] if args.skip_qsleep else [("qsleep", None)])
+    seq = list(jobs) + [("maintenance", None)] + ([] if args.skip_qsleep else [("qsleep", None)]) + [("p5_embed", None)]
     started = time.time()
     previous = read_json(STATE) or {}
-    resumable = previous.get("status") in ("running", "paused", "failed")
+    resumable = previous.get("status") in ("running", "paused", "failed", "partial")
     done = [str(item) for item in previous.get("done", [])] if resumable else []
     results = dict(previous.get("results") or {}) if resumable else {}
     _state({"running": True, "current": "start", "done": done, "results": results,
@@ -1038,33 +1085,46 @@ def main():
                 lambda st: _state({"running": True, "current": name, "retry": st.get("retry"),
                                    "done": done, "results": results, "started": started, "updated": time.time()})
             )
-            results[name] = result
+            results[name] = _normalize_phase_result(result)
             if retries:
-                results[name + "_retry"] = {"count": retries, "attempts": attempts, "final": result}
-            if _phase_failed(result):
-                _state({"running": False, "failed": True, "failed_at": name,
-                        "error": str(result)[:500], "done": done, "results": results,
-                        "started": started, "updated": time.time()})
-                raise RuntimeError("%s failed: %s" % (name, str(result)[:300]))
-        if isinstance(results.get(name), dict) and results[name].get("ok") is False:
+                results[name + "_retry"] = {"count": retries, "attempts": attempts,
+                                                   "final": results[name]}
+        phase_result = _normalize_phase_result(results.get(name))
+        results[name] = phase_result
+        if phase_result.get("paused"):
+            _state({"running": False, "paused": True, "stopped_before": name,
+                    "done": done, "results": results, "started": started, "updated": time.time()})
+            print(json.dumps({"ok": True, "paused": True, "done": done,
+                              "stopped_before": name}, ensure_ascii=False))
+            return
+        if _phase_failed(phase_result):
             _state({"running": False, "failed": True, "failed_at": name,
-                    "error": str(results[name])[:500], "done": done, "results": results,
+                    "error": str(phase_result)[:500], "done": done, "results": results,
                     "started": started, "updated": time.time()})
-            raise RuntimeError("%s failed: %s" % (name, str(results[name])[:300]))
-        # auto-apply candidate cua P-job (khep kin pipeline; reversible + apply.log)
+            raise RuntimeError("%s failed: %s" % (name, str(phase_result)[:300]))
+        # Apply completed P-job batches before yielding a partial warehouse sweep.
+        # Pause/failure gates above still prevent applying an interrupted batch.
         if not args.no_auto_apply and name in ("p1_metadata", "p2_dedup", "p4_purge"):
             _ct = {"p1_metadata": "metadata_enrich", "p2_dedup": "dedup_merge",
                    "p4_purge": "purge_candidate"}[name]
             try:
                 _b = json.dumps({"candidate_type": _ct, "limit": 5000}).encode("utf-8")
-                results[name + "_apply"] = _ka_post("http://127.0.0.1:8082/qjobs/apply_all",
-                                                    _b, 600).decode("utf-8", "replace")[-200:]
+                _raw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
+                results[name + "_apply"] = _parse_apply_result(_raw)
             except Exception as _e:
                 results[name + "_apply"] = "apply err: %s" % str(_e)[:120]
                 _state({"running": False, "failed": True, "failed_at": name + "_apply",
                         "done": done, "results": results,
                         "started": started, "updated": time.time()})
                 raise RuntimeError(results[name + "_apply"])
+        if phase_result.get("incomplete"):
+            _state({"running": False, "partial": True, "incomplete": True,
+                    "stopped_before": name, "done": done, "results": results,
+                    "started": started, "updated": time.time()})
+            print(json.dumps({"ok": True, "partial": True, "incomplete": True,
+                              "done": done, "stopped_before": name,
+                              "remaining": phase_result.get("remaining")}, ensure_ascii=False))
+            return
         done.append(name)
         _state({"running": True, "current": name + ":done", "done": done, "results": results,
                 "started": started, "updated": time.time()})
@@ -1080,8 +1140,11 @@ if __name__ == "__main__":
         raise
     except BaseException as exc:
         try:
-            _state({"running": False, "failed": True, "failed_at": "top_level",
-                    "error": "%s: %s" % (type(exc).__name__, str(exc)[:500]),
-                    "updated": time.time()})
+            _previous = read_json(STATE) or {}
+            _failed_at = _previous.get('failed_at') or _previous.get('current') or 'top_level'
+            _state({'running': False, 'failed': True, 'failed_at': _failed_at,
+                    'top_level_exception': '%s: %s' % (type(exc).__name__, str(exc)[:500]),
+                    'error': _previous.get('error') or '%s: %s' % (type(exc).__name__, str(exc)[:500]),
+                    'updated': time.time()})
         finally:
             raise

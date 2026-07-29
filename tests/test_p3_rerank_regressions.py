@@ -1,0 +1,188 @@
+import hashlib
+import json
+import sqlite3
+import sys
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+P3_BIN = ROOT / "qsleep" / "bin"
+if str(P3_BIN) not in sys.path:
+    sys.path.insert(0, str(P3_BIN))
+
+import clm_qtask_rerank as rerank
+
+
+class _Response:
+    def __init__(self, content):
+        self._payload = json.dumps({
+            "choices": [{"message": {"content": content}}]
+        }).encode("utf-8")
+
+    def read(self):
+        return self._payload
+
+
+class _JobLog:
+    def __init__(self):
+        self.messages = []
+
+    def log(self, message):
+        self.messages.append(message)
+
+
+def _query_entry(query, hits=1, query_sha256=None):
+    return (json.dumps({
+        "query": query,
+        "hits": hits,
+        "query_sha256": query_sha256 if query_sha256 is not None else hashlib.sha256(query.encode("utf-8")).hexdigest(),
+    }) + "\n").encode("utf-8")
+
+
+def test_candidates_raises_typed_error_for_fts_failure():
+    conn = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(rerank.P3Error) as caught:
+            rerank.candidates(conn, "alpha memory", 8)
+    finally:
+        conn.close()
+    assert caught.value.error_name == "FTS_QUERY_FAILED"
+    assert "FTS candidate query failed" in str(caught.value)
+
+
+def test_rank_qwen_completes_partial_order_as_full_permutation(monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout: _Response("[2]"))
+    frags = [
+        (10, "first", "Z3", None),
+        (11, "second", "Z3", None),
+        (12, "third", "Z3", None),
+    ]
+    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+    assert ranked == {12: 1, 10: 2, 11: 3}
+    assert sorted(ranked.values()) == [1, 2, 3]
+
+
+def test_rank_qwen_rejects_response_without_rank_array(monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout: _Response("not a ranking"))
+    with pytest.raises(rerank.P3Error) as caught:
+        rerank.rank_qwen(
+            "http://gateway.invalid",
+            "query",
+            [(10, "first", "Z3", None), (11, "second", "Z3", None)],
+        )
+    assert caught.value.error_name == "GATEWAY_RESPONSE_INVALID"
+
+
+def test_query_log_snapshot_is_bounded_pinned_and_recomputes_hash(tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    qlog = ledger / "query_log.jsonl"
+    prefix = _query_entry("discard-" + ("x" * 1200), query_sha256="wrong-prefix")
+    q1 = _query_entry("alpha query", query_sha256="wrong-sha")
+    q2 = _query_entry("beta query")
+    original = prefix + q1 + q2
+    qlog.write_bytes(original)
+    late = _query_entry("late append")
+
+    monkeypatch.setattr(rerank, "LEDGER", ledger)
+    real_fstat = rerank.os.fstat
+    appended = {"done": False}
+
+    def fstat_then_append(fd):
+        stat = real_fstat(fd)
+        if not appended["done"]:
+            appended["done"] = True
+            with open(qlog, "ab") as writer:
+                writer.write(late)
+        return stat
+
+    monkeypatch.setattr(rerank.os, "fstat", fstat_then_append)
+    window = len(q1) + len(q2) + 20
+    clusters, audit = rerank.load_query_clusters_snapshot("", 10, max_log_bytes=window)
+
+    q1_sha = hashlib.sha256(b"alpha query").hexdigest()
+    q2_sha = hashlib.sha256(b"beta query").hexdigest()
+    late_sha = hashlib.sha256(b"late append").hexdigest()
+    assert clusters == {q2_sha: "beta query", q1_sha: "alpha query"}
+    assert late_sha not in clusters
+    assert audit["watermark_bytes"] == len(original)
+    assert audit["window_start_bytes"] > 0
+    assert audit["scanned_lines"] == 2
+    assert audit["hash_mismatches"] == 1
+    assert audit["batch_id"].startswith("p3-")
+
+
+def test_process_failure_preserves_existing_cache(monkeypatch):
+    conn = sqlite3.connect(":memory:")
+    rerank.ensure_cache(conn)
+    cid = hashlib.sha256(b"alpha").hexdigest()
+    conn.execute(
+        "INSERT INTO rerank_cache(query_sha256,chunk_id,rank,created_at) VALUES(?,?,?,?)",
+        (cid, 99, 1, "old"),
+    )
+    conn.commit()
+    monkeypatch.setattr(
+        rerank,
+        "candidates",
+        lambda _conn, _q, _n: [(10, "first", "Z3", None), (11, "second", "Z3", None)],
+    )
+
+    def fail_gateway(_url, _q, _frags):
+        raise rerank.P3Error("GATEWAY_REQUEST_FAILED", "offline")
+
+    monkeypatch.setattr(rerank, "rank_qwen", fail_gateway)
+    job = _JobLog()
+    process = rerank.make_process_fn("http://unused", {cid: "alpha"}, 8, job)
+    try:
+        with pytest.raises(rerank.P3Error):
+            process(conn, cid)
+        cached = conn.execute(
+            "SELECT chunk_id, rank, created_at FROM rerank_cache WHERE query_sha256=?",
+            (cid,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert cached == [(99, 1, "old")]
+    assert any("offline" in message for message in job.messages)
+
+
+def test_main_reports_structured_failure_and_nonzero(monkeypatch, capsys):
+    state = {}
+
+    class FakeJob:
+        def __init__(self, job, db):
+            state["job"] = job
+            state["db"] = db
+
+        def run_clusters(self, _clusters, _process, track_processed):
+            assert track_processed is False
+            raise rerank.P3Error("FTS_QUERY_FAILED", "broken fts")
+
+        def set_progress(self, progress):
+            state["progress"] = progress
+
+        def cleanup(self, release_after=False):
+            state["cleanup"] = release_after
+
+    cid = hashlib.sha256(b"alpha").hexdigest()
+    monkeypatch.setattr(rerank, "other_job_running", lambda _job: None)
+    monkeypatch.setattr(
+        rerank,
+        "load_query_clusters_snapshot",
+        lambda *_args, **_kwargs: ({cid: "alpha"}, {"batch_id": "p3-test"}),
+    )
+    monkeypatch.setattr(rerank, "QNightJob", FakeJob)
+    monkeypatch.setattr(sys, "argv", ["clm_qtask_rerank.py", "--db", "unused.db"])
+
+    assert rerank.main() == 1
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["ok"] is False
+    assert payload["error_name"] == "FTS_QUERY_FAILED"
+    assert payload["query_snapshot"]["batch_id"] == "p3-test"
+    assert state["progress"]["running"] is False
+    assert state["progress"]["finished"] is False
+    assert state["progress"]["failed"] is True
+    assert state["cleanup"] is False

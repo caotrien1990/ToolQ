@@ -7,7 +7,10 @@ inside this split file would create a second copy of module state.
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
+import time
 from typing import Any
 
 
@@ -114,15 +117,144 @@ def _scoped_candidate_limit(
 
     Retrieval helpers apply LIMIT before zone metadata is filtered. For scoped
     searches, using the live chunk count prevents a rare/old zone from being
-    starved by globally higher-ranked rows. Unscoped searches keep the small
-    top-k fast path.
+    starved by globally higher-ranked rows. Unscoped searches deliberately use
+    a wider pool than the final result count: cutting every channel at top_k
+    made a relevant rank-12 memory impossible for RRF/rerank to recover.
     """
     if not (zones or subzones):
-        return top_k
+        try:
+            configured = int(os.environ.get("CLM_QUERY_CANDIDATE_K", "50"))
+        except (TypeError, ValueError):
+            configured = 50
+        return max(top_k, min(200, max(10, configured)))
     row = conn.execute(
         "SELECT COUNT(*) FROM rag_chunks WHERE COALESCE(deleted_at, '') = ''"
     ).fetchone()
     return max(top_k, int((row or [0])[0] or 0))
+
+
+def _semantic_hits(
+    conn: Any,
+    query: str,
+    top_k: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Return semantic hits with an intact raw -> point -> RAG live chain."""
+    try:
+        from clm_lib.embed import semantic_search as _sem_search
+
+        sem_raw = _sem_search(conn, query, top_k)
+        if not sem_raw:
+            return [], None
+        sem_ids = list(dict.fromkeys(int(row["chunk_id"]) for row in sem_raw))
+        enriched: dict[int, Any] = {}
+        for offset in range(0, len(sem_ids), 500):
+            batch = sem_ids[offset:offset + 500]
+            placeholders = ",".join("?" * len(batch))
+            for row in conn.execute(
+                "SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic, "
+                "r.chunk_text, r.source_path, r.source_line_start, "
+                "COALESCE(v.mood, 'neutral') AS mood, "
+                "COALESCE(v.priority, 1) AS priority "
+                "FROM rag_chunks r "
+                "JOIN distilled_points dp ON dp.id = r.point_id "
+                "JOIN raw_turns rt ON rt.id = r.raw_turn_id "
+                "LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND v.deleted_at IS NULL "
+                "WHERE r.id IN (" + placeholders + ") "
+                "AND r.deleted_at IS NULL AND dp.deleted_at IS NULL AND rt.deleted_at IS NULL",
+                batch,
+            ).fetchall():
+                enriched[int(row["id"])] = row
+        hits: list[dict[str, Any]] = []
+        for sem_row in sem_raw:
+            chunk_id = int(sem_row["chunk_id"])
+            row = enriched.get(chunk_id)
+            if row is None:
+                continue
+            hits.append({
+                "id": chunk_id,
+                "raw_turn_id": int(row["raw_turn_id"]),
+                "score": float(sem_row["score"]),
+                "source": "semantic",
+                "writer": row["writer"],
+                "project": row["project"],
+                "subject": row["subject"],
+                "subtopic": clean_space(row["subtopic"])[:180],
+                "snippet": clean_space(row["chunk_text"])[:700],
+                "source_ref": f"{row['source_path']}:{row['source_line_start']}",
+                "mood": row["mood"],
+                "priority": int(row["priority"] or 1),
+            })
+        return hits, None
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+
+
+def _literal_anchors(query: str) -> tuple[list[str], list[str]]:
+    """Extract exact phrases and identifier-like anchors for a small rank boost."""
+    phrases = [
+        clean_space(value).casefold()
+        for value in re.findall(r'"([^"]{2,})"', query or "")
+        if clean_space(value)
+    ]
+    tokens = re.findall(r"[\w./:+@#%\\-]+", query or "", flags=re.UNICODE)
+    identifiers: list[str] = []
+    for token in tokens:
+        has_signal = (
+            any(ch.isdigit() for ch in token)
+            or any(ch in "./:+@#%\\-" for ch in token)
+            or (any(ch.islower() for ch in token) and any(ch.isupper() for ch in token))
+        )
+        key = token.casefold()
+        if has_signal and len(key) >= 2 and key not in identifiers:
+            identifiers.append(key)
+    return phrases[:4], identifiers[:12]
+
+
+def _finalize_hit_ranking(
+    hits: list[dict[str, Any]],
+    query: str,
+    top_k: int,
+    *,
+    max_per_raw_turn: int = 2,
+) -> list[dict[str, Any]]:
+    """Apply literal boosts and keep one raw turn from flooding the answer."""
+    phrases, identifiers = _literal_anchors(query)
+    for hit in hits:
+        haystack = " ".join(
+            str(hit.get(key) or "")
+            for key in ("subject", "subtopic", "snippet", "project", "source_ref")
+        ).casefold()
+        phrase_hits = [phrase for phrase in phrases if phrase in haystack]
+        identifier_hits = [identifier for identifier in identifiers if identifier in haystack]
+        rerank_rank = int(hit.get("rerank_rank") or 0)
+        rank_score = float(hit.get("rrf_score") or 0.0)
+        rank_score += 0.018 * len(phrase_hits)
+        rank_score += 0.006 * len(identifier_hits)
+        if rerank_rank > 0:
+            rank_score += 0.015 / rerank_rank
+        hit["literal_phrase_matches"] = phrase_hits
+        hit["identifier_matches"] = identifier_hits
+        hit["ranking_score"] = round(rank_score, 6)
+    hits.sort(
+        key=lambda hit: (
+            float(hit.get("ranking_score") or 0.0),
+            float(hit.get("rrf_score") or 0.0),
+            int(hit.get("priority") or 1),
+        ),
+        reverse=True,
+    )
+    selected: list[dict[str, Any]] = []
+    raw_counts: dict[int, int] = {}
+    for hit in hits:
+        raw_id = int(hit.get("raw_turn_id") or 0)
+        if raw_id and raw_counts.get(raw_id, 0) >= max_per_raw_turn:
+            continue
+        selected.append(hit)
+        if raw_id:
+            raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
+        if len(selected) >= top_k:
+            break
+    return selected
 
 
 def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
@@ -620,67 +752,100 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
     try:
         with connect_readonly() as conn:
             candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            retrieval_trace: dict[str, Any] = {
+                "candidate_k": candidate_k,
+                "final_top_k": top_k,
+                "channels": {},
+                "stage_ms": {},
+                "semantic_errors": [],
+            }
             if query_is_latest_responses(query):
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+                retrieval_trace["mode"] = "latest_responses"
             else:
                 try:
-                    from clm_query_expand import expand_for_search
-                    search_query = expand_for_search(query)
+                    from clm_query_expand import build_search_branches
+                    branches = build_search_branches(query)
                 except Exception:
-                    search_query = query
-                schema_hits = schema_hint_fast_path(conn, search_query, candidate_k)
-                fts_hits = fts_query(conn, search_query, candidate_k)
-                vec_hits = vector_query(conn, search_query, candidate_k)
-                # Semantic search is a fourth RRF signal. Keep IDs that also
-                # occur in lexical/vector results so consensus can raise rank.
-                sem_hits: list[dict[str, Any]] = []
+                    branches = [("raw", query, 1.0)]
+                if not branches:
+                    branches = [("raw", query, 1.0)]
+                retrieval_trace["mode"] = "hybrid_rrf"
+                retrieval_trace["branches"] = [
+                    {"name": name, "weight": weight, "expanded": name != "raw"}
+                    for name, _branch_query, weight in branches
+                ]
+
+                hit_lists: list[list[dict[str, Any]]] = []
+                weights: list[float] = []
+                labels: list[str] = []
+                channel_weights = {
+                    "schema": 1.15,
+                    "fts": 1.0,
+                    "hash_vector": 0.9,
+                    "semantic": 1.0,
+                }
+                for branch_name, branch_query, branch_weight in branches:
+                    branch_channels = (
+                        ("schema", schema_hint_fast_path)
+                        if branch_name == "raw"
+                        else None
+                    )
+                    call_specs: list[tuple[str, Any]] = []
+                    if branch_channels is not None:
+                        call_specs.append(branch_channels)
+                    call_specs.extend([
+                        ("fts", fts_query),
+                        ("hash_vector", vector_query),
+                    ])
+                    for channel_name, search_fn in call_specs:
+                        stage_start = time.perf_counter()
+                        channel_hits = search_fn(conn, branch_query, candidate_k)
+                        stage_key = f"{branch_name}.{channel_name}"
+                        retrieval_trace["stage_ms"][stage_key] = round(
+                            (time.perf_counter() - stage_start) * 1000, 3
+                        )
+                        retrieval_trace["channels"][stage_key] = len(channel_hits)
+                        hit_lists.append(channel_hits)
+                        weights.append(branch_weight * channel_weights[channel_name])
+                        labels.append(stage_key)
+
+                    stage_start = time.perf_counter()
+                    semantic_hits, semantic_error = _semantic_hits(
+                        conn, branch_query, candidate_k
+                    )
+                    stage_key = f"{branch_name}.semantic"
+                    retrieval_trace["stage_ms"][stage_key] = round(
+                        (time.perf_counter() - stage_start) * 1000, 3
+                    )
+                    retrieval_trace["channels"][stage_key] = len(semantic_hits)
+                    if semantic_error:
+                        retrieval_trace["semantic_errors"].append({
+                            "branch": branch_name,
+                            "error": semantic_error,
+                        })
+                    hit_lists.append(semantic_hits)
+                    weights.append(branch_weight * channel_weights["semantic"])
+                    labels.append(stage_key)
+
                 try:
-                    from clm_lib.embed import semantic_search as _sem_search, rrf_fuse as _rrf_fuse
-                    semantic_k = candidate_k if (zones or subzones) else top_k * 3
-                    _sem_raw = _sem_search(conn, search_query, semantic_k)
-                    if _sem_raw:
-                        _sem_ids = list(dict.fromkeys(int(r["chunk_id"]) for r in _sem_raw))
-                        _enriched: dict[int, sqlite3.Row] = {}
-                        for _off in range(0, len(_sem_ids), 500):
-                            _batch = _sem_ids[_off:_off + 500]
-                            _sph = ",".join("?" * len(_batch))
-                            for _sr in conn.execute(
-                                "SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic, "
-                                "r.chunk_text, r.source_path, r.source_line_start, "
-                                "COALESCE(v.mood, 'neutral') AS mood, "
-                                "COALESCE(v.priority, 1) AS priority "
-                                "FROM rag_chunks r "
-                                "LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND v.deleted_at IS NULL "
-                                "WHERE r.id IN (" + _sph + ") AND r.deleted_at IS NULL",
-                                _batch,
-                            ).fetchall():
-                                _enriched[int(_sr["id"])] = _sr
-                        for _sr in _sem_raw:
-                            _cid = int(_sr["chunk_id"])
-                            _er = _enriched.get(_cid)
-                            if _er is not None:
-                                sem_hits.append({
-                                    "id": _cid,
-                                    "raw_turn_id": int(_er["raw_turn_id"]),
-                                    "score": float(_sr["score"]),
-                                    "source": "semantic",
-                                    "writer": _er["writer"],
-                                    "project": _er["project"],
-                                    "subject": _er["subject"],
-                                    "subtopic": clean_space(_er["subtopic"])[:180],
-                                    "snippet": clean_space(_er["chunk_text"])[:700],
-                                    "source_ref": f"{_er['source_path']}:{_er['source_line_start']}",
-                                    "mood": _er["mood"],
-                                    "priority": int(_er["priority"] or 1),
-                                })
+                    from clm_lib.embed import rrf_fuse as _rrf_fuse
+                    fuse_start = time.perf_counter()
                     hits = _rrf_fuse(
-                        schema_hits, fts_hits, vec_hits, sem_hits,
-                        k=60, top_k=candidate_k,
+                        *hit_lists,
+                        k=60,
+                        top_k=candidate_k,
+                        weights=weights,
+                        labels=labels,
                     )
-                except Exception:
-                    hits = merge_hits(
-                        schema_hits, fts_hits, vec_hits, top_k=candidate_k,
+                    retrieval_trace["stage_ms"]["rrf"] = round(
+                        (time.perf_counter() - fuse_start) * 1000, 3
                     )
+                except Exception as fuse_exc:
+                    retrieval_trace["rrf_fallback"] = (
+                        f"{type(fuse_exc).__name__}: {fuse_exc}"
+                    )
+                    hits = merge_hits(*hit_lists, top_k=candidate_k)
                 if hits:
                     try:
                         _hid = [int(h["id"]) for h in hits]
@@ -722,7 +887,12 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                             )
                     except Exception:
                         pass
-                    hits = filter_hits_by_zone(conn, hits, zones, subzones)[:top_k]
+                    zone_start = time.perf_counter()
+                    hits = filter_hits_by_zone(conn, hits, zones, subzones)
+                    retrieval_trace["stage_ms"]["zone_filter"] = round(
+                        (time.perf_counter() - zone_start) * 1000, 3
+                    )
+                    hits = _finalize_hit_ranking(hits, query, top_k)
             hits = enrich_query_hits(conn, query, hits)
         _record_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(query, top_k)
@@ -743,6 +913,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             "graph_used": graph_meta["graph_used"],
             "graph_degraded_reason": graph_meta["graph_degraded_reason"],
             "graph_hits": graph_meta["graph_hits"],
+            "retrieval_trace": retrieval_trace,
             "hints": [
                 {
                     "id": hit["id"],

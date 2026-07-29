@@ -31,6 +31,107 @@ def qpause_requested(pause_signal=PAUSE_SIGNAL):
     return Path(pause_signal).exists()
 
 
+WAREHOUSE_CURSOR_SCHEMA_VERSION = 1
+
+
+def _warehouse_cursor_path(job, ledger=LEDGER):
+    job_name = str(job)
+    if not job_name or any(not (ch.isalnum() or ch in "_-") for ch in job_name):
+        raise ValueError("invalid warehouse cursor job: %r" % job)
+    return Path(ledger) / ("%s_warehouse_cursor.json" % job_name)
+
+
+def _read_warehouse_cursor(path, job):
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError("WAREHOUSE_CURSOR_INVALID %s: %s" % (path, exc)) from exc
+    if not isinstance(state, dict):
+        raise RuntimeError("WAREHOUSE_CURSOR_INVALID %s: root must be object" % path)
+    if state.get("schema_version") != WAREHOUSE_CURSOR_SCHEMA_VERSION:
+        raise RuntimeError("WAREHOUSE_CURSOR_INVALID %s: schema_version" % path)
+    if state.get("job") != str(job):
+        raise RuntimeError("WAREHOUSE_CURSOR_INVALID %s: job mismatch" % path)
+    before_id = state.get("before_id")
+    if isinstance(before_id, bool) or not isinstance(before_id, int) or before_id < 1:
+        raise RuntimeError("WAREHOUSE_CURSOR_INVALID %s: before_id" % path)
+    return state
+
+
+def plan_warehouse_scan(conn, job, limit, ledger=LEDGER):
+    """Plan one durable descending keyset window without advancing its cursor."""
+    if isinstance(limit, bool) or int(limit) < 1:
+        raise ValueError("warehouse scan limit must be >= 1")
+    limit = int(limit)
+    path = _warehouse_cursor_path(job, ledger)
+    state = _read_warehouse_cursor(path, job)
+    max_row = conn.execute(
+        "SELECT COALESCE(MAX(id),0) FROM distilled_points "
+        "WHERE COALESCE(deleted_at,'')=''"
+    ).fetchone()
+    max_live_id = int(max_row[0] or 0)
+    before_id = int(state["before_id"]) if state else max_live_id + 1
+    ids = [int(row[0]) for row in conn.execute(
+        "SELECT id FROM distilled_points "
+        "WHERE COALESCE(deleted_at,'')='' AND id < ? "
+        "ORDER BY id DESC LIMIT ?", (before_id, limit)
+    ).fetchall()]
+    wrapped = not ids
+    next_before_id = min(ids) if ids else max_live_id + 1
+    if ids:
+        remaining = int(conn.execute(
+            "SELECT COUNT(*) FROM distilled_points "
+            "WHERE COALESCE(deleted_at,'')='' AND id < ?",
+            (next_before_id,)
+        ).fetchone()[0])
+    else:
+        remaining = 0
+    return {"schema_version": WAREHOUSE_CURSOR_SCHEMA_VERSION,
+            "job": str(job), "cursor_path": str(path),
+            "cursor_existed": state is not None,
+            "before_id": before_id, "next_before_id": next_before_id,
+            "max_live_id": max_live_id, "ids": ids,
+            "window_count": len(ids), "remaining": remaining,
+            "drained": remaining == 0, "wrapped": wrapped}
+
+
+def commit_warehouse_scan(plan, result):
+    """Advance a planned scan only after a complete successful phase result."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        return False
+    if result.get("paused") or result.get("incomplete"):
+        return False
+    if not isinstance(plan, dict) or plan.get("schema_version") != WAREHOUSE_CURSOR_SCHEMA_VERSION:
+        raise RuntimeError("WAREHOUSE_CURSOR_PLAN_INVALID")
+    path = Path(plan["cursor_path"])
+    current = _read_warehouse_cursor(path, plan["job"])
+    expected_existing = bool(plan.get("cursor_existed"))
+    if (current is not None) != expected_existing:
+        raise RuntimeError("WAREHOUSE_CURSOR_STALE %s" % path)
+    if current is not None and int(current["before_id"]) != int(plan["before_id"]):
+        raise RuntimeError("WAREHOUSE_CURSOR_STALE %s" % path)
+    state = {"schema_version": WAREHOUSE_CURSOR_SCHEMA_VERSION,
+             "job": str(plan["job"]),
+             "before_id": int(plan["next_before_id"]),
+             "last_window_count": int(plan["window_count"]),
+             "wrapped": bool(plan["wrapped"]),
+             "updated_at": now_iso()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".%s.%d.tmp" % (path.name, os.getpid()))
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return True
+
+
 RUNNING_STALE_SEC = 1800  # C4: a .running flag older than this = crashed-job orphan
 
 
@@ -77,10 +178,66 @@ def processed_set(job_type, processed=PROCESSED):
 
 
 def mark_processed(job_type, cluster_id, stats, processed=PROCESSED):
-    rec = {"job_type": job_type, "cluster_id": str(cluster_id), "completed_at": time.time()}
+    # benchmark 2026-07-28: đính kèm backend+model để đo đóng góp từng model
+    # (QNIGHT_* cho qnight jobs; QSLEEP_* fallback khi runner set env chung).
+    rec = {"job_type": job_type, "cluster_id": str(cluster_id), "completed_at": time.time(),
+           "backend": (os.environ.get("QNIGHT_BACKEND")
+                       or os.environ.get("QSLEEP_DISTILL_BACKEND") or "local"),
+           "model": (os.environ.get("QNIGHT_MODEL")
+                     or os.environ.get("QSLEEP_DISTILL_MODEL") or "")}
     rec.update(stats or {})
     with open(processed, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 3
+
+
+def _rotate_log(path, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUPS):
+    """Best-effort bounded rotation guarded by a cross-process lock file."""
+    path = Path(path)
+    if max_bytes < 1 or backups < 1 or not path.exists():
+        return False
+    try:
+        if path.stat().st_size < max_bytes:
+            return False
+    except OSError:
+        return False
+    lock_path = path.with_name(path.name + ".rotate.lock")
+    lock_fd = None
+    try:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if time.time() - lock_path.stat().st_mtime <= 60:
+                    return False
+                lock_path.unlink(missing_ok=True)
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except (FileExistsError, OSError):
+                return False
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return False
+        oldest = path.with_name(path.name + ".%d" % backups)
+        oldest.unlink(missing_ok=True)
+        for index in range(backups - 1, 0, -1):
+            source = path.with_name(path.name + ".%d" % index)
+            target = path.with_name(path.name + ".%d" % (index + 1))
+            if source.exists():
+                os.replace(source, target)
+        os.replace(path, path.with_name(path.name + ".1"))
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class QNightJob:
@@ -107,6 +264,10 @@ class QNightJob:
         self.lease = LeaseManager(str(self.ledger)) if LeaseManager else None
 
     def log(self, m):
+        try:
+            _rotate_log(self.logf)
+        except Exception:
+            pass
         try:
             with open(self.logf, "a", encoding="utf-8") as f:
                 f.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), m))
@@ -135,52 +296,108 @@ class QNightJob:
         done = processed_set(self.job, self.processed_path) if track_processed else set()
         conn = sqlite3.connect(self.db, timeout=30)
         conn.row_factory = sqlite3.Row
-        # H4 fix (2026-07-12 stress-test): match store.connect() pragmas so QNight
-        # writers share the same busy_timeout + FK enforcement as the API server.
+        # Match store.connect() pragmas so QNight writers share the API policy.
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         total = len(cluster_ids)
-        i = paused = 0
-        self.set_progress({"running": True, "job": self.job, "done": 0, "total": total,
-                           "pct": 0, "started_at": started, "updated_at": started})
-        self.log("%s start: %d clusters" % (self.job, total))
+        already_done = sum(1 for cid in cluster_ids if str(cid) in done)
+        i = paused = lease_busy = 0
+        completed_count = already_done
+        initial_pct = round(100.0 * completed_count / total, 1) if total else 100.0
+        self.set_progress({"running": True, "job": self.job, "done": completed_count,
+                           "total": total, "pct": initial_pct,
+                           "skipped_processed": already_done,
+                           "started_at": started, "updated_at": started})
+        self.log("%s start: %d clusters (%d already processed)" %
+                 (self.job, total, already_done))
+        current_cid = None
         try:
             for cid in cluster_ids:
+                if str(cid) in done:
+                    continue
+                current_cid = cid
                 if qpause_requested(self.pause_signal):
                     paused = 1
                     self.log("QPause -> stop after %d" % i)
                     break
-                if str(cid) in done:
-                    continue
                 lease_key = "%s__%s" % (self.job, cid)
                 rid = "%s-%d" % (self.job, int(time.time() * 1000))
                 if self.lease and not self.lease.acquire(lease_key, rid, ttl=600):
+                    lease_busy += 1
                     self.log("lease busy %s" % cid)
                     continue
+                cluster_paused = False
+                lease_outcome = "done"
                 try:
                     cands, stats = process_fn(conn, cid)
+                    stats = stats or {}
                     if cands:
                         self.final_items.extend(cands)
-                    if track_processed:
-                        mark_processed(self.job, cid, stats or {}, self.processed_path)
+                    if stats.get("paused"):
+                        paused = 1
+                        cluster_paused = True
+                        self.log("QPause -> incomplete cluster %s" % cid)
+                    elif track_processed:
+                        mark_processed(self.job, cid, stats, self.processed_path)
+                except Exception:
+                    lease_outcome = "failed"
+                    raise
                 finally:
                     if self.lease:
-                        self.lease.release(lease_key, "done")
+                        self.lease.release(lease_key, lease_outcome)
+                if cluster_paused:
+                    break
                 i += 1
-                self.set_progress({"running": True, "job": self.job, "done": i, "total": total,
-                                   "pct": round(100.0 * i / total, 1) if total else 100.0,
-                                   "last_cluster": str(cid), "started_at": started, "updated_at": time.time()})
+                completed_count = already_done + i
+                self.set_progress({"running": True, "job": self.job,
+                                   "done": completed_count, "total": total,
+                                   "pct": round(100.0 * completed_count / total, 1) if total else 100.0,
+                                   "skipped_processed": already_done,
+                                   "last_cluster": str(cid), "started_at": started,
+                                   "updated_at": time.time()})
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            completed_count = already_done + i
+            error_text = str(exc)[:500]
+            self.set_progress({"running": False, "job": self.job,
+                               "done": completed_count, "total": total,
+                               "pct": round(100.0 * completed_count / total, 1) if total else 100.0,
+                               "skipped_processed": already_done,
+                               "failed": True, "finished": False,
+                               "failed_cluster": str(current_cid) if current_cid is not None else None,
+                               "error": error_text, "error_type": type(exc).__name__,
+                               "started_at": started, "updated_at": time.time()})
+            self.log("%s FAILED cluster=%s: %s" %
+                     (self.job, current_cid, error_text))
+            raise
         finally:
             conn.close()
         final_path = self.write_final()
-        self.set_progress({"running": False, "job": self.job, "done": i, "total": total, "pct": 100,
-                           "paused": bool(paused), "final": str(final_path),
-                           "candidates": len(self.final_items),
-                           "started_at": started, "updated_at": time.time(), "finished": True})
-        self.log("%s DONE: clusters=%d candidates=%d paused=%d final=%s (%.1fs)"
-                 % (self.job, i, len(self.final_items), paused, final_path.name, time.time() - started))
-        return {"ok": True, "job": self.job, "clusters": i, "candidates": len(self.final_items),
-                "paused": bool(paused), "final": str(final_path)}
+        incomplete = bool(paused or lease_busy)
+        completed_count = already_done + i
+        final_pct = round(100.0 * completed_count / total, 1) if total else 100.0
+        finished = not incomplete and completed_count >= total
+        self.set_progress({"running": False, "job": self.job,
+                           "done": completed_count, "total": total,
+                           "pct": final_pct, "skipped_processed": already_done,
+                           "paused": bool(paused), "lease_busy": lease_busy,
+                           "final": str(final_path), "candidates": len(self.final_items),
+                           "started_at": started, "updated_at": time.time(),
+                           "finished": finished})
+        self.log("%s DONE: clusters=%d candidates=%d paused=%d lease_busy=%d final=%s (%.1fs)"
+                 % (self.job, i, len(self.final_items), paused, lease_busy,
+                    final_path.name, time.time() - started))
+        result = {"ok": lease_busy == 0, "job": self.job, "clusters": i,
+                  "completed": completed_count, "skipped_processed": already_done,
+                  "candidates": len(self.final_items), "paused": bool(paused),
+                  "lease_busy": lease_busy, "incomplete": incomplete,
+                  "finished": finished, "final": str(final_path)}
+        if lease_busy:
+            result["error_name"] = "LEASE_BUSY"
+        return result
 
     def cleanup(self, release_after=False):
         try:

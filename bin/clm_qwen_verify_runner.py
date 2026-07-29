@@ -222,22 +222,25 @@ def load_settings() -> dict[str, Any]:
         return {}
 
 
-def select_candidates(con: sqlite3.Connection, limit: int) -> list[sqlite3.Row]:
+def select_candidates(con: sqlite3.Connection, limit: int, zone: str | None = None) -> list[sqlite3.Row]:
     validate_schema(con)
-    return con.execute(
-        """
-        SELECT id, raw_turn_id, subject, subtopic, point, evidence_snippet, confidence,
-               verify_status, qwen_verify_status, vector_eligible, verify_source
-        FROM distilled_points
-        WHERE qwen_verify_status IS NULL
-          AND vector_eligible = 0
-          AND COALESCE(verify_source, '') IN ('legacy_heuristic','qsleep_repair')
-          AND COALESCE(deleted_at, '') = ''
-        ORDER BY id ASC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
+    sql = """
+        SELECT dp.id, dp.raw_turn_id, dp.subject, dp.subtopic, dp.point, dp.evidence_snippet, dp.confidence,
+               dp.verify_status, dp.qwen_verify_status, dp.vector_eligible, dp.verify_source
+        FROM distilled_points dp
+        {join}
+        WHERE dp.qwen_verify_status IS NULL
+          AND dp.vector_eligible = 0
+          AND COALESCE(dp.verify_source, '') IN ('legacy_heuristic','qsleep_repair')
+          AND COALESCE(dp.deleted_at, '') = ''
+    """.format(join="JOIN raw_turns rt ON rt.id = dp.raw_turn_id" if zone else "")
+    params: list[Any] = []
+    if zone:
+        sql += " AND rt.zone = ?"
+        params.append(zone)
+    sql += " ORDER BY dp.id ASC LIMIT ?"
+    params.append(limit)
+    return con.execute(sql, params).fetchall()
 
 
 def confidence_mock_score(row: sqlite3.Row) -> tuple[float, str]:
@@ -618,7 +621,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.scorer in ("local_llama_qwen", "local_qwen_server") and not args.allow_local_llm:
         raise RuntimeError("local_llm_blocked: use --allow-local-llm to run local Qwen")
     with closing(connect(db, readonly=not args.apply)) as con:
-        rows = select_candidates(con, args.limit)
+        rows = select_candidates(con, args.limit, zone=getattr(args, 'zone', None))
         decisions, metrics = build_decisions_with_metrics(rows, args.scorer, args)
         if args.apply:
             write_decisions(con, decisions, args.run_id)
@@ -643,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", default=str(DEFAULT_DB))
     parser.add_argument("--run-id", default=MIGRATION_BATCH_ID)
     parser.add_argument("--limit", type=int, default=25)
+    parser.add_argument("--zone", default=None, help="Only verify points whose raw_turn is in this zone (e.g. Z2).")
     parser.add_argument("--scorer", default="confidence_mock", choices=["confidence_mock", "local_llama_qwen", "local_qwen_server"])
     parser.add_argument("--llama-cli", default=str(DEFAULT_LLAMA))
     parser.add_argument("--qwen-model", default=str(DEFAULT_MODEL))

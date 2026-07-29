@@ -1021,11 +1021,9 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
     match_query = " OR ".join(match_phrases)
     dp_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)").fetchall()}
     vector_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(vector_chunks)").fetchall()}
-    qwen_filter_join = ""
     qwen_filter_where = ""
     vector_deleted_filter = "AND v.deleted_at IS NULL" if "deleted_at" in vector_cols else ""
     if "qwen_verify_status" in dp_cols:
-        qwen_filter_join = "LEFT JOIN distilled_points dp ON dp.id = r.point_id"
         qwen_filter_where = "AND COALESCE(dp.qwen_verify_status, '') NOT IN ('rejected', 'quarantine')"
     rows = conn.execute(
         f"""
@@ -1036,10 +1034,13 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
                {_bm25_rank_expr(weighted)} AS rank
         FROM rag_chunks_fts
         JOIN rag_chunks r ON r.id = rag_chunks_fts.rowid
-        {qwen_filter_join}
+        JOIN distilled_points dp ON dp.id = r.point_id
+        JOIN raw_turns rt ON rt.id = r.raw_turn_id
         LEFT JOIN vector_chunks v ON v.chunk_id = r.id {vector_deleted_filter}
         WHERE rag_chunks_fts MATCH ?
           AND r.deleted_at IS NULL
+          AND dp.deleted_at IS NULL
+          AND rt.deleted_at IS NULL
           {qwen_filter_where}
         ORDER BY rank
         LIMIT ?
@@ -1141,9 +1142,13 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
                        ? AS vector_namespace
                 FROM {table} v
                 JOIN rag_chunks r ON r.id = v.chunk_id
+                JOIN distilled_points dp ON dp.id = r.point_id
+                JOIN raw_turns rt ON rt.id = r.raw_turn_id
                 WHERE v.model = ?
                   {legacy_delete_filter}
                   AND r.deleted_at IS NULL
+                  AND dp.deleted_at IS NULL
+                  AND rt.deleted_at IS NULL
                 """.format(table=table, legacy_delete_filter=legacy_delete_filter),
                 ("qwen_v2" if namespace_rank == 0 else "legacy", model),
             ).fetchall()
@@ -1318,8 +1323,12 @@ def schema_hint_fast_path(conn: sqlite3.Connection, query: str, top_k: int) -> l
                COALESCE(v.mood, 'neutral') AS mood,
                COALESCE(v.priority, 1) AS priority
         FROM rag_chunks r
+        JOIN distilled_points dp ON dp.id = r.point_id
+        JOIN raw_turns rt ON rt.id = r.raw_turn_id
         LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND v.deleted_at IS NULL
         WHERE r.deleted_at IS NULL
+          AND dp.deleted_at IS NULL
+          AND rt.deleted_at IS NULL
           AND ({" OR ".join(like_clauses)})
         LIMIT ?
         """,

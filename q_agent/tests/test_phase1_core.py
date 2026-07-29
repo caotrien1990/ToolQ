@@ -244,14 +244,17 @@ class TestProviderServiceTransactional(TempHomeCase):
         tr.set("GET", "/models", 200, models_body(["night-model", "sleep-model"]))
         tr.set("POST", "/chat/completions", 200, chat_body())
         svc = self._svc(tr)
-        svc.save_config_transactional(base_url="https://api.example.com/v1",
-                                      model="night-model", submitted_key="sk-night",
-                                      target="qnight")
-        svc.save_config_transactional(base_url="https://api.example.com/v1",
-                                      model="sleep-model", submitted_key="sk-sleep",
-                                      target="qsleep")
-        self.assertEqual(svc.status("qnight")["model"], "night-model")
-        self.assertEqual(svc.status("qsleep")["model"], "sleep-model")
+        night = svc.save_config_transactional(base_url='https://api.example.com/v1',
+                                              model='night-model', submitted_key='sk-night',
+                                              target='qnight')
+        sleep = svc.save_config_transactional(base_url='https://api.example.com/v1',
+                                              model='sleep-model', submitted_key='sk-sleep',
+                                              target='qsleep')
+        self.assertTrue(night['synced_default'])
+        self.assertFalse(sleep['synced_default'])
+        self.assertEqual(svc.status('qnight')['model'], 'night-model')
+        self.assertEqual(svc.status('qsleep')['model'], 'sleep-model')
+        self.assertEqual(svc.config_store.load()['model'], 'night-model')
 
     def test_save_config_model_missing_keeps_old_config_and_secret(self):
         tr = FakeTransport()
@@ -283,6 +286,29 @@ class TestProviderServiceTransactional(TempHomeCase):
         probe = svc.probe()                                     # explicit probe closes
         self.assertTrue(probe["probed"])
         self.assertEqual(svc.breaker.state, cb.CLOSED)
+
+    def test_save_target_syncs_default_scope(self):
+        tr = FakeTransport()
+        tr.set("GET", "/models", 200, models_body(["night-model"]))
+        tr.set("POST", "/chat/completions", 200, chat_body())
+        svc = self._svc(tr)
+        out = svc.save_config_transactional(base_url="https://api.example.com/v1",
+                                            model="night-model", submitted_key="sk-night",
+                                            target="qnight")
+        self.assertTrue(out["synced_default"])
+        # default scope mirrors the panel save: same model, usable key, closed breaker
+        self.assertEqual(svc.config_store.load()["model"], "night-model")
+        self.assertTrue(svc.secret_store.metadata()["configured"])
+        self.assertEqual(svc.breaker.state, cb.CLOSED)
+
+    def test_save_default_scope_does_not_mark_sync(self):
+        tr = FakeTransport()
+        tr.set("GET", "/models", 200, models_body(["glm-5.2"]))
+        tr.set("POST", "/chat/completions", 200, chat_body())
+        svc = self._svc(tr)
+        out = svc.save_config_transactional(base_url="https://api.example.com/v1",
+                                            model="glm-5.2", submitted_key="sk-real-000111")
+        self.assertFalse(out["synced_default"])
 
 
 class TestJobs(TempHomeCase):

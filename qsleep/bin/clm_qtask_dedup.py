@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""P2 dedup/merge (T7: loop-per-cluster + file-final via QNightJob). Cluster = subject group.
-candidate_only -> review_queue (dedup_merge). Apply soft-delete dup + rag_chunks + FTS, giu survivor.
-Usage: python clm_qtask_dedup.py [--limit N] [--db PATH] [--model-url URL] [--release-after] [--no-llm]
-"""
-import argparse, json, os, re, sqlite3, sys, time
+"""P2 dedup/merge with durable keyset warehouse scanning."""
+import argparse, hashlib, json, os, re, sqlite3, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +15,15 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clm_qnight_common import QNightJob, other_job_running, DEFAULT_DB, DEFAULT_URL
+from clm_qnight_common import (  # noqa: E402
+    DEFAULT_DB,
+    DEFAULT_URL,
+    LEDGER,
+    QNightJob,
+    commit_warehouse_scan,
+    other_job_running,
+    plan_warehouse_scan,
+)
 
 SIM_AUTO = 0.85
 SIM_LLM = 0.6
@@ -28,8 +33,8 @@ WORD = re.compile(r"\w{3,}", re.UNICODE)
 def jaccard(a, b):
     if not a or not b:
         return 0.0
-    u = len(a | b)
-    return (len(a & b) / u) if u else 0.0
+    union = len(a | b)
+    return (len(a & b) / union) if union else 0.0
 
 
 def llm_same(url, pa, pb, timeout=120):
@@ -39,133 +44,257 @@ def llm_same(url, pa, pb, timeout=120):
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
     backend = os.environ.get("QNIGHT_BACKEND", "local").strip().lower()
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
-                       "max_tokens": 4, "temperature": 0,
+                       "max_tokens": 512, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if backend in ("api", "cli"):
         headers["X-QGen-Backend"] = backend
         headers["X-QGen-Target"] = "qnight"
-    if model != "q":
+    if backend != "api" and model != "q":
         headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")
-    return json.loads(_u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace"))["choices"][0]["message"]["content"].strip().upper().startswith("Y")
+    txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode(
+        "utf-8", errors="replace"))["choices"][0]["message"]["content"]
+    matches = re.findall(r"\b(YES|NO)\b", txt.upper())
+    return bool(matches) and matches[-1] == "YES"
 
 
-def _sanitize(s):
-    return re.sub(r"[^0-9a-zA-Z]+", "_", (s or "none"))[:40]
+def _sanitize(value):
+    return re.sub(r"[^0-9a-zA-Z]+", "_", (value or "none"))[:40]
 
 
-def build_clusters(db, limit):
+def _fetch_live_points(conn, point_ids):
+    rows = {}
+    ordered = sorted({int(pid) for pid in point_ids})
+    for start in range(0, len(ordered), 500):
+        chunk = ordered[start:start + 500]
+        marks = ",".join("?" for _ in chunk)
+        query = (
+            "SELECT id, subject, subtopic, point, "
+            "COALESCE(observation_count,1) oc, COALESCE(confidence,0.5) cf "
+            "FROM distilled_points WHERE COALESCE(deleted_at,'')='' "
+            "AND id IN (%s)" % marks
+        )
+        for row in conn.execute(query, chunk).fetchall():
+            rows[int(row["id"])] = row
+    return rows
+
+
+def _cluster_id(subject, subtopic):
+    key = json.dumps([subject or "", subtopic or ""], ensure_ascii=False,
+                     separators=(",", ":"))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return "dedup-%s__%s__%s" % (_sanitize(subject), _sanitize(subtopic), digest)
+
+
+def _dedup_queue_id(survivor_id, duplicate_ids):
+    identity = json.dumps(
+        {"survivor_id": int(survivor_id),
+         "duplicate_ids": sorted(int(pid) for pid in duplicate_ids)},
+        sort_keys=True, separators=(",", ":"),
+    )
+    return "dedup_merge__%s" % hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def build_clusters(db, limit, ledger=LEDGER):
+    """Return one bounded keyset window plus at most one applied incumbent per key."""
     conn = sqlite3.connect(db, timeout=30)
     conn.row_factory = sqlite3.Row
-    proposed = set()
-    for (pj,) in conn.execute("SELECT payload_json FROM review_queue WHERE candidate_type='dedup_merge' "
-                              "AND status IN ('pending','applying','applied')"):
-        try:
-            p = json.loads(pj)
-            if p.get("survivor_id"):
-                proposed.add(int(p["survivor_id"]))
-            for d in (p.get("duplicate_ids") or []):
-                proposed.add(int(d))
-        except Exception:
-            pass
-    rows = conn.execute(
-        "SELECT id, subject, subtopic FROM distilled_points "
-        "WHERE COALESCE(deleted_at,'')='' AND COALESCE(point,'')!='' ORDER BY id DESC LIMIT ?",
-        (limit,)).fetchall()
-    conn.close()
-    clusters = {}
-    for r in rows:
-        if r["id"] in proposed:
-            continue
-        cid = "dedup-%s__%s" % (_sanitize(r["subject"]), _sanitize(r["subtopic"]))
-        clusters.setdefault(cid, []).append(int(r["id"]))
-    return {k: v for k, v in clusters.items() if len(v) >= 2}
+    try:
+        scan = plan_warehouse_scan(conn, "dedup", limit, ledger=ledger)
+        locked = set()
+        applied_survivors = set()
+        queue_rows = conn.execute(
+            "SELECT status,payload_json,applied_point_id FROM review_queue "
+            "WHERE candidate_type='dedup_merge' "
+            "AND status IN ('pending','applying','applied')"
+        ).fetchall()
+        for row in queue_rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+                survivor_id = payload.get("survivor_id")
+                duplicate_ids = [int(pid) for pid in (payload.get("duplicate_ids") or [])]
+                if row["status"] in ("pending", "applying"):
+                    if survivor_id is not None:
+                        locked.add(int(survivor_id))
+                    locked.update(duplicate_ids)
+                else:
+                    locked.update(duplicate_ids)
+                    if survivor_id is not None:
+                        applied_survivors.add(int(survivor_id))
+                    if row["applied_point_id"] is not None:
+                        applied_survivors.add(int(row["applied_point_id"]))
+            except Exception as exc:
+                raise RuntimeError("DEDUP_QUEUE_PAYLOAD_INVALID") from exc
+
+        window_map = _fetch_live_points(conn, scan["ids"])
+        window_rows = [window_map[pid] for pid in scan["ids"]
+                       if pid in window_map and pid not in locked
+                       and (window_map[pid]["point"] or "").strip()]
+        window_keys = {(row["subject"] or "", row["subtopic"] or "")
+                       for row in window_rows}
+
+        incumbent_by_key = {}
+        incumbent_map = _fetch_live_points(conn, applied_survivors - locked)
+        for row in incumbent_map.values():
+            if not (row["point"] or "").strip():
+                continue
+            key = (row["subject"] or "", row["subtopic"] or "")
+            if key not in window_keys:
+                continue
+            current = incumbent_by_key.get(key)
+            rank = (int(row["oc"]), float(row["cf"]), int(row["id"]))
+            if current is None or rank > (
+                    int(current["oc"]), float(current["cf"]), int(current["id"])):
+                incumbent_by_key[key] = row
+
+        grouped = {}
+        seen_by_key = {}
+        for row in window_rows:
+            key = (row["subject"] or "", row["subtopic"] or "")
+            grouped.setdefault(key, []).append(int(row["id"]))
+            seen_by_key.setdefault(key, set()).add(int(row["id"]))
+        for key, row in incumbent_by_key.items():
+            if int(row["id"]) not in seen_by_key.get(key, set()):
+                grouped.setdefault(key, []).append(int(row["id"]))
+
+        clusters = {}
+        for key, ids in grouped.items():
+            if len(ids) >= 2:
+                clusters[_cluster_id(*key)] = ids
+        return clusters, scan
+    finally:
+        conn.close()
 
 
 def make_process_fn(url, clusters, no_llm, job):
     def process(conn, cid):
-        ids = clusters.get(cid, [])
         members = []
-        for pid in ids:
-            r = conn.execute("SELECT id, raw_turn_id, point, COALESCE(observation_count,1) oc, "
-                             "COALESCE(confidence,0.5) cf, tags FROM distilled_points "
-                             "WHERE id=? AND COALESCE(deleted_at,'')=''", (pid,)).fetchone()
-            if r:
-                members.append(r)
-        toks = {m["id"]: set(WORD.findall((m["point"] or "").lower())) for m in members}
+        for pid in clusters.get(cid, []):
+            row = conn.execute(
+                "SELECT id, raw_turn_id, point, COALESCE(observation_count,1) oc, "
+                "COALESCE(confidence,0.5) cf, tags FROM distilled_points "
+                "WHERE id=? AND COALESCE(deleted_at,'')=''", (pid,)
+            ).fetchone()
+            if row:
+                members.append(row)
+        members.sort(key=lambda row: (int(row["oc"]), float(row["cf"]),
+                                      int(row["id"])), reverse=True)
+        tokens = {row["id"]: set(WORD.findall((row["point"] or "").lower()))
+                  for row in members}
         used = set()
-        cands = []
-        n = len(members)
-        for i in range(n):
-            mi = members[i]
-            if mi["id"] in used:
+        candidates = []
+        for index, base in enumerate(members):
+            if base["id"] in used:
                 continue
-            cluster = [mi]
-            for j in range(i + 1, n):
-                mj = members[j]
-                if mj["id"] in used:
+            duplicate_cluster = [base]
+            for candidate in members[index + 1:]:
+                if candidate["id"] in used:
                     continue
-                jac = jaccard(toks[mi["id"]], toks[mj["id"]])
-                if jac >= SIM_AUTO:
-                    cluster.append(mj)
-                elif jac >= SIM_LLM and not no_llm:
+                similarity = jaccard(tokens[base["id"]], tokens[candidate["id"]])
+                if similarity >= SIM_AUTO:
+                    duplicate_cluster.append(candidate)
+                elif similarity >= SIM_LLM and not no_llm:
                     try:
-                        if llm_same(url, mi["point"], mj["point"]):
-                            cluster.append(mj)
-                    except Exception as e:
-                        job.log("llm err %s" % str(e)[:40])
-            if len(cluster) >= 2:
-                cluster.sort(key=lambda m: (m["oc"], m["cf"]), reverse=True)
-                survivor, dups = cluster[0], cluster[1:]
-                for m in cluster:
-                    used.add(m["id"])
-                mtags = set()
-                for m in cluster:
-                    try:
-                        mtags.update(json.loads(m["tags"] or "[]"))
-                    except Exception:
-                        pass
-                qid = "dedup_merge__s%s__%d" % (survivor["id"], int(time.time() * 1000))
-                payload = {"survivor_id": survivor["id"], "duplicate_ids": [m["id"] for m in dups],
-                           "reason": "jaccard>=%.2f or llm" % SIM_LLM,
-                           "merged_observation_count": sum(int(m["oc"]) for m in cluster),
-                           "merged_tags": sorted(mtags)[:12], "survivor_point": (survivor["point"] or "")[:200]}
-                srefs = [survivor["raw_turn_id"]] + [m["raw_turn_id"] for m in dups]
-                conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
-                             "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
-                             (qid, "dedup_merge", "dedup_merge", json.dumps(payload, ensure_ascii=False),
-                              json.dumps(srefs, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
-                conn.commit()
-                cands.append({"queue_id": qid, "survivor_id": survivor["id"],
-                              "duplicate_ids": [m["id"] for m in dups]})
-                job.log("merge survivor=%s + dups=%s" % (survivor["id"], [m["id"] for m in dups]))
-        return cands, {"merges": len(cands)}
+                        if llm_same(url, base["point"], candidate["point"]):
+                            duplicate_cluster.append(candidate)
+                    except Exception as exc:
+                        job.log("llm error: %s" % str(exc)[:80])
+                        raise RuntimeError("DEDUP_LLM_FAILURE") from exc
+            if len(duplicate_cluster) < 2:
+                continue
+            duplicate_cluster.sort(
+                key=lambda row: (int(row["oc"]), float(row["cf"]), int(row["id"])),
+                reverse=True,
+            )
+            survivor, duplicates = duplicate_cluster[0], duplicate_cluster[1:]
+            used.update(int(row["id"]) for row in duplicate_cluster)
+            duplicate_ids = sorted(int(row["id"]) for row in duplicates)
+            merged_tags = set()
+            for row in duplicate_cluster:
+                try:
+                    merged_tags.update(json.loads(row["tags"] or "[]"))
+                except Exception:
+                    pass
+            queue_id = _dedup_queue_id(survivor["id"], duplicate_ids)
+            payload = {
+                "survivor_id": int(survivor["id"]),
+                "duplicate_ids": duplicate_ids,
+                "reason": "jaccard>=%.2f or llm" % SIM_LLM,
+                "merged_observation_count": sum(int(row["oc"]) for row in duplicate_cluster),
+                "merged_tags": sorted(merged_tags)[:12],
+                "survivor_point": (survivor["point"] or "")[:200],
+            }
+            raw_by_id = {int(row["id"]): row["raw_turn_id"] for row in duplicate_cluster}
+            source_refs = [survivor["raw_turn_id"]] + [raw_by_id[pid] for pid in duplicate_ids]
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
+                "payload_json,source_refs_json,status,ingested_at) "
+                "VALUES(?,?,?,?,?, 'pending', ?)",
+                (queue_id, "dedup_merge", "dedup_merge",
+                 json.dumps(payload, ensure_ascii=False),
+                 json.dumps(source_refs, ensure_ascii=False),
+                 datetime.now(timezone.utc).isoformat()),
+            ).rowcount
+            if inserted:
+                candidates.append({"queue_id": queue_id,
+                                   "survivor_id": int(survivor["id"]),
+                                   "duplicate_ids": duplicate_ids})
+                job.log("merge survivor=%s + dups=%s" %
+                        (survivor["id"], duplicate_ids))
+        conn.commit()
+        return candidates, {"merges": len(candidates)}
     return process
 
 
+def _finish_scan_result(result, scan, committed):
+    result["scan_committed"] = bool(committed)
+    result["scan"] = {key: scan[key] for key in (
+        "before_id", "next_before_id", "window_count", "wrapped")}
+    if committed:
+        remaining = int(scan["remaining"])
+        drained = bool(scan["drained"])
+    else:
+        remaining = int(scan["window_count"]) + int(scan["remaining"])
+        drained = False
+    result["remaining"] = remaining
+    result["drained"] = drained
+    result["incomplete"] = bool(result.get("incomplete") or not drained)
+    return result
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=2000)
-    ap.add_argument("--db", default=DEFAULT_DB)
-    ap.add_argument("--model-url", default=DEFAULT_URL)
-    ap.add_argument("--release-after", action="store_true")
-    ap.add_argument("--no-llm", action="store_true")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, default=2000)
+    parser.add_argument("--db", default=DEFAULT_DB)
+    parser.add_argument("--model-url", default=DEFAULT_URL)
+    parser.add_argument("--release-after", action="store_true")
+    parser.add_argument("--no-llm", action="store_true")
+    args = parser.parse_args()
     busy = other_job_running("dedup")
     if busy:
         print(json.dumps({"ok": False, "skipped": "job_running:%s" % busy}))
         return
-    clusters = build_clusters(args.db, args.limit)
+    clusters, scan = build_clusters(args.db, args.limit)
     if not clusters:
-        print(json.dumps({"ok": True, "merges": 0, "note": "no dup clusters"}))
+        result = {"ok": True, "merges": 0, "candidates": 0,
+                  "paused": False, "incomplete": False,
+                  "note": "no dup clusters in scan window"}
+        committed = commit_warehouse_scan(scan, result)
+        print(json.dumps(_finish_scan_result(result, scan, committed), ensure_ascii=False))
         return
     job = QNightJob("dedup", db=args.db)
     try:
-        res = job.run_clusters(sorted(clusters.keys()), make_process_fn(args.model_url, clusters, args.no_llm, job), track_processed=False)
+        result = job.run_clusters(
+            sorted(clusters.keys()),
+            make_process_fn(args.model_url, clusters, args.no_llm, job),
+            track_processed=False,
+        )
     finally:
         job.cleanup(release_after=args.release_after)
-    print(json.dumps(res, ensure_ascii=False))
+    committed = commit_warehouse_scan(scan, result)
+    result["merges"] = int(result.get("candidates", 0))
+    print(json.dumps(_finish_scan_result(result, scan, committed), ensure_ascii=False))
 
 
 if __name__ == "__main__":

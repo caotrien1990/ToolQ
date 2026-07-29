@@ -126,12 +126,10 @@ def _launch_qnight():
             if _b.get("backend") in ("api", "cli"):
                 env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
                 env["QSLEEP_DISTILL_BACKEND"] = _b.get("backend")
-                model = ""
-                try:
-                    gen = _json.loads((HOME / "qsleep" / "ledger" / "qgen_backend.json").read_text(encoding="utf-8"))
-                    model = str(gen.get("model") or "").strip() if isinstance(gen, dict) else ""
-                except Exception:
-                    pass
+                # Doc model tu chinh qnight_backend.json (nguon chuan), khong qua qgen_backend.
+                model = str(_b.get("model") or "").strip() if isinstance(_b, dict) else ""
+                env["QNIGHT_MODEL"] = model
+                env["QNIGHT_BACKEND"] = str(_b.get("backend"))
                 env["QSLEEP_DISTILL_MODEL"] = model
                 env["QSLEEP_AUDIT_MODEL"] = model
         except Exception:

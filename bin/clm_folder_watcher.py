@@ -76,6 +76,10 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             fp = Path(dirpath) / fn
             if fp.name == "librarian.db" or fp.suffix in (".db", ".db-wal", ".db-shm", ".bak", ".pyc"):
                 continue
+            # FixQ-2807: HTTP access logs (e.g. orchestrator_access.log) are pure request-line
+            # noise - they flooded Z2 with 1371 captured junk turns. Never ingest them.
+            if "access.log" in fn.lower():
+                continue
             try:
                 st = fp.stat()
             except OSError as exc:

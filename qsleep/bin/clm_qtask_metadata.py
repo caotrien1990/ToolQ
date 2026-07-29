@@ -19,18 +19,24 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clm_qnight_common import QNightJob, other_job_running, DEFAULT_DB, DEFAULT_URL
+from clm_qnight_common import (QNightJob, other_job_running, qpause_requested,
+                                DEFAULT_DB, DEFAULT_URL)
 
 BUCKET = 100
 SUBJECTS = ("general-session-memory", "clau-mem/librarian", "assistant-response-capture",
             "[A]/council", "workflow-loop-guardrails", "rawcut", "mcp-config",
             "frontend/design", "bugfix/debug")
+# FixQ-2807-B: prompt từng chứa placeholder literal "<cat1>"/"<cat2>" trong OUTPUT
+# JSON — model copy nguyên placeholder thay vì chọn category thật. Đổi sang mô tả
+# rõ ràng, không chứa chuỗi placeholder nào model có thể bắt chước.
 PROMPT = (
-    "You enrich memory-note metadata. Return STRICT JSON only, no markdown.\n"
+    "You enrich memory-note metadata. Your ENTIRE reply must be ONE JSON object. "
+    "Do NOT think, do NOT explain, do NOT write any text before or after the JSON.\n"
     "Categories: " + ", ".join(SUBJECTS) + "\n"
     "INPUT subject(old): {subject}\nPoint: {point}\nEvidence: {ev}\nOld tags: {tags}\n"
-    "OUTPUT JSON: {{\"subjects\":[\"<cat1>\",\"<cat2>\"],\"tags\":[\"k1\",\"k2\"],\"aliases\":[],\"confidence\":0.5}}\n"
-    "Rules: subjects = EXACTLY 2 from Categories, first=most specific. "
+    "OUTPUT JSON shape: {{\"subjects\": [two strings], \"tags\": [keywords], \"aliases\": [], \"confidence\": 0.5}}\n"
+    "Rules: subjects = EXACTLY 2 strings copied VERBATIM from Categories above, "
+    "first=most specific. NEVER output placeholder text or example text as subjects. "
     "tags=2-8 short keywords (code/tool/table/error names in English). "
     "aliases=0-2 alt phrasings. confidence float 0.5-0.95 by clarity/specificity/factual density."
 )
@@ -41,8 +47,10 @@ def _model_request(model, backend):
     if backend in ("api", "cli"):
         headers["X-QGen-Backend"] = backend
         headers["X-QGen-Target"] = "qnight"
-    if model and model != "q":
-        headers["X-QGen-Model"] = model
+    # API resolves the model from X-QGen-Target. CLI still requires the
+    # explicit model header because the gateway CLI branch does not use target slots.
+    if backend != 'api' and model and model != 'q':
+        headers['X-QGen-Model'] = model
     return headers
 
 
@@ -51,16 +59,33 @@ def enrich_one(url, subject, point, ev, tags, timeout=120):
     content = PROMPT.format(subject=subject or "", point=(point or "")[:1200], ev=(ev or "")[:400], tags=tags or "[]")
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
     backend = os.environ.get("QNIGHT_BACKEND", "local").strip().lower()
+    # FixQ-2807-B: max_tokens 256->2048 vì mimo bỏ qua enable_thinking=False và
+    # sinh reasoning trace dài trước JSON — tokens nhỏ bị cắt mất phần JSON.
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
-                       "max_tokens": 256, "temperature": 0,
+                       "max_tokens": 2048, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     req = _u.Request(url, data=body, headers=_model_request(model, backend), method="POST")
     txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
-    m = re.search(r"\{.*\}", txt, re.S)
-    if not m:
+    # FixQ-2807-B: mimo sinh reasoning trace trước JSON — bóc JSON object CUỐI
+    # cùng (balanced-brace) thay vì regex greedy bắt từ '{' đầu tiên.
+    obj = None
+    for m in list(re.finditer(r"\{", txt)):
+        depth = 0
+        for i, ch in enumerate(txt[m.start():]):
+            if ch == "{": depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(txt[m.start():m.start() + i + 1])
+                    except Exception:
+                        pass
+                    break
+    if not isinstance(obj, dict):
         return None
-    obj = json.loads(m.group(0))
     subs = [str(s) for s in (obj.get("subjects") or []) if str(s).strip()][:2]
+    # FixQ-2807-B: loại placeholder/ví dụ và giá trị ngoài Categories
+    subs = [s for s in subs if s in SUBJECTS]
     if not subs:
         return None
     if len(subs) == 1:
@@ -91,20 +116,47 @@ def build_clusters(db, limit):
     return clusters
 
 
+def count_metadata_remaining(db):
+    """Count live metadata candidates not already represented by an active/terminal queue item."""
+    conn = sqlite3.connect(db, timeout=30)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM distilled_points "
+            "WHERE COALESCE(deleted_at,'')='' "
+            "AND (confidence < 0.9 OR COALESCE(tags,'[]')='[]' OR subject IS NULL OR subject='general') "
+            "AND id NOT IN (SELECT json_extract(payload_json,'$.target_id') FROM review_queue "
+            "WHERE candidate_type='metadata_enrich' AND status IN ('pending','applying','applied'))"
+        ).fetchone()
+        return int(row[0] or 0)
+    finally:
+        conn.close()
 def make_process_fn(url, clusters, job):
     def process(conn, cid):
         cands = []
+        attempted = 0
+        errors: list[str] = []
+        paused = False
         for pid in clusters.get(cid, []):
+            if qpause_requested(job.pause_signal):
+                paused = True
+                job.log("QPause -> stop metadata inside cluster %s after %d records"
+                        % (cid, attempted))
+                break
             row = conn.execute("SELECT id,raw_turn_id,subject,point,evidence_snippet,tags "
                                "FROM distilled_points WHERE id=?", (pid,)).fetchone()
             if not row:
                 continue
+            attempted += 1
+            failure = None
             try:
-                res = enrich_one(url, row["subject"], row["point"], row["evidence_snippet"], row["tags"])
-            except Exception as e:
-                job.log("enrich err id=%s %s" % (pid, str(e)[:50]))
+                res = enrich_one(url, row["subject"], row["point"],
+                                 row["evidence_snippet"], row["tags"])
+            except Exception as exc:
+                failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+                job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
             if not res:
+                errors.append(failure or "invalid_model_response")
                 continue
             qid = "metadata_enrich__dp_%s__%d" % (pid, int(time.time() * 1000))
             payload = {"target_table": "distilled_points", "target_id": pid,
@@ -120,7 +172,13 @@ def make_process_fn(url, clusters, job):
             cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
                           "tags": res["tags"], "confidence": res["confidence"]})
             job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
-        return cands, {"candidates": len(cands)}
+        if errors and not paused:
+            raise RuntimeError(
+                "MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
+                % (attempted, len(errors), errors[0])
+            )
+        return cands, {"candidates": len(cands), "attempted": attempted,
+                       "errors": len(errors), "paused": paused}
     return process
 
 
@@ -137,11 +195,16 @@ def main():
         return
     clusters = build_clusters(args.db, args.limit)
     if not clusters:
-        print(json.dumps({"ok": True, "candidates": 0, "note": "no work"}))
+        print(json.dumps({"ok": True, "candidates": 0, "note": "no work",
+                          "remaining": 0, "drained": True, "incomplete": False}))
         return
     job = QNightJob("metadata", db=args.db)
     try:
         res = job.run_clusters(sorted(clusters.keys()), make_process_fn(args.model_url, clusters, job), track_processed=False)
+        remaining = count_metadata_remaining(args.db)
+        res["remaining"] = remaining
+        res["drained"] = remaining == 0
+        res["incomplete"] = bool(remaining)
     finally:
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))
