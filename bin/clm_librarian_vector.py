@@ -201,6 +201,8 @@ def require_vector_dim_guard(conn: sqlite3.Connection, target_table: str, target
 
 
 def dot(left: array.array, right: array.array) -> float:
+    if len(left) != len(right):
+        raise ValueError("dot_dim_mismatch:%d!=%d" % (len(left), len(right)))
     return float(sum(a * b for a, b in zip(left, right)))
 
 
@@ -406,7 +408,7 @@ def search(conn: sqlite3.Connection, query: str, top_k: int, threshold: float) -
                 continue
             if since_active:
                 row_dt = parse_iso(row["created_at"])
-                if row_dt is None or row_dt < since_dt:
+                if row_dt is None or (since_dt is not None and row_dt < since_dt):
                     continue
             score = dot(qvec, blob_to_vec(row["vector_blob"]))
             if row["mood"] == "angry" and (mood_filter == "angry" or query_mood == "angry"):
@@ -429,7 +431,7 @@ def search(conn: sqlite3.Connection, query: str, top_k: int, threshold: float) -
                     "vector_namespace": "qwen_v2" if namespace_rank == 0 else "legacy",
                 }
             )
-    hits.sort(key=lambda item: item["score"], reverse=True)
+    hits.sort(key=lambda item: item["score"], reverse=True)  # type: ignore[arg-type]
     hits = hits[:top_k]
     return {
         "query": query,
