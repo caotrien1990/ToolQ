@@ -244,7 +244,7 @@ def _hybrid_retrieve(
         )
         hits = merge_hits(*hit_lists, top_k=candidate_k)
     if hits:
-        _RERANK_TOPN = 64
+        _RERANK_TOPN = 80
         # Rerank pool = UNION of channel candidates, prioritizing the high-recall
         # channels (fts, then semantic) rather than the RRF-fused top-K, which
         # penalized single-channel matches and dropped correct FTS-only points
