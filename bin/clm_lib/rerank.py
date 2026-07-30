@@ -23,8 +23,8 @@ import urllib.request
 
 # --- Service coordinates -------------------------------------------------------
 RERANK_HOST = "127.0.0.1"
-RERANK_PORT = 8091
-RERANK_MODEL_ID = "qwen3-reranker-0.6b-q8_0.gguf"
+RERANK_PORT = 8093
+RERANK_MODEL_ID = "BAAI/bge-reranker-v2-m3"
 
 _RERANK_URL = "http://%s:%d/v1/rerank" % (RERANK_HOST, RERANK_PORT)
 _MODELS_URL = "http://%s:%d/v1/models" % (RERANK_HOST, RERANK_PORT)
@@ -76,7 +76,7 @@ def _record_failure():
             _open_until = time.monotonic() + _COOLDOWN_SECONDS
 
 
-def rerank(query, documents, top_n=None, timeout=2.0):
+def rerank(query, documents, top_n=None, timeout=30.0):
     """Re-score ``documents`` against ``query`` using the local reranker.
 
     Returns a list of ``(index, relevance_score)`` tuples sorted by score

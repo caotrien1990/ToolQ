@@ -285,7 +285,7 @@ def _hybrid_retrieve(
                     _rtext[int(_row[0])] = _row[1]
             _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
             _rstart = time.perf_counter()
-            _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=6.0)
+            _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=30.0)
             trace["stage_ms"]["online_rerank"] = round(
                 (time.perf_counter() - _rstart) * 1000, 3
             )
@@ -298,7 +298,12 @@ def _hybrid_retrieve(
                 trace["reranker"] = {"applied": True, "n": len(_ranked)}
             else:
                 import clm_lib.rerank as _rmod
-                trace["reranker"] = {"applied": False, "reason": getattr(_rmod, "_last_error", None), "ndocs": len(_docs)}
+                _reason = getattr(_rmod, "_last_error", None)
+                # An empty successful response is distinct from transport/model
+                # failure: keep fail-open ordering, but make the trace explain it.
+                if _ranked == [] and not _reason:
+                    _reason = "empty_results"
+                trace["reranker"] = {"applied": False, "reason": _reason, "ndocs": len(_docs)}
         except Exception as _rex:
             trace["reranker"] = {"applied": False, "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150]}
         try:
