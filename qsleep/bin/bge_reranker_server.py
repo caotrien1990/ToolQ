@@ -35,6 +35,8 @@ def load_model():
         # int8 dynamic quantization of the Linear layers: 2-3x faster CPU
         # inference for transformer encoders, negligible ranking-quality loss.
         _model = torch.quantization.quantize_dynamic(_model, {torch.nn.Linear}, dtype=torch.qint8)
+    if _tok is None or _model is None:
+        raise RuntimeError("bge-reranker load failed: tokenizer/model is None")
     with torch.no_grad():
         _score_pairs("warmup", ["hello"])
     print("[bge-reranker] loaded in %.1fs, threads=%d maxlen=%d quantized=%s"

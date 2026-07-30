@@ -36,7 +36,7 @@ _KNOWN_ACTIONS = {"noop"}
 
 class QAgentAPIHandler(BaseHTTPRequestHandler):
     server_version = "QAgentAPI/0.1"
-    service: QAgentService = None  # injected by build_server
+    service: QAgentService | None = None  # injected by build_server
 
     # ---- plumbing ---------------------------------------------------------
     def _deny_non_loopback(self) -> bool:
@@ -57,8 +57,8 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise QAgentError(BAD_REQUEST, "body must be JSON object")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise QAgentError(BAD_REQUEST, "body must be JSON object") from exc
         if not isinstance(data, dict):
             raise QAgentError(BAD_REQUEST, "body must be JSON object")
         return data
@@ -90,6 +90,12 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str) -> None:
         if self._deny_non_loopback():
+            return
+        if self.service is None:
+            self._send_json(503, {"ok": False, "error": {
+                "code": "SERVICE_UNAVAILABLE",
+                "message": "service not injected", "retryable": True,
+                "details": {}}, "request_id": "", "state_version": 0})
             return
         if not self.path.startswith("/api/v2") \
                 and getattr(self.service, "compat", None) is not None:
@@ -253,9 +259,9 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
             except OSError as exc:
                 raise QAgentError(
                     "STATE_CONFLICT",
-                    f"port {port} busy — local Qwen (llama-server) is likely still "
+                    f"port {port} busy - local Qwen (llama-server) is likely still "
                     f"running; stop it first (mode switch does this): {exc}",
-                    http_status=409)
+                    http_status=409) from exc
             svc.gateway_server = server
             serve_gateway_in_thread(server)
             bound_port = server.server_address[1]

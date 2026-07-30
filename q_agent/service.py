@@ -28,6 +28,11 @@ BGE_URL_DEFAULT = "http://127.0.0.1:8089"
 BGE_EXPECTED_DIM = 1024
 
 
+def _str_or(value: Any, default: str) -> str:
+    """Config is operator-editable JSON: only a non-empty str is usable as a URL."""
+    return value if isinstance(value, str) and value else default
+
+
 def default_bge_probe(base_url: str = BGE_URL_DEFAULT, timeout: float = 5.0) -> dict[str, Any]:
     """Real readiness: an actual embedding with exactly 1024 dims (spec 11).
     Port ownership or /health alone is insufficient."""
@@ -66,9 +71,9 @@ class QAgentService:
         self.guard = OperationGuard()
         cfg = self.config_store.load()
         self.bge_probe = bge_probe or (lambda: default_bge_probe(
-            cfg.get("bge_url", BGE_URL_DEFAULT)))
+            _str_or(cfg.get("bge_url"), BGE_URL_DEFAULT)))
         self.retrieval = retrieval or HTTPLegacyRetrieval(
-            cfg.get("legacy_api_url", "http://127.0.0.1:8082"))
+            _str_or(cfg.get("legacy_api_url"), "http://127.0.0.1:8082"))
         # Fallback controller only when running inside a real ToolQ tree
         # (qsleep/ ledger present); bare test homes get none by default.
         if fallback is None:
@@ -83,7 +88,7 @@ class QAgentService:
         self.compat = None
         if cfg.get("compat_proxy_enabled"):
             from .compat import CompatProxy
-            self.compat = CompatProxy(cfg.get("legacy_api_url", "http://127.0.0.1:8082"))
+            self.compat = CompatProxy(_str_or(cfg.get("legacy_api_url"), "http://127.0.0.1:8082"))
         self._lock = threading.RLock()
         self.pipeline_paused = True   # phase 1: resident pipeline not yet enabled
         self.generation_paused = False

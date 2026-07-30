@@ -54,6 +54,14 @@ class CompatProxy:
                           "retryable": True, "details": {"upstream": self.base}},
             }, ensure_ascii=False).encode("utf-8")
             return 502, {"content-type": "application/json; charset=utf-8"}, payload
+        if not isinstance(status, int):
+            payload = json.dumps({
+                "ok": False,
+                "error": {"code": "LEGACY_UPSTREAM_BAD_STATUS",
+                          "message": f"legacy runtime returned no HTTP status: {status!r}",
+                          "retryable": True, "details": {"upstream": self.base}},
+            }, ensure_ascii=False).encode("utf-8")
+            return 502, {"content-type": "application/json; charset=utf-8"}, payload
         out_headers = {k: v for k, v in resp_headers.items()
                        if k.lower() not in _HOP_HEADERS}
         return status, out_headers, resp_body
