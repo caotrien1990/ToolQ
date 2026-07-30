@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Capture Claude/Codex user+assistant turns into a sidecar librarian DB.
 
 This intentionally does not modify claude-mem.db or claude-mem hooks. The
@@ -350,6 +350,9 @@ def parse_claude(
 
     for line_no, event in parse_jsonl(path, start_offset=start_offset, findings=findings):
         try:
+            if not isinstance(event, dict):
+                parse_errors += 1
+                continue
             event_type = event.get("type")
             message = event.get("message") if isinstance(event.get("message"), dict) else {}
             role = message.get("role")
@@ -453,6 +456,9 @@ def parse_codex(
 
     for line_no, event in parse_jsonl(path, start_offset=start_offset, findings=findings):
         try:
+            if not isinstance(event, dict):
+                parse_errors += 1
+                continue
             event_type = event.get("type")
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
             role = payload.get("role")

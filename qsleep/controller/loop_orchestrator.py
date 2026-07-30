@@ -304,6 +304,7 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
     _log_event(run_dir, 'hermes_start', phase=phase, timeout=timeout,
                prompt_chars=len(prompt))
     proc = None
+    stdout, stderr = '', ''
     try:
         proc = subprocess.Popen(
             cmd, cwd=str(run_dir),

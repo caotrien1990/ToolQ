@@ -213,7 +213,7 @@ def do_dry_run(report_rows: List[Dict[str, Any]], report_path: str):
         print(f"  [{i+1}] {params['source_id']:20s} | {params['issue_type']:35s} -> {params['dimension']:30s} | score={params['score']:.2f} | weight={params['score_weight']:.2f} | quality={params['quality_score']:.2f}")
 
 
-def do_import(conn: sqlite3.Connection, report_rows: List[Dict[str, Any]], report_path: str, db_path: str) -> int:
+def do_import(conn: sqlite3.Connection, report_rows: List[Dict[str, Any]], report_path: str, db_path: str) -> tuple[int, int]:
     inserted = 0
     skipped = 0
     for row in report_rows:

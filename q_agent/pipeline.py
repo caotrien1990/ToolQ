@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import jobs as J
-from .errors import QAgentError, VALIDATION_FAILED, redact
+from .errors import QAgentError, redact
 from .provider import ProviderService
 
 PROMPT_VERSION = "qagent-distill-v1"
@@ -149,7 +149,8 @@ class DistillPipeline:
                 snippet = str(p.get("evidence_snippet") or "").strip()
                 confidence = float(p.get("confidence", 0.5))
                 subtopic = str(p.get("subtopic") or "").strip()
-                tags = [str(x) for x in (p.get("tags") or []) if str(x).strip()][:8]
+                _tags = p.get("tags")
+                tags = [str(x) for x in (_tags if isinstance(_tags, list) else []) if str(x).strip()][:8]
             except (TypeError, ValueError):
                 return {"ok": False, "reason": f"points[{i}] field types invalid"}
             if tid not in by_id:
@@ -196,6 +197,8 @@ class DistillPipeline:
                 if cur.rowcount == 0:
                     continue  # UNIQUE(raw_turn_id, point): retry-safe, no duplicate
                 point_id = cur.lastrowid
+                if point_id is None:
+                    continue
                 inserted_points.append(point_id)
                 chunk_text = f"{p['subject']}: {p['point']}"
                 if p["evidence_snippet"]:
