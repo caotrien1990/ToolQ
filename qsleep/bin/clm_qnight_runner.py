@@ -993,6 +993,8 @@ def main():
         ("p3_rerank", [PY, str(BIN / "clm_qtask_rerank.py"), "--limit-queries", "50"]),
         ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
                       ("report" if args.no_auto_apply else "delete")]),
+        ("p5_embed", [PY, str(HOME / "bin" / "clm_semantic_embed.py"),
+                      "--index", "--apply", "--limit", "20000"]),
     ]
     # ensure safe GPU mode (mid) truoc chuoi: full nghet VRAM voi GPG -> model wedge/timeout
     # F023/F042 fix (2026-07-11): was fail-open (bare except: pass) — when
@@ -1128,6 +1130,16 @@ def main():
         done.append(name)
         _state({"running": True, "current": name + ":done", "done": done, "results": results,
                 "started": started, "updated": time.time()})
+    # Closed-loop self-adjudication of pending QSleep redistill candidates: Q reranks
+    # each distilled candidate against its raw evidence and auto-approves the faithful,
+    # grounded, confident ones into canonical (no human). Soft -- never fails the run.
+    if not args.no_auto_apply:
+        try:
+            _rb = json.dumps({"candidate_type": "redistill_candidate", "limit": 5000}).encode("utf-8")
+            _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
+            results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
+        except Exception as _e:
+            results["redistill_self_adjudicate"] = "err: %s" % str(_e)[:120]
     _state({"running": False, "finished": True, "done": done, "results": results,
             "started": started, "updated": time.time()})
     print(json.dumps({"ok": True, "done": done, "results": results}, ensure_ascii=False))

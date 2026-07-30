@@ -1105,8 +1105,12 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             conn.commit()
             return {"ok": False, "result": "error", "error_name": "NO_RAW_ANCHOR",
                     "error": "no source_ref maps to an existing raw_turns.id"}
-        point = (payload.get("suggested_action") or payload.get("point")
-                 or payload.get("evidence_excerpt") or "(redistill candidate)")
+        point = (payload.get("point") or payload.get("evidence_excerpt")
+                 or payload.get("suggested_action") or "(redistill candidate)")
+        _ptype = str(payload.get("point_type") or "corrective")[:40]
+        _actor = str((body.get("actor") if isinstance(body, dict) else "") or "")
+        _vstatus = "auto_approved" if _actor.startswith(("auto", "self")) else "human_approved"
+        _vsource = "qsleep_repair" if _vstatus == "auto_approved" else "human_override"
         dp_cols = _table_columns(conn, "distilled_points")
         qwen_cols = {"qwen_verify_status", "vector_eligible", "verify_source", "qwen_score", "qwen_scored_at", "migration_batch_id"}
         if qwen_cols.issubset(dp_cols):
@@ -1114,26 +1118,44 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 "INSERT INTO distilled_points(raw_turn_id,subject,subtopic,point,point_type,confidence,"
                 "evidence_snippet,verify_status,rag_indexed,created_at,"
                 "qwen_verify_status,vector_eligible,verify_source,qwen_score,qwen_scored_at,migration_batch_id) "
-                "VALUES(?,?,?,?, 'corrective', ?, ?, 'human_approved', 0, ?,"
-                "NULL, 0, 'human_override', NULL, NULL, 'predevine_v0')",
-                (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000],
+                "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?, NULL, 1, ?, NULL, NULL, 'predevine_v0')",
+                (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
                  float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
-                 datetime.now(timezone.utc).isoformat()))
+                 _vstatus, datetime.now(timezone.utc).isoformat(), _vsource))
         else:
             cur = conn.execute(
                 "INSERT INTO distilled_points(raw_turn_id,subject,subtopic,point,point_type,confidence,"
                 "evidence_snippet,verify_status,rag_indexed,created_at) "
-                "VALUES(?,?,?,?, 'corrective', ?, ?, 'human_approved', 0, ?)",
-                (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000],
+                "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?)",
+                (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
                  float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
-                 datetime.now(timezone.utc).isoformat()))
+                 _vstatus, datetime.now(timezone.utc).isoformat()))
         pid = int(cur.lastrowid)
+        # Atomic canonical index (P1#3 fidelity): a corrective point must be
+        # searchable, not a dangling distilled_points row. Insert rag_chunks + FTS
+        # and flag it vector-pending (vector_eligible=1 above -> P5 embeds it).
+        _rc = conn.execute(
+            "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,project,subject,"
+            "subtopic,chunk_text,tags_json,aliases_json,source_path,source_line_start,"
+            "source_line_end,token_estimate,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pid, anchor, "qsleep", "", "", str(row[2] or "redistill"), "",
+             str(point)[:2000], "[]", "[]", "", 0, 0, max(1, len(str(point)) // 4),
+             datetime.now(timezone.utc).isoformat()))
+        _rcid = int(_rc.lastrowid)
+        conn.execute(
+            "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+            "FROM rag_chunks WHERE id=?", (_rcid,))
+        conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (pid,))
         conn.execute(
             "UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
             (pid, qid))
         conn.commit()
         return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": pid,
-                "anchor_raw_turn_id": anchor, "verify_status": "human_approved"}
+                "anchor_raw_turn_id": anchor, "rag_chunk_id": _rcid,
+                "verify_status": _vstatus}
     finally:
         conn.close()
 
@@ -1369,28 +1391,92 @@ def handle_qjobs_resume(body):
 
 def handle_qjobs_apply_all(body):
     _bind_api_globals()
-    """Bulk apply pending candidates 1 type qua handle_review_apply (3-tang propagation, reversible).
-    Ghi apply.log de benchmark sau. candidate_type=metadata_enrich|dedup_merge|purge_candidate."""
+    """Bulk-apply pending candidates of one type via handle_review_apply (reversible,
+    logged). Deterministic types (metadata_enrich|dedup_merge|purge_candidate) apply
+    directly. redistill_candidate is CLOSED-LOOP self-adjudicated first: Q reranks the
+    distilled content against its raw evidence and only auto-approves the faithful,
+    grounded, confident ones (no human). Fail-closed if the scorer is unavailable.
+
+    Deadlock-safe: the scoring reads and the auto-reject writes each finish and CLOSE
+    their connection BEFORE any handle_review_apply write runs, so two write
+    connections to the SQLite file are never open at the same time."""
     ct = str(body.get("candidate_type") or "").strip() if isinstance(body, dict) else ""
-    if ct not in ("metadata_enrich", "dedup_merge", "purge_candidate"):
+    if ct not in ("metadata_enrich", "dedup_merge", "purge_candidate", "redistill_candidate"):
         return {"ok": False, "result": "error", "error_name": "BAD_TYPE",
-                "error": "candidate_type=metadata_enrich|dedup_merge|purge_candidate"}
+                "error": "candidate_type=metadata_enrich|dedup_merge|purge_candidate|redistill_candidate"}
     try:
         limit = max(1, min(5000, int(body.get("limit", 2000))))
     except Exception:
         limit = 2000
+    gated = ct == "redistill_candidate"
     conn = connect()
     try:
         _ensure_review_table(conn)
-        qids = [r[0] for r in conn.execute(
-            "SELECT queue_id FROM review_queue WHERE candidate_type=? AND status='pending' "
-            "ORDER BY ingested_at LIMIT ?", (ct, limit)).fetchall()]
+        rows = conn.execute(
+            "SELECT queue_id, payload_json, source_refs_json FROM review_queue "
+            "WHERE candidate_type=? AND status='pending' ORDER BY ingested_at LIMIT ?",
+            (ct, limit)).fetchall()
     finally:
         conn.close()
+    total = len(rows)
+    gated_out = 0
+    if gated:
+        _scorer = None
+        try:
+            from clm_lib.auto_adjudicate import score_redistill_candidate as _scorer
+        except Exception:
+            _scorer = None
+        to_apply = []
+        rejects = []
+        sconn = connect()
+        try:
+            for row in rows:
+                qid = row[0]
+                if _scorer is None:
+                    rejects.append((qid, "no_scorer"))
+                    continue
+                try:
+                    pl = json.loads(row[1] or "{}")
+                except Exception:
+                    pl = {}
+                content = pl.get("evidence_excerpt") or pl.get("point") or ""
+                sids = pl.get("source_ids")
+                if not sids:
+                    try:
+                        sids = json.loads(row[2] or "[]")
+                    except Exception:
+                        sids = []
+                try:
+                    verdict = _scorer(sconn, content, sids, pl.get("confidence", 0), None)
+                except Exception as _ge:
+                    verdict = {"approve": False, "reason": "gate_error:%s" % type(_ge).__name__}
+                if verdict.get("approve"):
+                    to_apply.append(qid)
+                else:
+                    rejects.append((qid, "%s/faith=%s" % (verdict.get("reason"), verdict.get("faithfulness"))))
+        finally:
+            sconn.close()
+        gated_out = len(rejects)
+        if rejects:
+            rconn = connect()
+            try:
+                for qid, reason in rejects:
+                    rconn.execute(
+                        "UPDATE review_queue SET status='auto_rejected', decided_at=?, "
+                        "decided_by='self_adjudicate' WHERE queue_id=? AND status='pending'",
+                        (datetime.now(timezone.utc).isoformat(), qid))
+                    _apply_log('GATED_OUT %s %s' % (qid, reason))
+                rconn.commit()
+            finally:
+                rconn.close()
+    else:
+        to_apply = [row[0] for row in rows]
     applied = rejected = failed = 0
-    _apply_log('apply_all START type=%s n=%d' % (ct, len(qids)))
-    for qid in qids:
-        res = handle_review_apply({'queue_id': qid, 'actor': 'apply_all'})
+    _apply_log('apply_all START type=%s total=%d gated_out=%d to_apply=%d'
+               % (ct, total, gated_out, len(to_apply)))
+    _actor = 'self_adjudicate' if gated else 'apply_all'
+    for qid in to_apply:
+        res = handle_review_apply({'queue_id': qid, 'actor': _actor})
         if res.get('ok'):
             applied += 1
             _apply_log('APPLIED %s point=%s mode=%s' % (qid, res.get('applied_point_id'), res.get('mode')))
@@ -1401,10 +1487,11 @@ def handle_qjobs_apply_all(body):
             failed += 1
             _apply_log('FAIL %s %s' % (qid, res.get('error_name')))
     ok = failed == 0
-    _apply_log('apply_all DONE type=%s applied=%d rejected=%d failed=%d'
-               % (ct, applied, rejected, failed))
+    _apply_log('apply_all DONE type=%s applied=%d rejected=%d gated_out=%d failed=%d'
+               % (ct, applied, rejected, gated_out, failed))
     result = {'ok': ok, 'result': 'apply_all', 'candidate_type': ct,
-              'applied': applied, 'rejected': rejected, 'failed': failed, 'total': len(qids)}
+              'applied': applied, 'rejected': rejected, 'gated_out': gated_out,
+              'failed': failed, 'total': total}
     if failed:
         result.update({'error_name': 'APPLY_ALL_FAILED',
                        'error': 'one or more candidates remain retryable failures'})
