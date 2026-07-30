@@ -144,22 +144,3 @@ def rerank(query, documents, top_n=None, timeout=30.0):
         return None
 
 
-def rerank_healthcheck(timeout=3.0):
-    """GET /v1/models and report reranker availability.
-
-    Returns ``{"ok": bool, "model_present": bool, "error": str | None}``. Does not
-    affect the circuit breaker: it is a diagnostic probe, not a rerank call.
-    """
-    try:
-        req = urllib.request.Request(_MODELS_URL, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-        parsed = json.loads(raw.decode("utf-8"))
-        model_present = False
-        for entry in parsed.get("data", []) or []:
-            if isinstance(entry, dict) and str(entry.get("id")) == RERANK_MODEL_ID:
-                model_present = True
-                break
-        return {"ok": True, "model_present": model_present, "error": None}
-    except Exception as exc:
-        return {"ok": False, "model_present": False, "error": str(exc)}

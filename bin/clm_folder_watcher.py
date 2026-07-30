@@ -475,15 +475,6 @@ def repair_missing_source_files(
     return audit
 
 
-def _parse_iso_timestamp(value) -> float:
-    if not value:
-        return 0.0
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except Exception:
-        return 0.0
-
-
 def _load_zone_paths_config(main_db_path: Path) -> dict:
     candidates = [main_db_path.parent / "zone_paths.json", Path(__file__).resolve().parent / "zone_paths.json"]
     for candidate in candidates:

@@ -21,11 +21,6 @@ def get_zone_taxonomy_cache() -> dict[str, tuple[str, ...]] | None:
         return dict(_ZONE_TAXONOMY_CACHE)
 
 
-def get_zone_taxonomy_ts() -> float:
-    with _ZONE_LOCK:
-        return _ZONE_TAXONOMY_TS
-
-
 def set_zone_taxonomy_cache(value: dict[str, tuple[str, ...]], ts: float | None = None) -> None:
     global _ZONE_TAXONOMY_CACHE, _ZONE_TAXONOMY_TS
     snapshot = {str(key).upper(): tuple(items) for key, items in value.items()}

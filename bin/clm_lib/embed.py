@@ -38,14 +38,6 @@ def embed_text(*args: Any, **kwargs: Any) -> Any:
     return get_embedding_module().embed_text(*args, **kwargs)
 
 
-def get_default_model_url() -> str:
-    return str(getattr(get_embedding_module(), "DEFAULT_MODEL_URL"))
-
-
-def get_model_version() -> str:
-    return str(getattr(get_embedding_module(), "MODEL_VERSION"))
-
-
 # Backward-compatible module-level shims for callers that want constants without
 # importing clm_semantic_embed directly. They resolve lazily via __getattr__.
 def __getattr__(name: str) -> Any:

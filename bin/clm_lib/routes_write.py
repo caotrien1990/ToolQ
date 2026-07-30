@@ -1915,17 +1915,9 @@ def _read_pipeline_config(target: str) -> dict:
     return {"backend": backend, "model": model}
 
 
-def _read_qnight_backend() -> str:
-    return _read_pipeline_config("qnight")["backend"]
-
-
 def _read_qgen_model(default: str = "") -> str:
     """Backward-compatible QNight model accessor."""
     return _read_pipeline_config("qnight").get("model") or default
-
-
-def _read_qgen_cli_model() -> str:
-    return _read_qgen_model("laguna-s-2.1-free")
 
 
 def _qnight_spawn_env() -> tuple:
