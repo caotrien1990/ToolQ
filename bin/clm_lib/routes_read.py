@@ -244,6 +244,63 @@ def _hybrid_retrieve(
         )
         hits = merge_hits(*hit_lists, top_k=candidate_k)
     if hits:
+        _RERANK_TOPN = 64
+        # Rerank pool = UNION of channel candidates, prioritizing the high-recall
+        # channels (fts, then semantic) rather than the RRF-fused top-K, which
+        # penalized single-channel matches and dropped correct FTS-only points
+        # (offline: union@50=0.85 vs RRF-fused end-to-end 0.34; rerank-union ~0.72).
+        _chorder = {"fts": 0, "semantic": 1, "schema": 2, "hash_vector": 3}
+        _seen_pool: set[int] = set()
+        _cand: list[dict[str, Any]] = []
+        for _li in sorted(range(len(hit_lists)),
+                          key=lambda i: _chorder.get(str(labels[i]).split(".")[-1], 9)):
+            for _h in hit_lists[_li]:
+                try:
+                    _hid = int(_h["id"])
+                except Exception:
+                    continue
+                if _hid not in _seen_pool:
+                    _seen_pool.add(_hid)
+                    _cand.append(_h)
+                    if len(_cand) >= _RERANK_TOPN:
+                        break
+            if len(_cand) >= _RERANK_TOPN:
+                break
+        if not _cand:
+            _cand = hits[:_RERANK_TOPN]
+        # Online reranker (fail-open): on success the reranked pool BECOMES the
+        # candidate list so finalize ranks it; if the service is down rerank()
+        # returns None and the RRF-fused order stands.
+        try:
+            from clm_lib.rerank import rerank as _online_rerank
+            _rtext: dict[int, str] = {}
+            _rids = [int(h["id"]) for h in _cand]
+            for _off in range(0, len(_rids), 500):
+                _b = _rids[_off:_off + 500]
+                _ph = ",".join("?" * len(_b))
+                for _row in conn.execute(
+                    "SELECT id, COALESCE(chunk_text,'') FROM rag_chunks "
+                    "WHERE id IN (" + _ph + ")", _b,
+                ).fetchall():
+                    _rtext[int(_row[0])] = _row[1]
+            _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
+            _rstart = time.perf_counter()
+            _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=6.0)
+            trace["stage_ms"]["online_rerank"] = round(
+                (time.perf_counter() - _rstart) * 1000, 3
+            )
+            if _ranked:
+                for _pos, (_oi, _sc) in enumerate(_ranked):
+                    if 0 <= _oi < len(_cand):
+                        _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
+                        _cand[_oi]["online_rerank_pos"] = _pos
+                hits = _cand
+                trace["reranker"] = {"applied": True, "n": len(_ranked)}
+            else:
+                import clm_lib.rerank as _rmod
+                trace["reranker"] = {"applied": False, "reason": getattr(_rmod, "_last_error", None), "ndocs": len(_docs)}
+        except Exception as _rex:
+            trace["reranker"] = {"applied": False, "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150]}
         try:
             _hid = [int(h["id"]) for h in hits]
             _asc: dict[int, Any] = {}
@@ -262,64 +319,6 @@ def _hybrid_retrieve(
                 _h["assist_score"] = _asc.get(int(_h["id"]))
         except Exception:
             pass
-        try:
-            import hashlib as _hl
-            _qsha = _hl.sha256(query.encode("utf-8")).hexdigest()
-            _rr = {int(r[0]): int(r[1]) for r in conn.execute(
-                "SELECT chunk_id, rank FROM rerank_cache WHERE query_sha256=? "
-                "AND created_at > datetime('now','-24 hours')", (_qsha,),
-            ).fetchall()}
-            if _rr:
-                for _h in hits:
-                    _rk = _rr.get(int(_h["id"]))
-                    if _rk:
-                        _h["score"] = round(
-                            0.6 * float(_h.get("score") or 0.0)
-                            + 0.4 * (1.0 / max(_rk, 1)), 4,
-                        )
-                        _h["rerank_rank"] = _rk
-                hits.sort(
-                    key=lambda h: (h.get("score", 0.0), h.get("priority", 1)),
-                    reverse=True,
-                )
-        except Exception:
-            pass
-
-        # Online reranker (fail-open): re-score the TOP fused candidates with the
-        # local Qwen3 reranker so the final ordering reflects true relevance. Capped
-        # to _RERANK_TOPN to bound latency + GPU contention with BGE (:8089); if the
-        # service is down/slow rerank() returns None and the RRF order stands.
-        _RERANK_TOPN = 50
-        try:
-            from clm_lib.rerank import rerank as _online_rerank
-            _cand = hits[:_RERANK_TOPN]
-            _rtext: dict[int, str] = {}
-            _rids = [int(h["id"]) for h in _cand]
-            for _off in range(0, len(_rids), 500):
-                _b = _rids[_off:_off + 500]
-                _ph = ",".join("?" * len(_b))
-                for _row in conn.execute(
-                    "SELECT id, COALESCE(chunk_text,'') FROM rag_chunks "
-                    "WHERE id IN (" + _ph + ")", _b,
-                ).fetchall():
-                    _rtext[int(_row[0])] = _row[1]
-            _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
-            _rstart = time.perf_counter()
-            _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=4.0)
-            trace["stage_ms"]["online_rerank"] = round(
-                (time.perf_counter() - _rstart) * 1000, 3
-            )
-            if _ranked:
-                for _pos, (_oi, _sc) in enumerate(_ranked):
-                    if 0 <= _oi < len(_cand):
-                        _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
-                        _cand[_oi]["online_rerank_pos"] = _pos
-                trace["reranker"] = {"applied": True, "n": len(_ranked)}
-            else:
-                import clm_lib.rerank as _rmod
-                trace["reranker"] = {"applied": False, "reason": getattr(_rmod, "_last_error", None), "ndocs": len(_docs)}
-        except Exception as _rex:
-            trace["reranker"] = {"applied": False, "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150]}
         zone_start = time.perf_counter()
         hits = filter_hits_by_zone(conn, hits, zones, subzones)
         trace["stage_ms"]["zone_filter"] = round(
