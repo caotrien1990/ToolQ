@@ -63,3 +63,6 @@ staging/
 # Timestamped/suffixed editor backups: the existing *.bak rule missed every
 # *.bak_s12 / *.bak_ui_20260714_110543 style snapshot.
 *.bak_*
+
+sparse_index.db
+.venv_bge_m3/
