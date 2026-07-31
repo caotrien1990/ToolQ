@@ -1100,10 +1100,17 @@ def main():
                               "stopped_before": name}, ensure_ascii=False))
             return
         if _phase_failed(phase_result):
-            _state({"running": False, "failed": True, "failed_at": name,
+            # Resilience (2026-07-31): a transient phase failure — e.g. an enrich/
+            # distill LLM returning 502/503 while the LTNAI provider is degraded —
+            # must NOT abort the whole nightly pass and leave qnight_state stuck at
+            # 'failed'. Record it and continue so independent phases and the next
+            # pass still make progress; failures are surfaced via last_failed.
+            _state({"running": True, "last_failed": name,
                     "error": str(phase_result)[:500], "done": done, "results": results,
                     "started": started, "updated": time.time()})
-            raise RuntimeError("%s failed: %s" % (name, str(phase_result)[:300]))
+            print(json.dumps({"phase_failed": name, "error": str(phase_result)[:200]},
+                             ensure_ascii=False), flush=True)
+            continue
         # Apply completed P-job batches before yielding a partial warehouse sweep.
         # Pause/failure gates above still prevent applying an interrupted batch.
         if not args.no_auto_apply and name in ("p1_metadata", "p2_dedup", "p4_purge"):
