@@ -415,16 +415,18 @@ def test_runner_pause_never_auto_applies(monkeypatch, tmp_path, capsys):
 
 
 def test_runner_failed_p1_never_auto_applies(monkeypatch, tmp_path):
-    """A failed generator cannot send a partial or malformed queue to apply_all."""
+    """A failed generator's own batch is never auto-applied. Since 2026-07-31 a phase
+    failure is NON-FATAL (recorded via last_failed, not raised) so the pass keeps making
+    progress, but the failed phase's candidate queue must still never reach apply_all."""
     states, apply_calls = _prepare_runner_main(
         monkeypatch,
         tmp_path,
         {"ok": False, "error": "MODEL_REQUEST_FAILURES"},
     )
 
-    with pytest.raises(RuntimeError, match="p1_metadata failed"):
-        runner.main()
+    runner.main()  # non-fatal: does not raise
 
-    assert apply_calls == []
-    assert states[-1]["failed"] is True
-    assert states[-1]["failed_at"] == "p1_metadata"
+    # the failed p1_metadata (metadata_enrich) batch is never sent to apply_all
+    assert all(c.get("candidate_type") != "metadata_enrich" for c in apply_calls)
+    # the failure is surfaced, not swallowed
+    assert any(s.get("last_failed") == "p1_metadata" for s in states)
