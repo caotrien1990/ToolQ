@@ -35,16 +35,20 @@ _MANUAL_REASONS = (AUTH, MODEL_MISSING)
 
 class CircuitBreaker:
     def __init__(self, transient_threshold: int = 3, cooldown_sec: float = 60.0,
-                 clock=time.monotonic):
+                 clock=time.monotonic, auth_cooldown_sec: float = 45.0,
+                 auth_hard_threshold: int = 5):
         self._lock = threading.RLock()
         self._clock = clock
         self.transient_threshold = int(transient_threshold)
         self.cooldown_sec = float(cooldown_sec)
+        self.auth_cooldown_sec = float(auth_cooldown_sec)
+        self.auth_hard_threshold = int(auth_hard_threshold)
         self.state = CLOSED
         self.reason: str | None = None
         self.opened_at: float | None = None
         self.open_until: float | None = None
         self.consecutive_transient = 0
+        self.consecutive_auth = 0
         self._probe_inflight = False
 
     # ---- outcomes -------------------------------------------------------
@@ -55,6 +59,7 @@ class CircuitBreaker:
             self.opened_at = None
             self.open_until = None
             self.consecutive_transient = 0
+            self.consecutive_auth = 0
             self._probe_inflight = False
 
     def reset(self) -> dict[str, Any]:
@@ -66,17 +71,31 @@ class CircuitBreaker:
             self.opened_at = None
             self.open_until = None
             self.consecutive_transient = 0
+            self.consecutive_auth = 0
             self._probe_inflight = False
             return previous
     def record_failure(self, failure_class: str) -> None:
         with self._lock:
             if failure_class in (RATE_LIMITED, BAD_OUTPUT):
                 return  # neither opens the circuit (spec 6.3)
-            if failure_class in _MANUAL_REASONS:
+            if failure_class == MODEL_MISSING:
                 self.state = OPEN
-                self.reason = failure_class
+                self.reason = MODEL_MISSING
                 self.opened_at = self._clock()
-                self.open_until = None  # manual close only
+                self.open_until = None  # manual close only (operator must pick a model)
+                self._probe_inflight = False
+                return
+            if failure_class == AUTH:
+                # Auth under a flaky shared proxy is usually a load-induced 401/403 blip.
+                # Open WITH a cooldown so the circuit auto-probes and self-heals instead
+                # of latching until a manual reset; only a SUSTAINED run of auth failures
+                # (a genuinely bad credential — no success resets the counter) hard-latches.
+                self.consecutive_auth += 1
+                self.state = OPEN
+                self.reason = AUTH
+                self.opened_at = self._clock()
+                self.open_until = (None if self.consecutive_auth >= self.auth_hard_threshold
+                                   else self._clock() + self.auth_cooldown_sec)
                 self._probe_inflight = False
                 return
             # transient
@@ -94,7 +113,7 @@ class CircuitBreaker:
         with self._lock:
             if self.state == CLOSED:
                 return True
-            if self.state == OPEN and self.reason == TRANSIENT \
+            if self.state == OPEN and self.reason in (TRANSIENT, AUTH) \
                     and self.open_until is not None and self._clock() >= self.open_until:
                 # cooldown elapsed: promote to half-open, admit one trial call
                 if not self._probe_inflight:

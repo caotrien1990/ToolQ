@@ -85,8 +85,18 @@ class LTNAIClient:
         return {"Content-Type": "application/json",
                 "Authorization": f"Bearer {self._key}"}
 
-    def _classify(self, status: int) -> str:
+    def _classify(self, status: int, body: bytes = b"") -> str:
         if status in (401, 403):
+            # Shared proxies frequently return 401/403 UNDER LOAD for what is really a
+            # throttle. Inspect the body: if it reads like a rate limit, classify it as
+            # rate_limited (backoff, never opens the circuit) instead of a hard auth
+            # failure. A genuine bad-credential body carries none of these markers, so it
+            # still classifies as auth.
+            text = body[:400].decode("utf-8", "replace").lower()
+            if any(k in text for k in ("rate limit", "ratelimit", "rate_limit", "too many",
+                                       "quota", "overload", "throttl", "capacity",
+                                       "server busy", "busy", "try again", "temporarily")):
+                return "rate_limited"
             return "auth"
         if status == 429:
             return "rate_limited"
@@ -109,7 +119,7 @@ class LTNAIClient:
                 if attempt < attempts - 1:
                     self._sleep(min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25))
                 continue
-            kind = self._classify(status)
+            kind = self._classify(status, raw)
             if kind == "ok":
                 try:
                     data = json.loads(raw.decode("utf-8"))
@@ -259,7 +269,7 @@ class ProviderService:
         configured_retries = int(cfg.get("max_retries", 2))
         return LTNAIClient(cfg["base_url"], key, transport=self.transport,
                            timeout=float(cfg.get("request_timeout_sec", 90)),
-                           max_retries=max(configured_retries, 4), sleep=self._sleep)
+                           max_retries=max(configured_retries, 8), sleep=self._sleep)
 
     def _record(self, res: ProviderResult, target: str | None = None) -> None:
         breaker = self._breaker(target)

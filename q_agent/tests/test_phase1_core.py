@@ -135,11 +135,27 @@ class TestCircuit(unittest.TestCase):
         brk.record_failure(cb.AUTH)
         self.assertEqual(brk.state, cb.OPEN)
         self.assertFalse(brk.allow_request())
-        # cooldown never auto-closes an auth-open circuit
+        # within the auth cooldown the circuit stays open (no trial admitted yet)
         self.assertFalse(brk.allow_request())
         self.assertTrue(brk.try_begin_probe())
         brk.end_probe(True)
         self.assertEqual(brk.state, cb.CLOSED)
+
+    def test_auth_cooldown_auto_recovers_then_hard_latches(self):
+        t = [0.0]
+        brk = cb.CircuitBreaker(auth_cooldown_sec=45, auth_hard_threshold=3,
+                                clock=lambda: t[0])
+        brk.record_failure(cb.AUTH)                  # 1st blip: open WITH a cooldown
+        self.assertEqual(brk.state, cb.OPEN)
+        self.assertFalse(brk.allow_request())        # still within cooldown
+        t[0] = 46.0
+        self.assertTrue(brk.allow_request())         # cooldown elapsed -> auto half-open trial
+        brk.record_failure(cb.AUTH)                  # 2nd
+        brk.record_failure(cb.AUTH)                  # 3rd -> reaches hard threshold
+        self.assertEqual(brk.reason, cb.AUTH)
+        self.assertIsNone(brk.open_until)            # sustained auth -> hard-latched
+        brk.record_success()                         # any success resets the auth counter
+        self.assertEqual(brk.consecutive_auth, 0)
 
     def test_transient_threshold_and_halfopen(self):
         t = [0.0]
@@ -195,6 +211,17 @@ class TestLTNAIClient(unittest.TestCase):
         self.assertEqual(res.kind, "auth")
         self.assertEqual(len(tr.calls), 3)          # 401 now retried (was: no retry)
         self.assertNotIn("sk-leaky", res.error)     # redacted
+
+    def test_auth_body_ratelimit_reclassified(self):
+        # A 401/403 whose body reads like a throttle is a rate limit disguised by the
+        # shared proxy, not an auth failure: classify as rate_limited so it never opens
+        # the circuit (proxy overload must not hard-fail the whole pipeline).
+        tr = FakeTransport()
+        tr.set("GET", "/models", 403, {"error": "rate limit exceeded, please try again"})
+        cli = self._client(tr)
+        res = cli.list_models()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.kind, "rate_limited")
 
     def test_5xx_bounded_retries(self):
         tr = FakeTransport()
