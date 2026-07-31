@@ -197,6 +197,36 @@ def run_qnight_low(with_qsleep=False):
         _log("qnight run err: %s" % str(e)[:80])
 
 
+def _recover_gen_circuit():
+    """LTNAI auth blips trip the gen circuit (reason=auth), which does NOT self-close,
+    so distill would stay 503 until the 15-min QAgentWatchdog resets it. Give EVERY pass
+    a fresh circuit: when it is auth-open, optimistically reset + probe once. Best-effort;
+    a probe failure never blocks the pass (the pass is resilient to phase failures)."""
+    import urllib.request
+    try:
+        h = json.loads(urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=6).read())
+        cb = h.get("circuit") or {}
+        if not (cb.get("state") == "open" and cb.get("reason") == "auth"):
+            return
+    except Exception:
+        return
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            "http://127.0.0.1:8092/api/v2/circuit/reset", data=b"{}",
+            headers={"Content-Type": "application/json"}), timeout=8).read()
+    except Exception:
+        return
+    try:
+        body = json.dumps({"model": "deepseek-v4-flash", "reasoning_effort": "none",
+                           "max_tokens": 16, "messages": [{"role": "user", "content": "ping"}]}).encode()
+        urllib.request.urlopen(urllib.request.Request(
+            "http://127.0.0.1:8090/v1/chat/completions", data=body,
+            headers={"Content-Type": "application/json"}), timeout=20).read()
+        _log("gen circuit was auth-open; probe OK -> reset (per-pass auto-recover)")
+    except Exception:
+        pass
+
+
 def cycle():
     if qsleep_active():
         return "paused(qsleep/qpause)"
@@ -204,6 +234,7 @@ def cycle():
         return "paused(job)"
     n_distill = distill_pending()
     if n_distill or has_work():
+        _recover_gen_circuit()
         _log("work found (distill_raw=%d) -> qnight low pass" % n_distill)
         run_qnight_low(with_qsleep=n_distill > 0)
         return "ran"
