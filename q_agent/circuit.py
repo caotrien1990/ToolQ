@@ -35,7 +35,7 @@ _MANUAL_REASONS = (AUTH, MODEL_MISSING)
 
 class CircuitBreaker:
     def __init__(self, transient_threshold: int = 3, cooldown_sec: float = 60.0,
-                 clock=time.monotonic, auth_cooldown_sec: float = 45.0,
+                 clock=time.monotonic, auth_cooldown_sec: float = 20.0,
                  auth_hard_threshold: int = 5):
         self._lock = threading.RLock()
         self._clock = clock

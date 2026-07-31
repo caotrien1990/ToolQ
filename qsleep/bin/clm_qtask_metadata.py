@@ -64,8 +64,27 @@ def enrich_one(url, subject, point, ev, tags, timeout=120):
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
                        "max_tokens": 2048, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
-    req = _u.Request(url, data=body, headers=_model_request(model, backend), method="POST")
-    txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
+    # Retry transient failures — the gateway returns 503 while its provider circuit is in
+    # cooldown, plus upstream 5xx / network timeouts — so a brief proxy blip does not fail
+    # an otherwise-good point (mirrors the QSleep distill dispatch). 4xx and JSON-parse
+    # errors are NOT retried. Enough backoff to ride out the auth-circuit cooldown.
+    import urllib.error as _ue
+    import time as _t
+    _attempts = int(os.environ.get("QNIGHT_ENRICH_ATTEMPTS", "5") or 5)
+    txt = None
+    for _a in range(_attempts):
+        req = _u.Request(url, data=body, headers=_model_request(model, backend), method="POST")
+        try:
+            txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
+            break
+        except _ue.HTTPError as _e:
+            if _e.code < 500 or _a >= _attempts - 1:
+                raise
+            _t.sleep(min(12.0, 3.0 * (_a + 1)))
+        except (_ue.URLError, TimeoutError, OSError):
+            if _a >= _attempts - 1:
+                raise
+            _t.sleep(min(12.0, 3.0 * (_a + 1)))
     # FixQ-2807-B: mimo sinh reasoning trace trước JSON — bóc JSON object CUỐI
     # cùng (balanced-brace) thay vì regex greedy bắt từ '{' đầu tiên.
     obj = None
@@ -172,7 +191,10 @@ def make_process_fn(url, clusters, job):
             cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
                           "tags": res["tags"], "confidence": res["confidence"]})
             job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
-        if errors and not paused:
+        # Only a COMPLETE failure (every attempted point errored) fails the cluster; a few
+        # transient point failures are reported in the result but must not discard the
+        # points that did enrich nor mark the whole phase failed.
+        if errors and len(errors) >= attempted and not paused:
             raise RuntimeError(
                 "MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
                 % (attempted, len(errors), errors[0])
