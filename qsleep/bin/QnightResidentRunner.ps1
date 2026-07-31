@@ -28,6 +28,15 @@ Start-Process -FilePath $Py -ArgumentList @('"' + $Script + '"') `
   -WorkingDirectory (Split-Path -Parent $Script) `
   -WindowStyle Hidden
 
+# Keep the three services that have no supervisor of their own alive: :8082 API,
+# :8089 embed, :8093 reranker. Same 15-minute piggyback rationale as the gateway
+# watchdog below; the script no-ops in well under a second when all three are healthy.
+try {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $MemHome "bin\clm_service_supervisor.ps1") | Out-Null
+} catch {
+    # A supervisor failure must never stop the QNight resident from launching.
+}
+
 # FixQ-2607: piggyback the q_agent liveness check on this 15-minute task instead of
 # adding another scheduled task. q_agent owns :8088/:8090/:8092 in one process and had
 # NO supervisor at all — when it died, every cloud path of ToolQ went down silently and

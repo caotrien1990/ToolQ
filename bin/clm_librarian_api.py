@@ -2219,6 +2219,7 @@ _BROWSE_HTML = '''<!doctype html>
 <span class="srv unknown" id="srv-8089"><span class="srv-name">BGE-M3 8089</span><span class="srv-dot" aria-hidden="true">â—</span></span>
 <span class="srv unknown" id="srv-8082"><span class="srv-name">Q API 8082</span><span class="srv-dot" aria-hidden="true">â—</span></span>
 <span class="srv unknown" id="srv-8090"><span class="srv-name">Gen API/CLI 8090</span><span class="srv-dot" aria-hidden="true">â—</span></span>
+<span class="srv unknown" id="srv-8093"><span class="srv-name">Reranker 8093</span><span class="srv-dot" aria-hidden="true">*</span></span>
 <span class="srv-progress" id="srv-distill"><span class="srv-name">Distill kho</span><span class="srv-meter" aria-hidden="true"><span class="srv-meter__fill" id="srvDistillFill"></span></span><b class="srv-pct" id="srvDistillPct">—</b></span>
 <span class="last-update" id="srv-update" aria-hidden="true">Chưa cập nhật</span>
 </div>
@@ -2592,7 +2593,7 @@ function renderLiveLog(d){
  var lines;
  if(cur==='all')lines=[].concat(src.qsleep.map(function(l){return ['qsleep',l];}),src.qnight.map(function(l){return ['qnight',l];}),src.bm25.map(function(l){return ['bm25',l];}));
  else lines=(src[cur]||[]).map(function(l){return [cur,l];});
- lines=lines.slice(-50);
+ lines=lines.slice(-50).reverse();
  var body=lines.length?lines.map(function(x){return '<div class="log-line log-'+x[0]+'"><span class="log-src">'+x[0]+'</span><span class="log-txt">'+esc(x[1])+'</span></div>';}).join(''):'<div class="muted">(chưa có hoạt động)</div>';
  return '<div class="log-tabs">'+chips+'</div><div class="log-scroll">'+body+'</div>';
 }
@@ -2849,7 +2850,7 @@ async function doAsk(){if(!ToolQWorkbench.methods.validateFields(['askQ','askK']
 ;async function checkServers(){
  let payload={ok:false,services:{}};
  try{const r=await fetch('/service_health',{method:'GET',cache:'no-cache'});payload=await r.json()}catch(e){payload={ok:false,error:String((e&&e.message)||e||'unreachable'),services:{}}}
- const services=[['srv-8088','qwen','Qwen'],['srv-8089','bge','bge-m3'],['srv-8090','qgen','Gen API/CLI'],['srv-8082','api','Q API']];
+ const services=[['srv-8088','qwen','Qwen'],['srv-8089','bge','bge-m3'],['srv-8090','qgen','Gen API/CLI'],['srv-8082','api','Q API'],['srv-8093','reranker','Reranker']];
  for(const item of services){const el=document.getElementById(item[0]);if(!el)continue;const service=(payload.services||{})[item[1]]||{};const state=service.ok?'up':'down';const dot=el.querySelector('.srv-dot');if(dot)dot.textContent='*';el.className='srv '+state;el.title=item[2]+': '+state+(service.error?' ('+service.error+')':'')}
  document.getElementById('srv-update').textContent='Cập nhật lúc '+new Date().toLocaleTimeString();
 }
@@ -3283,6 +3284,7 @@ class Handler(BaseHTTPRequestHandler):
             "qwen": self._probe_local_service(8088, "/v1/models"),
             "bge": self._probe_local_service(8089, "/v1/models"),
             "qgen": self._probe_local_service(8090, "/health"),
+            "reranker": self._probe_local_service(8093, "/v1/models"),
         }}
 
     def do_GET(self) -> None:  # noqa: N802

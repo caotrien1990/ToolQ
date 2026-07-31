@@ -750,7 +750,17 @@ def main() -> int:
                 pass
             conn.close()
 
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    # Compact + bounded stdout: this runner's stdout is appended verbatim to
+    # logs/librarian-capture.log every 5 minutes, and dumping every integrity
+    # finding pretty-printed grew that log to 145MB / 3.6M lines. Print one compact
+    # line and cap the findings to a preview + total count (findings are not parsed
+    # from stdout by any caller; the full set is handled inside the pipeline).
+    _printed = dict(result)
+    _fnd = _printed.get("integrity_findings")
+    if isinstance(_fnd, list) and len(_fnd) > 20:
+        _printed["integrity_findings"] = _fnd[:20]
+        _printed["integrity_findings_total"] = len(_fnd)
+    print(json.dumps(_printed, ensure_ascii=False))
     return 0
 
 

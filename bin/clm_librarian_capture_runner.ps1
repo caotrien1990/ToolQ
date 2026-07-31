@@ -43,6 +43,15 @@ $StdOut = Join-Path $LogDir "librarian-capture.stdout.tmp"
 $StdErr = Join-Path $LogDir "librarian-capture.stderr.tmp"
 Remove-Item -LiteralPath $StdOut,$StdErr -Force -ErrorAction SilentlyContinue
 
+# Bound this append-only log so it can never grow without limit again (it had
+# reached 145MB / 3.6M lines). Keep the most recent 2000 lines when it exceeds 20MB.
+try {
+  if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Length -gt 20MB)) {
+    $keep = Get-Content -LiteralPath $LogPath -Tail 2000
+    Set-Content -LiteralPath $LogPath -Value $keep -Encoding utf8
+  }
+} catch { }
+
 "[$Timestamp] librarian capture start" | Out-File -FilePath $LogPath -Append -Encoding utf8
 $ExitCode = Invoke-HiddenProcess -FilePath $Python -Arguments @($ScriptPath, "--since-days", "3", "--limit-files", "20", "--max-file-mb", "100", "--oversize-policy", "tail-window", "--skip-prune", "--claude-root", $ClaudeRoot, "--codex-root", $CodexRoot) -StdOutPath $StdOut -StdErrPath $StdErr
 if (Test-Path -LiteralPath $StdOut) { Get-Content -LiteralPath $StdOut -ErrorAction SilentlyContinue | Out-File -FilePath $LogPath -Append -Encoding utf8 }

@@ -492,15 +492,27 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
 
 
 def _resolve_distill_env(base_env=None):
-    """Resolve independent persisted QSleep backend/model at the QSleep phase."""
+    """Resolve independent persisted model routing for the QSleep phase.
+
+    The phase runs two roles with different cost/quality targets, so they route
+    to two different models (see the loop_orchestrator phase split):
+      * raw distill (qremer / qdreamer2) -> QNight model = qnight_backend.json
+        (cheap, high volume; e.g. deepseek-v4-flash)
+      * audit       (qdreamer1)          -> QSleep model = qsleep_backend.json
+        (expensive quality gate; e.g. deepseek-v4-pro)
+    Previously BOTH env vars were set to the single qsleep model, so the raw
+    distill ran on the expensive audit model (deepseek-v4-pro) instead of flash.
+    The QSleep (audit) config still owns the backend/URL for the whole phase.
+    """
     env = dict(base_env or os.environ)
-    cfg = _read_pipeline_config("qsleep", persist_migration=True)
-    backend, model = cfg["backend"], cfg["model"]
+    audit_cfg = _read_pipeline_config("qsleep", persist_migration=True)
+    backend, audit_model = audit_cfg["backend"], audit_cfg["model"]
+    distill_model = (_read_pipeline_config("qnight").get("model") or "").strip() or audit_model
     if backend in ("api", "cli"):
         env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
         env["QSLEEP_DISTILL_BACKEND"] = backend
-        env["QSLEEP_DISTILL_MODEL"] = model
-        env["QSLEEP_AUDIT_MODEL"] = model
+        env["QSLEEP_DISTILL_MODEL"] = distill_model
+        env["QSLEEP_AUDIT_MODEL"] = audit_model
         if backend == "api":
             env["QSLEEP_DISTILL_NO_FALLBACK"] = "1"
         else:
@@ -511,7 +523,7 @@ def _resolve_distill_env(base_env=None):
         env.pop("QSLEEP_DISTILL_MODEL", None)
         env.pop("QSLEEP_AUDIT_MODEL", None)
         env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
-    return env, backend, model
+    return env, backend, distill_model
 
 
 def _load_processed_raw_ids(path: Path) -> set[int]:
@@ -887,8 +899,9 @@ def run_qsleep_loop(max_clusters):
         _endpoint = ""
     try:
         with open(LEDGER / "qsleep.log", "a", encoding="utf-8") as _log:
-            _log.write("[%s] event=distill_env backend=%s model=%s endpoint=%s selected_by_zone=%s%s" % (
+            _log.write("[%s] event=distill_env backend=%s distill_model=%s audit_model=%s endpoint=%s selected_by_zone=%s%s" % (
                 time.strftime("%H:%M:%S"), distill_backend, distill_model or "(empty)",
+                env.get("QSLEEP_AUDIT_MODEL") or "(empty)",
                 _endpoint or "(empty)", json.dumps(selection.get("selected_by_zone"), sort_keys=True), chr(10)))
     except Exception:
         pass

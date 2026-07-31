@@ -175,7 +175,10 @@ def run_qnight_low(with_qsleep=False):
             env["QNIGHT_MODEL"] = model
             env["QNIGHT_BACKEND"] = str(_b.get("backend"))
             env["QSLEEP_DISTILL_MODEL"] = model
-            env["QSLEEP_AUDIT_MODEL"] = model
+            # QSLEEP_AUDIT_MODEL is intentionally NOT forced to the QNight model here:
+            # the runner's _resolve_distill_env routes audit to the QSleep model
+            # (qsleep_backend.json, e.g. deepseek-v4-pro) so raw distill stays on flash
+            # and only the audit quality-gate pays for pro.
     except Exception:
         pass
     try:

@@ -131,7 +131,8 @@ def _launch_qnight():
                 env["QNIGHT_MODEL"] = model
                 env["QNIGHT_BACKEND"] = str(_b.get("backend"))
                 env["QSLEEP_DISTILL_MODEL"] = model
-                env["QSLEEP_AUDIT_MODEL"] = model
+                # Audit is routed to the QSleep (pro) model by the runner's
+                # _resolve_distill_env; do not force it to the QNight flash model here.
         except Exception:
             pass
         subprocess.Popen([sys.executable, str(runner)], cwd=str(runner.parent), env=env,
