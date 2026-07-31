@@ -72,7 +72,7 @@ class LTNAIClient:
     """Low-level OpenAI-compatible HTTP client. No circuit logic here."""
 
     def __init__(self, base_url: str, key: str, *, transport: Transport | None = None,
-                 timeout: float = 90.0, max_retries: int = 2,
+                 timeout: float = 180.0, max_retries: int = 3,
                  sleep: Callable[[float], None] = time.sleep):
         self.base_url = base_url.rstrip("/")
         self._key = key
@@ -134,7 +134,17 @@ class LTNAIClient:
                 if attempt < attempts - 1:
                     self._sleep(min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25))
                 continue
-            return ProviderResult(False, kind, status, error=err_text)  # auth/bad_output: no retry
+            if kind == "auth":
+                # Load-induced 401/403 from the shared proxy behave transiently: retry
+                # with backoff before surfacing an auth failure, so a single blip under
+                # dispatch load does not hard-open the circuit. A genuinely-bad credential
+                # still fails every attempt and then trips the breaker.
+                last = ProviderResult(False, kind, status, error=err_text)
+                if attempt < attempts - 1:
+                    self._sleep(min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25))
+                    continue
+                return last
+            return ProviderResult(False, kind, status, error=err_text)  # bad_output/model_missing: no retry
         return last or ProviderResult(False, "transient", 0, error="request never attempted")
 
     # ---- API ------------------------------------------------------------
@@ -362,7 +372,7 @@ class ProviderService:
             raise
         except Exception as exc:
             breaker.end_probe(False, cb.TRANSIENT)
-            raise QAgentError(PROVIDER_UNAVAILABLE, f"probe failed: {exc}")
+            raise QAgentError(PROVIDER_UNAVAILABLE, f"probe failed: {exc}") from exc
 
     def list_models(self, target: str | None = None) -> list[str]:
         target = self._target(target)

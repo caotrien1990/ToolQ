@@ -254,14 +254,31 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     output_file = str(task.get('output_file') or ('%s.json' % phase))
     api_prompt = _api_prompt_with_context(prompt, task, run_dir)
     payload = {'model': model, 'messages': [{'role': 'user', 'content': api_prompt}],
-               'temperature': 0.0, 'max_tokens': 8192}
-    req = urllib.request.Request(
-        os.environ.get('QSLEEP_MODEL_URL', 'http://127.0.0.1:8090/v1/chat/completions'),
-        data=json.dumps(payload).encode('utf-8'),
-        headers={'Content-Type': 'application/json', 'X-QGen-Backend': 'api',
-                 'X-QGen-Target': 'qsleep', 'X-QGen-Model': model}, method='POST')
-    with urllib.request.urlopen(req, timeout=max(60, min(int(timeout), 1800))) as resp:
-        reply = json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content']
+               'temperature': 0.0, 'max_tokens': _positive_int_env('QSLEEP_API_MAX_TOKENS', 16384)}
+    # Watchdog-style retry: a slow/failing proxy call is retried with backoff rather
+    # than failing the whole cluster on the first timeout. Each attempt keeps the
+    # generous per-call deadline; QSLEEP_API_ATTEMPTS bounds the total.
+    import time as _time
+    _url = os.environ.get('QSLEEP_MODEL_URL', 'http://127.0.0.1:8090/v1/chat/completions')
+    _hdr = {'Content-Type': 'application/json', 'X-QGen-Backend': 'api',
+            'X-QGen-Target': 'qsleep', 'X-QGen-Model': model}
+    _to = max(60, min(int(timeout), 1800))
+    _attempts = _positive_int_env('QSLEEP_API_ATTEMPTS', 3)
+    reply = None
+    for _att in range(_attempts):
+        req = urllib.request.Request(_url, data=json.dumps(payload).encode('utf-8'),
+                                     headers=_hdr, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=_to) as resp:
+                reply = json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content']
+            break
+        except Exception as _api_exc:
+            _log_event(run_dir, 'api_retry', phase=phase, attempt=_att + 1, error=str(_api_exc)[:160])
+            if _att >= _attempts - 1:
+                raise
+            _time.sleep(min(12.0, 3.0 * (_att + 1)))
+    if reply is None:
+        raise RuntimeError('api_no_reply')
     data = _extract_json_object(reply)
     ok, errs = (validate_audit(data) if phase == 'qdreamer1'
                 else validate_candidate(data, [str(x) for x in (task.get('grounded_ids') or [])]

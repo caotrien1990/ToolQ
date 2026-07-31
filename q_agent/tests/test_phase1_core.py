@@ -183,14 +183,17 @@ class TestLTNAIClient(unittest.TestCase):
         self.assertTrue(chat.ok)
         self.assertEqual(chat.data["content"], "hello")
 
-    def test_auth_no_retry(self):
+    def test_auth_retries_then_fails(self):
+        # Load-induced 401/403 from the shared proxy are retried (a single blip must not
+        # hard-open the circuit); a persistently-bad credential still fails every attempt
+        # and then surfaces as an auth failure that trips the breaker.
         tr = FakeTransport()
         tr.set("GET", "/models", 401, {"error": "bad key sk-leaky-abcdef123456"})
-        cli = self._client(tr)
+        cli = self._client(tr)                       # retries=2 -> 3 attempts
         res = cli.list_models()
         self.assertFalse(res.ok)
         self.assertEqual(res.kind, "auth")
-        self.assertEqual(len(tr.calls), 1)          # 401 never retries
+        self.assertEqual(len(tr.calls), 3)          # 401 now retried (was: no retry)
         self.assertNotIn("sk-leaky", res.error)     # redacted
 
     def test_5xx_bounded_retries(self):

@@ -878,9 +878,12 @@ def run_qsleep_loop(max_clusters):
     processed_raw = _load_processed_raw_ids(pc)
     deferred_raw = _load_deferred_raw(failed_path)
     try:
-        group_size = int(os.environ.get("QSLEEP_RAW_GROUP_SIZE", "5"))
+        # Bigger batches = fewer dispatches: pack more raw into each LLM call so the
+        # shared LTNAI proxy sees far fewer concurrent/rapid requests (it chokes under
+        # request count, not content size). 2 strong models handle large context well.
+        group_size = int(os.environ.get("QSLEEP_RAW_GROUP_SIZE", "15"))
     except Exception:
-        group_size = 5
+        group_size = 15
     selection = _select_qsleep_groups(
         db,
         processed_raw=processed_raw,
