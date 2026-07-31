@@ -12,7 +12,24 @@ $Log=Join-Path $LogDir "qagent_watchdog.log"; $Alert=Join-Path $LogDir "qagent_w
 function Write-Log([string]$m){"[{0}] {1}" -f (Get-Date -Format "s"),$m|Out-File $Log -Append -Encoding utf8}
 try{$h=Invoke-RestMethod "http://127.0.0.1:8090/health" -TimeoutSec 8;$d=Get-QAgentHealthDecision $h}catch{Write-Log "q_agent unreachable";$d=[ordered]@{healthy=$false;restart=$true;alert=$false}}
 if($d.healthy){exit 0}
-if($d.alert){[ordered]@{timestamp=(Get-Date).ToUniversalTime().ToString("o");event="q_agent_auth_circuit_open";severity="critical";degraded=$true;generation_unavailable=$true;operator_action="repair credential, then POST /api/v2/circuit/reset"}|ConvertTo-Json|Set-Content $Alert -Encoding utf8;Write-Log "CRITICAL auth circuit open; restart suppressed";exit 2}
+if($d.alert){
+  # The auth circuit does NOT self-close after the provider recovers (e.g. LTNAI
+  # maintenance ends): gen stays 503 until a manual reset. Once per 15-min cycle,
+  # optimistically reset + probe. If gen now answers the provider is back and we
+  # auto-recover; if it still fails the circuit simply re-opens on the failed call,
+  # so a genuinely-bad credential is never masked (still alerts + fails closed).
+  try{ Invoke-RestMethod -Uri "http://127.0.0.1:8092/api/v2/circuit/reset" -Method Post -ContentType "application/json" -Body "{}" -TimeoutSec 8 | Out-Null }catch{}
+  $probeOk=$false
+  try{
+    $body = @{model="deepseek-v4-flash";reasoning_effort="none";max_tokens=16;messages=@(@{role="user";content="ping"})} | ConvertTo-Json -Compress
+    $resp = Invoke-RestMethod -Uri "http://127.0.0.1:8090/v1/chat/completions" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 20
+    if($resp){ $probeOk=$true }
+  }catch{}
+  if($probeOk){ Write-Log "auth circuit was open; provider probe OK -> auto reset + recovered"; exit 0 }
+  [ordered]@{timestamp=(Get-Date).ToUniversalTime().ToString("o");event="q_agent_auth_circuit_open";severity="critical";degraded=$true;generation_unavailable=$true;operator_action="repair credential, then POST /api/v2/circuit/reset"}|ConvertTo-Json|Set-Content $Alert -Encoding utf8
+  Write-Log "auth circuit open; probe still failing -> stays fail-closed (restart suppressed)"
+  exit 2
+}
 if(-not $d.restart -or -not(Test-Path $Launcher)){exit 1}
 Write-Log "transient/unreachable q_agent requires normal recovery"
 & $Launcher
