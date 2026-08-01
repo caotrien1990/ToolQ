@@ -38,3 +38,7 @@ Ghi `candidate.v001.json` — JSON đúng schema:
 - `point_type`: `extractive` (trích thẳng), `abstractive` (tóm/khái quát), `corrective` (sửa điểm sai trong distilled cũ).
 - `confidence` ∈ [0,1] phản ánh độ chắc của evidence.
 - Output CHỈ JSON hợp lệ, không markdown, không giải thích thêm.
+
+## Chuẩn hóa nội dung khi trích (làm sạch tại nguồn)
+- Nếu evidence/point chứa **mojibake / lỗi encoding** (vd `Ã©`→`é`, `â€™`→`'`, `â€œ`/`â€`→`"`, `Ä‘`→`đ`, `áº`/`Æ°`... ), hãy **sửa về đúng Unicode tiếng Việt** trong `point` và `evidence_snippet`. Không copy nguyên chuỗi hỏng.
+- Nếu raw là file `.md`/`.yaml` và chứa **YAML frontmatter** (`--- name: … description: …`), **BỎ hoàn toàn phần frontmatter** — nó là metadata skill, không phải nội dung đáng nhớ; chỉ trích finding từ phần thân thực sự.

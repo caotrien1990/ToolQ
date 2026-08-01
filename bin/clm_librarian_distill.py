@@ -331,9 +331,27 @@ def detect_mood(text: str) -> str:
     return "neutral"
 
 
+def _strip_frontmatter(text: str) -> str:
+    """Drop a leading YAML frontmatter block (--- ... ---). Root cause of skill/doc
+    metadata leaking in as memory points: the folder-watcher ingests .md/.yaml files and
+    line extraction kept the '--- name: ...' header. No closing fence within 60 lines =>
+    treat as ordinary content (not frontmatter)."""
+    stripped = text.lstrip("﻿ \t\r\n")
+    if not stripped.startswith("---"):
+        return text
+    doc = stripped.splitlines()
+    for i in range(1, min(len(doc), 60)):
+        if doc[i].strip() == "---":
+            return "\n".join(doc[i + 1:])
+    return text
+
+
 def candidate_lines(response: str) -> list[str]:
+    response = _strip_frontmatter(response)
     lines: list[str] = []
     for raw_line in response.splitlines():
+        if raw_line.strip() == "---":
+            continue  # stray frontmatter fence (inline skill blocks in session content)
         line = raw_line.strip(" \t-*0123456789.)[]")
         line = clean_space(line)
         if 1 <= len(line) <= MAX_POINT_CHARS:

@@ -227,6 +227,27 @@ def _recover_gen_circuit():
         pass
 
 
+def _run_post_dedup():
+    """Dedup + apply immediately AFTER a distill pass so template-dupes from the fresh
+    output are merged in the same cycle. The in-pass P2 runs BEFORE qsleep, so it would
+    otherwise lag one pass. Pure hash/token dedup (--no-llm) — no LLM/proxy dependency,
+    incremental keyset scan (only new clusters)."""
+    try:
+        subprocess.run([PY, str(HOME / "qsleep" / "bin" / "clm_qtask_dedup.py"),
+                        "--no-llm", "--limit", "3000"],
+                       cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+                                      getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0)
+        import urllib.request
+        b = json.dumps({"candidate_type": "dedup_merge", "limit": 5000}).encode()
+        urllib.request.urlopen(urllib.request.Request(
+            "http://127.0.0.1:8082/qjobs/apply_all", data=b,
+            headers={"Content-Type": "application/json"}), timeout=600).read()
+    except Exception as e:
+        _log("post-dedup err: %s" % str(e)[:80])
+
+
 def cycle():
     if qsleep_active():
         return "paused(qsleep/qpause)"
@@ -237,6 +258,7 @@ def cycle():
         _recover_gen_circuit()
         _log("work found (distill_raw=%d) -> qnight low pass" % n_distill)
         run_qnight_low(with_qsleep=n_distill > 0)
+        _run_post_dedup()  # merge fresh template-dupes in the same cycle
         return "ran"
     return "idle"
 
