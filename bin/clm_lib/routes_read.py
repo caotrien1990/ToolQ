@@ -529,15 +529,21 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
             "WHERE %s AND %s" % (eligible_where, live_where("rag_chunks", "rc"))
         ).fetchone()[0])
         rag_live = counts["rag_chunks"]
-        vector_cols = columns("vector_chunks")
+        # rag_to_vector measures the PRIMARY semantic retrieval store (bge-m3,
+        # vector_chunks_semantic) that backs semantic search and covers ~all live chunks.
+        # The legacy `vector_chunks` (v1) and the hybrid `vector_chunks_v2` index only a
+        # narrow subset, so reading them here reported a false ~8% coverage while retrieval
+        # was actually ~99% healthy.
+        vtable = "vector_chunks_semantic" if table_exists("vector_chunks_semantic") else "vector_chunks"
+        vector_cols = columns(vtable)
         vector_chunk_key = "chunk_id" if "chunk_id" in vector_cols else (
             "rag_chunk_id" if "rag_chunk_id" in vector_cols else None
         )
         if vector_chunk_key:
             with_vector = int(conn.execute(
-                "SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN vector_chunks vc ON vc.%s=rc.id "
-                "WHERE %s AND %s" % (vector_chunk_key, live_where("rag_chunks", "rc"),
-                                      live_where("vector_chunks", "vc"))
+                "SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN %s vc ON vc.%s=rc.id "
+                "WHERE %s AND %s" % (vtable, vector_chunk_key, live_where("rag_chunks", "rc"),
+                                      live_where(vtable, "vc"))
             ).fetchone()[0])
         else:
             with_vector = 0
