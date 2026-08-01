@@ -1761,6 +1761,44 @@ def _distill_progress() -> dict | None:
         threading.Thread(target=_worker, daemon=True).start()
     return _DISTILL_CACHE["data"]
 
+def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
+    """On-demand: translate recent technical log lines into human-readable Vietnamese
+    (raw -> giải thích) via deepseek-v4-flash through the gen gateway. Timestamps and
+    system messages are preserved. The caller passes the lines it is currently showing."""
+    _bind_api_globals()
+    import urllib.request as _u
+    lines = body.get("lines") if isinstance(body, dict) else None
+    if not isinstance(lines, list):
+        lines = []
+    lines = [str(x) for x in lines if str(x).strip()][-60:]
+    if not lines:
+        return {"ok": False, "result": "log_translate", "error": "no log lines"}
+    prompt = (
+        "Bạn là trợ lý vận hành hệ thống Q (bộ nhớ second-brain). Dưới đây là log kỹ thuật. "
+        "Với MỖI dòng log: giữ NGUYÊN dòng gốc (kèm mốc thời gian + thông báo hệ thống), rồi "
+        "thêm ngay bên dưới một dòng giải thích TIẾNG VIỆT ngắn gọn, dễ hiểu cho người không "
+        "rành kỹ thuật (hệ thống đang làm gì, kết quả/ý nghĩa). Định dạng mỗi cặp:\n"
+        "<dòng log gốc>\n  → <giải thích tiếng Việt>\n\n"
+        "Chỉ trả về các cặp theo đúng thứ tự, không thêm mở đầu/kết luận.\n\nLOG:\n"
+        + "\n".join(lines)
+    )
+    model = os.environ.get("QNIGHT_MODEL", "").strip() or "deepseek-v4-flash"
+    payload = {"model": model, "reasoning_effort": "none",
+               "messages": [{"role": "user", "content": prompt}],
+               "temperature": 0.2, "max_tokens": 4096}
+    url = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8090/v1/chat/completions")
+    try:
+        req = _u.Request(url, data=json.dumps(payload).encode("utf-8"),
+                         headers={"Content-Type": "application/json"}, method="POST")
+        raw = _u.urlopen(req, timeout=120).read().decode("utf-8", "replace")
+        translation = json.loads(raw)["choices"][0]["message"]["content"]
+        return {"ok": True, "result": "log_translate", "translation": translation,
+                "model": model, "n_lines": len(lines)}
+    except Exception as exc:
+        return {"ok": False, "result": "log_translate",
+                "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+
 def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     led = HOME / "qsleep" / "ledger"
@@ -1781,6 +1819,12 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     out["rerank"] = rj("rerank_progress.json")
     out["purge"] = rj("purge_progress.json")
     out["qnight"] = rj("qnight_state.json")
+    # Per-phase live logs (P1-P5) so the UI can show each phase in real time.
+    out["p1_log"] = tail("metadata.log")
+    out["p2_log"] = tail("dedup.log")
+    out["p3_log"] = tail("rerank.log")
+    out["p4_log"] = tail("purge.log")
+    out["p5_log"] = tail("embed.log")
     out["paused"] = (led / "qnight_pause.json").exists()
     _activej = None
     for _j in ("metadata", "dedup", "rerank", "purge"):

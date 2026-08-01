@@ -720,6 +720,7 @@ from clm_lib.routes_read import (
     handle_review_list,
     handle_ops_mode_status,
     handle_ops_progress,
+    handle_ops_log_translate,
     handle_qjobs_status,
     handle_qjobs_finals,
     handle_qjobs_finals_view,
@@ -2396,6 +2397,7 @@ async function requestJson(path,options){
 }
 async function post(path,body){return requestJson(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});}
 async function getJson(path){return requestJson(path,{method:'GET',cache:'no-cache'});}
+function errorText(d,fallback){const e=d&&(d.error||d.reason||d.error_name);if(e&&typeof e==='object')return String(e.message||e.code||d.error_name||fallback||'unknown error');return String(e||fallback||'unknown error')}
 function esc(x){return (x==null?"":String(x)).replace(/[&<>"'\\/]/g,function(c){if(c==="&")return "&amp;";if(c==="<")return "&lt;";if(c===">")return "&gt;";if(c==='"')return "&quot;";if(c==="'")return "&#39;";if(c==="/")return "&#47;";return c})}
 function tbl(rows,cols){if(!rows||!rows.length)return '<span class="muted">Chưa có dữ liệu</span>';const MAX={point:90,up:70,ar:70,air:70,subject:36,session_id:28,status:18,evidence:90,context:80,snippet:90,path:48,description:40,writer:14,zone:8,confidence:6,rag_indexed:4,id:8,turn_index:5};let h='<table><thead><tr>'+cols.map(function(c){return '<th scope="col">'+c+'</th>'}).join('')+'</tr></thead><tbody>';for(const r of rows){h+='<tr>'+cols.map(function(c){let raw=String(r[c]==null?'':r[c]);var bs=String.fromCharCode(92);raw=raw.split(String.fromCharCode(10)).join(' ').split(String.fromCharCode(13)).join(' ').split(String.fromCharCode(9)).join(' ');raw=raw.split(bs+'n').join(' ').split(bs+'r').join(' ').split(bs+'t').join(' ');while(raw.indexOf('  ')>=0)raw=raw.split('  ').join(' ');raw=raw.trim();const full=esc(raw);const lim=MAX[c]||48;const shown=raw.length>lim?esc(raw.slice(0,lim))+'…':full;return '<td title="'+full+'">'+shown+'</td>'}).join('')+'</tr>'}return h+'</tbody></table>'}
 function recallOut(d){if(!USE_SNIPPET_CLEAN||!d||!Array.isArray(d.hits)||!d.hits.some(h=>h&&h.snippet_clean))return JSON.stringify(d,null,2);const c=JSON.parse(JSON.stringify(d));c.hits=c.hits.map(function(h){if(!h.snippet_clean)return h;h.point=h.snippet_clean.point;h.evidence=h.snippet_clean.evidence;h.context=h.snippet_clean.context;h.snippet=h.snippet_clean.evidence;return h});return JSON.stringify(c,null,2)}
@@ -2581,21 +2583,33 @@ function renderRawCards(rows){
  }).join('')+'</div>';
 }
 function setLogFilter(k){window._logFilter=k;if(typeof loadProgress==='function')loadProgress();}
+async function translateLog(){
+ var box=document.getElementById('actlog-xlate');if(!box)return;
+ var raw=Array.prototype.map.call(document.querySelectorAll('#actlog .log-txt'),function(e){return e.textContent;}).filter(function(s){return s&&s.trim();});
+ if(!raw.length){box.innerHTML='<div class="muted">(chưa có log để dịch)</div>';return;}
+ box.innerHTML='<div class="muted">Đang dịch '+raw.length+' dòng log (deepseek-v4-flash)...</div>';
+ try{
+  var d=await post('/ops_log_translate',{lines:raw});
+  if(d&&d.ok)box.innerHTML='<div class="log-xlate-head">🔤 Bản dịch human · '+(d.n_lines||raw.length)+' dòng · '+esc(d.model||'')+'</div><pre class="log-xlate-body">'+esc(d.translation||'')+'</pre>';
+  else box.innerHTML='<div class="qw">Không dịch được: '+esc((d&&(d.error||d.error_name))||'?')+'</div>';
+ }catch(e){box.innerHTML='<div class="qw">Lỗi dịch log: '+esc(e.message||e)+'</div>';}
+}
 function renderLiveLog(d){
  var cur=window._logFilter||'all';
- var src={qsleep:d.qsleep_log||[],qnight:d.qnight_log||[],bm25:d.bm25_log||[]};
- var names={all:'Tất cả',qsleep:'QSleep',qnight:'QNight P1-4',bm25:'BM25'};
+ var src={p1:d.p1_log||[],p2:d.p2_log||[],p3:d.p3_log||[],p4:d.p4_log||[],p5:d.p5_log||[],qsleep:d.qsleep_log||[],qnight:d.qnight_log||[],bm25:d.bm25_log||[]};
+ var order=['p1','p2','p3','p4','p5','qsleep','qnight','bm25'];
+ var names={all:'Tất cả',p1:'P1 metadata',p2:'P2 dedup',p3:'P3 rerank',p4:'P4 purge',p5:'P5 embed',qsleep:'QSleep',qnight:'QNight',bm25:'BM25'};
  var q=String.fromCharCode(39);
- var chips=['all','qsleep','qnight','bm25'].map(function(k){
-  var cnt=k==='all'?(src.qsleep.length+src.qnight.length+src.bm25.length):src[k].length;
+ var chips=['all'].concat(order).map(function(k){
+  var cnt=k==='all'?order.reduce(function(a,x){return a+src[x].length;},0):src[k].length;
   return '<button type="button" class="log-tab'+(cur===k?' active':'')+'" onclick="setLogFilter('+q+k+q+')">'+names[k]+(cnt?' <span class="log-cnt">'+cnt+'</span>':'')+'</button>';
  }).join('');
  var lines;
- if(cur==='all')lines=[].concat(src.qsleep.map(function(l){return ['qsleep',l];}),src.qnight.map(function(l){return ['qnight',l];}),src.bm25.map(function(l){return ['bm25',l];}));
+ if(cur==='all'){lines=[];order.forEach(function(k){src[k].forEach(function(l){lines.push([k,l]);});});}
  else lines=(src[cur]||[]).map(function(l){return [cur,l];});
  lines=lines.slice(-50).reverse();
  var body=lines.length?lines.map(function(x){return '<div class="log-line log-'+x[0]+'"><span class="log-src">'+x[0]+'</span><span class="log-txt">'+esc(x[1])+'</span></div>';}).join(''):'<div class="muted">(chưa có hoạt động)</div>';
- return '<div class="log-tabs">'+chips+'</div><div class="log-scroll">'+body+'</div>';
+ return '<div class="log-tabs">'+chips+'<button type="button" class="log-tab" onclick="translateLog()" title="Dịch log đang hiện sang tiếng Việt (deepseek-v4-flash)">🔤 Dịch log</button></div><div class="log-scroll">'+body+'</div><div id="actlog-xlate" class="log-xlate"></div>';
 }
 async function addMem(){if(!ToolQWorkbench.methods.validateFields(['mbody']))return;const sub=document.getElementById('msub').value;const body=document.getElementById('mbody').value;const out=document.getElementById('maddr');if(!body){out.textContent='Hãy nhập nội dung ghi nhớ.';document.getElementById('mbody').focus();return;}const trigger=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;if(trigger)trigger.disabled=true;out.textContent='Đang lưu ghi nhớ...';
  const d=await post('/capture',{writer:'A',session_id:'ui-manual-'+Date.now(),project:'ui-manual',turns:[{user_prompt:sub||'(manual note)',assistant_response:body,turn_index:0}]});
@@ -2627,7 +2641,7 @@ async function qpause2(){return qnightAction('/qjobs/pause','Đang tạm dừng 
 async function qresume2(){return qnightAction('/qjobs/resume','Đang tiếp tục QNight')}
 
 async function pipeBackendLoad(target){const box=document.getElementById(target+'BeStat');const d=await post('/qnight_backend',{target:target});if(!d.ok){box.innerHTML='<div class="status-item status-item--error">FAIL: '+esc(d.error||d.error_name||'?')+'</div>';return}const be=d.backend,model=(d.model_id||d.cc_model||'').trim();for(const suffix of ['Local','Api','Cli']){const el=document.getElementById(target+'Be'+suffix);if(el){const active=(suffix==='Local'&&be==='local')||(suffix==='Api'&&be==='api')||(suffix==='Cli'&&be==='cli');el.classList.toggle('btn-primary',active);el.setAttribute('aria-pressed',active?'true':'false')}}const mi=document.getElementById(target+'ModelId');if(mi&&model)mi.value=model;box.innerHTML='<div class="status-item"><span>'+esc(target.toUpperCase())+'</span><b>'+esc(be+(model?' / '+model:''))+'</b></div><div class="status-item"><span>Gateway :8090</span><b>'+(d.gen_gateway_8090_up?'Sẵn sàng':'Ngoại tuyến')+'</b></div>'+(be==='api'?'<div class="status-item"><span>API key</span><b>'+(d.api_key_configured?'Đã lưu':'Chưa có')+'</b></div>':'')}
-async function pipeBackend(target,backend){const model=(document.getElementById(target+'ModelId').value||'').trim(),key=(document.getElementById(target+'ApiKey').value||'').trim();if(backend!=='local'&&!model){_note('Nhập Model ID '+target.toUpperCase()+' trước.');return}const p={target:target,backend:backend};if(backend!=='local')p.model_id=model;if(backend==='api'&&key)p.api_key=key;const d=await post('/qnight_backend',p);const box=document.getElementById(target+'BeStat');if(!d.ok){box.innerHTML='<div class="status-item status-item--error">Không thể chuyển: '+esc(d.error||d.error_name||'?')+'</div>';return}if(key)document.getElementById(target+'ApiKey').value='';await pipeBackendLoad(target)}
+async function pipeBackend(target,backend){const model=(document.getElementById(target+'ModelId').value||'').trim(),key=(document.getElementById(target+'ApiKey').value||'').trim();if(backend!=='local'&&!model){_note('Nhập Model ID '+target.toUpperCase()+' trước.');return}const p={target:target,backend:backend};if(backend!=='local')p.model_id=model;if(backend==='api'&&key)p.api_key=key;const d=await post('/qnight_backend',p);const box=document.getElementById(target+'BeStat');if(!d.ok){box.innerHTML='<div class="status-item status-item--error">Không thể chuyển: '+esc(errorText(d,'không rõ lỗi'))+'</div>';return}if(key)document.getElementById(target+'ApiKey').value='';await pipeBackendLoad(target)}
 async function qnBackendLoad(){await Promise.all([pipeBackendLoad('qnight'),pipeBackendLoad('qsleep')])}
 async function qnBackend(b){return pipeBackend('qnight',b)}
 async function loadQjobs(){
@@ -3443,6 +3457,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/ops_progress", "/api/ops_progress"):
                 self._send(200, handle_ops_progress(body))
+                return
+            if path in ("/ops_log_translate", "/api/ops_log_translate"):
+                self._send(200, handle_ops_log_translate(body))
                 return
             if path in ("/filter_preview", "/api/filter_preview"):
                 self._send(200, handle_filter_preview(body))
