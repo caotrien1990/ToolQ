@@ -4,7 +4,16 @@ Nguon query = qsleep/ledger/query_log.jsonl (T8a). FTS top-N -> Qwen rank -> rer
 track_processed=False (cache co TTL 24h, can refresh). handle_query blend + re-sort (da co).
 Usage: python clm_qtask_rerank.py [--query "..."] [--limit-queries N] [--top-n 8] [--db PATH] [--model-url URL] [--release-after]
 """
-import argparse, hashlib, json, os, re, sqlite3, sys, time
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.error as _ue
+import urllib.request as _u
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,14 +21,14 @@ from pathlib import Path
 def _configure_stdout() -> None:
     """Best-effort UTF-8 stdout without re-wrapping a possibly closed buffer."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[union-attr]
     except Exception:
         pass
 
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clm_qnight_common import QNightJob, other_job_running, DEFAULT_DB, DEFAULT_URL, LEDGER
+from clm_qnight_common import QNightJob, other_job_running, DEFAULT_DB, DEFAULT_URL, LEDGER  # noqa: E402
 
 WORD = re.compile(r"\w{3,}", re.UNICODE)
 ZONE_WEIGHTS = {"Z1": 1.0, "Z2": 0.8, "Z3": 0.6}
@@ -120,8 +129,6 @@ def candidates(conn, q, n):
 
 
 def rank_qwen(url, q, frags, timeout=120):
-    import urllib.error as _ue
-    import urllib.request as _u
     idmap = {i: cid for i, (cid, _t, *_rest) in enumerate(frags)}
     lines = "\n".join("[%d] %s" % (i, (t or "")[:200]) for i, (_cid, t, *_rest) in enumerate(frags))
     prompt = ("Rank these memory fragments by relevance to the query (most relevant first). "
@@ -141,13 +148,32 @@ def rank_qwen(url, q, frags, timeout=120):
     if backend != "api" and model != "q":
         headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")
-    try:
-        response = _u.urlopen(req, timeout=timeout)
-    except _ue.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:240]
-        raise P3Error("GATEWAY_REQUEST_FAILED", "gateway HTTP %s: %s" % (exc.code, detail)) from exc
-    except (_ue.URLError, TimeoutError, OSError) as exc:
-        raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: %s" % str(exc)[:240]) from exc
+    _attempts = 5
+    response = None
+    for _a in range(_attempts):
+        try:
+            response = _u.urlopen(req, timeout=timeout)
+            break
+        except _ue.HTTPError as _e:
+            _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
+            if not _retryable or _a >= _attempts - 1:
+                detail = _e.read().decode("utf-8", errors="replace")[:240]
+                raise P3Error("GATEWAY_REQUEST_FAILED", "gateway HTTP %s: %s" % (_e.code, detail)) from _e
+            _retry_after = _e.headers.get("Retry-After") if _e.headers else None
+            if _retry_after is not None:
+                try:
+                    _delay = min(60.0, max(0.0, float(_retry_after)))
+                except (TypeError, ValueError):
+                    _delay = min(12.0, 3.0 * (_a + 1))
+            else:
+                _delay = min(12.0, 3.0 * (_a + 1))
+            time.sleep(_delay)
+        except (_ue.URLError, TimeoutError, OSError) as exc:
+            if _a >= _attempts - 1:
+                raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: %s" % str(exc)[:240]) from exc
+            time.sleep(min(12.0, 3.0 * (_a + 1)))
+    if response is None:
+        raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: no response")
     try:
         payload = json.loads(response.read().decode("utf-8", errors="replace"))
         txt = payload["choices"][0]["message"]["content"]
@@ -155,23 +181,30 @@ def rank_qwen(url, q, frags, timeout=120):
             raise TypeError("message content is not text")
     except Exception as exc:
         raise P3Error("GATEWAY_RESPONSE_INVALID", "invalid gateway response: %s" % str(exc)[:240]) from exc
-    match = re.search(r"\[[\d,\s]*\]", txt)
-    if not match:
-        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway response has no rank array")
-    try:
-        order = json.loads(match.group(0))
-    except Exception as exc:
-        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway rank array is invalid") from exc
-    if not isinstance(order, list):
-        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway rank payload is not an array")
+    # deepseek-v4-flash may wrap the answer in reasoning prose; the gateway
+    # (gateway.py) forwards only role/content so enable_thinking is dropped.
+    # Scan ALL bracket arrays and keep the one covering the most candidate
+    # indices, so a stray "[0]" mentioned in prose cannot shadow the real rank.
     valid_indices = []
     seen_indices = set()
-    for idx in order:
-        if type(idx) is int and idx in idmap and idx not in seen_indices:
-            valid_indices.append(idx)
-            seen_indices.add(idx)
+    for raw_array in re.findall(r"\[[\d,\s]*\]", txt):
+        try:
+            order = json.loads(raw_array)
+        except Exception:
+            continue
+        if not isinstance(order, list):
+            continue
+        picked = []
+        picked_set = set()
+        for idx in order:
+            if type(idx) is int and idx in idmap and idx not in picked_set:
+                picked.append(idx)
+                picked_set.add(idx)
+        if len(picked) > len(valid_indices):
+            valid_indices = picked
+            seen_indices = picked_set
     if frags and not valid_indices:
-        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway rank array has no valid candidate index")
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "gateway response has no usable rank array")
     valid_indices.extend(idx for idx in range(len(frags)) if idx not in seen_indices)
     return {idmap[idx]: rank for rank, idx in enumerate(valid_indices, start=1)}
 
@@ -257,13 +290,22 @@ def make_process_fn(url, clusters, top_n, job):
             frags = candidates(conn, q, top_n)
             if len(frags) < 2:
                 return [], {"skipped": "frags<2"}
-            ranked = rank_qwen(url, q, frags)
-            expected_ids = {int(row[0]) for row in frags}
-            if set(ranked) != expected_ids or sorted(ranked.values()) != list(range(1, len(frags) + 1)):
-                raise P3Error(
-                    "GATEWAY_RESPONSE_INVALID",
-                    "gateway ranking is not a full candidate permutation",
-                )
+            try:
+                ranked = rank_qwen(url, q, frags)
+                expected_ids = {int(row[0]) for row in frags}
+                if set(ranked) != expected_ids or sorted(ranked.values()) != list(range(1, len(frags) + 1)):
+                    raise P3Error(
+                        "GATEWAY_RESPONSE_INVALID",
+                        "gateway ranking is not a full candidate permutation",
+                    )
+            except P3Error as exc:
+                # Only a bad response SHAPE degrades to FTS/bm25 order; genuine
+                # request failures (auth/network -> GATEWAY_REQUEST_FAILED) must
+                # still surface so the external gateway issue is not masked.
+                if getattr(exc, "error_name", "") != "GATEWAY_RESPONSE_INVALID":
+                    raise
+                job.log("rerank_fallback FTS %s: %s" % (str(cid)[:16], str(exc)[:120]))
+                ranked = {int(row[0]): rank for rank, row in enumerate(frags, start=1)}
             zones = {int(ch): zone for ch, _text, zone, _subzone in frags}
             ranked = apply_zone_weights(ranked, zones)
             ensure_cache(conn)

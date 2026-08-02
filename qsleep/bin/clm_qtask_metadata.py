@@ -4,7 +4,15 @@ candidate_only -> review_queue (metadata_enrich). Cluster = id-bucket on dat (pi
 Apply that su do /review_apply (3-tang propagation). Usage:
 python clm_qtask_metadata.py [--limit N] [--db PATH] [--model-url URL] [--release-after]
 """
-import argparse, json, os, re, sqlite3, sys, time
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.error as _ue
+import urllib.request as _u
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,14 +20,14 @@ from pathlib import Path
 def _configure_stdout() -> None:
     """Best-effort UTF-8 stdout without re-wrapping a possibly closed buffer."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[union-attr]
     except Exception:
         pass
 
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clm_qnight_common import (QNightJob, other_job_running, qpause_requested,
+from clm_qnight_common import (QNightJob, other_job_running, qpause_requested,  # noqa: E402
                                 DEFAULT_DB, DEFAULT_URL)
 
 BUCKET = 100
@@ -55,7 +63,6 @@ def _model_request(model, backend):
 
 
 def enrich_one(url, subject, point, ev, tags, timeout=120):
-    import urllib.request as _u
     content = PROMPT.format(subject=subject or "", point=(point or "")[:1200], ev=(ev or "")[:400], tags=tags or "[]")
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
     backend = os.environ.get("QNIGHT_BACKEND", "local").strip().lower()
@@ -64,12 +71,10 @@ def enrich_one(url, subject, point, ev, tags, timeout=120):
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
                        "max_tokens": 2048, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
-    # Retry transient failures — the gateway returns 503 while its provider circuit is in
+    # Retry transient failure — the gateway returns 503 while its provider circuit is in
     # cooldown, plus upstream 5xx / network timeouts — so a brief proxy blip does not fail
     # an otherwise-good point (mirrors the QSleep distill dispatch). 4xx and JSON-parse
     # errors are NOT retried. Enough backoff to ride out the auth-circuit cooldown.
-    import urllib.error as _ue
-    import time as _t
     _attempts = int(os.environ.get("QNIGHT_ENRICH_ATTEMPTS", "5") or 5)
     txt = None
     for _a in range(_attempts):
@@ -78,20 +83,32 @@ def enrich_one(url, subject, point, ev, tags, timeout=120):
             txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
             break
         except _ue.HTTPError as _e:
-            if _e.code < 500 or _a >= _attempts - 1:
+            _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
+            if not _retryable or _a >= _attempts - 1:
                 raise
-            _t.sleep(min(12.0, 3.0 * (_a + 1)))
+            _retry_after = _e.headers.get("Retry-After") if _e.headers else None
+            if _retry_after is not None:
+                try:
+                    _delay = min(60.0, max(0.0, float(_retry_after)))
+                except (TypeError, ValueError):
+                    _delay = min(12.0, 3.0 * (_a + 1))
+            else:
+                _delay = min(12.0, 3.0 * (_a + 1))
+            time.sleep(_delay)
         except (_ue.URLError, TimeoutError, OSError):
             if _a >= _attempts - 1:
                 raise
-            _t.sleep(min(12.0, 3.0 * (_a + 1)))
+            time.sleep(min(12.0, 3.0 * (_a + 1)))
+    if txt is None:
+        return None
     # FixQ-2807-B: mimo sinh reasoning trace trước JSON — bóc JSON object CUỐI
     # cùng (balanced-brace) thay vì regex greedy bắt từ '{' đầu tiên.
     obj = None
     for m in list(re.finditer(r"\{", txt)):
         depth = 0
         for i, ch in enumerate(txt[m.start():]):
-            if ch == "{": depth += 1
+            if ch == "{":
+                depth += 1
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
@@ -111,8 +128,9 @@ def enrich_one(url, subject, point, ev, tags, timeout=120):
         subs.append(subject or "general-session-memory")
     tg = [str(t) for t in (obj.get("tags") or []) if str(t).strip()][:8]
     al = [str(a) for a in (obj.get("aliases") or []) if str(a).strip()][:2]
+    _conf_raw = obj.get("confidence")
     try:
-        conf = float(obj.get("confidence"))
+        conf = float(_conf_raw) if _conf_raw is not None else 0.6
     except Exception:
         conf = 0.6
     return {"subjects": subs, "tags": tg, "aliases": al, "confidence": max(0.5, min(0.95, conf))}

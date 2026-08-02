@@ -8,9 +8,13 @@ claiming a drained phase.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sqlite3
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -235,3 +239,152 @@ def test_make_process_fn_model_errors_fail_loud(monkeypatch):
 
     assert conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0] == 0
     assert any("TimeoutError" in line for line in job.logs)
+
+
+# --- Bounded retry tests for 401/429/5xx ---
+
+def _make_success_response():
+    """Create a fake successful response for enrich_one."""
+    payload = {
+        "choices": [{
+            "message": {
+                "content": json.dumps({
+                    "subjects": ["clau-mem/librarian", "general-session-memory"],
+                    "tags": ["test"],
+                    "aliases": [],
+                    "confidence": 0.8
+                })
+            }
+        }]
+    }
+    return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+
+@pytest.mark.parametrize("status", [401, 429, 500, 503])
+def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status):
+    """Transient 401/429/5xx should retry and succeed when later attempt works."""
+    calls = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError(
+                url="http://test",
+                code=status,
+                msg="transient",
+                hdrs={},
+                fp=None
+            )
+        return _make_success_response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda x: None)
+
+    result = metadata.enrich_one(
+        url="http://test",
+        subject="test-subject",
+        point="test-point",
+        ev="test-evidence",
+        tags=[]
+    )
+
+    assert result is not None
+    assert len(calls) == 3
+    assert result["subjects"] == ["clau-mem/librarian", "general-session-memory"]
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_enrich_one_does_not_retry_client_errors(monkeypatch, status):
+    """4xx client errors (except 401/429) should fail immediately without retry."""
+    calls = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            url="http://test",
+            code=status,
+            msg="client error",
+            hdrs={},
+            fp=None
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        metadata.enrich_one(
+            url="http://test",
+            subject="test-subject",
+            point="test-point",
+            ev="test-evidence",
+            tags=[]
+        )
+
+    assert exc_info.value.code == status
+    assert len(calls) == 1
+
+
+def test_enrich_one_persistent_401_eventually_raises(monkeypatch):
+    """Persistent 401 should retry up to 5 times then raise."""
+    calls = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            url="http://test",
+            code=401,
+            msg="unauthorized",
+            hdrs={},
+            fp=None
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda x: None)
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        metadata.enrich_one(
+            url="http://test",
+            subject="test-subject",
+            point="test-point",
+            ev="test-evidence",
+            tags=[]
+        )
+
+    assert exc_info.value.code == 401
+    assert len(calls) == 5
+
+
+def test_enrich_one_respects_retry_after_header(monkeypatch):
+    """Retry-After header should be respected (clamped to 0-60 seconds)."""
+    calls = []
+    sleeps = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 2:
+            raise urllib.error.HTTPError(
+                url="http://test",
+                code=429,
+                msg="rate limited",
+                hdrs={"Retry-After": "7"},
+                fp=None
+            )
+        return _make_success_response()
+
+    def mock_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", mock_sleep)
+
+    result = metadata.enrich_one(
+        url="http://test",
+        subject="test-subject",
+        point="test-point",
+        ev="test-evidence",
+        tags=[]
+    )
+
+    assert result is not None
+    assert len(calls) == 2
+    assert len(sleeps) == 1
+    assert sleeps[0] == 7.0

@@ -1,7 +1,10 @@
 import hashlib
+import io
 import json
 import sqlite3
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -186,3 +189,212 @@ def test_main_reports_structured_failure_and_nonzero(monkeypatch, capsys):
     assert state["progress"]["finished"] is False
     assert state["progress"]["failed"] is True
     assert state["cleanup"] is False
+
+
+# --- Bounded retry tests for 401/429/5xx ---
+
+def _make_success_response():
+    """Create a fake successful response for rank_qwen."""
+    payload = {
+        "choices": [{
+            "message": {
+                "content": "[0, 1, 2]"
+            }
+        }]
+    }
+    return io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+
+@pytest.mark.parametrize("status", [401, 429, 500, 503])
+def test_rank_qwen_retries_transient_http_then_succeeds(monkeypatch, status):
+    """Transient 401/429/5xx should retry and succeed when later attempt works."""
+    calls = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError(
+                url="http://test",
+                code=status,
+                msg="transient",
+                hdrs={},
+                fp=None
+            )
+        return _make_success_response()
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda x: None)
+
+    frags = [
+        (10, "first", "Z3", None),
+        (11, "second", "Z3", None),
+        (12, "third", "Z3", None),
+    ]
+    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+
+    assert ranked is not None
+    assert len(calls) == 3
+    assert sorted(ranked.values()) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("status", [400, 403])
+def test_rank_qwen_does_not_retry_client_errors(monkeypatch, status):
+    """4xx client errors (except 401/429) should fail immediately without retry."""
+    calls = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            url="http://test",
+            code=status,
+            msg="client error",
+            hdrs={},
+            fp=None
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    with pytest.raises(rerank.P3Error) as exc_info:
+        rerank.rank_qwen(
+            "http://gateway.invalid",
+            "query",
+            [(10, "first", "Z3", None), (11, "second", "Z3", None)],
+        )
+
+    assert exc_info.value.error_name == "GATEWAY_REQUEST_FAILED"
+    assert len(calls) == 1
+
+
+def test_rank_qwen_persistent_401_eventually_raises(monkeypatch):
+    """Persistent 401 should retry up to 5 times then raise."""
+    calls = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        raise urllib.error.HTTPError(
+            url="http://test",
+            code=401,
+            msg="unauthorized",
+            hdrs={},
+            fp=None
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda x: None)
+
+    with pytest.raises(rerank.P3Error) as exc_info:
+        rerank.rank_qwen(
+            "http://gateway.invalid",
+            "query",
+            [(10, "first", "Z3", None), (11, "second", "Z3", None)],
+        )
+
+    assert exc_info.value.error_name == "GATEWAY_REQUEST_FAILED"
+    assert len(calls) == 5
+
+
+def test_rank_qwen_respects_retry_after_header(monkeypatch):
+    """Retry-After header should be respected (clamped to 0-60 seconds)."""
+    calls = []
+    sleeps = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 2:
+            raise urllib.error.HTTPError(
+                url="http://test",
+                code=429,
+                msg="rate limited",
+                hdrs={"Retry-After": "7"},
+                fp=None
+            )
+        return _make_success_response()
+
+    def mock_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", mock_sleep)
+
+    frags = [
+        (10, "first", "Z3", None),
+        (11, "second", "Z3", None),
+        (12, "third", "Z3", None),
+    ]
+    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+
+    assert ranked is not None
+    assert len(calls) == 2
+    assert len(sleeps) == 1
+    assert sleeps[0] == 7.0
+
+
+def test_rank_qwen_retry_after_clamped_to_60(monkeypatch):
+    """Retry-After values > 60 should be clamped to 60 seconds."""
+    calls = []
+    sleeps = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 2:
+            raise urllib.error.HTTPError(
+                url="http://test",
+                code=429,
+                msg="rate limited",
+                hdrs={"Retry-After": "120"},
+                fp=None
+            )
+        return _make_success_response()
+
+    def mock_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", mock_sleep)
+
+    frags = [
+        (10, "first", "Z3", None),
+        (11, "second", "Z3", None),
+        (12, "third", "Z3", None),
+    ]
+    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+
+    assert ranked is not None
+    assert len(sleeps) == 1
+    assert sleeps[0] == 60.0
+
+
+def test_rank_qwen_retry_after_invalid_falls_back(monkeypatch):
+    """Invalid Retry-After (non-numeric) should fall back to exponential backoff."""
+    calls = []
+    sleeps = []
+
+    def mock_urlopen(*args, **kwargs):
+        calls.append(1)
+        if len(calls) < 2:
+            raise urllib.error.HTTPError(
+                url="http://test",
+                code=429,
+                msg="rate limited",
+                hdrs={"Retry-After": "invalid"},
+                fp=None
+            )
+        return _make_success_response()
+
+    def mock_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+    monkeypatch.setattr(time, "sleep", mock_sleep)
+
+    frags = [
+        (10, "first", "Z3", None),
+        (11, "second", "Z3", None),
+        (12, "third", "Z3", None),
+    ]
+    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+
+    assert ranked is not None
+    assert len(sleeps) == 1
+    # First retry uses min(12, 3 * (0 + 1)) = 3.0
+    assert sleeps[0] == 3.0

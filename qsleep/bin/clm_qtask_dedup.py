@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """P2 dedup/merge with durable keyset warehouse scanning."""
-import argparse, hashlib, json, os, re, sqlite3, sys
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.error as _ue
+import urllib.request as _u
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -8,7 +17,7 @@ from pathlib import Path
 def _configure_stdout() -> None:
     """Best-effort UTF-8 stdout without re-wrapping a possibly closed buffer."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[union-attr]
     except Exception:
         pass
 
@@ -38,7 +47,6 @@ def jaccard(a, b):
 
 
 def llm_same(url, pa, pb, timeout=120):
-    import urllib.request as _u
     prompt = ("Two memory notes. Do they state the SAME fact (just reworded)? Reply ONLY YES or NO.\n"
               "A: %s\nB: %s" % ((pa or "")[:500], (pb or "")[:500]))
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
@@ -53,8 +61,28 @@ def llm_same(url, pa, pb, timeout=120):
     if backend != "api" and model != "q":
         headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")
-    txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode(
-        "utf-8", errors="replace"))["choices"][0]["message"]["content"]
+    _attempts = 5
+    txt = None
+    for _a in range(_attempts):
+        try:
+            txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode(
+                "utf-8", errors="replace"))["choices"][0]["message"]["content"]
+            break
+        except _ue.HTTPError as _e:
+            _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
+            if not _retryable or _a >= _attempts - 1:
+                raise
+            _retry_after = _e.headers.get("Retry-After") if _e.headers else None
+            if _retry_after is not None:
+                try:
+                    _delay = min(60.0, max(0.0, float(_retry_after)))
+                except (TypeError, ValueError):
+                    _delay = min(12.0, 3.0 * (_a + 1))
+            else:
+                _delay = min(12.0, 3.0 * (_a + 1))
+            time.sleep(_delay)
+    if txt is None:
+        raise RuntimeError("dedup llm_same: no response after retries")
     matches = re.findall(r"\b(YES|NO)\b", txt.upper())
     return bool(matches) and matches[-1] == "YES"
 
