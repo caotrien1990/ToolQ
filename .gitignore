@@ -66,3 +66,11 @@ staging/
 
 sparse_index.db
 .venv_bge_m3/
+
+# Local LTNAI credentials and metadata
+/q_agent/state/ltnai.secret
+/q_agent/state/ltnai.secret.meta.json
+/q_agent/state/ltnai.qnight.secret
+/q_agent/state/ltnai.qnight.secret.meta.json
+/q_agent/state/ltnai.qsleep.secret
+/q_agent/state/ltnai.qsleep.secret.meta.json
