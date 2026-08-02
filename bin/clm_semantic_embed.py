@@ -712,8 +712,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    conn = sqlite3.connect(args.db)
+    conn = sqlite3.connect(args.db, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     exit_code = 0
     try:
         ensure_table(conn)

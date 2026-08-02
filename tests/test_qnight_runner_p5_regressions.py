@@ -327,6 +327,36 @@ def test_semantic_cli_returns_nonzero_when_index_reports_errors(monkeypatch, cap
     assert printed["errors"] == 1
     assert printed["ok"] is False
 
+def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
+    """P5 must wait on the shared writer policy instead of failing after 3 seconds."""
+    calls = {}
+
+    class FakeConnection:
+        row_factory = None
+
+        def execute(self, statement):
+            calls.setdefault("statements", []).append(statement)
+            return self
+
+        def close(self):
+            calls["closed"] = True
+
+    def fake_connect(db, *, timeout):
+        calls["connect"] = (db, timeout)
+        return FakeConnection()
+
+    args = SimpleNamespace(
+        db=":memory:", search=None, index=False, apply=False, limit=10, model_url="unused"
+    )
+    monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
+    monkeypatch.setattr(semantic.sqlite3, "connect", fake_connect)
+    monkeypatch.setattr(semantic, "ensure_table", lambda conn: None)
+
+    assert semantic.main([]) == 0
+    assert calls["connect"] == (":memory:", 30.0)
+    assert calls["statements"] == ["PRAGMA busy_timeout=30000"]
+    assert calls["closed"] is True
+
 
 def test_runner_orders_cleanup_and_redistill_before_p5():
     """Embeddings must reflect data after maintenance and QSleep redistillation."""
