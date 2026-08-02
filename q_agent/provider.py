@@ -31,6 +31,14 @@ from .secret_store import SecretStore
 Transport = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, dict[str, str], bytes]]
 
 
+def _decode_error_body(raw: bytes) -> str:
+    """Decode provider diagnostics to Unicode; accept legacy Latin-1 fallback."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
 def urllib_transport(method: str, url: str, headers: dict[str, str],
                      body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -127,7 +135,7 @@ class LTNAIClient:
                     return ProviderResult(False, "bad_output", status,
                                           error=f"non-JSON provider body: {exc}")
                 return ProviderResult(True, "ok", status, data=data)
-            err_text = redact(raw[:400].decode("utf-8", "replace"))
+            err_text = redact(_decode_error_body(raw)[:400])
             if kind == "rate_limited":
                 ra_header = headers.get("retry-after")
                 try:
@@ -176,6 +184,10 @@ class LTNAIClient:
         res = self._request("POST", "/chat/completions", {
             "model": model, "messages": messages,
             "max_tokens": max_tokens, "temperature": temperature,
+            # deepseek-v4-flash is a reasoning model; QNight/qsleep pipelines
+            # need direct JSON (no <think> prose that breaks P1/P2/P3 parsers).
+            # This is the single upstream chokepoint for every phase + probe.
+            "reasoning_effort": "none",
         }, timeout)
         if not res.ok:
             return res

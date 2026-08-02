@@ -13,6 +13,8 @@ popd
 set "PYW=%APPDATA%\uv\python\cpython-3.11-windows-x86_64-none\pythonw.exe"
 if not exist "%PYW%" set "PYW=pythonw.exe"
 REM Launch the known ToolQ-compatible Python without a console window.
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 start "q-agent" /b /D "%Q_ABS%" "%PYW%" -m q_agent --home "%Q_ABS%\q_agent" --port 8092
 REM 2026-07-11 pattern: ping thay timeout (khong can console stdin); preflight
 REM (BGE probe + lease recovery) co the ~5-8s, cho toi 12s.

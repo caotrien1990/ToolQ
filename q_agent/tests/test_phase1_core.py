@@ -199,6 +199,26 @@ class TestLTNAIClient(unittest.TestCase):
         self.assertTrue(chat.ok)
         self.assertEqual(chat.data["content"], "hello")
 
+
+    def test_deepseek_chat_disables_reasoning_for_stable_json(self):
+        captured = {}
+
+        def transport(method, url, headers, body, timeout):
+            captured["payload"] = json.loads(body.decode("utf-8"))
+            return 200, {}, json.dumps(chat_body("ok")).encode("utf-8")
+
+        cli = self._client(transport, retries=0)
+        result = cli.chat(
+            "deepseek-v4-flash", [{"role": "user", "content": "hi"}],
+            max_tokens=777, temperature=0.0,
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(captured["payload"]["reasoning_effort"], "none")
+        self.assertEqual(captured["payload"]["model"], "deepseek-v4-flash")
+        self.assertEqual(captured["payload"]["max_tokens"], 777)
+        self.assertEqual(captured["payload"]["temperature"], 0.0)
+
     def test_auth_retries_then_fails(self):
         # Load-induced 401/403 from the shared proxy are retried (a single blip must not
         # hard-open the circuit); a persistently-bad credential still fails every attempt

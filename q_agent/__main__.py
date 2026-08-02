@@ -3,19 +3,30 @@
     python -m q_agent --home <state-home> [--port 8092]
 
 Preflight runs first; a degraded result still starts the read-only API
-(spec 5.3). Console python only (never pythonw).
+(spec 5.3). The production launcher may use pythonw, so stdio is optional.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from .api_v2 import build_server
 from .service import QAgentService
 
 
+def _configure_stdio() -> None:
+    """Best-effort UTF-8 output for console and redirected Q Agent logs."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main() -> int:
+    _configure_stdio()
     parser = argparse.ArgumentParser(prog="q_agent")
     parser.add_argument("--home", default=str(Path(__file__).resolve().parent),
                         help="state home (holds state/, logs/)")
