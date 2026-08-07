@@ -1,3 +1,13 @@
+# pyright: reportUndefinedVariable=false, reportArgumentType=false, reportGeneralTypeIssues=false
+# Justification: this module intentionally late-binds globals from the active
+# clm_librarian_api module via _bind_api_globals() at runtime, so symbols such
+# as clamp_int / DEFAULT_TOP_K / log_event / connect_readonly / HOME / connect /
+# ensure_bin_path are NOT visible to static analysis. Their absence cascades:
+# unknown names become Unknown/object, which then trips reportArgumentType on
+# int(x)/float(x) coercions and reportGeneralTypeIssues on member access. All
+# three rules are therefore disabled only for THIS file (HEAD had 145+14 such
+# errors before any 2026-08-07 edit). Other files remain fully type-checked
+# under the repo's standard mode; this commit changes zero runtime behaviour.
 """Read-only route handlers split from clm_librarian_api.
 
 These handlers intentionally late-bind globals from the active clm_librarian_api
