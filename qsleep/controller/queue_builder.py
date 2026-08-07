@@ -23,9 +23,16 @@ import sys as _sys
 def _configure_stdout() -> None:
     """Best-effort UTF-8 stdout without re-wrapping a possibly closed buffer."""
     try:
-        _sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        _configure_stdout_reconfigure()
     except Exception:
         pass
+
+
+def _configure_stdout_reconfigure() -> None:
+    # guard: stdout may be a plain TextIO (no reconfigure) or already closed
+    fn = getattr(_sys.stdout, "reconfigure", None)
+    if callable(fn):
+        fn(encoding="utf-8", errors="replace", line_buffering=True)
 
 
 _configure_stdout()
@@ -126,6 +133,13 @@ def build_queue_items(
         source_ids = finding.get("source_ids", [])
         subject = finding.get("subject", "")
 
+        point = str(finding.get("point") or "").strip()
+        point_type = str(finding.get("point_type") or "").strip()
+        if not point:
+            raise ValueError(f"approved finding {cid} missing canonical point")
+        if point_type not in {"extractive", "abstractive", "corrective"}:
+            raise ValueError(f"approved finding {cid} has unknown point_type: {point_type!r}")
+
         suggested_action = (
             f"Redistill finding {cid} from cluster {cluster_id}: "
             f"\"{subject}\". "
@@ -133,17 +147,12 @@ def build_queue_items(
             f"Hallucination risk: {risk}."
         )
 
-        # source_refs = source_ids THAT (traceability), fallback cluster:<id>
-        # qua canonical normalize_refs cua Q backend (SOT).
         source_refs = _canon_normalize_refs(source_ids, cluster_id)
-
         payload = {
-            "candidate_id": str(cid),
-            "confidence": confidence,
-            "issue_type": "memory_redistill",
-            "evidence_excerpt": evidence[:512],
-            "source_ids": source_ids,
-            "suggested_action": suggested_action[:512],
+            "candidate_id": str(cid), "confidence": confidence,
+            "issue_type": "memory_redistill", "point": point,
+            "point_type": point_type, "evidence_excerpt": evidence[:512],
+            "source_ids": source_ids, "suggested_action": suggested_action[:512],
         }
 
         # queue_id DETERMINISTIC (idempotent) = canonical stable_id tren core.

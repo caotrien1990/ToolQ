@@ -1,3 +1,8 @@
+# pyright: reportUndefinedVariable=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportAttributeAccessIssue=false, reportOptionalMemberAccess=false
+# Justification: same late-bind architecture as routes_read — handlers bind globals
+# (connect, time, clean_space, _upsert_zone_index, norm_actor, ...) from the active
+# clm_librarian_api module at runtime via _bind_api_globals(), invisible to static
+# analysis. All 228 errors pre-existing (HEAD had same count); pattern c8c9e1e.
 """Mutating route handlers split from clm_librarian_api.
 
 These handlers intentionally late-bind globals from the active clm_librarian_api
@@ -965,6 +970,11 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
         if not row:
             return {"ok": False, "result": "error", "error_name": "NOT_FOUND", "error": "queue_id not found"}
         if row[5] != "pending":
+            if row[5] == "applied":
+                applied = conn.execute("SELECT applied_point_id FROM review_queue WHERE queue_id=?", (qid,)).fetchone()
+                return {"ok": True, "result": "review_apply", "queue_id": qid,
+                        "applied_point_id": applied[0] if applied else None,
+                        "replayed": True, "status": "applied"}
             return {"ok": False, "result": "error", "error_name": "ALREADY_DECIDED", "status": row[5]}
         # VERIFY-FIX (race): atomic claim pending->applying; chi 1 caller di tiep
         _now = datetime.now(timezone.utc).isoformat()
@@ -1105,9 +1115,18 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             conn.commit()
             return {"ok": False, "result": "error", "error_name": "NO_RAW_ANCHOR",
                     "error": "no source_ref maps to an existing raw_turns.id"}
-        point = (payload.get("point") or payload.get("evidence_excerpt")
-                 or payload.get("suggested_action") or "(redistill candidate)")
-        _ptype = str(payload.get("point_type") or "corrective")[:40]
+        point = str(payload.get("point") or payload.get("evidence_excerpt")
+                    or payload.get("suggested_action") or "(redistill candidate)").strip()
+        # Legacy queue records omitted point/point_type. Preserve the historical
+        # corrective fallback, but never coerce an explicit unknown type.
+        raw_point_type = payload.get("point_type")
+        _ptype = "corrective" if raw_point_type in (None, "") else str(raw_point_type).strip()
+        if _ptype not in {"extractive", "abstractive", "corrective"}:
+            conn.execute("UPDATE review_queue SET status='quarantined', decided_at=?, decided_by=? WHERE queue_id=?",
+                         (datetime.now(timezone.utc).isoformat(), actor, qid))
+            conn.commit()
+            return {"ok": False, "result": "error", "error_name": "UNKNOWN_POINT_TYPE",
+                    "point_type": _ptype, "terminal": True, "status": "quarantined"}
         _actor = str((body.get("actor") if isinstance(body, dict) else "") or "")
         _vstatus = "auto_approved" if _actor.startswith(("auto", "self")) else "human_approved"
         _vsource = "qsleep_repair" if _vstatus == "auto_approved" else "human_override"
@@ -1155,7 +1174,12 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
         conn.commit()
         return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": pid,
                 "anchor_raw_turn_id": anchor, "rag_chunk_id": _rcid,
-                "verify_status": _vstatus}
+                "verify_status": _vstatus, "point_type": _ptype,
+                "vector_pending": True,
+                "lineage": {"raw_turn_id": anchor, "point_id": pid, "rag_chunk_id": _rcid}}
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
