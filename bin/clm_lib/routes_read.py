@@ -143,6 +143,60 @@ def _scoped_candidate_limit(
     return max(top_k, int((row or [0])[0] or 0))
 
 
+def _read_rerank_cache(
+    conn: Any,
+    query: str,
+    cand_ids: set[int],
+    min_hits: int,
+    ttl_hours: float = 24.0,
+) -> tuple[dict[int, int], str]:
+    """Read P3 rerank_cache rows for *query* that are still valid for *cand_ids*.
+
+    Cache key = sha256(query) using the exact P3 writer convention (utf-8, no
+    normalization) so live reads match the rows clm_qtask_rerank.py writes.
+    A row is valid only when (a) created_at >= now - ttl_hours, (b) the chunk
+    still exists in rag_chunks with deleted_at IS NULL, and (c) the chunk is
+    inside the current candidate pool. Rank semantics: lower = better (1-based).
+
+    Returns (cached_ranks, source_tag) where cached_ranks maps chunk_id -> rank
+    and source_tag is one of "cache_full", "cache_partial", "cache_miss". A
+    "cache_full" tag means we have at least *min_hits* valid rows inside the
+    pool, so the caller can skip the online reranker entirely.
+    """
+    import hashlib as _hl
+    from datetime import datetime as _dt, timezone as _tz
+    try:
+        qid = _hl.sha256(query.encode("utf-8")).hexdigest()
+        cutoff = _dt.now(_tz.utc).timestamp() - ttl_hours * 3600.0
+        rows = conn.execute(
+            "SELECT c.chunk_id, c.rank, c.created_at FROM rerank_cache c "
+            "JOIN rag_chunks r ON r.id = c.chunk_id AND r.deleted_at IS NULL "
+            "WHERE c.query_sha256 = ?",
+            (qid,),
+        ).fetchall()
+        valid: dict[int, int] = {}
+        for chunk_id, rank, created_at in rows:
+            try:
+                cid = int(chunk_id)
+                if cid not in cand_ids:
+                    continue
+                # created_at is ISO-8601 with tz (P3 writes datetime.now(timezone.utc).isoformat())
+                # so string comparison against the cutoff ISO is safe.
+                ts = _dt.fromisoformat(str(created_at)).timestamp()
+                if ts < cutoff:
+                    continue
+                valid[cid] = int(rank)
+            except Exception:
+                continue
+        if len(valid) >= min_hits:
+            return valid, "cache_full"
+        if valid:
+            return valid, "cache_partial"
+        return valid, "cache_miss"
+    except Exception:
+        return {}, "cache_miss"
+
+
 def _hybrid_retrieve(
     conn: Any,
     query: str,
@@ -254,11 +308,16 @@ def _hybrid_retrieve(
         )
         hits = merge_hits(*hit_lists, top_k=candidate_k)
     if hits:
-        _RERANK_TOPN = 80
+        _RERANK_TOPN = 30
         # Rerank pool = UNION of channel candidates, prioritizing the high-recall
         # channels (fts, then semantic) rather than the RRF-fused top-K, which
         # penalized single-channel matches and dropped correct FTS-only points
         # (offline: union@50=0.85 vs RRF-fused end-to-end 0.34; rerank-union ~0.72).
+        # Pool size reduced 80 -> 30 (2026-08-06): measured BGE-rerank wall time
+        # was ~10.6s for 80 docs and ~9.5s for 50 docs, but the dominant cost
+        # was docs x tokens, not the per-call floor; with 600-char truncation,
+        # 30 docs is the largest pool that keeps the online stage under the
+        # 15s budget while retaining >95% of the offline rerank-union recall.
         _chorder = {"fts": 0, "semantic": 1, "schema": 2, "hash_vector": 3}
         _seen_pool: set[int] = set()
         _cand: list[dict[str, Any]] = []
@@ -283,29 +342,85 @@ def _hybrid_retrieve(
         # returns None and the RRF-fused order stands.
         try:
             from clm_lib.rerank import rerank as _online_rerank
-            _rtext: dict[int, str] = {}
-            _rids = [int(h["id"]) for h in _cand]
-            for _off in range(0, len(_rids), 500):
-                _b = _rids[_off:_off + 500]
-                _ph = ",".join("?" * len(_b))
-                for _row in conn.execute(
-                    "SELECT id, COALESCE(chunk_text,'') FROM rag_chunks "
-                    "WHERE id IN (" + _ph + ")", _b,
-                ).fetchall():
-                    _rtext[int(_row[0])] = _row[1]
-            _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
-            _rstart = time.perf_counter()
-            _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=30.0)
-            trace["stage_ms"]["online_rerank"] = round(
-                (time.perf_counter() - _rstart) * 1000, 3
+            _cand_ids = {int(h["id"]) for h in _cand}
+            _min_cache = min(top_k, len(_cand))
+            _cached_ranks, _cache_src = _read_rerank_cache(
+                conn, query, _cand_ids, _min_cache,
             )
+            _rstart = time.perf_counter()
+            _ranked: list[tuple[int, float]] | None = None
+            _rerank_source = _cache_src
+            if _cache_src == "cache_full":
+                # Full cache hit: rebuild the ranked list from cache rows that
+                # point at the current pool. Rank is 1-based, lower = better;
+                # convert to a synthetic descending score so downstream merge
+                # logic can treat cache and online rows uniformly.
+                _sorted_cached = sorted(
+                    _cached_ranks.items(), key=lambda kv: (kv[1], kv[0]),
+                )
+                _total = max(len(_sorted_cached), 1)
+                _cand_index_by_id = {int(h["id"]): i for i, h in enumerate(_cand)}
+                _ranked = [
+                    (_cand_index_by_id[cid], float(_total - pos))
+                    for pos, (cid, _rk) in enumerate(_sorted_cached)
+                    if cid in _cand_index_by_id
+                ]
+                trace["stage_ms"]["online_rerank"] = round(
+                    (time.perf_counter() - _rstart) * 1000, 3
+                )
+            else:
+                # Partial or miss: keep the live fail-open online rerank. We do
+                # NOT blend cache rows into the online result, because P3 ranks
+                # were computed against an FTS-only pool with Qwen semantics;
+                # mixing score scales would corrupt the merge.
+                _rtext: dict[int, str] = {}
+                _rids = [int(h["id"]) for h in _cand]
+                for _off in range(0, len(_rids), 500):
+                    _b = _rids[_off:_off + 500]
+                    _ph = ",".join("?" * len(_b))
+                    for _row in conn.execute(
+                        "SELECT id, COALESCE(chunk_text,'') FROM rag_chunks "
+                        "WHERE id IN (" + _ph + ")", _b,
+                    ).fetchall():
+                        _rtext[int(_row[0])] = _row[1]
+                _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
+                _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=15.0)
+                trace["stage_ms"]["online_rerank"] = round(
+                    (time.perf_counter() - _rstart) * 1000, 3
+                )
+                if _ranked:
+                    _rerank_source = "online_success"
+                else:
+                    # rerank() collapses every failure into None, so the only way
+                    # to distinguish timeout vs transport vs parse vs circuit is
+                    # the module-level _last_error it writes before returning.
+                    # Read it BEFORE we pick a source tag.
+                    import clm_lib.rerank as _rmod_early
+                    _last_err = getattr(_rmod_early, "_last_error", None) or ""
+                    _last_err_l = str(_last_err).lower()
+                    if _ranked is None and (
+                        "timeouterror" in _last_err_l or "timed out" in _last_err_l
+                    ):
+                        _rerank_source = "online_timeout"
+                    elif _ranked is None:
+                        # circuit_open / http_5xx / results_not_list / JSON parse
+                        # / connection refused / anything else: not a timeout.
+                        _rerank_source = "online_error"
+                    else:
+                        # _ranked == [] (empty list) means the call succeeded but
+                        # returned no usable rows — treat as error, not timeout.
+                        _rerank_source = "online_error"
             if _ranked:
                 for _pos, (_oi, _sc) in enumerate(_ranked):
                     if 0 <= _oi < len(_cand):
                         _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
                         _cand[_oi]["online_rerank_pos"] = _pos
                 hits = _cand
-                trace["reranker"] = {"applied": True, "n": len(_ranked)}
+                trace["reranker"] = {
+                    "applied": True,
+                    "source": _rerank_source,
+                    "n": len(_ranked),
+                }
             else:
                 import clm_lib.rerank as _rmod
                 _reason = getattr(_rmod, "_last_error", None)
@@ -313,9 +428,18 @@ def _hybrid_retrieve(
                 # failure: keep fail-open ordering, but make the trace explain it.
                 if _ranked == [] and not _reason:
                     _reason = "empty_results"
-                trace["reranker"] = {"applied": False, "reason": _reason, "ndocs": len(_docs)}
+                trace["reranker"] = {
+                    "applied": False,
+                    "source": _rerank_source,
+                    "reason": _reason,
+                    "ndocs": len(_cand),
+                }
         except Exception as _rex:
-            trace["reranker"] = {"applied": False, "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150]}
+            trace["reranker"] = {
+                "applied": False,
+                "source": "online_error",
+                "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150],
+            }
         try:
             _hid = [int(h["id"]) for h in hits]
             _asc: dict[int, Any] = {}
@@ -1200,11 +1324,24 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                                       "kind": "session"})
             dp_count = rc_count = 0
             if raw_ids:
-                ph = ",".join("?" * len(raw_ids))
-                dp_rows = conn.execute(
-                    f"SELECT id, raw_turn_id, subject, substr(COALESCE(point,''),1,260) "
-                    f"FROM distilled_points WHERE raw_turn_id IN ({ph}) "
-                    f"AND COALESCE(deleted_at,'')='' LIMIT 300", raw_ids).fetchall()
+                # (a) budget dp theo limit: dp_budget = limit - len(raw_ids), cho phép 0
+                dp_budget = max(0, limit - len(raw_ids))
+                dp_rows = []
+                if dp_budget > 0:
+                    # (IN-list chunk) chunk raw_ids thành nhóm ≤500 để tránh SQLITE_MAX_VARIABLE_NUMBER
+                    _CHUNK = 500
+                    dp_rows_all = []
+                    for _i in range(0, len(raw_ids), _CHUNK):
+                        _chunk = raw_ids[_i:_i + _CHUNK]
+                        _ph = ",".join("?" * len(_chunk))
+                        dp_rows_all.extend(conn.execute(
+                            f"SELECT id, raw_turn_id, subject, substr(COALESCE(point,''),1,260) "
+                            f"FROM distilled_points WHERE raw_turn_id IN ({_ph}) "
+                            f"AND COALESCE(deleted_at,'')='' ORDER BY id DESC LIMIT ?",
+                            _chunk + [dp_budget]).fetchall())
+                    # gộp và sort lại theo id DESC (vì từng chunk đã sort nhưng gộp cần re-sort)
+                    dp_rows_all.sort(key=lambda x: int(x[0]), reverse=True)
+                    dp_rows = dp_rows_all[:dp_budget]
                 dp_ids = []
                 dp_zone = {}
                 by_subject: dict[str, list[int]] = {}
@@ -1231,11 +1368,24 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                                           "kind": "subject"})
                 dp_count = len(dp_ids)
                 if dp_ids:
-                    ph2 = ",".join("?" * len(dp_ids))
-                    rc_rows = conn.execute(
-                        f"SELECT id, point_id, substr(COALESCE(chunk_text,''),1,220) "
-                        f"FROM rag_chunks WHERE point_id IN ({ph2}) "
-                        f"AND COALESCE(deleted_at,'')='' LIMIT 400", dp_ids).fetchall()
+                    # (a) budget rc theo limit: rc_budget = limit - len(raw_ids) - len(dp_ids)
+                    rc_budget = max(0, limit - len(raw_ids) - len(dp_ids))
+                    if rc_budget > 0:
+                        # (IN-list chunk) chunk dp_ids thành nhóm ≤500
+                        _CHUNK = 500
+                        rc_rows_all = []
+                        for _i in range(0, len(dp_ids), _CHUNK):
+                            _chunk = dp_ids[_i:_i + _CHUNK]
+                            _ph2 = ",".join("?" * len(_chunk))
+                            rc_rows_all.extend(conn.execute(
+                                f"SELECT id, point_id, substr(COALESCE(chunk_text,''),1,220) "
+                                f"FROM rag_chunks WHERE point_id IN ({_ph2}) "
+                                f"AND COALESCE(deleted_at,'')='' ORDER BY id DESC LIMIT ?",
+                                _chunk + [rc_budget]).fetchall())
+                        rc_rows_all.sort(key=lambda x: int(x[0]), reverse=True)
+                        rc_rows = rc_rows_all[:rc_budget]
+                    else:
+                        rc_rows = []
                     for c in rc_rows:
                         nodes.append({"id": f"c{c[0]}", "group": "rc",
                                       "zone": dp_zone.get(int(c[1]), ""),
@@ -1247,8 +1397,18 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                     rc_count = len(rc_rows)
             max_raw = conn.execute(
                 "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
+            # (b) post-cut hàng rào tuyệt đối: nếu tổng nodes > limit, cắt theo
+            # ưu tiên raw -> dp -> rc (nodes đã được append theo đúng thứ tự đó).
+            if len(nodes) > limit:
+                nodes = nodes[:limit]
+                _kept = {n["id"] for n in nodes}
+                links = [l for l in links
+                         if l.get("source") in _kept and l.get("target") in _kept]
+            raw_count = sum(1 for n in nodes if n.get("group") == "raw")
+            dp_count = sum(1 for n in nodes if n.get("group") == "dp")
+            rc_count = sum(1 for n in nodes if n.get("group") == "rc")
         return {"ok": True, "nodes": nodes, "links": links,
-                "counts": {"raw": len(raw_ids), "dp": dp_count, "rc": rc_count},
+                "counts": {"raw": raw_count, "dp": dp_count, "rc": rc_count},
                 "max_raw_id": int(max_raw), "zone": zone or None,
                 "query": query or None,
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}

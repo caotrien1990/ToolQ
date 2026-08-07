@@ -248,6 +248,18 @@ class QNightJob:
     responsible for writing review_queue rows (candidate_only).
     """
 
+    # STAB_T2 fix (2026-08-05): stale-failed fields from a previous run must be
+    # cleared the moment a new run starts. Otherwise UI keeps showing the last
+    # run's `failed`/`error`/`error_name` until run_clusters finishes writing
+    # its first progress payload. We preserve any diagnostic history (log file,
+    # jsonl finals) — only the live progress json's stale terminal-state keys
+    # are dropped. Keys cleared match the failure payload written in
+    # run_clusters' except branch and in clm_qtask_rerank.main's outer except.
+    _STALE_TERMINAL_KEYS = (
+        "failed", "finished", "error", "error_name", "error_type",
+        "failed_cluster", "paused", "lease_busy",
+    )
+
     def __init__(self, job, db=DEFAULT_DB, ledger=LEDGER, queue=QUEUE):
         self.job = job
         self.db = db
@@ -262,6 +274,39 @@ class QNightJob:
         self.ledger.mkdir(parents=True, exist_ok=True)
         self.queue.mkdir(parents=True, exist_ok=True)
         self.lease = LeaseManager(str(self.ledger)) if LeaseManager else None
+        self._reset_stale_terminal_state()
+
+    def _reset_stale_terminal_state(self):
+        """Drop failed/error keys from the previous run's progress json.
+
+        Reads the existing progress file (if any), removes terminal-state keys
+        listed in _STALE_TERMINAL_KEYS, and rewrites atomically. Best-effort:
+        any read/parse/write error is swallowed so a corrupted progress file
+        can never block a fresh run. Does NOT touch log files, processed
+        jsonl, or queue finals — diagnostic history is preserved.
+        """
+        try:
+            if not self.progress.exists():
+                return
+            raw = self.progress.read_text(encoding="utf-8")
+            prev = json.loads(raw)
+            if not isinstance(prev, dict):
+                return
+            cleaned = {k: v for k, v in prev.items()
+                       if k not in self._STALE_TERMINAL_KEYS}
+            # If nothing changed (no stale keys), skip the write to avoid
+            # touching mtime unnecessarily.
+            if cleaned == prev:
+                return
+            cleaned["running"] = False
+            cleaned["job"] = self.job
+            cleaned["reset_at"] = time.time()
+            tmp = self.progress.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(cleaned, ensure_ascii=False),
+                           encoding="utf-8")
+            os.replace(tmp, self.progress)
+        except Exception:
+            pass
 
     def log(self, m):
         try:

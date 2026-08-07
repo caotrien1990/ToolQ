@@ -49,7 +49,7 @@ def _ka_post(url: str, body: bytes, timeout: float) -> bytes:
                "Content-Length": str(len(body)),
                "Connection": "keep-alive"}
     if _KA_CONN is None or _KA_CONN.sock is None:
-        _KA_CONN = _HTTPConnection(h, int(p), timeout=timeout)
+        _KA_CONN = _HTTPConnection(h, int(p), timeout=timeout)  # type: ignore[possibly-unbound]
     try:
         _KA_CONN.request("POST", path, body=body, headers=headers)
         resp = _KA_CONN.getresponse()
@@ -78,6 +78,22 @@ from state_io import atomic_write_json, new_run_id, read_json, state_envelope
 BIN = Path(__file__).resolve().parent
 STATE = LEDGER / "qnight_state.json"
 PY = sys.executable
+
+
+def _semantic_python():
+    """Resolve a project-local interpreter that can execute P5 vector operations."""
+    configured = os.environ.get("QNIGHT_SEMANTIC_PYTHON", "").strip()
+    default = HOME / ".venv_bge_m3" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    candidate = Path(configured) if configured else default
+    if not candidate.is_file():
+        raise RuntimeError(f"Semantic Python not found: {candidate}")
+    probe = subprocess.run(
+        [str(candidate), "-c", "import numpy"], capture_output=True, text=True,
+        timeout=30, creationflags=_hidden_process_flags(),
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(f"Semantic Python cannot import numpy: {candidate}")
+    return str(candidate)
 
 
 def _hidden_process_flags():
@@ -236,31 +252,156 @@ def _load_deferred_raw(path):
     if not path.exists():
         return deferred
     try:
+        f = open(path, encoding="utf-8")
+    except Exception:
+        return deferred
+    with f:
+        for line in f:
+            # WS2 R2 (2026-08-06): parse each record independently so one bad
+            # field (e.g. unparseable next_retry_at) cannot truncate the rest
+            # of the ledger. A record we cannot classify is treated as
+            # deferred (safe default: keep it out of the scheduler).
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            try:
+                # WS2: quarantined groups are permanently excluded regardless of timestamp.
+                if d.get("quarantined"):
+                    for rid in d.get("raw_ids") or []:
+                        try:
+                            deferred.add(int(rid))
+                        except Exception:
+                            pass
+                    continue
+                try:
+                    retry_at = float(d.get("next_retry_at") or 0)
+                except Exception:
+                    # Malformed retry timestamp: treat as deferred (not yet due)
+                    # rather than crashing the whole ledger scan.
+                    retry_at = now + 1
+                if retry_at <= now:
+                    continue
+                for rid in d.get("raw_ids") or []:
+                    try:
+                        deferred.add(int(rid))
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+    return deferred
+
+
+# WS2 2026-08-06: bounded retry / quarantine classification.
+# recoverable (timeout/connection/gateway 5xx) -> retry voi backoff, khong gioi han
+# so lan (transient theo dinh nghia); cooldown 86400 giu nguyen.
+_RECOVERABLE_REASONS = (
+    "kick_timeout", "hermes_timeout", "timeout", "connection", "conn",
+    "gateway", "502", "503", "504", "econn", "socket", "refused",
+    "temporarily", "temporary", "unavailable", "overloaded", "rate_limit",
+)
+# model output invalid / json_corrupt -> retry gioi han MAX_INVALID_ATTEMPTS lan
+# xuyen run roi quarantine (loi nay thuong lap lai voi cung raw -> vo han neu khong chan).
+_INVALID_REASONS = (
+    "json_corrupt", "invalid_json", "json_error", "parse", "malformed",
+    "invalid_phase_result", "invalid output", "schema", "empty_phase_result",
+)
+MAX_INVALID_ATTEMPTS = 3
+
+
+def _classify_reason(reason):
+    r = str(reason or "").lower()
+    if any(k in r for k in _INVALID_REASONS):
+        return "invalid"
+    if any(k in r for k in _RECOVERABLE_REASONS):
+        return "recoverable"
+    # Unknown: treat as recoverable (safe default — bounded by nothing but cooldown),
+    # matching the pre-WS2 unbounded behaviour so we never strand a group silently.
+    return "recoverable"
+
+
+def _prior_attempts(path, raw_ids, reason):
+    """Dem so lan nhom raw_ids nay da fail voi CUNG loai reason (xuyen run).
+    Dung de cap nhat attempt_count/last_failed_at thay vi append ban ghi moi moi 24h.
+
+    WS2 R2 (2026-08-06) — DEFECT 1 fix: so sanh theo NORMALIZED kind
+    (invalid/recoverable), KHONG theo full dynamic reason message. Truoc day
+    3 lan json_corrupt voi suffix khac nhau (json_corrupt: A/B/C) bi coi la 3
+    reason khac nhau -> attempts [1,1,1], khong bao gio quarantine.
+
+    WS2 R2 — DEFECT 2 fix: ton trong field attempt_count cua record cu. Lay
+    max(attempt_count) cua cac record match thay vi chi dem so line, vi 1
+    record co the da gom nhieu attempts tu cac run truoc."""
+    want = frozenset(int(x) for x in raw_ids)
+    kind = _classify_reason(reason)
+    count = 0
+    first_failed = None
+    try:
+        if not path.exists():
+            return 0, first_failed
         for line in open(path, encoding="utf-8"):
             try:
                 d = json.loads(line)
             except Exception:
                 continue
-            if float(d.get("next_retry_at") or 0) <= now:
+            if d.get("quarantined"):
                 continue
-            for rid in d.get("raw_ids") or []:
-                try:
-                    deferred.add(int(rid))
-                except Exception:
-                    pass
+            try:
+                ids = frozenset(int(x) for x in (d.get("raw_ids") or []))
+            except Exception:
+                continue
+            if ids != want:
+                continue
+            # Compare by normalized kind, not by the full dynamic reason text.
+            if _classify_reason(d.get("reason")) != kind:
+                continue
+            # DEFECT 2: respect the stored attempt_count; legacy records
+            # missing the field default to 1 attempt.
+            try:
+                ac = int(d.get("attempt_count") or 1)
+            except Exception:
+                ac = 1
+            if ac > count:
+                count = ac
+            try:
+                fa = float(d.get("first_failed_at") or d.get("failed_at") or 0)
+                if fa and (first_failed is None or fa < first_failed):
+                    first_failed = fa
+            except Exception:
+                pass
     except Exception:
         pass
-    return deferred
+    return count, first_failed
 
 
 def _defer_group(path, raw_ids, reason, cooldown_sec=86400):
+    """WS2 2026-08-06: bounded retry / quarantine.
+    - recoverable: append nhu cu, cooldown 86400, khong cap so lan.
+    - invalid (json_corrupt v.v.): dem attempt xuyen run; sau MAX_INVALID_ATTEMPTS
+      -> quarantine (next_retry_at = +inf tuong duong: dung next_retry_at rat xa +
+      co quarantined=1 de resident/runner khong bao gio chon lai), khong append vo han.
+    Entry cu thieu attempt_count mac dinh attempt=1."""
     try:
+        kind = _classify_reason(reason)
+        prior, first_failed = _prior_attempts(path, raw_ids, reason)
+        attempt = prior + 1
+        now = time.time()
         rec = {
             "raw_ids": list(raw_ids),
             "reason": str(reason or "unknown")[:160],
-            "failed_at": time.time(),
-            "next_retry_at": time.time() + cooldown_sec,
+            "failed_at": now,
+            "last_failed_at": now,
+            "first_failed_at": first_failed or now,
+            "attempt_count": attempt,
+            "kind": kind,
+            "next_retry_at": now + cooldown_sec,
         }
+        if kind == "invalid" and attempt >= MAX_INVALID_ATTEMPTS:
+            rec["quarantined"] = 1
+            # Push next_retry_at far out so neither the resident's deferred filter
+            # nor the runner's _load_deferred_raw ever treats it as retryable again;
+            # the quarantined flag is the durable marker for compact/manual review.
+            rec["next_retry_at"] = now + 10 * 365 * 86400
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
@@ -395,14 +536,14 @@ def _maintenance(db):
 
 def _embed_pending(db):
     """Embed pending semantic vectors and return drain-aware, fail-loud telemetry."""
-    import sys as _sys
     bin_dir = HOME / "bin"
     embed_script = bin_dir / "clm_semantic_embed.py"
     if not embed_script.exists():
         return {"ok": False, "error": "clm_semantic_embed.py not found", "pending_total": 0}
     try:
+        semantic_py = _semantic_python()
         out = subprocess.run(
-            [_sys.executable, str(embed_script), "--db", db, "--index", "--apply", "--limit", "5000"],
+            [semantic_py, str(embed_script), "--db", db, "--index", "--apply", "--limit", "5000"],
             capture_output=True, text=True, timeout=1800,
             creationflags=_hidden_process_flags(),
         )
@@ -417,8 +558,8 @@ def _embed_pending(db):
         except (TypeError, ValueError):
             errors = 1
             stats["error"] = "embed_invalid_errors_count"
-        stats["ok"] = out.returncode == 0 and errors == 0
-        stats["returncode"] = out.returncode
+        stats["ok"] = out.returncode == 0 and errors == 0  # type: ignore[assignment]
+        stats["returncode"] = out.returncode  # type: ignore[assignment]
         if not stats["ok"]:
             stats["error"] = stats.get("error") or (out.stderr or "embed_failed")[-500:]
         return stats
@@ -484,7 +625,7 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
         try:
             payload = dict(cfg)
             payload["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            payload["migrated_from"] = sorted(set(migrated_from))
+            payload["migrated_from"] = sorted(set(migrated_from))  # type: ignore[assignment]
             atomic_write_json(target_path, payload)
         except Exception:
             pass
@@ -1009,7 +1150,7 @@ def main():
         ("p3_rerank", [PY, str(BIN / "clm_qtask_rerank.py"), "--limit-queries", "50"]),
         ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
                       ("report" if args.no_auto_apply else "delete")]),
-        ("p5_embed", [PY, str(HOME / "bin" / "clm_semantic_embed.py"),
+        ("p5_embed", [_semantic_python(), str(HOME / "bin" / "clm_semantic_embed.py"),
                       "--index", "--apply", "--limit", "20000"]),
     ]
     # ensure safe GPU mode (mid) truoc chuoi: full nghet VRAM voi GPG -> model wedge/timeout
@@ -1094,7 +1235,7 @@ def main():
         elif name == "p5_embed":
             results[name] = _embed_pending(str(HOME / "librarian.db"))
         else:
-            run_cmd = list(cmd)
+            run_cmd = list(cmd)  # type: ignore[arg-type]
             if args.release_after and name == "p4_purge" and args.skip_qsleep:
                 run_cmd.append("--release-after")
             job_key = name.split("_")[1] if "_" in name else name

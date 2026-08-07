@@ -252,7 +252,7 @@ def insert_points(raw_id, zone, session_id, ts, points) -> int:
                      qwen_verify_status, vector_eligible, verify_source, qwen_score,
                      qwen_scored_at, migration_batch_id)
                    VALUES (?, ?, '', ?, 'extractive', 0.7, ?, 'pending', 0, ?, 1, ?, ?,
-                     '[]', 'neutral', 1, NULL, 0, 'llm_cloud_backfill', NULL, NULL, 'llm_backfill')""",
+                     '[]', 'neutral', 1, NULL, 0, 'legacy_heuristic', NULL, NULL, 'llm_backfill')""",
                 (raw_id, subj, pt, ev, utc_now(), sids, ts or utc_now()),
             )
             n += 1

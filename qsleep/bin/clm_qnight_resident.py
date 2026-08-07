@@ -108,10 +108,63 @@ def has_work():
         return False
 
 
+def _raw_cols(c):
+    try:
+        return {str(r[1]) for r in c.execute("PRAGMA table_info(raw_turns)")}
+    except Exception:
+        return set()
+
+
+def _table_names(c):
+    return {str(r[0]) for r in c.execute(
+        "SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+
+
+def _dp_cols(c):
+    try:
+        return {str(r[1]) for r in c.execute("PRAGMA table_info(distilled_points)")}
+    except Exception:
+        return set()
+
+
+def distill_pending_count(c, processed, deferred):
+    """DB truth: so raw_turns THUC SU can distill — khop semantics voi
+    clm_qnight_runner._eligible_qsleep_rows() (raw ton tai + chua deleted +
+    NOT EXISTS live distilled_points), tru processed/deferred BO SUNG.
+
+    WS2 fix 2026-08-06: logic cu dem `SELECT id FROM raw_turns` tru
+    processed_clusters.jsonl (file CU chi 1.838 dong) -> bao ~10.7k "pending"
+    trong khi chi ~300 raw that can distill. Bay gio distilled_points la nguon
+    su that chinh; processed_clusters.jsonl chi la exclusion phu (giu nguyen de
+    khong drift voi runner)."""
+    names = _table_names(c)
+    raw_cols = _raw_cols(c)
+    where = []
+    if "deleted_at" in raw_cols:
+        where.append("COALESCE(rt.deleted_at,'')=''")
+    if "distilled_points" in names and "raw_turn_id" in _dp_cols(c):
+        dp_live = "COALESCE(dp.deleted_at,'')=''" if "deleted_at" in _dp_cols(c) else "1=1"
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM distilled_points dp "
+            "WHERE dp.raw_turn_id=rt.id AND %s)" % dp_live)
+    sql = "SELECT rt.id FROM raw_turns rt" + (
+        (" WHERE " + " AND ".join(where)) if where else "")
+    n = 0
+    for (rid,) in c.execute(sql):
+        try:
+            i = int(rid)
+        except Exception:
+            continue
+        if i in processed or i in deferred:
+            continue
+        n += 1
+    return n
+
+
 def distill_pending():
     """C-A bridge: dem raw_turns CHUA distill (folder-watcher ingest xong la nam day).
-    Logic loc y het run_qsleep_loop (clm_qnight_runner.py): loai raw da co trong
-    processed_clusters.jsonl (dong QSleep, khong job_type) + deferred failed-groups."""
+    DB truth (xem distill_pending_count); processed_clusters.jsonl + deferred failed-groups
+    chi la exclusion BO SUNG — khong phai nguon su that chinh (WS2 2026-08-06)."""
     try:
         processed = set()
         pc = LED / "processed_clusters.jsonl"
@@ -138,17 +191,38 @@ def distill_pending():
                     d = json.loads(line)
                 except Exception:
                     continue
-                if float(d.get("next_retry_at") or 0) <= now:
-                    continue
-                for rid in d.get("raw_ids") or []:
+                # WS2 R2 (2026-08-06) — RISK 4 fix: parse each record
+                # independently so one bad field (e.g. unparseable
+                # next_retry_at) cannot cut off the rest of the ledger.
+                try:
+                    # WS2: quarantined groups are permanently excluded regardless of timestamp.
+                    if d.get("quarantined"):
+                        for rid in d.get("raw_ids") or []:
+                            try:
+                                deferred.add(int(rid))
+                            except Exception:
+                                pass
+                        continue
                     try:
-                        deferred.add(int(rid))
+                        retry_at = float(d.get("next_retry_at") or 0)
                     except Exception:
-                        pass
+                        # Malformed retry timestamp: treat as deferred (not yet
+                        # due) rather than crashing the whole ledger scan.
+                        retry_at = now + 1
+                    if retry_at <= now:
+                        continue
+                    for rid in d.get("raw_ids") or []:
+                        try:
+                            deferred.add(int(rid))
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
         c = sqlite3.connect(DB, timeout=20)
-        ids = [r[0] for r in c.execute("SELECT id FROM raw_turns")]
-        c.close()
-        return sum(1 for i in ids if i not in processed and i not in deferred)
+        try:
+            return distill_pending_count(c, processed, deferred)
+        finally:
+            c.close()
     except Exception:
         return 0
 
@@ -217,7 +291,7 @@ def _recover_gen_circuit():
     except Exception:
         return
     try:
-        body = json.dumps({"model": "deepseek-v4-flash", "reasoning_effort": "none",
+        body = json.dumps({"model": "ltnai/deepseek/deepseek-v4-flash", "reasoning_effort": "none",
                            "max_tokens": 16, "messages": [{"role": "user", "content": "ping"}]}).encode()
         urllib.request.urlopen(urllib.request.Request(
             "http://127.0.0.1:8090/v1/chat/completions", data=body,
