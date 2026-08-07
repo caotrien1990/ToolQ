@@ -45,13 +45,14 @@ class FakeTransport:
     """Scripted (status, headers, body) responses keyed by (method, path suffix)."""
 
     def __init__(self):
-        self.routes = {}
-        self.calls = []
+        self.routes: dict[tuple[str, str], tuple[int, dict[str, str], object]] = {}
+        self.calls: list[tuple[str, str]] = []
 
     def set(self, method, suffix, status, body, headers=None):
         self.routes[(method, suffix)] = (status, headers or {}, body)
 
-    def __call__(self, method, url, headers, body, timeout):
+    def __call__(self, method: str, url: str, headers: dict[str, str],
+                 body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
         self.calls.append((method, url))
         for (m, suffix), resp in self.routes.items():
             if m == method and url.endswith(suffix):
@@ -60,7 +61,7 @@ class FakeTransport:
                     payload = payload()
                 if isinstance(payload, (dict, list)):
                     payload = json.dumps(payload).encode("utf-8")
-                return status, hdrs, payload
+                return status, hdrs, payload  # type: ignore[return-value]
         return 404, {}, b'{"error":"no route"}'
 
 
@@ -157,6 +158,25 @@ class TestCircuit(unittest.TestCase):
         brk.record_success()                         # any success resets the auth counter
         self.assertEqual(brk.consecutive_auth, 0)
 
+    def test_snapshot_exposes_auth_streak_and_success_resets_after_cooldown(self):
+        t = [0.0]
+        brk = cb.CircuitBreaker(auth_cooldown_sec=20, auth_hard_threshold=3,
+                                clock=lambda: t[0])
+        brk.record_failure(cb.AUTH)
+        self.assertEqual(brk.snapshot()["consecutive_auth"], 1)
+        brk.record_failure(cb.RATE_LIMITED)
+        self.assertEqual(brk.snapshot()["consecutive_auth"], 1)
+
+        t[0] = 21.0
+        self.assertTrue(brk.allow_request())
+        brk.record_success()
+        self.assertEqual(brk.snapshot()["consecutive_auth"], 0)
+
+        brk.record_failure(cb.AUTH)
+        previous = brk.reset()
+        self.assertEqual(previous["consecutive_auth"], 1)
+        self.assertEqual(brk.snapshot()["consecutive_auth"], 0)
+
     def test_transient_threshold_and_halfopen(self):
         t = [0.0]
         brk = cb.CircuitBreaker(transient_threshold=3, cooldown_sec=60, clock=lambda: t[0])
@@ -242,6 +262,22 @@ class TestLTNAIClient(unittest.TestCase):
         res = cli.list_models()
         self.assertFalse(res.ok)
         self.assertEqual(res.kind, "rate_limited")
+
+    def test_markerless_or_generic_401_is_rate_limited_without_auth_streak(self):
+        # Shared proxies can emit markerless/generic 401 responses under load. Their
+        # status alone must not poison the auth circuit or increment its hard-latch streak.
+        for body in (b"", {"error": "upstream request failed"}):
+            with self.subTest(body=body):
+                tr = FakeTransport()
+                tr.set("GET", "/models", 401, body)
+                res = self._client(tr, retries=0).list_models()
+                self.assertFalse(res.ok)
+                self.assertEqual(res.kind, "rate_limited")
+
+                brk = cb.CircuitBreaker()
+                brk.record_failure(res.kind)
+                self.assertTrue(brk.allow_request())
+                self.assertEqual(brk.consecutive_auth, 0)
 
     def test_5xx_bounded_retries(self):
         tr = FakeTransport()

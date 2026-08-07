@@ -95,17 +95,32 @@ class LTNAIClient:
 
     def _classify(self, status: int, body: bytes = b"") -> str:
         if status in (401, 403):
-            # Shared proxies frequently return 401/403 UNDER LOAD for what is really a
-            # throttle. Inspect the body: if it reads like a rate limit, classify it as
-            # rate_limited (backoff, never opens the circuit) instead of a hard auth
-            # failure. A genuine bad-credential body carries none of these markers, so it
-            # still classifies as auth.
+            # Shared proxies return 401/403 for THREE distinct upstream causes. The body
+            # marker decides the class; the status alone is NOT authoritative under load.
             text = body[:400].decode("utf-8", "replace").lower()
+            # (1) Throttle disguised as 401/403 -> retriable, NEVER opens the circuit.
             if any(k in text for k in ("rate limit", "ratelimit", "rate_limit", "too many",
                                        "quota", "overload", "throttl", "capacity",
                                        "server busy", "busy", "try again", "temporarily")):
                 return "rate_limited"
-            return "auth"
+            # (2) Genuine credential/quota/policy failure -> hard auth, opens the circuit.
+            #     Only an explicit credential/quota marker is authoritative: a shared proxy
+            #     under load emits 401/403 with an empty or generic body, which must NOT be
+            #     treated as a dead key. Keep this list strict so real bad credentials
+            #     ("bad key", "expired", "invalid token", ...) still hard-fail.
+            if any(k in text for k in ("bad key", "invalid key", "invalid api key",
+                                       "incorrect api key", "wrong key", "api key",
+                                       "invalid token", "bad token", "expired",
+                                       "revoked", "unauthorized", "authentication",
+                                       "forbidden", "permission", "credential",
+                                       "not allowed", "access denied", "billing",
+                                       "insufficient", "policy")):
+                return "auth"
+            # (3) Markerless 401/403 == load-induced blip from the shared proxy. It is
+            #     transient, not a dead credential: classify as rate_limited so the caller
+            #     backs off and retries and the circuit stays closed. A genuinely-bad key
+            #     is persistent AND carries a (2) marker, so it is still caught above.
+            return "rate_limited"
         if status == 429:
             return "rate_limited"
         if status >= 500 or status == 0:

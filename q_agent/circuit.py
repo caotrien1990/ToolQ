@@ -152,6 +152,7 @@ class CircuitBreaker:
                 "state": self.state,
                 "reason": self.reason,
                 "consecutive_transient": self.consecutive_transient,
+                "consecutive_auth": self.consecutive_auth,
                 "cooldown_remaining_sec": (
                     max(0.0, round(self.open_until - self._clock(), 1))
                     if self.open_until is not None else None),
