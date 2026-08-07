@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Bootstrap git hooks after a fresh clone.
+#
+# The shazam pre-commit hook (.githooks/pre-commit) is repo-tracked, but
+# core.hooksPath is local git config and is NOT tracked, so a fresh clone
+# silently runs no hook until setup is run once. This script is idempotent:
+# safe to re-run; it only touches the local repo it lives in.
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Confirm this script belongs to a real git work tree -- refuse to write
+# config into an unrelated repository the caller happened to cd into.
+repo_root="$(git -C "${REPO_ROOT}" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "${repo_root}" ]; then
+  echo "[githooks setup] FAIL: ${REPO_ROOT} is not inside a git work tree." >&2
+  exit 1
+fi
+# Require the hook file to live under the resolved root so a misplaced script
+# still fails rather than configuring an unrelated repository.
+if [ ! -f "${REPO_ROOT}/.githooks/pre-commit" ]; then
+  echo "[githooks setup] FAIL: ${REPO_ROOT}/.githooks/pre-commit missing." >&2
+  exit 1
+fi
+
+# Point git at the tracked hooks directory (idempotent -- same value re-set).
+git -C "${REPO_ROOT}" config core.hooksPath .githooks
+
+hooks_path="$(git -C "${REPO_ROOT}" config --local core.hooksPath || true)"
+if [ "${hooks_path}" != ".githooks" ]; then
+  echo "[githooks setup] FAIL: core.hooksPath='${hooks_path}', expected '.githooks'." >&2
+  exit 1
+fi
+
+# The durability contract: the hook is tracked by the repo ("shazam" string
+# present) so a pi-shazam reinstall detects and skips it instead of
+# overwriting. Guard that contract here.
+if ! grep -q "shazam" "${REPO_ROOT}/.githooks/pre-commit"; then
+  echo "[githooks setup] FAIL: pre-commit does not contain 'shazam' marker." >&2
+  exit 1
+fi
+
+# Restore the executable bit if a non-git transport (zip, some CI snapshots)
+# stripped it; no-op when the bit is already set, so the script stays idempotent.
+if [ ! -x "${REPO_ROOT}/.githooks/pre-commit" ]; then
+  chmod +x "${REPO_ROOT}/.githooks/pre-commit" 2>/dev/null || true
+fi
+if [ ! -x "${REPO_ROOT}/.githooks/pre-commit" ]; then
+  echo "[githooks setup] FAIL: .githooks/pre-commit is not executable and chmod failed." >&2
+  exit 1
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "[githooks setup] FAIL: node not on PATH; pre-commit shebang requires it." >&2
+  exit 1
+fi
+
+echo "[githooks setup] OK: core.hooksPath=.githooks; shazam pre-commit hook resolved and executable."
+exit 0

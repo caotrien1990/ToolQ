@@ -1,0 +1,6 @@
+# Hook scripts must keep LF even on Windows checkouts (bash fails on CRLF).
+# The .cmd shim is the Windows-side entry point and must keep CRLF (cmd.exe).
+.gitattributes text eol=lf
+.githooks/setup text eol=lf
+.githooks/pre-commit text eol=lf
+.githooks/setup.cmd text eol=crlf
