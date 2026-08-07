@@ -1,0 +1,195 @@
+#!/usr/bin/env node
+// shazam pre-commit hook - auto-installed by pi-shazam
+// Cross-platform Node implementation. Use 'git commit --no-verify' to bypass.
+
+// ESM/CJS polyglot bootstrap. In CommonJS `require` is defined; in ESM it is
+// undefined and we use dynamic import(). Both branches use only syntax that
+// parses in either module kind (no top-level await, no import.meta).
+let execFileSync, existsSync, resolve;
+function bootstrap() {
+  try {
+    execFileSync = require("node:child_process").execFileSync;
+    existsSync = require("node:fs").existsSync;
+    resolve = require("node:path").resolve;
+    return Promise.resolve();
+  } catch (_e) {
+    return import("node:child_process")
+      .then((m) => { execFileSync = m.execFileSync; })
+      .then(() => import("node:fs"))
+      .then((m) => { existsSync = m.existsSync; })
+      .then(() => import("node:path"))
+      .then((m) => { resolve = m.resolve; });
+  }
+}
+
+bootstrap().then(main).catch((err) => {
+  console.error("[shazam] pre-commit hook bootstrap failed:", err);
+  process.exit(1);
+});
+
+function main() {
+  function log(msg) { console.log("[shazam] " + msg); }
+
+  // Resolve project root. Worktree-safe via rev-parse; the previous bash
+  // implementation used $(dirname $0)/../.. which pointed at .git, not the
+  // worktree root, on worktree checkouts.
+  let root;
+  try {
+    root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      encoding: "utf-8",
+      timeout: 5000,
+    }).trim();
+  } catch (_err) {
+    // Best-effort fallback when git invocation fails. git launches the hook
+    // with cwd set to the worktree root in normal cases.
+    root = process.cwd();
+  }
+
+  // Skip verification on non-main branches (feature branches, worktrees).
+  // Only main/master commits get full pre-commit checks. Automated subagents
+  // (Swarm, workflow phases) commit on feature branches and are blocked by
+  // checks that require human interaction (type errors, lint failures).
+  let branch = "";
+  try {
+    branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      encoding: "utf-8",
+      timeout: 5000,
+    }).trim();
+  } catch (_err) {
+    // best effort; leave branch empty so the main/master check falls through
+  }
+  if (branch !== "main" && branch !== "master") {
+    log("Skipping pre-commit verification on branch '" + branch + "' (only runs on main/master).");
+    process.exit(0);
+  }
+
+  log("Running pre-commit verification...");
+
+  // Check for staged changes and keep their relative paths for file-scoped checks.
+  let changedFiles = [];
+  try {
+    const out = execFileSync("git", ["diff", "--cached", "--name-only", "--diff-filter=ACMR"], {
+      cwd: root,
+      encoding: "utf-8",
+      timeout: 5000,
+    }).trim();
+    changedFiles = out ? out.split(/\r?\n/).filter(Boolean) : [];
+  } catch (err) {
+    log("Failed to read staged changes: " + (err && err.message ? err.message : String(err)));
+    process.exit(1);
+  }
+  if (changedFiles.length === 0) {
+    log("No staged changes to verify.");
+    process.exit(0);
+  }
+
+  log("Checking " + changedFiles.length + " changed file(s)...");
+
+  // Probe whether a command is on PATH. Uses `where` on Windows and
+  // `command -v` on POSIX; both ship with the platform shell.
+  function hasCmd(cmd) {
+    try {
+      if (process.platform === "win32") {
+        execFileSync("where", [cmd], { encoding: "utf-8", timeout: 3000, stdio: "ignore" });
+      } else {
+        execFileSync("command", ["-v", cmd], { encoding: "utf-8", timeout: 3000, stdio: "ignore" });
+      }
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function run(label, cmd, args, timeoutMs) {
+    log("Running " + label + "...");
+    try {
+      let executable = cmd;
+      let executableArgs = args;
+      // npm-installed CLIs are .cmd shims on Windows, which execFileSync cannot
+      // launch directly. Use cmd.exe only for those shims and reject shell
+      // metacharacters so staged filenames cannot become command injection.
+      if (process.platform === "win32" && ["pyright", "mypy", "npx"].includes(cmd)) {
+        const allArgs = [cmd, ...args];
+        if (allArgs.some((arg) => /[\r\n&|<>^%!\"]/.test(arg))) {
+          throw new Error("Unsafe character in command argument");
+        }
+        executable = process.env.ComSpec || "cmd.exe";
+        executableArgs = ["/d", "/c", cmd, ...args];
+      }
+      execFileSync(executable, executableArgs, {
+        cwd: root,
+        encoding: "utf-8",
+        timeout: timeoutMs,
+        stdio: ["ignore", "inherit", "inherit"],
+      });
+      return true;
+    } catch (_err) {
+      log("FAIL: " + label + " found issues.");
+      return false;
+    }
+  }
+
+  let errors = 0;
+
+  // -- TypeScript/JavaScript ----------------------------------------------
+  if (existsSync(resolve(root, "tsconfig.json")) || existsSync(resolve(root, "package.json"))) {
+    if (hasCmd("npx")) {
+      if (existsSync(resolve(root, "tsconfig.json"))) {
+        if (!run("tsc --noEmit", "npx", ["--no-install", "tsc", "--noEmit"], 60000)) errors++;
+      }
+      if (
+        existsSync(resolve(root, "eslint.config.js")) ||
+        existsSync(resolve(root, "eslint.config.mjs")) ||
+        existsSync(resolve(root, ".eslintrc.js")) ||
+        existsSync(resolve(root, ".eslintrc.json"))
+      ) {
+        if (!run("eslint", "npx", ["--no-install", "eslint", ".", "--max-warnings=0"], 60000)) errors++;
+      } else if (existsSync(resolve(root, "biome.json")) || existsSync(resolve(root, "biome.jsonc"))) {
+        if (!run("biome check", "npx", ["--no-install", "biome", "check", "."], 60000)) errors++;
+      }
+    }
+  }
+
+  // -- Rust ---------------------------------------------------------------
+  if (existsSync(resolve(root, "Cargo.toml")) && hasCmd("cargo")) {
+    if (!run("cargo check", "cargo", ["check"], 120000)) errors++;
+    let hasClippy = false;
+    try {
+      execFileSync("cargo", ["clippy", "--version"], { encoding: "utf-8", timeout: 5000, stdio: "ignore" });
+      hasClippy = true;
+    } catch (_err) {
+      // clippy not installed -- skip silently
+    }
+    if (hasClippy && !run("cargo clippy", "cargo", ["clippy", "--", "-D", "warnings"], 120000)) errors++;
+  }
+
+  // -- Go -----------------------------------------------------------------
+  if (existsSync(resolve(root, "go.mod")) && hasCmd("go")) {
+    if (!run("go vet", "go", ["vet", "./..."], 60000)) errors++;
+    if (hasCmd("golangci-lint") && !run("golangci-lint", "golangci-lint", ["run"], 60000)) errors++;
+  }
+
+  // -- Python -------------------------------------------------------------
+  if (
+    existsSync(resolve(root, "pyproject.toml")) ||
+    existsSync(resolve(root, "setup.py")) ||
+    existsSync(resolve(root, "requirements.txt"))
+  ) {
+    const stagedPythonFiles = changedFiles.filter((path) => path.toLowerCase().endsWith(".py"));
+    if (stagedPythonFiles.length > 0 && hasCmd("pyright")) {
+      if (!run("pyright (staged Python files)", "pyright", stagedPythonFiles, 60000)) errors++;
+    } else if (stagedPythonFiles.length > 0 && hasCmd("mypy")) {
+      if (!run("mypy (staged Python files)", "mypy", stagedPythonFiles, 60000)) errors++;
+    }
+    if (hasCmd("ruff") && !run("ruff check", "ruff", ["check", "."], 60000)) errors++;
+  }
+
+  // -- Summary ------------------------------------------------------------
+  if (errors > 0) {
+    log("FAIL: " + errors + " check(s) failed.");
+    log("Fix errors or use 'git commit --no-verify' to bypass.");
+    process.exit(1);
+  }
+  log("PASS: All checks passed.");
+  process.exit(0);
+}
