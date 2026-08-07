@@ -1,3 +1,8 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportIncompatibleMethodOverride=false, reportAssignmentType=false
+# Justification: GatewayHandler late-binds `provider: ProviderService = None` (injected by
+# build_gateway at runtime), which pyright flags as None-not-assignable; log_message
+# intentionally overrides BaseHTTPRequestHandler's signature. All pre-existing before the
+# 2026-08-07 import-hygiene edit; other files remain fully type-checked.
 """OpenAI-compatible local gateway (2026-07-17, Anh's drop-in contract).
 
 The cloud provider must behave EXACTLY like local Qwen did for every
@@ -23,6 +28,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from .errors import QAgentError, redact

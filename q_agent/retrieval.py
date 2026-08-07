@@ -50,7 +50,7 @@ class HTTPLegacyRetrieval:
         try:
             data = self.transport(self.base_url + "/query", payload, self.timeout)
         except Exception as exc:
-            raise RetrievalUnavailable(f"legacy retrieval unreachable: {exc}")
+            raise RetrievalUnavailable(f"legacy retrieval unreachable: {exc}") from exc
         if not isinstance(data, dict) or not data.get("ok", False):
             raise RetrievalUnavailable(
                 f"legacy retrieval error: {str(data)[:200] if data else 'empty response'}")

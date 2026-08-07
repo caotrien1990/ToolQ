@@ -87,7 +87,7 @@ class ConfigStore:
                 try:
                     raw = json.loads(self.path.read_text(encoding="utf-8"))
                 except (OSError, ValueError) as exc:
-                    raise QAgentError(CONFIG_INVALID, f"config.json unreadable: {exc}")
+                    raise QAgentError(CONFIG_INVALID, f"config.json unreadable: {exc}") from exc
                 if not isinstance(raw, dict):
                     raise QAgentError(CONFIG_INVALID, "config.json must hold an object")
                 cfg.update(raw)

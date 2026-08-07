@@ -52,7 +52,7 @@ class BGEClient:
         try:
             data = self.transport(self.base_url + "/embedding", {"input": text}, self.timeout)
         except Exception as exc:
-            raise QAgentError(BGE_UNAVAILABLE, f"embedding call failed: {exc}")
+            raise QAgentError(BGE_UNAVAILABLE, f"embedding call failed: {exc}") from exc
         vec = _extract_vector(data)
         if vec is None:
             raise QAgentError(BGE_UNAVAILABLE, "embedding response had no vector")
