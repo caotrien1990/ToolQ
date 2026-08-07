@@ -109,7 +109,7 @@ def extract_points_obj(content: str) -> dict | None:
     last_good = None
     for m in re.finditer(r"\{\s*\"points\"\s*:", text):
         blob = _balanced_json_object(text, m.start())
-        obj = _try_parse(blob)
+        obj = _try_parse(blob or "")
         if obj is not None and "points" in obj:
             last_good = obj
     if last_good is not None:
@@ -118,7 +118,7 @@ def extract_points_obj(content: str) -> dict | None:
     # 3) whole-text direct parse (pure JSON response)
     brace = text.find("{")
     if brace >= 0:
-        obj = _try_parse(_balanced_json_object(text, brace))
+        obj = _try_parse(_balanced_json_object(text, brace) or "")
         if obj is not None and "points" in obj:
             return obj
     return None
@@ -138,31 +138,55 @@ def connect(readonly=False):
     return conn
 
 
+def _atomic_write_json(path: str, payload) -> None:
+    """Durably replace a JSON checkpoint so interruption cannot leave a partial file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, sort_keys=True)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
 def load_empty() -> set:
     try:
-        return set(json.load(open(EMPTY_LEDGER, encoding="utf-8")))
+        with open(EMPTY_LEDGER, encoding="utf-8") as fh:
+            return set(json.load(fh))
     except Exception:
         return set()
 
 
 def save_empty(s: set) -> None:
+    _atomic_write_json(EMPTY_LEDGER, sorted(s))
+
+
+def load_checkpoint(path: str = PROGRESS) -> dict:
     try:
-        json.dump(sorted(s), open(EMPTY_LEDGER, "w", encoding="utf-8"))
-    except Exception:
-        pass
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("checkpoint must be an object")
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError):
+        data = {}
+    completed = data.get("completed_raw_ids", [])
+    data["completed_raw_ids"] = sorted({int(raw_id) for raw_id in completed})
+    data.setdefault("chunks_completed", 0)
+    data.setdefault("processed", len(data["completed_raw_ids"]))
+    data.setdefault("points_inserted", 0)
+    data.setdefault("raw_with_points", 0)
+    data.setdefault("errors", 0)
+    return data
 
 
-def write_progress(d: dict) -> None:
-    try:
-        d["updated_at"] = utc_now()
-        tmp = PROGRESS + ".tmp"
-        json.dump(d, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-        os.replace(tmp, PROGRESS)
-    except Exception:
-        pass
+def write_progress(d: dict, path: str = PROGRESS) -> None:
+    payload = dict(d)
+    payload["updated_at"] = utc_now()
+    _atomic_write_json(path, payload)
 
 
-def load_batch(empty: set, limit: int):
+def load_batch(empty: set, limit: int, completed: set | None = None):
+    completed = completed or set()
     conn = connect(readonly=True)
     try:
         rows = conn.execute(
@@ -174,11 +198,11 @@ def load_batch(empty: set, limit: int):
                                 WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='')
                  AND LENGTH(COALESCE(rt.user_prompt,'')||COALESCE(rt.assistant_response,'')) >= ?
                ORDER BY rt.id DESC LIMIT ?""",
-            (MIN_LEN, limit + len(empty)),
+            (MIN_LEN, limit + len(empty) + len(completed)),
         ).fetchall()
     finally:
         conn.close()
-    return [r for r in rows if r[0] not in empty][:limit]
+    return [r for r in rows if r[0] not in empty and r[0] not in completed][:limit]
 
 
 def llm_points(text: str, model_hdr: str | None):
@@ -244,15 +268,46 @@ def insert_points(raw_id, zone, session_id, ts, points) -> int:
         conn.close()
 
 
+def _arg_value(name: str, default):
+    if name not in sys.argv:
+        return default
+    try:
+        return sys.argv[sys.argv.index(name) + 1]
+    except (IndexError, ValueError):
+        raise SystemExit(f"{name} requires a value")
+
+
 def main():
-    limit_total = int(sys.argv[sys.argv.index("--max") + 1]) if "--max" in sys.argv else 10 ** 9
+    limit_total = int(_arg_value("--max", 10 ** 9))
+    chunk_size = int(_arg_value("--chunk-size", 8))
+    checkpoint_path = os.path.abspath(_arg_value("--checkpoint", PROGRESS))
+    if chunk_size < 1:
+        raise SystemExit("--chunk-size must be >= 1")
+
     empty = load_empty()
-    stats = {"started_at": utc_now(), "processed": 0, "points_inserted": 0,
-             "empty": len(empty), "errors": 0, "raw_with_points": 0, "running": True}
-    write_progress(stats)
+    checkpoint = load_checkpoint(checkpoint_path)
+    completed = set(checkpoint["completed_raw_ids"])
+    stats = {
+        "started_at": checkpoint.get("started_at") or utc_now(),
+        "resumed_at": utc_now() if completed else None,
+        "processed": int(checkpoint.get("processed", len(completed))),
+        "points_inserted": int(checkpoint.get("points_inserted", 0)),
+        "empty": len(empty),
+        "errors": int(checkpoint.get("errors", 0)),
+        "raw_with_points": int(checkpoint.get("raw_with_points", 0)),
+        "chunks_completed": int(checkpoint.get("chunks_completed", 0)),
+        "completed_raw_ids": sorted(completed),
+        "chunk_size": chunk_size,
+        "checkpoint_path": checkpoint_path,
+        "running": True,
+    }
+    write_progress(stats, checkpoint_path)
+
+    processed_this_run = 0
     idle_rounds = 0
-    while stats["processed"] < limit_total:
-        batch = load_batch(empty, 15)
+    while processed_this_run < limit_total:
+        request_size = min(chunk_size, limit_total - processed_this_run)
+        batch = load_batch(empty, request_size, completed)
         if not batch:
             idle_rounds += 1
             if idle_rounds >= 2:
@@ -260,9 +315,8 @@ def main():
             time.sleep(30)
             continue
         idle_rounds = 0
+        completed_in_chunk = 0
         for raw_id, zone, session_id, ts, up, ar in batch:
-            if stats["processed"] >= limit_total:
-                break
             text = (up + "\n" + ar).strip()
             pts = None
             for attempt in range(2):
@@ -272,10 +326,11 @@ def main():
                 except Exception:
                     if attempt == 1:
                         stats["errors"] += 1
-                        pts = None
-                    time.sleep(3)
+                    else:
+                        time.sleep(3)
             if pts is None:
-                continue  # transient failure -> retry on a later pass
+                write_progress(stats, checkpoint_path)
+                continue  # transient failure: raw_id is deliberately not checkpointed
             if pts:
                 try:
                     n = insert_points(raw_id, zone, session_id, ts, pts)
@@ -283,20 +338,32 @@ def main():
                     stats["raw_with_points"] += 1
                 except Exception:
                     stats["errors"] += 1
+                    write_progress(stats, checkpoint_path)
                     continue
             else:
                 empty.add(raw_id)
                 stats["empty"] = len(empty)
-                if len(empty) % 20 == 0:
-                    save_empty(empty)
+                save_empty(empty)
+
+            # Commit the checkpoint only after the durable DB/empty-ledger outcome.
+            completed.add(raw_id)
+            stats["completed_raw_ids"] = sorted(completed)
             stats["processed"] += 1
-            if stats["processed"] % 5 == 0:
-                write_progress(stats)
+            processed_this_run += 1
+            completed_in_chunk += 1
+            write_progress(stats, checkpoint_path)
             time.sleep(0.5)
+
+        if completed_in_chunk == len(batch):
+            stats["chunks_completed"] += 1
+            write_progress(stats, checkpoint_path)
+        elif completed_in_chunk == 0:
+            time.sleep(3)
+
     save_empty(empty)
     stats["running"] = False
     stats["finished_at"] = utc_now()
-    write_progress(stats)
+    write_progress(stats, checkpoint_path)
     print(json.dumps(stats, ensure_ascii=False))
 
 

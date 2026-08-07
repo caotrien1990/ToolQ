@@ -129,6 +129,19 @@ try {
     exit 3
   }
 
+  try {
+    $qHome = Join-Path $Home2 'q_agent'
+    $qPyw  = Join-Path $env:APPDATA 'uv\python\cpython-3.11-windows-x86_64-none\pythonw.exe'
+    if (-not (Test-Path -LiteralPath $qPyw)) { $qPyw = 'pythonw.exe' }
+    $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'
+    $qArgs = '-m q_agent --home "' + $qHome + '" --port 8092'
+    $qProc = Start-Process -FilePath $qPyw -ArgumentList $qArgs -WorkingDirectory $Home2 -WindowStyle Hidden -PassThru
+    Log "q_agent launched detached pid=$($qProc.Id)"
+    $qReady = $false
+    for ($j = 0; $j -lt 40; $j++) { Start-Sleep -Seconds 1; try { $qh = Invoke-RestMethod -Uri 'http://127.0.0.1:8090/health' -TimeoutSec 2; if ($qh -and $qh.ok) { $qReady = $true; break } } catch { } }
+    if ($qReady) { Log 'q_agent :8090 ready' } else { Log 'WARNING q_agent :8090 not ready 40s' }
+  } catch { Log "WARNING q_agent relaunch failed: $($_.Exception.Message)" }
+
   Log 'runner health ready; releasing single-flight mutex'
   exit 0
 } catch {
