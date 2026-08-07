@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import sqlite3
 import sys
 import time
@@ -63,13 +64,17 @@ def llm_same(url, pa, pb, timeout=120):
     req = _u.Request(url, data=body, headers=headers, method="POST")
     _attempts = 5
     txt = None
+    _last_exc = None
     for _a in range(_attempts):
         try:
             txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode(
                 "utf-8", errors="replace"))["choices"][0]["message"]["content"]
             break
         except _ue.HTTPError as _e:
+            # HTTP status received. Retry only for transient/5xx/rate-limit;
+            # 4xx other than 401/429 is non-transient and must not retry.
             _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
+            _last_exc = _e
             if not _retryable or _a >= _attempts - 1:
                 raise
             _retry_after = _e.headers.get("Retry-After") if _e.headers else None
@@ -81,7 +86,22 @@ def llm_same(url, pa, pb, timeout=120):
             else:
                 _delay = min(12.0, 3.0 * (_a + 1))
             time.sleep(_delay)
+        except (_ue.URLError, TimeoutError, socket.timeout, ConnectionError,
+                ConnectionResetError, ConnectionAbortedError,
+                ConnectionRefusedError, BrokenPipeError) as _e:
+            # Transient transport failure: gateway down/timeout/circuit
+            # half-open reset/DNS. Retry with bounded exponential backoff.
+            _last_exc = _e
+            if _a >= _attempts - 1:
+                raise
+            _delay = min(12.0, 3.0 * (_a + 1))
+            time.sleep(_delay)
     if txt is None:
+        if _last_exc is not None:
+            raise RuntimeError(
+                "dedup llm_same: no response after %d attempts (last=%s: %s)"
+                % (_attempts, type(_last_exc).__name__, str(_last_exc)[:120])
+            ) from _last_exc
         raise RuntimeError("dedup llm_same: no response after retries")
     matches = re.findall(r"\b(YES|NO)\b", txt.upper())
     return bool(matches) and matches[-1] == "YES"

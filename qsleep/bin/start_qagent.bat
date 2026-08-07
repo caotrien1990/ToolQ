@@ -17,8 +17,8 @@ set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 start "q-agent" /b /D "%Q_ABS%" "%PYW%" -m q_agent --home "%Q_ABS%\q_agent" --port 8092
 REM 2026-07-11 pattern: ping thay timeout (khong can console stdin); preflight
-REM (BGE probe + lease recovery) co the ~5-8s, cho toi 12s.
-for /L %%i in (1,1,6) do (
+REM (BGE probe + lease recovery); 2026-08-07: widen readiness 12s -> ~30s for slow cold start.
+for /L %%i in (1,1,15) do (
     ping -n 3 127.0.0.1 >nul
     netstat -ano | findstr ":8092 " | findstr "LISTENING" >nul 2>&1
     if not errorlevel 1 (
@@ -26,5 +26,5 @@ for /L %%i in (1,1,6) do (
         exit /b 0
     )
 )
-echo [q-agent] WARNING: chua listening sau ~12s - kiem tra python env / log
+echo [q-agent] WARNING: chua listening sau ~30s - kiem tra python env / log
 exit /b 1

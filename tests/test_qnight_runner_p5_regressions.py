@@ -75,6 +75,39 @@ def test_invalid_or_error_phase_telemetry_fails_loud(raw, expected_error):
     assert runner._phase_failed(payload) is True
 
 
+def test_semantic_python_prefers_project_venv_with_numpy(monkeypatch, tmp_path):
+    """P5 uses its NumPy-capable project venv, not the resident interpreter."""
+    suffix = Path("Scripts/python.exe") if runner.os.name == "nt" else Path("bin/python")
+    semantic_python = tmp_path / ".venv_bge_m3" / suffix
+    semantic_python.parent.mkdir(parents=True)
+    semantic_python.touch()
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.delenv("QNIGHT_SEMANTIC_PYTHON", raising=False)
+    monkeypatch.setattr(runner, "HOME", tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    assert runner._semantic_python() == str(semantic_python)
+    assert calls == [[str(semantic_python), "-c", "import numpy"]]
+
+
+def test_semantic_python_override_fails_loud_without_numpy(monkeypatch, tmp_path):
+    semantic_python = tmp_path / "python.exe"
+    semantic_python.touch()
+    monkeypatch.setenv("QNIGHT_SEMANTIC_PYTHON", str(semantic_python))
+    monkeypatch.setattr(
+        runner.subprocess, "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="missing numpy"),
+    )
+
+    with pytest.raises(RuntimeError, match="cannot import numpy"):
+        runner._semantic_python()
+
+
 def test_embed_pending_parses_full_multiline_json(monkeypatch):
     """P5 runner must parse the complete pretty-printed CLI payload, not its last brace."""
     stdout = "embed trace\n" + json.dumps(
@@ -88,11 +121,14 @@ def test_embed_pending_parses_full_multiline_json(monkeypatch):
         },
         indent=2,
     )
-    monkeypatch.setattr(
-        runner.subprocess,
-        "run",
-        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=stdout, stderr=""),
-    )
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(runner, "_semantic_python", lambda: "semantic-python")
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
 
     result = runner._embed_pending(":memory:")
 
@@ -101,6 +137,7 @@ def test_embed_pending_parses_full_multiline_json(monkeypatch):
     assert result["remaining"] == 7
     assert result["incomplete"] is True
     assert result["drained"] is False
+    assert commands[0][0] == "semantic-python"
 
 
 @pytest.mark.parametrize(
@@ -126,6 +163,7 @@ def test_embed_pending_parses_full_multiline_json(monkeypatch):
 )
 def test_embed_pending_rejects_invalid_or_error_telemetry(monkeypatch, completed):
     """A zero process exit is insufficient when telemetry is invalid or reports errors."""
+    monkeypatch.setattr(runner, "_semantic_python", lambda: "semantic-python")
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: completed)
 
     result = runner._embed_pending(":memory:")
@@ -217,20 +255,20 @@ def _seed_lineage(
         "VALUES('codex','sess','project','source',1,2,1,'q','a','p','r',?,?,'Z4')",
         (f"runner_p5_{salt}", now),
     )
-    raw_id = int(raw.lastrowid)
+    raw_id = int(raw.lastrowid)  # type: ignore[arg-type]
     point = conn.execute(
         "INSERT INTO distilled_points(raw_turn_id,subject,point,confidence,observation_count,"
         "last_seen,vector_eligible,verify_status,created_at) "
         "VALUES(?,?,?,?,?,?,1,'ok',?)",
         (raw_id, "subject", point_text, 0.8, observation_count, now, now),
     )
-    point_id = int(point.lastrowid)
+    point_id = int(point.lastrowid)  # type: ignore[arg-type]
     chunk = conn.execute(
         "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,subject,chunk_text,created_at) "
         "VALUES(?,?,?,?,?,?,?)",
         (point_id, raw_id, "codex", "sess", "subject", f"chunk {point_text}", now),
     )
-    return raw_id, point_id, int(chunk.lastrowid)
+    return raw_id, point_id, int(chunk.lastrowid)  # type: ignore[arg-type]
 
 
 def test_p5_near_duplicate_disposition_is_idempotent(monkeypatch):
@@ -460,3 +498,69 @@ def test_runner_failed_p1_never_auto_applies(monkeypatch, tmp_path):
     assert all(c.get("candidate_type") != "metadata_enrich" for c in apply_calls)
     # the failure is surfaced, not swallowed
     assert any(s.get("last_failed") == "p1_metadata" for s in states)
+def test_semantic_python_env_override_honors_configured_path(monkeypatch, tmp_path):
+    """Env override QNIGHT_SEMANTIC_PYTHON points to an existing interpreter that can import numpy -> used."""
+    configured = tmp_path / "custom_python.exe"
+    configured.touch()
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setenv("QNIGHT_SEMANTIC_PYTHON", str(configured))
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    assert runner._semantic_python() == str(configured)
+    assert calls == [[str(configured), "-c", "import numpy"]]
+
+
+def test_semantic_python_env_override_numpy_probe_fails(monkeypatch, tmp_path):
+    """Env override path exists but probe cannot import numpy -> RuntimeError 'cannot import numpy'."""
+    configured = tmp_path / "broken_python.exe"
+    configured.touch()
+    monkeypatch.setenv("QNIGHT_SEMANTIC_PYTHON", str(configured))
+    monkeypatch.setattr(
+        runner.subprocess, "run",
+        lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="ModuleNotFoundError: No module named 'numpy'"),
+    )
+    with pytest.raises(RuntimeError, match="cannot import numpy"):
+        runner._semantic_python()
+
+
+def test_semantic_python_env_override_path_not_found(monkeypatch):
+    """Env override path does not exist (is_file false) -> RuntimeError 'not found'. """
+    monkeypatch.setenv("QNIGHT_SEMANTIC_PYTHON", "/nonexistent/python.exe")
+    with pytest.raises(RuntimeError, match="not found"):
+        runner._semantic_python()
+
+
+def test_semantic_python_default_venv_bge_m3_when_env_unset(monkeypatch, tmp_path):
+    """Env not set -> default to HOME/.venv_bge_m3/<Scripts|bin>/python."""
+    suffix = Path("Scripts/python.exe") if runner.os.name == "nt" else Path("bin/python")
+    default_python = tmp_path / ".venv_bge_m3" / suffix
+    default_python.parent.mkdir(parents=True)
+    default_python.touch()
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.delenv("QNIGHT_SEMANTIC_PYTHON", raising=False)
+    monkeypatch.setattr(runner, "HOME", tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    assert runner._semantic_python() == str(default_python)
+    assert calls == [[str(default_python), "-c", "import numpy"]]
+
+
+def test_main_p5_embed_carries_semantic_python_in_command0():
+    """main() p5_embed job resolves _semantic_python() at construction time
+    (regression: previously inherited PY=sys.executable for the P5 semantic worker)."""
+    source = inspect.getsource(runner.main)
+    marker = "p5_embed"
+    line = next((line for line in source.splitlines() if marker in line), None)
+    assert line is not None
+    assert "_semantic_python()" in line
+    assert "PY" not in line

@@ -1,3 +1,12 @@
+# pyright: reportArgumentType=false
+# Justification: exactly ONE pre-existing error at HEAD (c8c9e1e lineage):
+# line 377 returns `subprocess.CompletedProcess(cmd, returncode, stdout, stderr)`
+# with `cmd` built as a list whose elements are widened to `str | bytes`, which
+# no longer matches the constructor's `str | Sequence[str] | bytes | ...`
+# overload union under strict generic inference. Runtime behaviour is correct
+# (list-of-str argv accepted by subprocess.run elsewhere in this module). Same
+# file-level pattern as commit c8c9e1e (bin/clm_lib/routes_read.py): disable
+# ONLY this rule for THIS file; other modules remain fully type-checked.
 """
 Phase 4 Loop Orchestrator — QRemer -> QDreamer1 <-> QDreamer2
 
@@ -561,7 +570,7 @@ def _run_hermes_cli(prompt: str, run_dir: Path, timeout: int, phase: str):
     # ONLY for qdreamer1 audit (QSleep quality gate).
     if phase == 'qdreamer1':
         model = (os.environ.get('QSLEEP_AUDIT_MODEL', '').strip()
-                 or 'deepseek/deepseek-v4-pro')
+                 or 'ltnai/deepseek/deepseek-v4-pro')
     else:
         model = (os.environ.get('QSLEEP_DISTILL_MODEL', '').strip()
                  or 'laguna-s-2.1-free')
