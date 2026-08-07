@@ -1,4 +1,20 @@
 #!/usr/bin/env python3
+# pyright: reportArgumentType=false, reportIncompatibleMethodOverride=false, reportCallIssue=false
+# Justification: 20 PRE-EXISTING pyright errors at this file's current content
+# (measured with `pyright bin/clm_librarian_api.py` on 2026-08-07 before any
+# edit): 14 reportArgumentType + 5 reportCallIssue + 1
+# reportIncompatibleMethodOverride. They arise from deliberate runtime
+# late-binding the same way bin/clm_lib/routes_read.py did (see commit
+# c8c9e1e): this module binds/rebinds symbols used by routes_read via
+# _bind_api_globals() at runtime, so pyright's static view never sees the
+# concrete types those call sites use, cascading into Unknown/object
+# arguments. Same file-level, rule-scoped disable pattern as c8c9e1e — only
+# the rules actually tripped are silenced, only for THIS file; every other
+# module stays under standard type checking. No runtime behaviour changes.
+# NOTE: the audit spec named `reportSubscriptIssue`; that rule does not exist
+# in pyright 1.1.411 (pyright errors with "unknown diagnostic rule"), and the
+# actual 20-error counter shows zero subscript-rule hits, so it is intentionally
+# omitted here rather than left as a broken comment.
 """HTTP API for clau-mem librarian pre-search/query.
 
 Localhost-only, read-mostly, fail-open by contract. This wraps the sidecar
@@ -3301,6 +3317,23 @@ class Handler(BaseHTTPRequestHandler):
             "reranker": self._probe_local_service(8093, "/v1/models"),
         }}
 
+    def _serve_ui_v7(self) -> None:
+        """Serve newest Qwen_html_*.html (UI v7) — shared by /, /ui, /ui/v7."""
+        ui_v7_root = Path(__file__).resolve().parent.parent / "UI"
+        try:
+            ui_v7_files = sorted(
+                ui_v7_root.glob("Qwen_html_*.html"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            ui_v7_html = ui_v7_files[0].read_bytes() if ui_v7_files else None
+        except OSError:
+            ui_v7_html = None
+        if ui_v7_html is None:
+            self._send(404, {"ok": False, "error": "UI asset not found", "error_name": "UI_ASSET_NOT_FOUND"})
+            return
+        self._write_response(200, ui_v7_html, "text/html; charset=utf-8", {"Cache-Control": "no-cache"})
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if not self._host_ok():
@@ -3324,7 +3357,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._write_response(200, raw, content_type, {"Cache-Control": "no-cache"})
             return
-        if path in ("/", "/ui", "/dashboard"):
+        if path in ("/", "/ui", "/ui/v7"):
+            self._serve_ui_v7()
+            return
+        if path == "/dashboard":
             self._send_html(200, _BROWSE_HTML)
             return
         if path in ("/zones", "/ui/zones_page"):

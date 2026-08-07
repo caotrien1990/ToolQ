@@ -1,0 +1,34 @@
+{
+  "typeCheckingMode": "standard",
+  "venvPath": ".",
+  "venv": ".venv_bge_m3",
+  "include": [
+    "q_agent",
+    "qsleep",
+    "tests"
+  ],
+  "exclude": [
+    "archive",
+    "bench_p6/OLD",
+    "node_modules",
+    ".git",
+    "__pycache__"
+  ],
+  "reportMissingImports": "none",
+  "executionEnvironments": [
+    {
+      "root": "tests",
+      "extraPaths": [
+        "../q_agent",
+        "../bin"
+      ]
+    },
+    {
+      "root": "qsleep",
+      "extraPaths": [
+        "../q_agent",
+        "../bin"
+      ]
+    }
+  ]
+}

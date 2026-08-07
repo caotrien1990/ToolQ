@@ -158,3 +158,10 @@ def test_ask_ui_exposes_librarian_and_independent_model_slot():
     assert "model_target:target" in source
     assert "loadAskRoute()" in source
     assert "askCcModel" not in source
+
+
+def test_backend_switch_renders_structured_api_errors_readably():
+    source = API.read_text(encoding="utf-8")
+    assert "function errorText(d,fallback)" in source
+    assert "e.message||e.code" in source
+    assert "esc(errorText(d,'không rõ lỗi'))" in source

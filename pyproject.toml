@@ -1,0 +1,13 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+include = ["q_agent/*.py", "bin/COMC1_DIAGNOSE.py"]
+exclude = ["q_agent/tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
+
+# Approved item 4a: default pytest discovery root — ensures bare `pytest` runs
+# only the tests/ tree, not any scratch/staging scripts elsewhere in the repo.
+[tool.pytest]
+testpaths = ["tests"]
