@@ -13,6 +13,7 @@ States: closed -> open -> half_open -> closed.
 When open, ordinary requests are refused locally so an outage cannot create
 an upstream request storm.
 """
+# Pre-commit acceptance probe; no runtime behavior change.
 from __future__ import annotations
 
 import threading
