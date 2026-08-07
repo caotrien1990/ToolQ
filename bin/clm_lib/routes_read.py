@@ -818,7 +818,7 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
     _tk = body.get("top_k")
     if _tk is None:
         _tk = body.get("limit")
-    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 10)
+    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 16)
     zones = requested_zones(body)
     try:
         subzones = requested_subzones(body, zones)
@@ -1271,7 +1271,7 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     if not question:
         return {"ok": False, "result": "error", "error": "question required",
                 "error_name": "MissingField"}
-    top_k = clamp_int(body.get("top_k"), 6, 1, 10)
+    top_k = clamp_int(body.get("top_k"), 8, 1, 16)
     pre_body: dict[str, Any] = {"query": question,
                                 "agent_id": body.get("agent_id") or "ask",
                                 "top_k": top_k}
