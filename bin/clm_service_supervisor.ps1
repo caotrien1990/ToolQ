@@ -1,10 +1,13 @@
 # clm_service_supervisor.ps1 - keep the core ToolQ services alive 24/7.
 #
 # Piggybacks the 15-minute ToolQ_QnightResident task (see QnightResidentRunner.ps1),
-# which already revives the q_agent gateway via QAgentWatchdog.ps1. This adds the three
+# which already revives the q_agent gateway via QAgentWatchdog.ps1. This adds the four
 # services that previously had NO supervisor and stayed down after any mid-session
 # crash until the next logon:
 #     :8082 librarian API      :8089 BGE-M3 embed      :8093 BGE reranker
+#     :8094 BGE-M3 sparse encoder (Phase A restore - CLM_SPARSE still default OFF,
+#           no production retrieval wiring yet; supervised so the service is alive
+#           when Phase B flips the flag).
 #
 # Design: probe each; relaunch a DOWN service through its own idempotent launcher.
 # These services are meant to run continuously - qpause / qsleep only pause the distill
@@ -44,6 +47,11 @@ if (-not (Test-Up 8093)) {
   Write-Sup "DOWN :8093 bge-reranker -> start_bge_reranker.bat"
   try { & (Join-Path $MemHome "qsleep\bin\start_bge_reranker.bat") | Out-Null }
   catch { Write-Sup "restart 8093 FAILED: $($_.Exception.Message)" }
+}
+if (-not (Test-Up 8094)) {
+  Write-Sup "DOWN :8094 bge-m3-sparse -> start_bge_m3_sparse.bat"
+  try { & (Join-Path $MemHome "qsleep\bin\start_bge_m3_sparse.bat") | Out-Null }
+  catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
 }
 
 # Bounded log: never let this audit file grow without limit.

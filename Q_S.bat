@@ -108,6 +108,11 @@ REM Reranker (soft - fail-isolated; a dead reranker must NOT fail Q or BGE/API)
 call "%Q_HOME%\qsleep\bin\start_bge_reranker.bat" >> "%Q_LOG%" 2>&1
 set "RERANK_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] reranker identity health exit=%RERANK_RC% >> "%Q_LOG%"
+REM Sparse (soft - fail-isolated; a dead sparse encoder must NOT fail Q/BGE/reranker.
+REM Phase A restore only - CLM_SPARSE default OFF, retrieval wiring deferred to Phase B.)
+call "%Q_HOME%\qsleep\bin\start_bge_m3_sparse.bat" >> "%Q_LOG%" 2>&1
+set "SPARSE_RC=%ERRORLEVEL%"
+echo [%DATE% %TIME%] [Q:S] bge-m3-sparse health exit=%SPARSE_RC% >> "%Q_LOG%"
 REM Q Agent staging (soft — khong chan composite RC; loi chi ghi log)
 call "%Q_HOME%\qsleep\bin\start_qagent.bat" >> "%Q_LOG%" 2>&1
 set "QAGENT_RC=%ERRORLEVEL%"
