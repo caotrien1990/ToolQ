@@ -74,3 +74,37 @@ sparse_index.db
 /q_agent/state/ltnai.qnight.secret.meta.json
 /q_agent/state/ltnai.qsleep.secret
 /q_agent/state/ltnai.qsleep.secret.meta.json
+
+# ── Step H housekeeping (2026-08-07) ──────────────────────────────────────────
+# Local q_agent runtime policy/config — per-machine state, not source. The
+# audit approved item 1b: q_agent/state/config.json (and the two workspace
+# variants) must be untracked and ignored.
+/q_agent/state/config.json
+/q_agent/state/config.qnight.json
+/q_agent/state/config.qsleep.json
+
+# Auto-generated project maps (per-machine, rebuilt on demand) — the approved
+# item 3b. PROJECT_CONTEXT.md / PROJECT_MAP.md exist at the repo root, under
+# qsleep/bin/, and under tests/; an unanchored glob matches all copies.
+**/PROJECT_CONTEXT.md
+**/PROJECT_MAP.md
+
+# Timestamped backups / scratch dirs (approved housekeeping).
+_backup_*/
+/qsleep/backup_modelpath_*/
+/q_agent/state/backup_prebaseurl_*/
+*.mojibak*
+*.bak-*
+/archive/
+/.TENCENTDB_MEMORY/
+/bench_p6/OLD/
+/UI/_pre_wire/
+/benchmark_reports/
+/sparse_gold.json
+/union_gold.json
+
+# Missing virtualenv anchors (approved housekeeping). .env/.env.* are covered
+# above; .pytest_cache/ and __pycache__/ also covered above; keep venv dirs
+# anchored to root for clarity.
+.venv/
+venv/

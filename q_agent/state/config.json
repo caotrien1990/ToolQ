@@ -1,7 +1,7 @@
 {
   "provider_id": "ltnai",
-  "base_url": "https://ltnaidevservices.ltnclaudeproxy.shop/api/llmprovider/anthropic/v1",
-  "model": "laguna-s-2.1",
+  "base_url": "https://api.ltnclaudeproxy.shop/v1",
+  "model": "ltnai/deepseek/deepseek-v4-flash",
   "staging_port": 8092,
   "request_timeout_sec": 90,
   "probe_timeout_sec": 30,
@@ -12,6 +12,6 @@
   "compat_proxy_enabled": false,
   "gateway_port": 8088,
   "gen_gateway_port": 8090,
-  "state_version": 3,
-  "updated_at": "2026-07-22T09:07:07+00:00"
+  "state_version": 19,
+  "updated_at": "2026-08-05T17:02:52+00:00"
 }
