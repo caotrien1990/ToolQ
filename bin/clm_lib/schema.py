@@ -94,7 +94,21 @@ def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | 
     if raw_ids:
         ph = ",".join("?" for _ in raw_ids); tombstone("raw_turns", f"id IN ({ph})", raw_ids)
     if point_list:
-        ph = ",".join("?" for _ in point_list); tombstone("distilled_points", f"id IN ({ph})", point_list)
+        ph = ",".join("?" for _ in point_list)
+        tombstone("distilled_points", f"id IN ({ph})", point_list)
+        # rag_indexed drift guard: when we tombstone a distilled_point, reset its
+        # rag_indexed flag in the SAME transaction. The coverage gate
+        # (clm_distill_rag_coverage.py) treats `rag_indexed=1 + live dp + no live
+        # chunk` as drift. If this dp is later revived without its chunk (e.g., a
+        # partial folder_watcher.revive_derived run, or a manual SQL UPDATE), the
+        # flag would still be 1 and the dp would surface as drift. Resetting here
+        # keeps the invariant `rag_indexed=1 -> live chunk exists` true for every
+        # live dp; the dp will be re-indexed by QNight / reconcile and the flag
+        # re-set to 1 only after a fresh chunk is written.
+        conn.execute(
+            f"UPDATE distilled_points SET rag_indexed=0 WHERE id IN ({ph}) AND rag_indexed != 0",
+            point_list,
+        )
     if chunks:
         ph = ",".join("?" for _ in chunks)
         tombstone("rag_chunks", f"id IN ({ph})", chunks)

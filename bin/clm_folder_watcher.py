@@ -232,6 +232,21 @@ def reconcile_orphans(conn: sqlite3.Connection, reason: str = "folder_watcher: o
             stats[tbl] = int(n or 0)
         except sqlite3.OperationalError:
             stats[tbl] = 0  # table or column absent on this schema version
+    # rag_indexed drift guard: orphan tombstone above marks the distilled_point but
+    # leaves rag_indexed=1 in place. If this dp is later revived without its chunk
+    # (partial revive_derived run, manual SQL UPDATE, or a chunk deleted by a
+    # non-folder_watcher actor), the coverage gate flags it as
+    # `rag_indexed=1 + live dp + no live chunk` drift. Reset the flag here, in the
+    # same transaction, so revive must always go through the index path to flip it
+    # back to 1 (which requires a fresh chunk write).
+    try:
+        conn.execute(
+            "UPDATE distilled_points SET rag_indexed=0 "
+            "WHERE rag_indexed != 0 AND deleted_at IS NOT NULL AND raw_turn_id IN "
+            "(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)"
+        )
+    except sqlite3.OperationalError:
+        pass  # rag_indexed column absent on older schema
     try:
         n = conn.execute(
             "SELECT COUNT(*) FROM vector_chunks_semantic WHERE deleted_at IS NULL AND chunk_id IN "
