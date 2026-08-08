@@ -228,14 +228,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if path == "/health":
             st = self.provider.status()
             circuit_open = st.get("circuit", {}).get("state") == "open"
-            self._send(200, {"ok": not circuit_open, "service": "q-agent-gateway",
-                             "readiness": "degraded" if circuit_open else "ready",
-                             "degraded": circuit_open,
-                             "generation_unavailable": circuit_open,
+            # Upstream probe (2026-08-08): "api up" must mean the provider is
+            # reachable, not just the local process alive. upstream_ok=None is
+            # unknown-at-startup: do NOT degrade on it (the probe thread may
+            # still be on its first cycle).
+            upstream_ok = st.get("upstream_ok")
+            upstream_stale = bool(st.get("upstream_stale"))
+            upstream_down = (upstream_ok is False)
+            degraded = circuit_open or upstream_down
+            self._send(200, {"ok": not degraded,
+                             "service": "q-agent-gateway",
+                             "readiness": "degraded" if degraded else "ready",
+                             "degraded": degraded,
+                             "generation_unavailable": degraded,
                              "mode": "cloud-passthrough",
                              "model": st.get("model", ""),
                              "configured": st.get("configured", False),
-                             "circuit": st.get("circuit", {})})
+                             "circuit": st.get("circuit", {}),
+                             "upstream_ok": upstream_ok,
+                             "upstream_stale": upstream_stale,
+                             "upstream_last_check_ts": st.get("upstream_last_check_ts"),
+                             "upstream_last_success_ts": st.get("upstream_last_success_ts"),
+                             "upstream_error_class": st.get("upstream_error_class"),
+                             "upstream_last_error": st.get("upstream_last_error")})
             return
         self._send_openai_error(404, f"no route {path}", "NOT_FOUND")
 

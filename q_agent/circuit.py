@@ -30,6 +30,7 @@ MODEL_MISSING = "model_missing"
 TRANSIENT = "transient"
 RATE_LIMITED = "rate_limited"
 BAD_OUTPUT = "bad_output"
+DNS = "dns"  # permanent name-resolution failure (EAI_NONAME/EAI_NODATA); fast-open
 
 _MANUAL_REASONS = (AUTH, MODEL_MISSING)
 
@@ -79,6 +80,17 @@ class CircuitBreaker:
         with self._lock:
             if failure_class in (RATE_LIMITED, BAD_OUTPUT):
                 return  # neither opens the circuit (spec 6.3)
+            if failure_class == DNS:
+                # Permanent name-resolution failure (host does not exist). Fast-open
+                # on the FIRST failure: there is no point waiting 3 strikes for a
+                # name that will never resolve; cooldown + half-open still applies
+                # so a transient DNS hiccup self-heals like TRANSIENT.
+                self.state = OPEN
+                self.reason = DNS
+                self.opened_at = self._clock()
+                self.open_until = self._clock() + self.cooldown_sec
+                self._probe_inflight = False
+                return
             if failure_class == MODEL_MISSING:
                 self.state = OPEN
                 self.reason = MODEL_MISSING
@@ -114,7 +126,7 @@ class CircuitBreaker:
         with self._lock:
             if self.state == CLOSED:
                 return True
-            if self.state == OPEN and self.reason in (TRANSIENT, AUTH) \
+            if self.state == OPEN and self.reason in (TRANSIENT, AUTH, DNS) \
                     and self.open_until is not None and self._clock() >= self.open_until:
                 # cooldown elapsed: promote to half-open, admit one trial call
                 if not self._probe_inflight:
@@ -145,7 +157,7 @@ class CircuitBreaker:
                 self.record_success()
             else:
                 self.record_failure(failure_class if failure_class in
-                                    (AUTH, MODEL_MISSING, TRANSIENT) else TRANSIENT)
+                                    (AUTH, MODEL_MISSING, TRANSIENT, DNS) else TRANSIENT)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

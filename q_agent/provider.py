@@ -8,12 +8,17 @@
 - ProviderService owns the circuit breaker and the transactional
   save-provider-config flow; the submitted key stays in memory until every
   probe passes, only then is it protected and persisted.
+- Background upstream probe (2026-08-08): a daemon thread polls GET /v1/models
+  every 30s so /health can distinguish "local process alive" from "upstream
+  provider reachable". status() reads the cached result only — no network.
 """
 from __future__ import annotations
 
 import datetime
 import json
 import random
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -37,6 +42,46 @@ def _decode_error_body(raw: bytes) -> str:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("latin-1")
+
+
+# getaddrinfo error numbers that mean "the name does not exist". EAI_NONAME is the
+# POSIX name; on Windows WSAHOST_NOT_FOUND / WSANO_DATA carry the same meaning.
+_DNS_PERMANENT_ERRNOS = {
+    getattr(socket, "EAI_NONAME", -2),
+    getattr(socket, "EAI_NODATA", -5),
+    11001,  # WSAHOST_NOT_FOUND (Windows getaddrinfo)
+    11004,  # WSANO_DATA (Windows)
+}
+
+
+def _is_permanent_dns_error(exc: BaseException) -> bool:
+    """True when the exception chain bottoms out in a name-not-found gaierror.
+
+    Walks three chains: __cause__/__context__ (standard wrap), and URLError's
+    `.reason` attribute (urllib does NOT use __cause__ — the wrapped gaierror
+    sits on .reason). EAI_AGAIN (temporary resolver hiccup) is deliberately
+    NOT matched — it follows the normal transient path with 3-strike threshold.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror):
+            errno = cur.errno if cur.errno is not None else (cur.args[0] if cur.args else None)
+            if errno in _DNS_PERMANENT_ERRNOS:
+                return True
+        # urllib.error.URLError carries the underlying exception on `.reason`.
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            stack.append(reason)
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return False
 
 
 def urllib_transport(method: str, url: str, headers: dict[str, str],
@@ -68,6 +113,7 @@ class ProviderResult:
             "auth": PROVIDER_AUTH_FAILED,
             "rate_limited": PROVIDER_RATE_LIMITED,
             "transient": PROVIDER_UNAVAILABLE,
+            "dns": PROVIDER_UNAVAILABLE,
             "model_missing": PROVIDER_MODEL_MISSING,
             "bad_output": PROVIDER_BAD_OUTPUT,
         }
@@ -138,7 +184,13 @@ class LTNAIClient:
                 status, headers, raw = self.transport(method, url, self._headers(), body,
                                                       timeout or self.timeout)
             except Exception as exc:  # network error / timeout
-                last = ProviderResult(False, "transient", 0, error=f"{type(exc).__name__}: {exc}")
+                kind = "dns" if _is_permanent_dns_error(exc) else "transient"
+                last = ProviderResult(False, kind, 0, error=f"{type(exc).__name__}: {exc}")
+                # Permanent DNS failure: no point retrying — the name will never
+                # resolve until the operator fixes the base_url. Fast-return so the
+                # circuit can open on the first failure (spec: DNS fast-open).
+                if kind == "dns":
+                    return last
                 if attempt < attempts - 1:
                     self._sleep(min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25))
                 continue
@@ -239,6 +291,14 @@ class ProviderService:
 
     TARGETS = ("qnight", "qsleep")
 
+    # Background upstream probe defaults. The probe uses GET /v1/models (NOT a
+    # chat call) so it never burns completion tokens; it exists only to answer
+    # "is the upstream provider reachable RIGHT NOW" for /health and the UI.
+    UPSTREAM_PROBE_INTERVAL_SEC = 30.0
+    UPSTREAM_PROBE_JITTER_SEC = 5.0
+    UPSTREAM_PROBE_TIMEOUT_SEC = 4.0
+    UPSTREAM_PROBE_STALE_SEC = 90.0
+
     def __init__(self, config_store: ConfigStore, secret_store: SecretStore,
                  *, transport: Transport | None = None,
                  sleep: Callable[[float], None] = time.sleep):
@@ -248,6 +308,19 @@ class ProviderService:
         self.breaker = cb.CircuitBreaker()  # legacy/default provider
         self._breakers = {target: cb.CircuitBreaker() for target in self.TARGETS}
         self._sleep = sleep
+        # Upstream probe cache. upstream_ok: True/False/None(unknown-at-startup).
+        # Lock-guarded; status() reads the cache without performing any I/O.
+        self._upstream_lock = threading.Lock()
+        self._upstream_state: dict[str, Any] = {
+            "upstream_ok": None,
+            "upstream_last_check_ts": None,
+            "upstream_last_success_ts": None,
+            "upstream_error_class": None,
+            "upstream_last_error": None,
+        }
+        self._upstream_stop = threading.Event()
+        self._upstream_thread: threading.Thread | None = None
+        self._upstream_inflight = False  # single-flight guard
 
     @staticmethod
     def _target(target: str | None) -> str:
@@ -307,6 +380,7 @@ class ProviderService:
             breaker.record_failure({
                 "auth": cb.AUTH, "model_missing": cb.MODEL_MISSING,
                 "rate_limited": cb.RATE_LIMITED, "bad_output": cb.BAD_OUTPUT,
+                "dns": cb.DNS,
             }.get(res.kind, cb.TRANSIENT))
         snapshot = breaker.snapshot()
         if snapshot["state"] == cb.OPEN and not was_open:
@@ -334,6 +408,148 @@ class ProviderService:
         except Exception:
             pass
 
+    # ---- background upstream probe ----------------------------------------
+    def _upstream_snapshot(self) -> dict[str, Any]:
+        """Return the cached upstream state with the derived staleness flag.
+        Read-only; performs NO I/O. Called by status() and /health."""
+        with self._upstream_lock:
+            snap = dict(self._upstream_state)
+        last_check = snap.get("upstream_last_check_ts")
+        snap["upstream_stale"] = (
+            last_check is None
+            or (time.time() - last_check) > self.UPSTREAM_PROBE_STALE_SEC
+        )
+        return snap
+
+    def _classify_upstream_error(self, res: ProviderResult | None,
+                                 exc: BaseException | None = None) -> tuple[str, str]:
+        """Map a probe outcome to a sanitized (error_class, last_error) pair.
+
+        upstream_last_error MUST be credential-free: no token, no key, no
+        bearer URL. redact() strips Authorization-shape secrets; we additionally
+        truncate and never echo the request URL (it can embed query secrets).
+        """
+        if exc is not None:
+            cls = "dns" if _is_permanent_dns_error(exc) else "network"
+            txt = f"{type(exc).__name__}"
+            return cls, redact(txt)[:120]
+        if res is None:
+            return "unknown", "probe did not produce a result"
+        if res.kind == "auth":
+            return "auth", "401/403 from provider (credentials rejected)"
+        if res.kind == "rate_limited":
+            return "rate_limited", "provider throttled the probe (429 / Retry-After)"
+        if res.kind == "dns":
+            return "dns", "provider hostname failed to resolve (EAI_NONAME/EAI_NODATA)"
+        if res.kind == "model_missing":
+            return "model_missing", "configured model not in /v1/models catalog"
+        if res.kind == "bad_output":
+            return "bad_output", "provider returned malformed JSON"
+        return "transient", redact((res.error or "transient upstream error")[:120])
+
+    def _run_upstream_probe_once(self) -> None:
+        """One probe cycle. Single-flight guarded; never raises; updates cache."""
+        with self._upstream_lock:
+            if self._upstream_inflight:
+                return
+            self._upstream_inflight = True
+        try:
+            cfg = self.config_store.load()
+            if not (cfg.get("base_url") and cfg.get("model")):
+                # Provider not configured yet — cache as unknown so /health does
+                # not flash a bogus "upstream_ok: true" before first config save.
+                with self._upstream_lock:
+                    self._upstream_state.update({
+                        "upstream_ok": None,
+                        "upstream_error_class": "unconfigured",
+                        "upstream_last_error": "provider not configured",
+                    })
+                return
+            key = self.secret_store.unprotect()
+            client = LTNAIClient(
+                cfg["base_url"], key,
+                transport=self.transport,
+                timeout=self.UPSTREAM_PROBE_TIMEOUT_SEC,
+                max_retries=0,  # probe = single try; circuit owns retries
+                sleep=self._sleep,
+            )
+            try:
+                res = client.list_models(timeout=self.UPSTREAM_PROBE_TIMEOUT_SEC)
+            except Exception as exc:
+                cls, msg = self._classify_upstream_error(None, exc=exc)
+                with self._upstream_lock:
+                    self._upstream_state.update({
+                        "upstream_ok": False,
+                        "upstream_last_check_ts": time.time(),
+                        "upstream_error_class": cls,
+                        "upstream_last_error": msg,
+                    })
+                return
+            now = time.time()
+            if res.ok:
+                with self._upstream_lock:
+                    self._upstream_state.update({
+                        "upstream_ok": True,
+                        "upstream_last_check_ts": now,
+                        "upstream_last_success_ts": now,
+                        "upstream_error_class": None,
+                        "upstream_last_error": None,
+                    })
+            else:
+                cls, msg = self._classify_upstream_error(res)
+                with self._upstream_lock:
+                    self._upstream_state.update({
+                        "upstream_ok": False,
+                        "upstream_last_check_ts": now,
+                        "upstream_error_class": cls,
+                        "upstream_last_error": msg,
+                    })
+        finally:
+            with self._upstream_lock:
+                self._upstream_inflight = False
+
+    def _upstream_probe_loop(self) -> None:
+        """Daemon loop. Runs a probe immediately, then every 30s +/- jitter
+        until stop_upstream_probe() is called. Jitter avoids thundering-herd
+        alignment when multiple ToolQ processes probe the same provider."""
+        while not self._upstream_stop.is_set():
+            try:
+                self._run_upstream_probe_once()
+            except Exception:
+                # Probe must never crash the loop; classification is best-effort.
+                pass
+            wait = (self.UPSTREAM_PROBE_INTERVAL_SEC
+                    + random.uniform(0.0, self.UPSTREAM_PROBE_JITTER_SEC))
+            # Use Event.wait so stop is responsive (returns True on set).
+            if self._upstream_stop.wait(timeout=wait):
+                return
+
+    def start_upstream_probe(self) -> None:
+        """Idempotent: starts the daemon probe thread if it is not running."""
+        with self._upstream_lock:
+            if self._upstream_thread is not None and self._upstream_thread.is_alive():
+                return
+            self._upstream_stop.clear()
+            self._upstream_thread = threading.Thread(
+                target=self._upstream_probe_loop,
+                name="q-agent-upstream-probe",
+                daemon=True,
+            )
+            self._upstream_thread.start()
+
+    def stop_upstream_probe(self, timeout: float = 2.0) -> None:
+        """Signal the daemon thread to exit; join bounded. Daemon=True so a hung
+        probe can never block interpreter shutdown."""
+        thread: threading.Thread | None
+        with self._upstream_lock:
+            thread = self._upstream_thread
+            self._upstream_stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._upstream_lock:
+            if thread is not None and not thread.is_alive():
+                self._upstream_thread = None
+
     def reset_circuit(self, target: str | None = None) -> dict[str, Any]:
         target = self._target(target)
         breaker = self._breaker(target)
@@ -344,6 +560,7 @@ class ProviderService:
         target = self._target(target)
         cfg, _cs, _ss, effective_secret, inherited_cfg, inherited_secret = self._effective(target)
         meta = effective_secret.metadata()
+        upstream = self._upstream_snapshot()
         return {
             "provider_id": cfg.get("provider_id", "ltnai"),
             "target": target or "default",
@@ -354,6 +571,16 @@ class ProviderService:
             "inherited_config": inherited_cfg,
             "inherited_secret": inherited_secret,
             "circuit": self._breaker(target).snapshot(),
+            # Background upstream probe (2026-08-08). upstream_ok=None means
+            # unknown-at-startup; True/False reflect the last successful probe.
+            # upstream_stale=True means the cache is older than 90s and should
+            # not be trusted as a live signal. Cached only — status() is I/O-free.
+            "upstream_ok": upstream["upstream_ok"],
+            "upstream_last_check_ts": upstream["upstream_last_check_ts"],
+            "upstream_last_success_ts": upstream["upstream_last_success_ts"],
+            "upstream_stale": upstream["upstream_stale"],
+            "upstream_error_class": upstream["upstream_error_class"],
+            "upstream_last_error": upstream["upstream_last_error"],
         }
 
     def generate(self, messages: list[dict[str, str]], *, max_tokens: int = 1024,
@@ -391,7 +618,7 @@ class ProviderService:
             client = self._client(cfg, target=target)
             models = client.list_models(timeout=float(cfg.get("probe_timeout_sec", 20)))
             if not models.ok:
-                breaker.end_probe(False, {"auth": cb.AUTH}.get(models.kind, cb.TRANSIENT))
+                breaker.end_probe(False, {"auth": cb.AUTH, "dns": cb.DNS}.get(models.kind, cb.TRANSIENT))
                 models.raise_for_kind()
             if cfg["model"] not in (models.data or []):
                 breaker.end_probe(False, cb.MODEL_MISSING)
@@ -400,7 +627,7 @@ class ProviderService:
                                   details={"catalog_size": len(models.data or [])})
             gen = client.generation_probe(cfg["model"], timeout=float(cfg.get("probe_timeout_sec", 20)))
             if not gen.ok:
-                breaker.end_probe(False, {"auth": cb.AUTH}.get(gen.kind, cb.TRANSIENT))
+                breaker.end_probe(False, {"auth": cb.AUTH, "dns": cb.DNS}.get(gen.kind, cb.TRANSIENT))
                 gen.raise_for_kind()
             breaker.end_probe(True)
             return {"probed": True, "target": target or "default", "model": cfg["model"],

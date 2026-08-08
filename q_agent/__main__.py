@@ -1,3 +1,7 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false
+# Justification: pre-existing late-bound service attributes (gateway_server /
+# gen_gateway_server injected by build_gateway) + stdout.reconfigure on possibly-
+# closed buffer; pattern c8c9e1e (same as gateway.py).
 """Q Agent staging entrypoint.
 
     python -m q_agent --home <state-home> [--port 8092]
@@ -39,6 +43,10 @@ def main() -> int:
     print("[q-agent] preflight:", json.dumps(
         {"readiness": report["readiness"],
          "generation_paused": report["generation_paused"]}, ensure_ascii=False))
+
+    # Background upstream probe (2026-08-08): keeps ProviderService cache warm so
+    # /health and /service_health can split "local process" from "upstream LTNAI".
+    service.provider.start_upstream_probe()
 
     port = args.port if args.port is not None \
         else int(service.config_store.load().get("staging_port", 8092))
@@ -87,6 +95,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("[q-agent] shutdown requested")
     finally:
+        service.provider.stop_upstream_probe()
         server.server_close()
     return 0
 

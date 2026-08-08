@@ -3307,14 +3307,99 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}", "url": url}
 
+    @staticmethod
+    def _probe_gateway_health(port: int, timeout: float = 1.5) -> dict[str, Any]:
+        """Fetch the full /health payload from a q_agent gateway (8088/8090).
+
+        Returns both the LOCAL probe verdict (is the gateway process alive and
+        serving HTTP 2xx) AND the UPSTREAM verdict (is the LTNAI provider
+        reachable, per the q_agent background probe cached in the payload).
+        This split is what lets the UI say "Local API: chạy / Upstream: lỗi"
+        when the gateway is up but the cloud provider is down.
+        """
+        url = f"http://127.0.0.1:{port}/health"
+        try:
+            with urlrequest.urlopen(url, timeout=timeout) as response:
+                raw = response.read(8192).decode("utf-8", errors="replace")
+                status = response.status
+            payload = json.loads(raw) if raw.strip() else {}
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception as exc:
+            return {"local_ok": False, "url": url,
+                    "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+        local_ok = 200 <= status < 300
+        # upstream_ok from the q_agent background probe: True / False / None.
+        # None = unknown-at-startup; do not fail the tile on it (probe may still
+        # be on its first cycle), but DO surface the text so the UI can say
+        # "đang kiểm tra...". stale=True = cache older than 90s, lower trust.
+        upstream_ok = payload.get("upstream_ok")
+        upstream_stale = bool(payload.get("upstream_stale"))
+        upstream_error = payload.get("upstream_last_error") or payload.get("upstream_error_class")
+        return {
+            "local_ok": local_ok,
+            "status": status,
+            "url": url,
+            "upstream_ok": upstream_ok,
+            "upstream_stale": upstream_stale,
+            "upstream_last_check_ts": payload.get("upstream_last_check_ts"),
+            "upstream_last_success_ts": payload.get("upstream_last_success_ts"),
+            "upstream_error_class": payload.get("upstream_error_class"),
+            # Sanitize: the gateway already returns a redacted upstream_last_error;
+            # we additionally truncate defensively so a misbehaving upstream
+            # cannot stuff a long blob into the tile.
+            "upstream_last_error": (str(upstream_error)[:120] if upstream_error else None),
+        }
+
     def _service_health(self) -> dict[str, Any]:
         api_health = handle_health()
+        qwen_local = self._probe_local_service(8088, "/v1/models")
+        bge_local = self._probe_local_service(8089, "/v1/models")
+        reranker_local = self._probe_local_service(8093, "/v1/models")
+        # For gateway-served services (qwen=8088 cloud drop-in, qgen=8090 gen
+        # gateway) ALSO fetch the upstream verdict from the q_agent background
+        # probe. A service tile is "ok" only when BOTH the local process is
+        # alive AND the upstream provider is reachable. If the local probe
+        # failed we do not even ask the gateway (it is down).
+        qgen_gw = self._probe_gateway_health(8090)
+        qwen_tile: dict[str, Any] = dict(qwen_local)
+        if qwen_local.get("ok"):
+            # When the local port serves /v1/models (local Qwen OR cloud gateway),
+            # only the cloud gateway also exposes /health with upstream_ok. Probe
+            # it: if /health answers with a parsed payload, prefer its verdict;
+            # otherwise treat upstream as unknown (legacy local Qwen) so we do
+            # NOT flash a red tile on a healthy local server.
+            qwen_gw = self._probe_gateway_health(8088)
+            if qwen_gw.get("local_ok"):
+                qwen_tile.update({
+                    "upstream_ok": qwen_gw.get("upstream_ok"),
+                    "upstream_stale": qwen_gw.get("upstream_stale"),
+                    "upstream_error_class": qwen_gw.get("upstream_error_class"),
+                    "upstream_last_error": qwen_gw.get("upstream_last_error"),
+                })
+                if qwen_gw.get("upstream_ok") is False:
+                    qwen_tile["ok"] = False
+                    qwen_tile["error"] = qwen_gw.get("upstream_last_error") or "upstream down"
+        qgen_tile: dict[str, Any] = {
+            "ok": bool(qgen_gw.get("local_ok")) and qgen_gw.get("upstream_ok") is not False,
+            "status": qgen_gw.get("status"),
+            "url": qgen_gw.get("url"),
+            "model": "qgen-gateway" if qgen_gw.get("local_ok") else "",
+            "upstream_ok": qgen_gw.get("upstream_ok"),
+            "upstream_stale": qgen_gw.get("upstream_stale"),
+            "upstream_error_class": qgen_gw.get("upstream_error_class"),
+            "upstream_last_error": qgen_gw.get("upstream_last_error"),
+        }
+        if not qgen_gw.get("local_ok") and qgen_gw.get("error"):
+            qgen_tile["error"] = qgen_gw.get("error")
+        elif qgen_gw.get("local_ok") and qgen_gw.get("upstream_ok") is False:
+            qgen_tile["error"] = qgen_gw.get("upstream_last_error") or "upstream down"
         return {"ok": True, "services": {
             "api": {"ok": bool(api_health.get("ok")), "status": 200 if api_health.get("ok") else 503},
-            "qwen": self._probe_local_service(8088, "/v1/models"),
-            "bge": self._probe_local_service(8089, "/v1/models"),
-            "qgen": self._probe_local_service(8090, "/health"),
-            "reranker": self._probe_local_service(8093, "/v1/models"),
+            "qwen": qwen_tile,
+            "bge": bge_local,
+            "qgen": qgen_tile,
+            "reranker": reranker_local,
         }}
 
     def _serve_ui_v7(self) -> None:
