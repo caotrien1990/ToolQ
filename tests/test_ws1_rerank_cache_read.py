@@ -206,6 +206,7 @@ def _install_stub_channels(routes_read, monkeypatch, hits):
     monkeypatch.setattr(routes_read, "fts_query", lambda c, q, k: list(hits), raising=False)
     monkeypatch.setattr(routes_read, "vector_query", lambda c, q, k: [], raising=False)
     monkeypatch.setattr(routes_read, "_semantic_hits", lambda c, q, k: ([], None), raising=False)
+    monkeypatch.setattr(routes_read, "sparse_query", lambda c, q, k, trace=None: ([], None), raising=False)
     monkeypatch.setattr(
         routes_read,
         "merge_hits",

@@ -221,6 +221,7 @@ def _hybrid_retrieve(
     trace.setdefault("channels", {})
     trace.setdefault("stage_ms", {})
     trace.setdefault("semantic_errors", [])
+    trace.setdefault("sparse_errors", [])
     # Expansion ON by default. A/B on 70 golden queries: expansion was neutral-to-
     # slightly-helpful (+1.4pt @5 vs raw-only), so the audit's "expansion hurts" did
     # not generalize here. Set CLM_QUERY_EXPAND=0 to force the raw query only.
@@ -245,6 +246,7 @@ def _hybrid_retrieve(
         "fts": 1.0,
         "hash_vector": 0.9,
         "semantic": 1.0,
+        "sparse": 0.9,
     }
     for branch_name, branch_query, branch_weight in branches:
         branch_channels = (
@@ -289,6 +291,25 @@ def _hybrid_retrieve(
         weights.append(branch_weight * channel_weights["semantic"])
         labels.append(stage_key)
 
+        if os.environ.get("CLM_SPARSE", "0") == "1":
+            stage_start = time.perf_counter()
+            sparse_hits, sparse_error = sparse_query(
+                conn, branch_query, candidate_k, trace
+            )
+            stage_key = f"{branch_name}.sparse"
+            trace["stage_ms"][stage_key] = round(
+                (time.perf_counter() - stage_start) * 1000, 3
+            )
+            trace["channels"][stage_key] = len(sparse_hits)
+            if sparse_error:
+                trace["sparse_errors"].append({
+                    "branch": branch_name,
+                    "error": sparse_error,
+                })
+            hit_lists.append(sparse_hits)
+            weights.append(branch_weight * channel_weights["sparse"])
+            labels.append(stage_key)
+
     try:
         from clm_lib.embed import rrf_fuse as _rrf_fuse
         fuse_start = time.perf_counter()
@@ -318,7 +339,7 @@ def _hybrid_retrieve(
         # was docs x tokens, not the per-call floor; with 600-char truncation,
         # 30 docs is the largest pool that keeps the online stage under the
         # 15s budget while retaining >95% of the offline rerank-union recall.
-        _chorder = {"fts": 0, "semantic": 1, "schema": 2, "hash_vector": 3}
+        _chorder = {"fts": 0, "semantic": 1, "schema": 2, "sparse": 3, "hash_vector": 4}
         _seen_pool: set[int] = set()
         _cand: list[dict[str, Any]] = []
         for _li in sorted(range(len(hit_lists)),

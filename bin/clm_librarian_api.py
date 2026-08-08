@@ -720,6 +720,8 @@ def _preview_samples(conn: sqlite3.Connection, targets: dict[str, list[int]], li
     return samples
 
 
+from clm_lib.sparse import sparse_query
+
 from clm_lib.routes_read import (
     handle_health,
     handle_maintenance_diagnostics,
