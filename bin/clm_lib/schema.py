@@ -5,10 +5,11 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable
 
-SCHEMA_VERSION = 2026072901
+SCHEMA_VERSION = 2026080801
 
 TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_registry(role TEXT PRIMARY KEY, model_id TEXT NOT NULL, model_version TEXT, dim INTEGER, build_time TEXT, recorded_at TEXT NOT NULL, notes TEXT);
 CREATE TABLE IF NOT EXISTS file_state(path TEXT PRIMARY KEY, writer TEXT NOT NULL, size INTEGER NOT NULL, mtime_epoch REAL NOT NULL, line_count INTEGER NOT NULL, last_seen_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS raw_turns(id INTEGER PRIMARY KEY AUTOINCREMENT, writer TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT, source_path TEXT NOT NULL, source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, source_user_id TEXT, source_assistant_id TEXT, turn_index INTEGER NOT NULL DEFAULT 0, user_timestamp TEXT, assistant_timestamp TEXT, user_prompt TEXT NOT NULL DEFAULT '', assistant_response TEXT NOT NULL DEFAULT '', prompt_sha256 TEXT NOT NULL DEFAULT '', response_sha256 TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL UNIQUE, redacted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'captured', created_at TEXT NOT NULL, zone TEXT DEFAULT 'Z3', source_type TEXT DEFAULT 'manual', deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
 CREATE TABLE IF NOT EXISTS distilled_points(id INTEGER PRIMARY KEY AUTOINCREMENT, raw_turn_id INTEGER NOT NULL, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, point TEXT NOT NULL, point_type TEXT NOT NULL DEFAULT 'candidate', confidence REAL NOT NULL DEFAULT 0.5, evidence_snippet TEXT, verify_status TEXT NOT NULL DEFAULT 'pending', rag_indexed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, observation_count INTEGER NOT NULL DEFAULT 1, session_ids TEXT NOT NULL DEFAULT '[]', last_seen TEXT, tags TEXT NOT NULL DEFAULT '[]', aliases TEXT NOT NULL DEFAULT '[]', mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, suggested_subjects TEXT, qwen_verify_status TEXT, vector_eligible INTEGER NOT NULL DEFAULT 0, verify_source TEXT, qwen_score REAL, qwen_scored_at TEXT, migration_batch_id TEXT, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
@@ -68,6 +69,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         if "fts5" not in str(exc).lower():
             raise
     conn.execute("INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES(?, ?)", (SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()))
+    # Model-registry seed: runs after TABLE_SQL so the model_registry table
+    # is guaranteed to exist. Localised import avoids a top-level cycle
+    # (model_meta has no schema imports, but keeping it lazy matches the
+    # existing style and lets schema.py stay a pure DDL document until run).
+    from clm_lib.model_meta import seed_model_registry
+    seed_model_registry(conn)
 
 def _ids(values: Iterable[int] | None) -> list[int]:
     return sorted({int(value) for value in (values or ())})
