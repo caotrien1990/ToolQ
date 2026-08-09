@@ -330,32 +330,74 @@ def _hybrid_retrieve(
         hits = merge_hits(*hit_lists, top_k=candidate_k)
     if hits:
         _RERANK_TOPN = 30
-        # Rerank pool = UNION of channel candidates, prioritizing the high-recall
-        # channels (fts, then semantic) rather than the RRF-fused top-K, which
-        # penalized single-channel matches and dropped correct FTS-only points
-        # (offline: union@50=0.85 vs RRF-fused end-to-end 0.34; rerank-union ~0.72).
-        # Pool size reduced 80 -> 30 (2026-08-06): measured BGE-rerank wall time
-        # was ~10.6s for 80 docs and ~9.5s for 50 docs, but the dominant cost
-        # was docs x tokens, not the per-call floor; with 600-char truncation,
-        # 30 docs is the largest pool that keeps the online stage under the
-        # 15s budget while retaining >95% of the offline rerank-union recall.
-        _chorder = {"fts": 0, "semantic": 1, "schema": 2, "sparse": 3, "hash_vector": 4}
-        _seen_pool: set[int] = set()
-        _cand: list[dict[str, Any]] = []
-        for _li in sorted(range(len(hit_lists)),
-                          key=lambda i: _chorder.get(str(labels[i]).split(".")[-1], 9)):
+        # Build the legacy rerank pool without sparse candidates.  Keeping this
+        # channel order isolated makes CLM_SPARSE=0 byte-for-byte equivalent in
+        # membership and ordering to the pre-reservation production behavior.
+        _baseline_order = {"fts": 0, "semantic": 1, "schema": 2, "hash_vector": 3}
+        _baseline_seen: set[int] = set()
+        _baseline_pool: list[dict[str, Any]] = []
+        for _li in sorted(
+            (
+                i for i in range(len(hit_lists))
+                if str(labels[i]).split(".")[-1] != "sparse"
+            ),
+            key=lambda i: _baseline_order.get(str(labels[i]).split(".")[-1], 9),
+        ):
             for _h in hit_lists[_li]:
                 try:
                     _hid = int(_h["id"])
                 except Exception:
                     continue
-                if _hid not in _seen_pool:
-                    _seen_pool.add(_hid)
-                    _cand.append(_h)
-                    if len(_cand) >= _RERANK_TOPN:
+                if _hid not in _baseline_seen:
+                    _baseline_seen.add(_hid)
+                    _baseline_pool.append(_h)
+                    if len(_baseline_pool) >= _RERANK_TOPN:
                         break
-            if len(_cand) >= _RERANK_TOPN:
+            if len(_baseline_pool) >= _RERANK_TOPN:
                 break
+        _cand = list(_baseline_pool)
+        _sparse_ids: set[int] = set()
+        if os.environ.get("CLM_SPARSE", "0") == "1":
+            _sparse_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
+            _sparse_retrieved = 0
+            for _li, _label in enumerate(labels):
+                if str(_label).split(".")[-1] != "sparse":
+                    continue
+                _sparse_retrieved += len(hit_lists[_li])
+                for _h in hit_lists[_li]:
+                    try:
+                        _hid = int(_h["id"])
+                        _score = float(_h.get("score", 0.0))
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        continue
+                    if not (-float("inf") < _score < float("inf")):
+                        continue
+                    _sparse_ids.add(_hid)
+                    if _hid not in _sparse_by_id:
+                        _sparse_by_id[_hid] = (_score, _h)
+            _sparse_only = sorted(
+                (
+                    (_score, _h)
+                    for _hid, (_score, _h) in _sparse_by_id.items()
+                    if _hid not in _baseline_seen
+                ),
+                key=lambda item: (-item[0], int(item[1]["id"])),
+            )
+            _sparse_only = [_h for _score, _h in _sparse_only]
+            _sparse_admitted = _sparse_only[:5]
+            _baseline_head = _baseline_pool[:25]
+            _cand = _baseline_head + _sparse_admitted
+            _cand.extend(
+                _baseline_pool[len(_baseline_head):
+                               len(_baseline_head) + (_RERANK_TOPN - len(_cand))]
+            )
+            trace["sparse_admission"] = {
+                "retrieved": _sparse_retrieved,
+                "sparse_only_available": len(_sparse_only),
+                "sparse_only_admitted": len(_sparse_admitted),
+                "sparse_in_final_top_k": 0,
+                "baseline_displacement": max(0, len(_baseline_pool) - len(_cand) + len(_sparse_admitted)),
+            }
         if not _cand:
             _cand = hits[:_RERANK_TOPN]
         # Online reranker (fail-open): on success the reranked pool BECOMES the
@@ -485,6 +527,10 @@ def _hybrid_retrieve(
             (time.perf_counter() - zone_start) * 1000, 3
         )
         hits = _finalize_hit_ranking(hits, query, top_k)
+        if "sparse_admission" in trace:
+            trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
+                1 for _h in hits if int(_h["id"]) in _sparse_ids
+            )
     return hits
 
 def _semantic_hits(

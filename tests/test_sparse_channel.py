@@ -86,3 +86,150 @@ def test_direct_module_sparse_on_without_binding_fails_clearly(monkeypatch):
     monkeypatch.setattr(mod, "_semantic_hits", lambda *_: ([], None))
     with pytest.raises(NameError, match="sparse_query"):
         mod._hybrid_retrieve(sqlite3.connect(":memory:"), "q", 3, [], None, 10, {})
+
+
+def _pool_hit(cid, source="fts", score=1.0):
+    hit = _hit(cid)
+    hit.update({"source": source, "score": score, "snippet": f"doc-{cid}"})
+    return hit
+
+
+def _run_pool(monkeypatch, *, fts, semantic, sparse, enabled, top_k=30):
+    mod = _routes()
+    monkeypatch.setenv("CLM_QUERY_EXPAND", "0")
+    monkeypatch.setenv("CLM_SPARSE", "1" if enabled else "0")
+    monkeypatch.setattr(mod, "schema_hint_fast_path", lambda *_: [], raising=False)
+    monkeypatch.setattr(mod, "fts_query", lambda *_: list(fts), raising=False)
+    monkeypatch.setattr(mod, "vector_query", lambda *_: [], raising=False)
+    monkeypatch.setattr(mod, "_semantic_hits", lambda *_: (list(semantic), None))
+    monkeypatch.setattr(mod, "sparse_query", lambda *_a, **_k: (list(sparse), None), raising=False)
+    monkeypatch.setattr(mod, "filter_hits_by_zone", lambda _c, h, _z, _s: h, raising=False)
+    monkeypatch.setattr(mod, "_finalize_hit_ranking", lambda h, _q, k: h[:k], raising=False)
+    monkeypatch.setattr(mod, "_read_rerank_cache", lambda *_: ({}, "cache_miss"))
+    import clm_lib.embed as embed
+    monkeypatch.setattr(embed, "rrf_fuse", lambda *groups, **_kw: [h for group in groups for h in group])
+    import clm_lib.rerank as rerank
+    captured = {}
+    def capture_pool(_query, docs, top_n=None, timeout=None):
+        captured["ids"] = [int(doc.removeprefix("doc-")) for doc in docs]
+        return [(i, float(len(docs) - i)) for i in range(len(docs))]
+    monkeypatch.setattr(rerank, "rerank", capture_pool)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE rag_chunks(id INTEGER, chunk_text TEXT, point_id INTEGER)")
+    all_hits = {}
+    for hit in [*fts, *semantic, *sparse]:
+        try:
+            cid = int(hit["id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        all_hits[cid] = hit
+    conn.executemany("INSERT INTO rag_chunks(id, chunk_text, point_id) VALUES(?,?,NULL)", [(cid, f"doc-{cid}") for cid in all_hits])
+    trace = {}
+    out = mod._hybrid_retrieve(conn, "q", top_k, [], None, 100, trace)
+    return captured.get("ids", []), out, trace
+
+
+def test_sparse_off_pool_matches_legacy_channel_order(monkeypatch):
+    fts = [_pool_hit(i) for i in range(1, 21)]
+    semantic = [_pool_hit(i, "semantic") for i in range(11, 51)]
+    pool, _out, trace = _run_pool(monkeypatch, fts=fts, semantic=semantic, sparse=[_pool_hit(90, "sparse")], enabled=False)
+    assert pool == list(range(1, 31))
+    assert "sparse_admission" not in trace
+
+
+def test_sparse_only_admitted_when_semantic_has_fifty(monkeypatch):
+    semantic = [_pool_hit(i, "semantic") for i in range(1, 51)]
+    pool, out, trace = _run_pool(monkeypatch, fts=[], semantic=semantic, sparse=[_pool_hit(999, "sparse", 9.0)], enabled=True)
+    assert pool == [*range(1, 26), 999, *range(26, 30)]
+    assert 999 in [h["id"] for h in out]
+    assert trace["sparse_admission"] == {"retrieved": 1, "sparse_only_available": 1, "sparse_only_admitted": 1, "sparse_in_final_top_k": 1, "baseline_displacement": 1}
+
+
+def test_sparse_overlap_does_not_consume_reserved_slot(monkeypatch):
+    semantic = [_pool_hit(i, "semantic") for i in range(1, 51)]
+    sparse = [_pool_hit(1, "sparse", 100.0), *[_pool_hit(i, "sparse", 100.0 - i) for i in range(101, 106)]]
+    pool, _out, trace = _run_pool(monkeypatch, fts=[], semantic=semantic, sparse=sparse, enabled=True)
+    assert pool == [*range(1, 26), *range(101, 106)]
+    assert trace["sparse_admission"]["sparse_only_available"] == 5
+    assert trace["sparse_admission"]["sparse_only_admitted"] == 5
+    assert trace["sparse_admission"]["baseline_displacement"] == 5
+
+
+def test_sparse_shortfall_backfills_baseline_tail(monkeypatch):
+    semantic = [_pool_hit(i, "semantic") for i in range(1, 51)]
+    sparse = [_pool_hit(102, "sparse", 1.0), _pool_hit(101, "sparse", 1.0)]
+    pool, _out, trace = _run_pool(monkeypatch, fts=[], semantic=semantic, sparse=sparse, enabled=True)
+    assert pool == [*range(1, 26), 101, 102, 26, 27, 28]
+    assert len(pool) == 30
+    assert trace["sparse_admission"]["baseline_displacement"] == 2
+
+
+def test_sparse_pool_is_bounded_deduplicated_and_deterministic(monkeypatch):
+    semantic = [_pool_hit(i, "semantic") for i in range(1, 51)]
+    sparse = [_pool_hit(202, "sparse", 3.0), _pool_hit(201, "sparse", 3.0), _pool_hit(201, "sparse", 3.0), *[_pool_hit(i, "sparse", 2.0) for i in range(203, 210)]]
+    first, _out, _trace = _run_pool(monkeypatch, fts=[], semantic=semantic, sparse=sparse, enabled=True)
+    second, _out, _trace = _run_pool(monkeypatch, fts=[], semantic=semantic, sparse=sparse, enabled=True)
+    assert first == second
+    assert len(first) == 30 == len(set(first))
+    assert first[25:] == [201, 202, 203, 204, 205]
+
+
+@pytest.mark.parametrize("bad_score", [None, "bad", float("nan"), float("inf")])
+def test_sparse_malformed_score_is_dropped_fail_open(monkeypatch, bad_score):
+    sparse = [_pool_hit(700, "sparse", bad_score), _pool_hit(701, "sparse", 2.0)]
+    pool, out, trace = _run_pool(
+        monkeypatch, fts=[], semantic=[], sparse=sparse, enabled=True,
+    )
+    assert pool == [701]
+    assert [h["id"] for h in out] == [701]
+    assert trace["sparse_admission"] == {
+        "retrieved": 2,
+        "sparse_only_available": 1,
+        "sparse_only_admitted": 1,
+        "sparse_in_final_top_k": 1,
+        "baseline_displacement": 0,
+    }
+
+
+def test_sparse_invalid_id_is_dropped(monkeypatch):
+    invalid = _pool_hit(702, "sparse", 3.0)
+    invalid["id"] = "not-an-int"
+    pool, out, trace = _run_pool(
+        monkeypatch, fts=[], semantic=[],
+        sparse=[invalid, _pool_hit(703, "sparse", 2.0)], enabled=True,
+    )
+    assert pool == [703]
+    assert [h["id"] for h in out] == [703]
+    assert trace["sparse_admission"]["retrieved"] == 2
+    assert trace["sparse_admission"]["sparse_only_available"] == 1
+
+
+def test_empty_baseline_and_sparse_pool_returns_empty(monkeypatch):
+    pool, out, trace = _run_pool(
+        monkeypatch, fts=[], semantic=[], sparse=[], enabled=True,
+    )
+    assert pool == []
+    assert out == []
+    assert "sparse_admission" not in trace
+
+
+def test_sparse_final_count_includes_only_sparse_origin_ids(monkeypatch):
+    semantic = [_pool_hit(i, "semantic") for i in range(1, 51)]
+    sparse = [_pool_hit(1, "sparse", 9.0), _pool_hit(101, "sparse", 8.0)]
+    _pool, out, trace = _run_pool(
+        monkeypatch, fts=[], semantic=semantic, sparse=sparse, enabled=True,
+    )
+    assert [h["id"] for h in out][:27] == [*range(1, 26), 101, 26]
+    assert trace["sparse_admission"]["sparse_in_final_top_k"] == 2
+
+
+def test_sparse_raw_retrieved_and_unique_available_telemetry(monkeypatch):
+    duplicate = _pool_hit(801, "sparse", 3.0)
+    pool, _out, trace = _run_pool(
+        monkeypatch, fts=[], semantic=[],
+        sparse=[duplicate, dict(duplicate), _pool_hit(802, "sparse", 2.0)],
+        enabled=True,
+    )
+    assert pool == [801, 802]
+    assert trace["sparse_admission"]["retrieved"] == 3
+    assert trace["sparse_admission"]["sparse_only_available"] == 2
