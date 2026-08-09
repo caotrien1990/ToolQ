@@ -30,10 +30,25 @@ def _stub(monkeypatch, mod, sparse):
     monkeypatch.setattr(mod, "filter_hits_by_zone", lambda _c,h,_z,_s:h, raising=False)
     monkeypatch.setattr(mod, "_finalize_hit_ranking", lambda h,_q,top_k:h[:top_k], raising=False)
 
-def test_default_off_never_calls_sparse(monkeypatch):
+def test_default_on_calls_sparse(monkeypatch):
     mod = _routes(); calls = []
-    _stub(monkeypatch, mod, lambda *a,**k:calls.append((a,k)))
+    def sparse(conn, q, k, trace=None):
+        calls.append((q, k, trace)); return ([], None)
+    _stub(monkeypatch, mod, sparse)
     monkeypatch.delenv("CLM_SPARSE", raising=False)
+    trace={}
+    assert mod._hybrid_retrieve(sqlite3.connect(":memory:"),"q",3,[],None,10,trace)==[]
+    # default is ON (Anh duyet default-on): sparse must be called
+    assert len(calls) > 0
+    assert any(k.endswith(".sparse") for k in trace["channels"])
+
+def test_kill_switch_clm_sparse_0_turns_off_sparse(monkeypatch):
+    mod = _routes(); calls = []
+    def sparse(conn, q, k, trace=None):
+        calls.append((q, k, trace)); return ([], None)
+    _stub(monkeypatch, mod, sparse)
+    # explicit CLM_SPARSE=0 must disable sparse even though default is ON
+    monkeypatch.setenv("CLM_SPARSE", "0")
     trace={}
     assert mod._hybrid_retrieve(sqlite3.connect(":memory:"),"q",3,[],None,10,trace)==[]
     assert calls == []

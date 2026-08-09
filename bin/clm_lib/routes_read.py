@@ -291,7 +291,7 @@ def _hybrid_retrieve(
         weights.append(branch_weight * channel_weights["semantic"])
         labels.append(stage_key)
 
-        if os.environ.get("CLM_SPARSE", "0") == "1":
+        if os.environ.get("CLM_SPARSE", "1") == "1":
             stage_start = time.perf_counter()
             sparse_hits, sparse_error = sparse_query(
                 conn, branch_query, candidate_k, trace
@@ -357,7 +357,7 @@ def _hybrid_retrieve(
                 break
         _cand = list(_baseline_pool)
         _sparse_ids: set[int] = set()
-        if os.environ.get("CLM_SPARSE", "0") == "1":
+        if os.environ.get("CLM_SPARSE", "1") == "1":
             _sparse_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
             _sparse_retrieved = 0
             for _li, _label in enumerate(labels):
