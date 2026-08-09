@@ -570,7 +570,7 @@ def _run_hermes_cli(prompt: str, run_dir: Path, timeout: int, phase: str):
     # ONLY for qdreamer1 audit (QSleep quality gate).
     if phase == 'qdreamer1':
         model = (os.environ.get('QSLEEP_AUDIT_MODEL', '').strip()
-                 or 'ltnai/deepseek/deepseek-v4-pro')
+                 or 'deepseek/deepseek-v4-pro')
     else:
         model = (os.environ.get('QSLEEP_DISTILL_MODEL', '').strip()
                  or 'laguna-s-2.1-free')

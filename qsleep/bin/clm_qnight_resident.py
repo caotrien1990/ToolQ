@@ -291,7 +291,7 @@ def _recover_gen_circuit():
     except Exception:
         return
     try:
-        body = json.dumps({"model": "ltnai/deepseek/deepseek-v4-flash", "reasoning_effort": "none",
+        body = json.dumps({"model": "deepseek/deepseek-v4-flash", "reasoning_effort": "none",
                            "max_tokens": 16, "messages": [{"role": "user", "content": "ping"}]}).encode()
         urllib.request.urlopen(urllib.request.Request(
             "http://127.0.0.1:8090/v1/chat/completions", data=body,
