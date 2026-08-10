@@ -113,6 +113,10 @@ def _run_pool(monkeypatch, *, fts, semantic, sparse, enabled, top_k=30):
     mod = _routes()
     monkeypatch.setenv("CLM_QUERY_EXPAND", "0")
     monkeypatch.setenv("CLM_SPARSE", "1" if enabled else "0")
+    # These tests pin the pre-P0 sparse-reserve pool behaviour. The P0 default
+    # is CLM_POOL_MODE=rrf (pool = rrf_fused[:30], no reserve), so we explicitly
+    # select legacy mode here; the rrf branch is covered in test_pool_mode.py.
+    monkeypatch.setenv("CLM_POOL_MODE", "legacy")
     monkeypatch.setattr(mod, "schema_hint_fast_path", lambda *_: [], raising=False)
     monkeypatch.setattr(mod, "fts_query", lambda *_: list(fts), raising=False)
     monkeypatch.setattr(mod, "vector_query", lambda *_: [], raising=False)
@@ -157,7 +161,7 @@ def test_sparse_only_admitted_when_semantic_has_fifty(monkeypatch):
     pool, out, trace = _run_pool(monkeypatch, fts=[], semantic=semantic, sparse=[_pool_hit(999, "sparse", 9.0)], enabled=True)
     assert pool == [*range(1, 26), 999, *range(26, 30)]
     assert 999 in [h["id"] for h in out]
-    assert trace["sparse_admission"] == {"retrieved": 1, "sparse_only_available": 1, "sparse_only_admitted": 1, "sparse_in_final_top_k": 1, "baseline_displacement": 1}
+    assert trace["sparse_admission"] == {"retrieved": 1, "sparse_only_available": 1, "sparse_only_admitted": 1, "sparse_in_final_top_k": 1, "baseline_displacement": 1, "pool_mode": "legacy"}
 
 
 def test_sparse_overlap_does_not_consume_reserved_slot(monkeypatch):
@@ -203,6 +207,7 @@ def test_sparse_malformed_score_is_dropped_fail_open(monkeypatch, bad_score):
         "sparse_only_admitted": 1,
         "sparse_in_final_top_k": 1,
         "baseline_displacement": 0,
+        "pool_mode": "legacy",
     }
 
 

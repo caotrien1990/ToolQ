@@ -354,6 +354,18 @@ def _hybrid_retrieve(
         trace["bench"]["rrf_fused"] = [int(h["id"]) for h in hits]
     if hits:
         _RERANK_TOPN = 30
+        # P0 pool-mode gate (2026-08-10): re-bucket of 73 deterministic misses
+        # showed C_pool_cutoff 41/56% — gold was inside rrf_fused but was evicted
+        # from the rerank pool because the pool was built in channel baseline
+        # order (fts→semantic→schema→hash) + a sparse reserve, not in rrf_fused
+        # order. Default is now "rrf" (pool = deduplicated rrf_fused[:30]);
+        # CLM_POOL_MODE=legacy restores the pre-fix channel-order + sparse
+        # reserve behaviour for one-step rollback. Read lazily so tests can
+        # toggle per-call via monkeypatch.setenv.
+        _pool_mode = str(os.environ.get("CLM_POOL_MODE", "rrf") or "rrf").strip().lower()
+        if _pool_mode not in ("rrf", "legacy"):
+            _pool_mode = "rrf"
+        trace["pool_mode"] = _pool_mode
         # Build the legacy rerank pool without sparse candidates.  Keeping this
         # channel order isolated makes CLM_SPARSE=0 byte-for-byte equivalent in
         # membership and ordering to the pre-reservation production behavior.
@@ -379,49 +391,108 @@ def _hybrid_retrieve(
                         break
             if len(_baseline_pool) >= _RERANK_TOPN:
                 break
-        _cand = list(_baseline_pool)
-        _sparse_ids: set[int] = set()
-        if os.environ.get("CLM_SPARSE", "1") == "1":
-            _sparse_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
-            _sparse_retrieved = 0
+        if _pool_mode == "rrf":
+            # rrf_fuse already returns one row per chunk id (best original
+            # score kept) sorted by fused RRF score desc, so hits[:30] IS the
+            # deduplicated rrf_fused top-30 — the occurrence with the highest
+            # fusion rank is preserved by construction. We still dedup
+            # defensively (canonical chunk id, first-occurrence-wins) so a
+            # future upstream regression cannot silently re-introduce dupes
+            # into the pool. When the fused list is shorter than the pool we
+            # backfill from the legacy channel-union (skipping ids already
+            # present, never replacing an rrf_fused occupant) so the reranker
+            # still sees a full 30-doc pool on sparse corpora.
+            _cand: list[dict[str, Any]] = []
+            _in_pool: set[int] = set()
+            for _h in hits:
+                if len(_cand) >= _RERANK_TOPN:
+                    break
+                try:
+                    _hid = int(_h["id"])
+                except Exception:
+                    continue
+                if _hid in _in_pool:
+                    continue
+                _in_pool.add(_hid)
+                _cand.append(_h)
+            if len(_cand) < _RERANK_TOPN:
+                for _h in _baseline_pool:
+                    if len(_cand) >= _RERANK_TOPN:
+                        break
+                    _hid = int(_h["id"])
+                    if _hid in _in_pool:
+                        continue
+                    _in_pool.add(_hid)
+                    _cand.append(_h)
+            # Telemetry parity with legacy mode: report how many sparse-channel
+            # candidates made it into the rrf-driven pool without any reserve.
+            _sparse_ids: set[int] = set()
+            _sparse_retrieved_rrf = 0
             for _li, _label in enumerate(labels):
                 if str(_label).split(".")[-1] != "sparse":
                     continue
-                _sparse_retrieved += len(hit_lists[_li])
+                _sparse_retrieved_rrf += len(hit_lists[_li])
                 for _h in hit_lists[_li]:
                     try:
-                        _hid = int(_h["id"])
-                        _score = float(_h.get("score", 0.0))
-                    except (KeyError, TypeError, ValueError, OverflowError):
+                        _sparse_ids.add(int(_h["id"]))
+                    except Exception:
                         continue
-                    if not (-float("inf") < _score < float("inf")):
-                        continue
-                    _sparse_ids.add(_hid)
-                    if _hid not in _sparse_by_id:
-                        _sparse_by_id[_hid] = (_score, _h)
-            _sparse_only = sorted(
-                (
-                    (_score, _h)
-                    for _hid, (_score, _h) in _sparse_by_id.items()
-                    if _hid not in _baseline_seen
-                ),
-                key=lambda item: (-item[0], int(item[1]["id"])),
-            )
-            _sparse_only = [_h for _score, _h in _sparse_only]
-            _sparse_admitted = _sparse_only[:5]
-            _baseline_head = _baseline_pool[:25]
-            _cand = _baseline_head + _sparse_admitted
-            _cand.extend(
-                _baseline_pool[len(_baseline_head):
-                               len(_baseline_head) + (_RERANK_TOPN - len(_cand))]
-            )
             trace["sparse_admission"] = {
-                "retrieved": _sparse_retrieved,
-                "sparse_only_available": len(_sparse_only),
-                "sparse_only_admitted": len(_sparse_admitted),
+                "retrieved": _sparse_retrieved_rrf,
+                "sparse_only_available": 0,
+                "sparse_only_admitted": 0,
                 "sparse_in_final_top_k": 0,
-                "baseline_displacement": max(0, len(_baseline_pool) - len(_cand) + len(_sparse_admitted)),
+                "baseline_displacement": 0,
+                "pool_mode": "rrf",
+                "sparse_in_pool": sum(
+                    1 for _h in _cand if int(_h["id"]) in _sparse_ids
+                ),
             }
+        else:
+            _cand = list(_baseline_pool)
+            _sparse_ids = set()
+            if os.environ.get("CLM_SPARSE", "1") == "1":
+                _sparse_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
+                _sparse_retrieved = 0
+                for _li, _label in enumerate(labels):
+                    if str(_label).split(".")[-1] != "sparse":
+                        continue
+                    _sparse_retrieved += len(hit_lists[_li])
+                    for _h in hit_lists[_li]:
+                        try:
+                            _hid = int(_h["id"])
+                            _score = float(_h.get("score", 0.0))
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            continue
+                        if not (-float("inf") < _score < float("inf")):
+                            continue
+                        _sparse_ids.add(_hid)
+                        if _hid not in _sparse_by_id:
+                            _sparse_by_id[_hid] = (_score, _h)
+                _sparse_only = sorted(
+                    (
+                        (_score, _h)
+                        for _hid, (_score, _h) in _sparse_by_id.items()
+                        if _hid not in _baseline_seen
+                    ),
+                    key=lambda item: (-item[0], int(item[1]["id"])),
+                )
+                _sparse_only = [_h for _score, _h in _sparse_only]
+                _sparse_admitted = _sparse_only[:5]
+                _baseline_head = _baseline_pool[:25]
+                _cand = _baseline_head + _sparse_admitted
+                _cand.extend(
+                    _baseline_pool[len(_baseline_head):
+                                   len(_baseline_head) + (_RERANK_TOPN - len(_cand))]
+                )
+                trace["sparse_admission"] = {
+                    "retrieved": _sparse_retrieved,
+                    "sparse_only_available": len(_sparse_only),
+                    "sparse_only_admitted": len(_sparse_admitted),
+                    "sparse_in_final_top_k": 0,
+                    "baseline_displacement": max(0, len(_baseline_pool) - len(_cand) + len(_sparse_admitted)),
+                    "pool_mode": "legacy",
+                }
         if not _cand:
             _cand = hits[:_RERANK_TOPN]
         if trace["bench"] is not None:
