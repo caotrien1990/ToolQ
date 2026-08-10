@@ -136,7 +136,20 @@ def _scoped_candidate_limit(
             configured = int(os.environ.get("CLM_QUERY_CANDIDATE_K", "50"))
         except (TypeError, ValueError):
             configured = 50
-        return max(top_k, min(200, max(10, configured)))
+        base_k = max(top_k, min(200, max(10, configured)))
+        # P1a candidate-depth gate (2026-08-10): deterministic re-bucket after
+        # the P0 pool fix showed B_rrf_cut = 11 misses where the gold chunk
+        # sat at mid-rank (~11-40) inside exactly one channel (usually sparse
+        # or hash_vector) and was evicted from rrf_fused because RRF k=60 +
+        # weighted fusion + top_k=candidate_k=50 filled the fused list with
+        # higher-ranked docs from the other channels before the gold's RRF
+        # score could place. CLM_CAND_DEPTH=1 doubles the per-channel and
+        # fused depth (50->100, still capped at 200) so a mid-rank gold can
+        # enter rrf_fused; the rerank pool bound (_RERANK_TOPN=30) and the
+        # served top_k are unchanged. Default "0" is byte-identical to P0.
+        if str(os.environ.get("CLM_CAND_DEPTH", "0") or "0").strip() not in ("", "0"):
+            base_k = min(200, base_k * 2)
+        return base_k
     row = conn.execute(
         "SELECT COUNT(*) FROM rag_chunks WHERE COALESCE(deleted_at, '') = ''"
     ).fetchone()
