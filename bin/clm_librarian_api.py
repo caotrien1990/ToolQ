@@ -115,7 +115,7 @@ from clm_lib.cache import (
     set_zone_taxonomy_cache,
 )
 from clm_lib.store import _connect_db_path, connect, connect_readonly
-from clm_lib.schema import ensure_schema
+from clm_lib.schema import SCHEMA_VERSION, ensure_schema
 
 # STT-18: in-process observability for fail-open log_event. These let /health
 # reveal silent audit-logging failures without crashing the request path.
@@ -3138,7 +3138,16 @@ checkServers();setInterval(checkServers,10000);
 
 
 def _ensure_review_table(conn) -> None:
+    """Run canonical DDL only when this database has not reached our schema version."""
+    try:
+        row = conn.execute("SELECT max(version) FROM schema_versions").fetchone()
+        if row and row[0] is not None and int(row[0]) >= SCHEMA_VERSION:
+            return
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).casefold():
+            raise
     ensure_schema(conn)
+    conn.commit()
 
 def _default_queue_dir() -> str:
     return str(HOME / "qsleep" / "queue")

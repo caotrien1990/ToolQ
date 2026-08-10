@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -952,6 +954,19 @@ def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "result": "review_ingest", "queue_dir": qdir, "files": files,
             "ingested": ingested, "skipped_dup": skipped}
 
+def _begin_immediate_with_retry(conn: Any, attempts: int = 3) -> None:
+    """Acquire SQLite's single-writer slot before mutation, with bounded backoff."""
+    for attempt in range(attempts):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            if "locked" not in str(exc).casefold() or attempt + 1 >= attempts:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     """P2 APPLY (human-gated): duyet 1 candidate -> INSERT distilled_point (verify_status='human_approved').
@@ -964,6 +979,7 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
     conn = connect()
     try:
         _ensure_review_table(conn)
+        _begin_immediate_with_retry(conn)
         row = conn.execute(
             "SELECT queue_id,cluster_id,candidate_type,payload_json,source_refs_json,status "
             "FROM review_queue WHERE queue_id=?", (qid,)).fetchone()
@@ -1484,6 +1500,7 @@ def handle_qjobs_apply_all(body):
         if rejects:
             rconn = connect()
             try:
+                _begin_immediate_with_retry(rconn)
                 for qid, reason in rejects:
                     rconn.execute(
                         "UPDATE review_queue SET status='auto_rejected', decided_at=?, "
@@ -1491,6 +1508,9 @@ def handle_qjobs_apply_all(body):
                         (datetime.now(timezone.utc).isoformat(), qid))
                     _apply_log('GATED_OUT %s %s' % (qid, reason))
                 rconn.commit()
+            except Exception:
+                rconn.rollback()
+                raise
             finally:
                 rconn.close()
     else:

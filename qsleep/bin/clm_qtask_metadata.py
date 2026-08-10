@@ -290,12 +290,20 @@ def make_process_fn(url, clusters, job):
                        "suggested_subjects": res["subjects"], "suggested_tags": res["tags"],
                        "suggested_aliases": res["aliases"], "suggested_confidence": res["confidence"],
                        "old_subject": row["subject"], "evidence": (row["evidence_snippet"] or "")[:400]}
-            conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
-                         "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
-                         (qid, "metadata_enrich", "metadata_enrich", json.dumps(payload, ensure_ascii=False),
-                          json.dumps([row["raw_turn_id"]], ensure_ascii=False),
-                          datetime.now(timezone.utc).isoformat()))
-            conn.commit()
+            for lock_attempt in range(3):
+                try:
+                    conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
+                                 "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
+                                 (qid, "metadata_enrich", "metadata_enrich", json.dumps(payload, ensure_ascii=False),
+                                  json.dumps([row["raw_turn_id"]], ensure_ascii=False),
+                                  datetime.now(timezone.utc).isoformat()))
+                    conn.commit()
+                    break
+                except sqlite3.OperationalError as exc:
+                    conn.rollback()
+                    if "locked" not in str(exc).casefold() or lock_attempt == 2:
+                        raise
+                    time.sleep(0.05 * (lock_attempt + 1))
             cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
                           "tags": res["tags"], "confidence": res["confidence"]})
             job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
