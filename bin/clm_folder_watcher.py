@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from clm_lib.schema import ensure_schema, soft_delete_subtree
+from clm_lib.code_classifier import classify_record, is_code_dump
 
 MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
 ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
@@ -39,6 +40,65 @@ MAX_FILE_MB = 5.0
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _code_dump_filter_enabled() -> bool:
+    """CLM_CODE_DUMP_FILTER feature flag (lazy env, default ON).
+
+    D1 ingress policy: raw code-dump files (e.g. whole *.py/*.ts source files
+    picked up by the folder watcher) must NOT enter raw_turns anymore — they
+    flood RAG with extractive noise. Set CLM_CODE_DUMP_FILTER=0 to restore the
+    pre-D1 behaviour (everything ingested). Anything already in the DB stays;
+    the flag only gates NEW inserts.
+    """
+    return os.environ.get("CLM_CODE_DUMP_FILTER", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _code_dump_filter_reason(writer: str, path: str, content: str) -> str | None:
+    """Return the reject reason when this content would be a raw code-dump, else None.
+
+    Uses clm_lib.code_classifier; honour the curated allowlist (docs/, memory/,
+    CLM_CODE_ALLOW_EXT) so legitimate knowledge keeps flowing.
+    """
+    if not _code_dump_filter_enabled():
+        return None
+    try:
+        cls = classify_record(
+            writer=writer, source_type="file", source_path=path, text=content,
+        )
+    except Exception:
+        # Fail-open: classifier must never block ingestion on its own error.
+        return None
+    if is_code_dump(cls):
+        return cls.reason
+    return None
+
+
+def _record_code_dump_reject(conn: sqlite3.Connection, path: str, zone: str, reason: str) -> None:
+    """Metric/audit trail for a rejected code-dump. Insert a filter_events row.
+
+    Never raises — the watcher must keep scanning even if the audit insert fails
+    (e.g. on a legacy schema without filter_events).
+    """
+    try:
+        event_id = hashlib.sha256(f"code_dump_reject|{path}|{reason}".encode("utf-8")).hexdigest()[:32]
+        conn.execute(
+            "INSERT OR IGNORE INTO filter_events(event_id, action, actor, reason, query, match_json, "
+            "affected_json, affected_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                f"code_dump_reject-{event_id}",
+                "code_dump_reject",
+                "folder_watcher",
+                reason,
+                path,
+                json.dumps({"zone": zone, "path": path, "reason": reason}, ensure_ascii=False),
+                "[]",
+                0,
+                utc_now(),
+            ),
+        )
+    except sqlite3.OperationalError:
+        pass
 
 
 def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS):
@@ -147,6 +207,12 @@ def ingest_file(
     if content is None:
         content = _read_file(path)
     if content is None:
+        return 0
+    # D1 ingress policy: gate raw code-dumps (feature-flagged). Existing rows
+    # are left untouched — we only refuse NEW inserts for this content digest.
+    reject_reason = _code_dump_filter_reason(writer, path, content)
+    if reject_reason is not None:
+        _record_code_dump_reject(conn, path, zone, reject_reason)
         return 0
     chunks = chunk_text(content)
     ts = utc_now()
@@ -567,7 +633,8 @@ def _scan_auto_zones(conn: sqlite3.Connection, main_db_path: Path, dry_run: bool
 def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None) -> dict:
     """Process one watched_folders row. Returns stats."""
     path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
-    stats = {"path": path, "zone": zone, "inserted": 0, "deleted": 0, "ttl_purged": 0, "errors": []}
+    stats = {"path": path, "zone": zone, "inserted": 0, "deleted": 0, "ttl_purged": 0,
+             "code_dump_rejected": 0, "errors": []}
 
     if not os.path.isdir(path):
         stats["errors"].append(f"watched folder missing; skipped: {path}")
@@ -631,6 +698,10 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             if content is None:
                 stats["errors"].append(f"read error; kept existing rows: {fp}")
                 continue
+            # D1 ingress: count code-dump rejects even when dry_run (visibility).
+            reject_reason = _code_dump_filter_reason("A", fp, content)
+            if reject_reason is not None:
+                stats["code_dump_rejected"] += 1
             db_digest = db_state.get(fp)
             content_digest = _content_digest(content)
             if db_digest is None:

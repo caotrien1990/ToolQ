@@ -1,4 +1,5 @@
 ﻿#!/usr/bin/env python3
+# pyright: reportArgumentType=false
 """Distill captured Claude/Codex turns into searchable local RAG chunks.
 
 This is deliberately deterministic/extractive. It does not call an LLM and it
@@ -23,6 +24,7 @@ from typing import Iterable
 
 from clm_text_integrity import validate_text_integrity
 from clm_lib.schema import ensure_schema
+from clm_lib.code_classifier import classify_record, is_code_dump
 
 
 def _force_utf8_stdout() -> None:
@@ -115,6 +117,81 @@ def get_writers() -> tuple[str, ...]:
     writers = tuple(w.strip() for w in raw.split(",") if w.strip())
     return writers or DEFAULT_WRITERS
 
+
+def _code_dump_distill_filter_enabled() -> bool:
+    """D1 ingress policy: refuse to promote raw code-dump turns to distilled_points.
+
+    Mirrors the folder-watcher gate (CLM_CODE_DUMP_FILTER, default ON) but fires
+    one stage later: any raw_turn that is itself a raw code-dump (per
+    clm_lib.code_classifier) is marked ``status='skipped'`` and never gets a
+    distilled_point / rag_chunk. Legacy rows already in the DB are untouched;
+    this gate only applies to turns loaded for future distillation.
+
+    Set CLM_CODE_DUMP_FILTER=0 to restore pre-D1 behaviour.
+    """
+    return os.environ.get("CLM_CODE_DUMP_FILTER", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _turn_is_code_dump(turn: "RawTurn") -> tuple[bool, str]:
+    """True iff the raw turn looks like a raw code-dump (file-watch route ONLY).
+
+    D1-fix B-D1-01: the gate is scoped to raw turns whose ``source_type`` is
+    exactly ``'file'``. Session / capture / manual / unknown / missing
+    source_type turns are NEVER code-dump-rejected here — earlier code hardcoded
+    ``source_type='file'`` when calling the classifier, which made any
+    code-rich session or capture turn look like a file-route code dump and get
+    silently skipped. The gate fails open: classifier failure / unknown
+    source_type => treat as NOT a dump.
+    """
+    if not _code_dump_distill_filter_enabled():
+        return (False, "")
+    # File-only gate. Do NOT default missing/unknown/None to 'file'.
+    st = (getattr(turn, "source_type", "") or "").strip().lower()
+    if st != "file":
+        return (False, "")
+    try:
+        cls = classify_record(
+            writer=turn.writer or "",
+            source_type="file",
+            source_path=turn.source_path or "",
+            text=turn.assistant_response or turn.user_prompt or "",
+        )
+    except Exception:
+        return (False, "")
+    return (is_code_dump(cls), cls.reason if is_code_dump(cls) else "")
+
+
+def _record_code_dump_skip(conn: sqlite3.Connection, turn: "RawTurn", reason: str) -> None:
+    """Audit a distill-side code-dump reject in filter_events. Never raises."""
+    try:
+        import hashlib as _hl
+        event_id = _hl.sha256(
+            f"distill_code_dump_reject|{turn.id}|{reason}".encode("utf-8")
+        ).hexdigest()[:32]
+        conn.execute(
+            "INSERT OR IGNORE INTO filter_events(event_id, action, actor, reason, query, match_json, "
+            "affected_json, affected_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                f"distill_code_dump_reject-{event_id}",
+                "code_dump_reject",
+                "distill",
+                reason,
+                turn.source_path or "",
+                json.dumps({
+                    "raw_turn_id": turn.id,
+                    "path": turn.source_path or "",
+                    "writer": turn.writer or "",
+                    "reason": reason,
+                }, ensure_ascii=False),
+                "[]",
+                0,
+                utc_now(),
+            ),
+        )
+    except sqlite3.OperationalError:
+        pass
+
+
 SUBJECT_RULES: list[tuple[str, list[str]]] = [
     ("clau-mem/librarian", ["clau-mem", "claude-mem", "librarian", "memory", "rag", "vector", "chroma"]),
     ("assistant-response-capture", ["assistant response", "raw_turns", "librarian.db", "capture", "jsonl"]),
@@ -153,6 +230,11 @@ class RawTurn:
     assistant_timestamp: str
     user_prompt: str
     assistant_response: str
+    # D1-fix B-D1-01: preserve source_type from raw_turns so the distill-side
+    # code-dump gate can scope itself to file-route turns ONLY. Older rows may
+    # have NULL / missing source_type — the gate treats those as NOT file (never
+    # silently defaults to file, which was the original B-D1-01 bug).
+    source_type: str = ""
 
 
 @dataclass
@@ -250,6 +332,12 @@ def load_raw_turns(conn: sqlite3.Connection, limit: int, include_distilled: bool
     writers = get_writers()
     placeholders = ",".join("?" for _ in writers)
     has_zone = "zone" in table_columns(conn, "raw_turns")
+    # D1-fix B-D1-01: load source_type when present so the code-dump gate can
+    # distinguish file-route raw turns from session/capture/manual turns. On a
+    # schema that predates the column (or on a row where it is NULL/empty) we
+    # emit '' — the gate treats that as NOT file and never falls back to file.
+    has_source_type = "source_type" in table_columns(conn, "raw_turns")
+    source_type_col = "COALESCE(rt.source_type, '')" if has_source_type else "''"
     where = f"rt.writer IN ({placeholders})"
     # FixQ-2607 C2: exclude soft-deleted raw turns from EVERY load path.
     # The clause below already filtered dp.deleted_at on the distilled_points side, but
@@ -279,7 +367,7 @@ def load_raw_turns(conn: sqlite3.Connection, limit: int, include_distilled: bool
     sql = f"""
         SELECT rt.id, rt.writer, rt.session_id, COALESCE(rt.project, ''), rt.source_path,
                rt.source_line_start, rt.source_line_end, COALESCE(rt.assistant_timestamp, ''),
-               rt.user_prompt, rt.assistant_response
+               rt.user_prompt, rt.assistant_response, {source_type_col}
         FROM raw_turns rt
         WHERE {where}
         ORDER BY {zone_priority}rt.id ASC
@@ -645,6 +733,21 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
     # reasonable: an interrupted run leaves raw_turns un-flagged and is reprocessed
     # idempotently (unique index on (raw_turn_id, point)).
     for turn in raw_turns:
+        # D1 ingress: refuse to promote raw code-dump turns (e.g. a whole *.py
+        # source file ingested by an older watcher build before CLM_CODE_DUMP_FILTER
+        # landed). Scoped to the file-watch route only; session/capture flows are
+        # distilled by design and must keep working. Flag OFF restores legacy.
+        is_dump, dump_reason = _turn_is_code_dump(turn)
+        if is_dump:
+            stats["skipped"] += 1
+            stats["code_dump_rejected"] = stats.get("code_dump_rejected", 0) + 1
+            if not args.dry_run:
+                conn.execute(
+                    "UPDATE raw_turns SET status = 'skipped' WHERE id = ?",
+                    (turn.id,),
+                )
+                _record_code_dump_skip(conn, turn, dump_reason)
+            continue
         points = distill_turn(turn, args.max_points_per_turn)
         if not points:
             stats["skipped"] += 1
