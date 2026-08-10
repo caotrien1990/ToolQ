@@ -222,6 +222,13 @@ def _hybrid_retrieve(
     trace.setdefault("stage_ms", {})
     trace.setdefault("semantic_errors", [])
     trace.setdefault("sparse_errors", [])
+    trace.setdefault("bench", None)
+    if os.environ.get("CLM_BENCH_TRACE", "0") == "1":
+        trace["bench"] = {
+            "channel_candidates": {}, "rrf_fused": [],
+            "rerank_input": [], "rerank_output": [],
+            "pre_rerank_top5": [], "post_rerank_top5": [],
+        }
     # Expansion ON by default. A/B on 70 golden queries: expansion was neutral-to-
     # slightly-helpful (+1.4pt @5 vs raw-only), so the audit's "expansion hurts" did
     # not generalize here. Set CLM_QUERY_EXPAND=0 to force the raw query only.
@@ -269,6 +276,11 @@ def _hybrid_retrieve(
                 (time.perf_counter() - stage_start) * 1000, 3
             )
             trace["channels"][stage_key] = len(channel_hits)
+            if trace["bench"] is not None:
+                trace["bench"]["channel_candidates"][stage_key] = [
+                    {"id": int(h["id"]), "score": h.get("score")}
+                    for h in channel_hits
+                ]
             hit_lists.append(channel_hits)
             weights.append(branch_weight * channel_weights[channel_name])
             labels.append(stage_key)
@@ -282,6 +294,11 @@ def _hybrid_retrieve(
             (time.perf_counter() - stage_start) * 1000, 3
         )
         trace["channels"][stage_key] = len(semantic_hits)
+        if trace["bench"] is not None:
+            trace["bench"]["channel_candidates"][stage_key] = [
+                {"id": int(h["id"]), "score": h.get("score")}
+                for h in semantic_hits
+            ]
         if semantic_error:
             trace["semantic_errors"].append({
                 "branch": branch_name,
@@ -301,6 +318,11 @@ def _hybrid_retrieve(
                 (time.perf_counter() - stage_start) * 1000, 3
             )
             trace["channels"][stage_key] = len(sparse_hits)
+            if trace["bench"] is not None:
+                trace["bench"]["channel_candidates"][stage_key] = [
+                    {"id": int(h["id"]), "score": h.get("score")}
+                    for h in sparse_hits
+                ]
             if sparse_error:
                 trace["sparse_errors"].append({
                     "branch": branch_name,
@@ -328,6 +350,8 @@ def _hybrid_retrieve(
             f"{type(fuse_exc).__name__}: {fuse_exc}"
         )
         hits = merge_hits(*hit_lists, top_k=candidate_k)
+    if trace["bench"] is not None:
+        trace["bench"]["rrf_fused"] = [int(h["id"]) for h in hits]
     if hits:
         _RERANK_TOPN = 30
         # Build the legacy rerank pool without sparse candidates.  Keeping this
@@ -400,6 +424,11 @@ def _hybrid_retrieve(
             }
         if not _cand:
             _cand = hits[:_RERANK_TOPN]
+        if trace["bench"] is not None:
+            trace["bench"]["rerank_input"] = [int(h["id"]) for h in _cand]
+            trace["bench"]["pre_rerank_top5"] = [
+                int(h["id"]) for h in _cand[:5]
+            ]
         # Online reranker (fail-open): on success the reranked pool BECOMES the
         # candidate list so finalize ranks it; if the service is down rerank()
         # returns None and the RRF-fused order stands.
@@ -474,6 +503,14 @@ def _hybrid_retrieve(
                         # returned no usable rows — treat as error, not timeout.
                         _rerank_source = "online_error"
             if _ranked:
+                if trace["bench"] is not None:
+                    trace["bench"]["rerank_output"] = [
+                        int(_cand[_oi]["id"]) for _oi, _sc in _ranked
+                        if 0 <= _oi < len(_cand)
+                    ]
+                    trace["bench"]["post_rerank_top5"] = (
+                        trace["bench"]["rerank_output"][:5]
+                    )
                 for _pos, (_oi, _sc) in enumerate(_ranked):
                     if 0 <= _oi < len(_cand):
                         _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
