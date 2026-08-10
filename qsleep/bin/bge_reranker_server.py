@@ -1,3 +1,4 @@
+# pyright: reportOptionalCall=false, reportIncompatibleMethodOverride=false
 """Local CPU cross-encoder reranker service for ToolQ (bge-reranker-v2-m3).
 
 Serves an OpenAI-style /v1/rerank endpoint compatible with the existing
@@ -23,6 +24,15 @@ _lock = threading.Lock()
 _tok = None
 _model = None
 _device = "cpu"
+
+# --- Anh 2026-08-10: chong thread-leak (truoc day ThreadingHTTPServer unbounded +
+# rerank() serial-lock -> thread block cho lock tich tu vo han -> pid leak ~59,590 threads
+# lam can thread ca may). Bounded admission + acquire-timeout (503 khi busy) + socket
+# timeout + daemon_threads dam bao thread luon giai phong, khong tich tu.
+_MAX_INFLIGHT = int(os.environ.get("BGE_RERANK_MAX_INFLIGHT", "24"))
+_ADMIT_TIMEOUT = float(os.environ.get("BGE_RERANK_ADMIT_TIMEOUT", "8"))
+_SOCKET_TIMEOUT = float(os.environ.get("BGE_RERANK_SOCKET_TIMEOUT", "30"))
+_admit = threading.BoundedSemaphore(_MAX_INFLIGHT)
 
 
 def load_model():
@@ -74,6 +84,8 @@ def rerank(query, documents, top_n=None):
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = _SOCKET_TIMEOUT  # socket timeout: hung/slow connections release the thread
+
     def log_message(self, *a):  # quiet
         pass
 
@@ -97,6 +109,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") != "/v1/rerank":
             self._send(404, {"error": "not found"})
             return
+        # Bounded admission: cap in-flight so request threads never pile up unbounded
+        # waiting on the serial model _lock. Beyond capacity -> fast 503 (backpressure).
+        if not _admit.acquire(timeout=_ADMIT_TIMEOUT):
+            self._send(503, {"error": "reranker busy (max inflight %d reached)" % _MAX_INFLIGHT})
+            return
         try:
             n = int(self.headers.get("Content-Length", 0))
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -112,6 +129,8 @@ class Handler(BaseHTTPRequestHandler):
                              "usage": {"latency_ms": int((time.time() - t) * 1000)}})
         except Exception as exc:
             self._send(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+        finally:
+            _admit.release()
 
 
 def main():
@@ -121,6 +140,7 @@ def main():
     args = ap.parse_args()
     load_model()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.daemon_threads = True  # request threads never block shutdown / accumulate as non-daemon
     print("[bge-reranker] serving on http://%s:%d/v1/rerank" % (args.host, args.port), flush=True)
     srv.serve_forever()
 
