@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # pyright: reportArgumentType=false
 """Distill captured Claude/Codex turns into searchable local RAG chunks.
 
@@ -209,12 +209,12 @@ STOPWORDS = {
 }
 
 # STT-5: dropped bare ascii-folded forms (me/dien/chui/tuc) that collide with
-# common English ("me") and innocent Vietnamese ("diá»‡n","chÃ¹i","tÃºc"). Real
+# common English ("me") and innocent Vietnamese ("diện","chùi","túc"). Real
 # frustration guardrail preserved via accented forms + unambiguous profanity.
 ANGER_PATTERNS = [
-    r"\bbuc\b", r"\bbá»±c\b", r"\bÄ‘iÃªn\b", r"\bchá»­i\b",
-    r"\bmáº¹\b", r"\bfuck\b", r"\bshit\b", r"\bwtf\b", r"\bdamn\b",
-    r"\bbitch\b", r"\bngu\b", r"\btá»©c\b", r"\bpissed\b",
+    r"\bbuc\b", r"\bbực\b", r"\bđiên\b", r"\bchửi\b",
+    r"\bmẹ\b", r"\bfuck\b", r"\bshit\b", r"\bwtf\b", r"\bdamn\b",
+    r"\bbitch\b", r"\bngu\b", r"\btức\b", r"\bpissed\b",
 ]
 
 
@@ -399,7 +399,7 @@ def extract_tags(text: str, subject: str) -> list[str]:
                 tags.add(needle.replace(" ", "-"))
                 tags.add(rule_subject)
     # STT-43: Unicode-aware so Vietnamese words starting with accented letters
-    # (e.g. "á»•n", "Æ°u", "Ã¡nh") are extracted, not just ASCII a-z. First char must
+    # (e.g. "ổn", "ưu", "ánh") are extracted, not just ASCII a-z. First char must
     # be a letter (not digit/underscore); STOPWORDS filtering below is unchanged.
     words = re.findall(r"[^\W\d_][\w-]{3,}", lower, flags=re.UNICODE)
     for word in words:
@@ -455,7 +455,7 @@ def score_line(line: str) -> int:
     lower = line.lower()
     score = 0
     high_signal = [
-        "Ä‘Ã£", "cáº§n", "nÃªn", "khÃ´ng", "done", "need", "can", "xong",
+        "đã", "cần", "nên", "không", "done", "need", "can", "xong",
         "must", "should", "created", "updated", "fixed", "verified",
         "risk", "schema", "index", "query", "guardrail", "workflow",
         "rag", "capture", "distill", "error", "fail",
@@ -677,11 +677,11 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
         )
         chunk_id = int(cur.lastrowid)
         conn.execute(
-            """
-            INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (chunk_id, chunk_text, point.subject, point.subtopic, " ".join(point.tags)),
+            "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+            "FROM rag_chunks WHERE id=?",
+            (chunk_id,),
         )
         conn.execute("UPDATE distilled_points SET rag_indexed = 1 WHERE id = ?", (point_id,))
         conn.execute("RELEASE index_chunk")
@@ -708,8 +708,10 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
         if not fts_exists:
             conn.execute(
                 "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (chunk_id, chunk_text, point.subject, point.subtopic, " ".join(point.tags)),
+                "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                "FROM rag_chunks WHERE id=?",
+                (chunk_id,),
             )
         conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (point_id,))
         return True

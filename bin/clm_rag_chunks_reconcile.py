@@ -381,8 +381,10 @@ def apply_one(conn: sqlite3.Connection, c: Candidate) -> int | None:
         new_id = int(cur.lastrowid or 0)
         conn.execute(
             "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (new_id, chunk_text, c.subject, c.subtopic, " ".join(point.tags)),
+            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+            "FROM rag_chunks WHERE id=?",
+            (new_id,),
         )
         conn.execute(
             "UPDATE distilled_points SET rag_indexed = 1 WHERE id = ?",
