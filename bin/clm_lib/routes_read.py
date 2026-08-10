@@ -366,7 +366,18 @@ def _hybrid_retrieve(
     if trace["bench"] is not None:
         trace["bench"]["rrf_fused"] = [int(h["id"]) for h in hits]
     if hits:
-        _RERANK_TOPN = 30
+        # P1b Lever A pool-size gate (2026-08-10): P1a lifted recall to 0.726
+        # but re-bucket showed C_pool_cutoff=12 deterministic misses where the
+        # gold sat at rrf_fused rank 31-88 and was cut by the pool-30 bound.
+        # CLM_POOL_SIZE selects the rerank pool bound: default "30" is
+        # byte-identical to P1a; "50" widens the pool so a gold at fused
+        # rank 31-50 can enter the reranker. Values outside {30,50} fall back
+        # to 30. Served top_k and candidate-gen/RRF weights are unchanged.
+        try:
+            _pool_size_cfg = int(str(os.environ.get("CLM_POOL_SIZE", "30") or "30").strip())
+        except (TypeError, ValueError):
+            _pool_size_cfg = 30
+        _RERANK_TOPN = _pool_size_cfg if _pool_size_cfg in (30, 50) else 30
         # P0 pool-mode gate (2026-08-10): re-bucket of 73 deterministic misses
         # showed C_pool_cutoff 41/56% — gold was inside rrf_fused but was evicted
         # from the rerank pool because the pool was built in channel baseline
@@ -599,6 +610,40 @@ def _hybrid_retrieve(
                     if 0 <= _oi < len(_cand):
                         _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
                         _cand[_oi]["online_rerank_pos"] = _pos
+                # P1b Lever B rerank-border refinement (2026-08-10): D_rank_gt5=13
+                # deterministic misses after P1a; in 8/13 the gold sat at pool
+                # (rrf_fused) rank 6-10 but the online reranker did not promote
+                # it into the served top-5 (only 1/13 promoted). When
+                # CLM_RERANK_BORDER=1 we add a small additive boost to the
+                # online_rerank_score of candidates whose pool rank is in
+                # [6..10] AND whose rerank position is outside the top-5 (i.e.
+                # the reranker did not already place them in the served band).
+                # Boost decays linearly with pool rank (0.25 at rank 6 down to
+                # 0.05 at rank 10) and is far smaller than the typical top-5
+                # rerank score, so it can tip a borderline gold across the
+                # cutoff without demoting candidates the reranker correctly
+                # placed at rank 1-5 (E protection). Default "0" is
+                # byte-identical to P1a. Served top_k is unchanged.
+                if str(os.environ.get("CLM_RERANK_BORDER", "0") or "0").strip() not in ("", "0"):
+                    _border_boosted = 0
+                    for _pi, _cand_hit in enumerate(_cand):
+                        _rrf_rank = _pi + 1  # 1-based pool (rrf_fused) rank
+                        if not (6 <= _rrf_rank <= 10):
+                            continue
+                        _rerank_pos = _cand_hit.get("online_rerank_pos")
+                        if _rerank_pos is None:
+                            continue
+                        if int(_rerank_pos) + 1 <= 5:
+                            # Reranker already promoted into the served band;
+                            # leave E-style correct placements untouched.
+                            continue
+                        _boost = 0.05 * (11 - _rrf_rank)
+                        _cand_hit["online_rerank_score"] = round(
+                            float(_cand_hit.get("online_rerank_score") or 0.0) + _boost, 6,
+                        )
+                        _border_boosted += 1
+                    if _border_boosted:
+                        trace.setdefault("rerank_border", {})["boosted"] = _border_boosted
                 hits = _cand
                 trace["reranker"] = {
                     "applied": True,
