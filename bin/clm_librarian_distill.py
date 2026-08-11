@@ -615,6 +615,54 @@ def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int |
             # Fail-open: leave 'legacy' sentinel on the row. Never block a
             # distill INSERT on a taxonomy write failure.
             pass
+        # CD-P2 containment (2026-08-11): JIT symbol-anchor at write time,
+        # feature-gated behind CODE_MEMORY_GRAPH_ANCHOR (default 0). When ON
+        # (and CODE_MEMORY_GRAPH_ENABLED=1 so graph_adapter is allowed to
+        # consume a DTO), we attempt to load the cbm.graph/v1 DTO for the
+        # project and stamp anchor_symbol + anchor_provenance on the freshly
+        # inserted row. When OFF (default), this block is a strict no-op: no
+        # env reads beyond the gate, no DTO load, no UPDATE — the row stays
+        # byte-identical to P1a. Fail-open: any exception leaves the anchor
+        # columns NULL and never blocks the distill INSERT.
+        try:
+            from clm_lib.anchor import (
+                anchor_enabled as _anchor_enabled,
+                resolve_anchor_for_point as _anchor_resolve,
+            )
+            if _anchor_enabled():
+                # Lazy import inside the gate so flags-off never touches the
+                # graph_adapter module (which itself is gated separately).
+                from clm_lib.graph_adapter import (
+                    graph_enabled as _ga_enabled,
+                    load_dto as _ga_load_dto,
+                )
+                if _ga_enabled():
+                    _dto_src = os.environ.get(
+                        "CODE_MEMORY_GRAPH_DTO_PATH", "") or ""
+                    if _dto_src:
+                        _dto = _ga_load_dto(_dto_src)
+                        # Choose a representative line for the point's source
+                        # range: prefer source_line_start; fall back to
+                        # source_line_end when start is missing.
+                        _line = getattr(turn, "source_line_start", 0) or 0
+                        if not _line:
+                            _line = getattr(turn, "source_line_end", 0) or 0
+                        _anchor, _reason, _prov = _anchor_resolve(
+                            getattr(turn, "source_path", "") or "",
+                            _line,
+                            _dto,
+                        )
+                        if _anchor:
+                            conn.execute(
+                                "UPDATE distilled_points "
+                                "SET anchor_symbol=?, anchor_provenance=? "
+                                "WHERE id=?",
+                                (_anchor, _prov, _new_point_id),
+                            )
+        except Exception:
+            # Fail-open: leave anchor columns NULL. Never block the distill
+            # INSERT on an anchor write failure.
+            pass
         return _new_point_id
     except sqlite3.IntegrityError:
         row = conn.execute(

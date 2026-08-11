@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable
 
-SCHEMA_VERSION = 2026081101
+SCHEMA_VERSION = 2026081102
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -75,6 +75,17 @@ COLUMNS = {
         # B-04 fix (2026-08-11): point_subtype is REMOVED — it was an unwired
         # parallel taxonomy with no writer, which risked contract drift.
         "retrieval_class": "TEXT NOT NULL DEFAULT 'legacy'",
+        # CD-P2 containment (2026-08-11): additive JIT symbol-anchor columns.
+        # ``anchor_symbol`` carries the graph qualified_name that owns the
+        # point's source line (e.g. "mod.alpha"); ``anchor_provenance`` carries
+        # a compact "<dto_version>|<index_tool>|<commit_or_mtime>" string
+        # identifying which DTO produced the anchor. Both are NULLABLE with no
+        # default — when CODE_MEMORY_GRAPH_ANCHOR=0 (default) they are simply
+        # never populated, so flags-off rows stay byte-identical to P1a and
+        # retrieval never consults them. No backfill / no migration of
+        # existing rows: writers populate them only when the gate is ON.
+        "anchor_symbol": "TEXT",
+        "anchor_provenance": "TEXT",
     },
     "rag_chunks": {"point_id": "INTEGER", "writer": "TEXT NOT NULL DEFAULT ''", "session_id": "TEXT NOT NULL DEFAULT ''", "project": "TEXT", "subject": "TEXT NOT NULL DEFAULT ''", "subtopic": "TEXT", "chunk_text": "TEXT NOT NULL DEFAULT ''", "tags_json": "TEXT NOT NULL DEFAULT '[]'", "aliases_json": "TEXT NOT NULL DEFAULT '[]'", "source_path": "TEXT NOT NULL DEFAULT ''", "source_line_start": "INTEGER NOT NULL DEFAULT 0", "source_line_end": "INTEGER NOT NULL DEFAULT 0", "token_estimate": "INTEGER NOT NULL DEFAULT 0", "created_at": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "vector_chunks": {"chunk_id": "INTEGER", "model": "TEXT", "point_id": "INTEGER", "raw_turn_id": "INTEGER", "dim": "INTEGER", "vector_blob": "BLOB", "text_sha256": "TEXT", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
