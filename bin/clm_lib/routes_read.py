@@ -692,6 +692,94 @@ def _hybrid_retrieve(
         trace["stage_ms"]["zone_filter"] = round(
             (time.perf_counter() - zone_start) * 1000, 3
         )
+        # CD-P0-A containment (2026-08-11): retrieval_class filter, feature-
+        # gated OFF by default. When CODE_MEMORY_FILTER_ENABLED=0 (default)
+        # this block is skipped entirely and the hit list that reaches
+        # _finalize_hit_ranking is byte-identical to P1a. When the operator
+        # enables the filter, we post-filter the post-zone candidate list by
+        # the distilled_points.retrieval_class column joined through
+        # rag_chunks.point_id. Policy:
+        #   * query intent "conversation" -> keep rows whose class is
+        #     "conversation" or "documentation" or "mixed". Code-class rows
+        #     are dropped (no code intent detected). The "conversation" intent
+        #     is reachable ONLY via an explicit conversational signal; it is
+        #     never the default for an unmatched non-empty query.
+        #   * query intent "code"          -> keep "code" / "mixed" / "doc".
+        #   * query intent "documentation" -> keep "documentation" / "mixed".
+        #   * query intent "mixed" / unset -> keep everything (no filtering).
+        #   * legacy rows (retrieval_class='legacy' or NULL) are ALWAYS kept
+        #     when CODE_MEMORY_LEGACY_COMPAT=1 (default ON), regardless of
+        #     intent. This preserves recall on pre-taxonomy corpora.
+        # Intent detection is lexical-only, no LLM, fail-open to "mixed".
+        #
+        # B-03 fix (2026-08-11): resolve whether the filter is enabled WITHOUT
+        # importing clm_lib.code_classifier when it is OFF. The flags-OFF
+        # production path must never import, never call the helper module.
+        # Read the env var directly here; only import code_classifier inside
+        # the enabled branch, and let any ImportError propagate (fail loud,
+        # per repo convention) rather than silently degrading to "off".
+        _rc_filter_env = str(
+            os.environ.get("CODE_MEMORY_FILTER_ENABLED", "0") or "0"
+        ).strip().lower()
+        if _rc_filter_env in ("1", "true", "on", "yes"):
+            # Import inside the enabled branch only. An ImportError here is a
+            # real misconfiguration (filter enabled but helper missing) and
+            # MUST propagate — silently degrading to "off" would mask it.
+            from clm_lib.code_classifier import (
+                legacy_compat_enabled as _rc_legacy_compat,
+            )
+            _rc_start = time.perf_counter()
+            _rc_intent = _detect_query_intent(query)
+            _rc_legacy_on = _rc_legacy_compat()
+            _rc_dropped = 0
+            _rc_kept_legacy = 0
+            if _rc_intent != "mixed" and hits:
+                _rc_ids = [int(h["id"]) for h in hits]
+                _rc_class_by_chunk: dict[int, str] = {}
+                for _rc_off in range(0, len(_rc_ids), 500):
+                    _rc_batch = _rc_ids[_rc_off:_rc_off + 500]
+                    _rc_ph = ",".join("?" * len(_rc_batch))
+                    try:
+                        for _rc_row in conn.execute(
+                            "SELECT r.id, COALESCE(d.retrieval_class, 'legacy') "
+                            "FROM rag_chunks r "
+                            "LEFT JOIN distilled_points d ON d.id = r.point_id "
+                            "WHERE r.id IN (" + _rc_ph + ")",
+                            _rc_batch,
+                        ).fetchall():
+                            _rc_class_by_chunk[int(_rc_row[0])] = (
+                                str(_rc_row[1] or "legacy")
+                            )
+                    except Exception:
+                        # Column missing on a pre-migration DB: treat every row
+                        # as legacy so flags stay byte-identical. This is the
+                        # additive-schema guarantee.
+                        _rc_class_by_chunk = {}
+                        break
+                _rc_allowed = _retrieval_class_allowlist(_rc_intent)
+                _rc_filtered: list[dict[str, Any]] = []
+                for _h in hits:
+                    _rc_cid = int(_h["id"])
+                    _rc_cls = _rc_class_by_chunk.get(_rc_cid, "legacy")
+                    if _rc_cls == "legacy" and _rc_legacy_on:
+                        _rc_filtered.append(_h)
+                        _rc_kept_legacy += 1
+                        continue
+                    if _rc_cls in _rc_allowed:
+                        _rc_filtered.append(_h)
+                    else:
+                        _rc_dropped += 1
+                hits = _rc_filtered
+            trace["retrieval_class_filter"] = {
+                "applied": True,
+                "intent": _rc_intent,
+                "dropped": _rc_dropped,
+                "kept_legacy": _rc_kept_legacy,
+                "legacy_compat": _rc_legacy_on,
+            }
+            trace["stage_ms"]["retrieval_class_filter"] = round(
+                (time.perf_counter() - _rc_start) * 1000, 3
+            )
         hits = _finalize_hit_ranking(hits, query, top_k)
         if "sparse_admission" in trace:
             trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
@@ -753,6 +841,84 @@ def _semantic_hits(
         return hits, None
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
+
+
+# CD-P0-A containment (2026-08-11): query-intent detection for the feature-
+# gated retrieval_class filter. Lexical only, fail-open to "mixed" so a query
+# that matches no signal is never filtered. All keywords are lowercase ASCII
+# plus a small Vietnamese subset; the regex is anchored on word boundaries so
+# substrings ("codebase" inside "encoded") do not trigger.
+_QUERY_INTENT_CODE_RE = re.compile(
+    r"\b(def|class|import|function|method|traceback|stack\s*trace|exception|"
+    r"bug|fix|refactor|regex|sql|select\s+\w+\s+from|insert\s+into|update\s+\w+\s+set|"
+    r"delete\s+from|create\s+table|typescript|javascript|python|java|golang|rust|"
+    r"c\+\+|csharp|\.py\b|\.js\b|\.ts\b|\.java\b|\.go\b|\.rs\b|"
+    r"lỗi\s*code|sửa\s*code|hàm|lớp|biến|stacktrace)\b",
+    re.I,
+)
+_QUERY_INTENT_DOC_RE = re.compile(
+    r"\b(doc|docs|documentation|readme|brief|plan|spec|design\s*doc|adr|"
+    r"tài\s*liệu|kế\s*hoạch|đặc\s*tả)\b",
+    re.I,
+)
+
+
+def _detect_query_intent(query: str) -> str:
+    """Return one of 'code' | 'documentation' | 'mixed'.
+
+    NOTE: this function NEVER returns 'conversation'. The 'conversation'
+    label exists only as an allowlist policy input consumed by
+    _retrieval_class_allowlist when an upstream caller passes it explicitly.
+    No conversational detector is currently wired here; a future explicit
+    conversational signal (dedicated regex) MAY re-introduce 'conversation'
+    as an opt-in intent — it must NOT be the default for an unmatched query.
+
+    Priority among the returned labels: code > documentation > mixed. A
+    query that hits BOTH code and doc signals is treated as 'mixed' (no
+    filter) — choosing one would silently drop the other class.
+
+    Fail-open semantics (B-01 fix, 2026-08-11): empty / whitespace-only
+    queries return 'mixed', and an unmatched non-empty query ALSO returns
+    'mixed'. Returning 'conversation' as the unmatched default contradicted
+    the fail-open contract: it applied the restrictive conversation
+    allowlist {"conversation","documentation","mixed"} and silently dropped
+    'code'-class rows for ordinary ambiguous queries — exactly the recall-
+    loss the fail-open design was meant to prevent. Failing open to 'mixed'
+    disables filtering so the flag is a strict no-op for ambiguous queries."""
+    q = (query or "").strip()
+    if not q:
+        return "mixed"
+    has_code = bool(_QUERY_INTENT_CODE_RE.search(q))
+    has_doc = bool(_QUERY_INTENT_DOC_RE.search(q))
+    if has_code and has_doc:
+        return "mixed"
+    if has_code:
+        return "code"
+    if has_doc:
+        return "documentation"
+    # Fail-open default: an unmatched non-empty query is NOT conversational
+    # by default. Returning "mixed" disables filtering so the flag is a
+    # strict no-op for ambiguous queries — the safe, recall-preserving
+    # containment posture.
+    return "mixed"
+
+
+def _retrieval_class_allowlist(intent: str) -> frozenset[str]:
+    """Map a query intent to the set of retrieval_class values admitted.
+
+    'legacy' is intentionally NOT in any of these sets — legacy admission is
+    governed separately by CODE_MEMORY_LEGACY_COMPAT so the policy can be
+    toggled without editing the allowlists. 'mixed' intent returns all non-
+    legacy classes (i.e. no effective filter)."""
+    if intent == "code":
+        return frozenset({"code", "mixed", "documentation"})
+    if intent == "documentation":
+        return frozenset({"documentation", "mixed"})
+    if intent == "conversation":
+        return frozenset({"conversation", "documentation", "mixed"})
+    # "mixed" or unknown intent — admit every taxonomy class (legacy still
+    # handled separately by the legacy-compat flag).
+    return frozenset({"conversation", "code", "documentation", "mixed"})
 
 
 def _literal_anchors(query: str) -> tuple[list[str], list[str]]:

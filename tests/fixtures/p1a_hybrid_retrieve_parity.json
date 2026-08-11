@@ -1,0 +1,480 @@
+{
+  "_metadata": {
+    "capture_date": "2026-08-11",
+    "captured_from_commit": "b1a619a",
+    "captured_from_message": "fix(rag): unify FTS writer projection + repair mojibake",
+    "note": "P1a _hybrid_retrieve had no retrieval_class filter block. Each query's `hits` field is the FULL ordered output P1a emitted with the same seed + stubs + flags the parity test uses. The current implementation under CODE_MEMORY_FILTER_ENABLED=0 must equal this byte-for-byte."
+  },
+  "queries": {
+    "fix this bug in my_function": {
+      "hits": [
+        {
+          "channel_ranks": {
+            "raw.fts": 1
+          },
+          "id": 1,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016393,
+          "raw_turn_id": 1,
+          "rrf_contributions": {
+            "raw.fts": 0.01639344
+          },
+          "rrf_score": 0.016393,
+          "score": 1.0,
+          "snippet": "doc-1",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 2
+          },
+          "id": 2,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016129,
+          "raw_turn_id": 2,
+          "rrf_contributions": {
+            "raw.fts": 0.01612903
+          },
+          "rrf_score": 0.016129,
+          "score": 1.0,
+          "snippet": "doc-2",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 3
+          },
+          "id": 3,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015873,
+          "raw_turn_id": 3,
+          "rrf_contributions": {
+            "raw.fts": 0.01587302
+          },
+          "rrf_score": 0.015873,
+          "score": 1.0,
+          "snippet": "doc-3",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 4
+          },
+          "id": 4,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015625,
+          "raw_turn_id": 4,
+          "rrf_contributions": {
+            "raw.fts": 0.015625
+          },
+          "rrf_score": 0.015625,
+          "score": 1.0,
+          "snippet": "doc-4",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        }
+      ],
+      "trace_keys": [
+        "bench",
+        "branches",
+        "candidate_k",
+        "channels",
+        "final_top_k",
+        "mode",
+        "pool_mode",
+        "reranker",
+        "semantic_errors",
+        "sparse_admission",
+        "sparse_errors",
+        "stage_ms"
+      ]
+    },
+    "hi anh": {
+      "hits": [
+        {
+          "channel_ranks": {
+            "raw.fts": 1
+          },
+          "id": 1,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016393,
+          "raw_turn_id": 1,
+          "rrf_contributions": {
+            "raw.fts": 0.01639344
+          },
+          "rrf_score": 0.016393,
+          "score": 1.0,
+          "snippet": "doc-1",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 2
+          },
+          "id": 2,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016129,
+          "raw_turn_id": 2,
+          "rrf_contributions": {
+            "raw.fts": 0.01612903
+          },
+          "rrf_score": 0.016129,
+          "score": 1.0,
+          "snippet": "doc-2",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 3
+          },
+          "id": 3,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015873,
+          "raw_turn_id": 3,
+          "rrf_contributions": {
+            "raw.fts": 0.01587302
+          },
+          "rrf_score": 0.015873,
+          "score": 1.0,
+          "snippet": "doc-3",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 4
+          },
+          "id": 4,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015625,
+          "raw_turn_id": 4,
+          "rrf_contributions": {
+            "raw.fts": 0.015625
+          },
+          "rrf_score": 0.015625,
+          "score": 1.0,
+          "snippet": "doc-4",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        }
+      ],
+      "trace_keys": [
+        "bench",
+        "branches",
+        "candidate_k",
+        "channels",
+        "final_top_k",
+        "mode",
+        "pool_mode",
+        "reranker",
+        "semantic_errors",
+        "sparse_admission",
+        "sparse_errors",
+        "stage_ms"
+      ]
+    },
+    "what did we decide yesterday?": {
+      "hits": [
+        {
+          "channel_ranks": {
+            "raw.fts": 1
+          },
+          "id": 1,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016393,
+          "raw_turn_id": 1,
+          "rrf_contributions": {
+            "raw.fts": 0.01639344
+          },
+          "rrf_score": 0.016393,
+          "score": 1.0,
+          "snippet": "doc-1",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 2
+          },
+          "id": 2,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016129,
+          "raw_turn_id": 2,
+          "rrf_contributions": {
+            "raw.fts": 0.01612903
+          },
+          "rrf_score": 0.016129,
+          "score": 1.0,
+          "snippet": "doc-2",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 3
+          },
+          "id": 3,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015873,
+          "raw_turn_id": 3,
+          "rrf_contributions": {
+            "raw.fts": 0.01587302
+          },
+          "rrf_score": 0.015873,
+          "score": 1.0,
+          "snippet": "doc-3",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 4
+          },
+          "id": 4,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015625,
+          "raw_turn_id": 4,
+          "rrf_contributions": {
+            "raw.fts": 0.015625
+          },
+          "rrf_score": 0.015625,
+          "score": 1.0,
+          "snippet": "doc-4",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        }
+      ],
+      "trace_keys": [
+        "bench",
+        "branches",
+        "candidate_k",
+        "channels",
+        "final_top_k",
+        "mode",
+        "pool_mode",
+        "reranker",
+        "semantic_errors",
+        "sparse_admission",
+        "sparse_errors",
+        "stage_ms"
+      ]
+    },
+    "\u0111\u1ecdc t\u00e0i li\u1ec7u readme": {
+      "hits": [
+        {
+          "channel_ranks": {
+            "raw.fts": 1
+          },
+          "id": 1,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016393,
+          "raw_turn_id": 1,
+          "rrf_contributions": {
+            "raw.fts": 0.01639344
+          },
+          "rrf_score": 0.016393,
+          "score": 1.0,
+          "snippet": "doc-1",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 2
+          },
+          "id": 2,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.016129,
+          "raw_turn_id": 2,
+          "rrf_contributions": {
+            "raw.fts": 0.01612903
+          },
+          "rrf_score": 0.016129,
+          "score": 1.0,
+          "snippet": "doc-2",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 3
+          },
+          "id": 3,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015873,
+          "raw_turn_id": 3,
+          "rrf_contributions": {
+            "raw.fts": 0.01587302
+          },
+          "rrf_score": 0.015873,
+          "score": 1.0,
+          "snippet": "doc-3",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        },
+        {
+          "channel_ranks": {
+            "raw.fts": 4
+          },
+          "id": 4,
+          "identifier_matches": [],
+          "literal_phrase_matches": [],
+          "mood": "neutral",
+          "priority": 1,
+          "project": "p",
+          "ranking_score": 0.015625,
+          "raw_turn_id": 4,
+          "rrf_contributions": {
+            "raw.fts": 0.015625
+          },
+          "rrf_score": 0.015625,
+          "score": 1.0,
+          "snippet": "doc-4",
+          "source": "fts",
+          "source_ref": "x:1",
+          "subject": "s",
+          "subtopic": "t",
+          "writer": "w"
+        }
+      ],
+      "trace_keys": [
+        "bench",
+        "branches",
+        "candidate_k",
+        "channels",
+        "final_top_k",
+        "mode",
+        "pool_mode",
+        "reranker",
+        "semantic_errors",
+        "sparse_admission",
+        "sparse_errors",
+        "stage_ms"
+      ]
+    }
+  },
+  "seed": {
+    "chunk_ids": {
+      "code": 2,
+      "conversation": 1,
+      "documentation": 3,
+      "legacy": 4
+    },
+    "classes": [
+      "conversation",
+      "code",
+      "documentation",
+      "legacy"
+    ]
+  }
+}

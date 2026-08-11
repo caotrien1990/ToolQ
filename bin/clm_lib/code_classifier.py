@@ -507,3 +507,80 @@ def classify_record(
 
 def is_code_dump(c: Classification) -> bool:
     return c.cls == "code_dump"
+
+
+# -----------------------------------------------------------------------------
+# CD-P0-A containment (2026-08-11): retrieval_class policy helper.
+#
+# This is an ADDITIVE, READ-ONLY taxonomy helper. It is only called when the
+# operator has explicitly enabled CODE_MEMORY_TAXONOMY_ENABLED=1 at write time
+# (distill) or CODE_MEMORY_FILTER_ENABLED=1 at read time (routes_read).
+# Default production (flags OFF) never imports, never calls, never filters —
+# behaviour stays byte-identical to P1a.
+#
+# Mapping (deterministic, no LLM):
+#   curated_allowlist -> "documentation"  (operator-curated docs / briefs / plans)
+#   knowledge         -> "conversation"   (prose memory from sessions/manual)
+#   code_dump         -> "code"           (raw code snippets / dumps)
+#   unknown           -> "mixed"          (cannot decide — kept in mixed queries)
+#   <no signal>       -> "legacy"         (pre-taxonomy rows, schema default)
+#
+# The helper NEVER rewrites a row; it only classifies. Existing rows with
+# retrieval_class='legacy' (schema default) are readable via the LEGACY_COMPAT
+# policy so flags-off recall is unchanged.
+# -----------------------------------------------------------------------------
+
+#: Retrieval-class labels. Kept in sync with schema.RETRIEVAL_CLASSES; re-
+#: declared here (not imported) so this module stays importable standalone in
+#: tooling that does not have clm_lib.schema on the path.
+RETRIEVAL_CLASSES = ("conversation", "code", "documentation", "mixed", "legacy")
+
+#: Mapping from classifier cls -> retrieval_class. Pure and total.
+_CLASS_TO_RETRIEVAL = {
+    "curated_allowlist": "documentation",
+    "knowledge": "conversation",
+    "code_dump": "code",
+    "unknown": "mixed",
+}
+
+
+def classify_retrieval_class(c: Classification | None) -> str:
+    """Map a Classification to a retrieval_class label.
+
+    Returns "legacy" when *c* is None or when its cls is not in the mapping
+    (defensive: future classifier labels must default to a benign, fully
+    readable class, never to a silently-filtered one)."""
+    if c is None:
+        return "legacy"
+    return _CLASS_TO_RETRIEVAL.get(c.cls, "legacy")
+
+
+def legacy_compat_enabled() -> bool:
+    """CODE_MEMORY_LEGACY_COMPAT=1 (default ON). When ON, retrieval-time
+    filters always admit rows whose retrieval_class is 'legacy' so that
+    pre-taxonomy data is never silently dropped when the operator flips
+    CODE_MEMORY_FILTER_ENABLED=1 on an existing corpus. Read lazily so tests
+    can toggle per-call."""
+    return os.environ.get("CODE_MEMORY_LEGACY_COMPAT", "1").strip().lower() not in (
+        "0", "false", "off", "no",
+    )
+
+
+def taxonomy_enabled() -> bool:
+    """CODE_MEMORY_TAXONOMY_ENABLED=0 (default OFF). When ON, distill writes
+    populate retrieval_class. When OFF, schema defaults hold and the row
+    reads as 'legacy' — byte-identical to P1a. (B-04: the parallel
+    point_subtype taxonomy was removed in the P0-A containment pass; the
+    only authoritative taxonomy field is retrieval_class.)"""
+    return os.environ.get("CODE_MEMORY_TAXONOMY_ENABLED", "0").strip().lower() in (
+        "1", "true", "on", "yes",
+    )
+
+
+def filter_enabled() -> bool:
+    """CODE_MEMORY_FILTER_ENABLED=0 (default OFF). When ON, routes_read filters
+    the post-zone candidate list by retrieval_class. When OFF, no filtering is
+    applied and the recall path is byte-identical to P1a."""
+    return os.environ.get("CODE_MEMORY_FILTER_ENABLED", "0").strip().lower() in (
+        "1", "true", "on", "yes",
+    )

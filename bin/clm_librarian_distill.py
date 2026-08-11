@@ -581,7 +581,41 @@ def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int |
                     priority,
                 ),
             )
-        return int(cur.lastrowid)
+        _new_point_id = int(cur.lastrowid)
+        # CD-P0-A containment (2026-08-11): taxonomy tagging at write time,
+        # feature-gated. When CODE_MEMORY_TAXONOMY_ENABLED=1 we classify the
+        # source turn and stamp retrieval_class on the freshly-inserted row.
+        # When OFF (default), the schema default 'legacy' holds and the row
+        # is byte-identical to P1a — we do NOT touch it. Failure modes are
+        # fail-open: any exception leaves the default 'legacy' in place.
+        try:
+            from clm_lib.code_classifier import (
+                classify_record as _cc_classify_record,
+                classify_retrieval_class as _cc_classify_rc,
+                taxonomy_enabled as _cc_taxonomy_enabled,
+            )
+            if _cc_taxonomy_enabled():
+                _cc_text = "\n".join(
+                    [turn.user_prompt or "", turn.assistant_response or ""]
+                )
+                _cc_cls = _cc_classify_record(
+                    writer=getattr(turn, "writer", "") or "",
+                    source_type=getattr(turn, "source_type", "") or "",
+                    migration_batch_id="",
+                    verify_source="",
+                    source_path=getattr(turn, "source_path", "") or "",
+                    text=_cc_text,
+                )
+                _cc_rc = _cc_classify_rc(_cc_cls)
+                conn.execute(
+                    "UPDATE distilled_points SET retrieval_class=? WHERE id=?",
+                    (_cc_rc, _new_point_id),
+                )
+        except Exception:
+            # Fail-open: leave 'legacy' sentinel on the row. Never block a
+            # distill INSERT on a taxonomy write failure.
+            pass
+        return _new_point_id
     except sqlite3.IntegrityError:
         row = conn.execute(
             "SELECT id, deleted_at FROM distilled_points WHERE raw_turn_id = ? AND point = ?",

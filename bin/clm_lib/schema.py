@@ -5,7 +5,25 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable
 
-SCHEMA_VERSION = 2026080801
+SCHEMA_VERSION = 2026081101
+
+# CD-P0-A containment (2026-08-11): retrieval_class policy labels.
+# Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
+# when CODE_MEMORY_TAXONOMY_ENABLED=1. Pure constants — no behaviour change by
+# themselves; retrieval-time filtering is gated separately on
+# CODE_MEMORY_FILTER_ENABLED=1.
+#
+# B-04 fix (2026-08-11): the previous revision also introduced a parallel
+# point_type taxonomy (POINT_TYPES, POINT_TYPE_TAXONOMY_VERSION,
+# POINT_TYPE_LEGACY_DEFAULT, plus a distilled_points.point_subtype column).
+# Only ONE of the two taxonomies was actually wired: insert_point() writes
+# retrieval_class but never wrote point_subtype. Two authoritative taxonomy
+# fields with only one writer is a contract drift hazard, so the unwired
+# point_subtype / POINT_TYPES constants are REMOVED here (deferred, not
+# redesigned). There is now exactly ONE authoritative taxonomy field —
+# retrieval_class — and the additive-column invariant still holds.
+RETRIEVAL_CLASSES = ("conversation", "code", "documentation", "mixed", "legacy")
+RETRIEVAL_CLASS_LEGACY = "legacy"
 
 TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
@@ -47,7 +65,17 @@ CREATE INDEX IF NOT EXISTS idx_filter_events_created ON filter_events(created_at
 
 COLUMNS = {
     "raw_turns": {"writer": "TEXT NOT NULL DEFAULT 'codex'", "session_id": "TEXT NOT NULL DEFAULT ''", "status": "TEXT NOT NULL DEFAULT 'captured'", "zone": "TEXT DEFAULT 'Z3'", "source_type": "TEXT DEFAULT 'manual'", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
-    "distilled_points": {"point": "TEXT NOT NULL DEFAULT ''", "observation_count": "INTEGER NOT NULL DEFAULT 1", "session_ids": "TEXT NOT NULL DEFAULT '[]'", "last_seen": "TEXT", "tags": "TEXT NOT NULL DEFAULT '[]'", "aliases": "TEXT NOT NULL DEFAULT '[]'", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "suggested_subjects": "TEXT", "qwen_verify_status": "TEXT", "vector_eligible": "INTEGER NOT NULL DEFAULT 0", "verify_source": "TEXT", "qwen_score": "REAL", "qwen_scored_at": "TEXT", "migration_batch_id": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT", "retrieval_hits": "INTEGER NOT NULL DEFAULT 0", "last_retrieved_at": "TEXT"},
+    "distilled_points": {"point": "TEXT NOT NULL DEFAULT ''", "observation_count": "INTEGER NOT NULL DEFAULT 1", "session_ids": "TEXT NOT NULL DEFAULT '[]'", "last_seen": "TEXT", "tags": "TEXT NOT NULL DEFAULT '[]'", "aliases": "TEXT NOT NULL DEFAULT '[]'", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "suggested_subjects": "TEXT", "qwen_verify_status": "TEXT", "vector_eligible": "INTEGER NOT NULL DEFAULT 0", "verify_source": "TEXT", "qwen_score": "REAL", "qwen_scored_at": "TEXT", "migration_batch_id": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT", "retrieval_hits": "INTEGER NOT NULL DEFAULT 0", "last_retrieved_at": "TEXT",
+        # CD-P0-A containment (2026-08-11): additive retrieval_class policy
+        # column. Defaults to the benign "legacy" sentinel so existing rows
+        # and flags-off behaviour remain byte-identical to P1a. New writers
+        # populate it ONLY when CODE_MEMORY_TAXONOMY_ENABLED=1; readers
+        # filter ONLY when CODE_MEMORY_FILTER_ENABLED=1. Existing rows with
+        # the 'legacy' sentinel are never re-written (no migration).
+        # B-04 fix (2026-08-11): point_subtype is REMOVED — it was an unwired
+        # parallel taxonomy with no writer, which risked contract drift.
+        "retrieval_class": "TEXT NOT NULL DEFAULT 'legacy'",
+    },
     "rag_chunks": {"point_id": "INTEGER", "writer": "TEXT NOT NULL DEFAULT ''", "session_id": "TEXT NOT NULL DEFAULT ''", "project": "TEXT", "subject": "TEXT NOT NULL DEFAULT ''", "subtopic": "TEXT", "chunk_text": "TEXT NOT NULL DEFAULT ''", "tags_json": "TEXT NOT NULL DEFAULT '[]'", "aliases_json": "TEXT NOT NULL DEFAULT '[]'", "source_path": "TEXT NOT NULL DEFAULT ''", "source_line_start": "INTEGER NOT NULL DEFAULT 0", "source_line_end": "INTEGER NOT NULL DEFAULT 0", "token_estimate": "INTEGER NOT NULL DEFAULT 0", "created_at": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "vector_chunks": {"chunk_id": "INTEGER", "model": "TEXT", "point_id": "INTEGER", "raw_turn_id": "INTEGER", "dim": "INTEGER", "vector_blob": "BLOB", "text_sha256": "TEXT", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "vector_chunks_v2": {"chunk_id": "INTEGER", "model": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
