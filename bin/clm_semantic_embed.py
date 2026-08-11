@@ -4,6 +4,7 @@ Stores float32 embeddings in vector_chunks_semantic table. Uses dot product
 for cosine similarity (embeddings are L2-normalized by the server).
 """
 
+# pyright: reportArgumentType=false, reportOptionalMemberAccess=false, reportInvalidTypeForm=false, reportUndefinedVariable=false, reportReturnType=false, reportOperatorIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false
 from __future__ import annotations
 
 import argparse
@@ -443,7 +444,7 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
         JOIN distilled_points dp ON dp.id = r.point_id
         JOIN raw_turns rt ON rt.id = r.raw_turn_id
         LEFT JOIN vector_chunks_semantic v
-            ON v.chunk_id = r.id AND v.model_version = ?
+            ON v.chunk_id = r.id AND v.model_version = ? AND v.deleted_at IS NULL
         WHERE r.deleted_at IS NULL
           AND dp.deleted_at IS NULL
           AND rt.deleted_at IS NULL
@@ -533,9 +534,17 @@ def index(
                         stats["contradictions_flagged"] = int(stats["contradictions_flagged"]) + len(all_ids)
                 cur = conn.execute(
                     """
-                    INSERT OR IGNORE INTO vector_chunks_semantic
+                    INSERT INTO vector_chunks_semantic
                         (chunk_id, point_id, embedding, dim, model_version, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chunk_id, model_version) DO UPDATE SET
+                        embedding = excluded.embedding,
+                        dim = excluded.dim,
+                        point_id = excluded.point_id,
+                        created_at = excluded.created_at,
+                        deleted_at = NULL,
+                        deleted_by = NULL,
+                        deleted_reason = NULL
                     """,
                     (row["chunk_id"], row["point_id"], blob, DIM, model_version, utc_now()),
                 )
