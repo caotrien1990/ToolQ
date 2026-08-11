@@ -669,18 +669,33 @@ class TestP1aParityPreserved:
 
     def test_retrieval_path_does_not_consult_anchor_columns(self, monkeypatch):
         """The flags-off _hybrid_retrieve path must not read anchor_symbol or
-        anchor_provenance. We assert by scanning routes_read.py source for
-        any reference to the anchor columns — the retrieval path must be
-        ignorant of them by construction."""
+        anchor_provenance AT RUNTIME. CD-P3 (2026-08-11) deliberately adds a
+        gated read of anchor_symbol inside the CD-P3 block (gated by
+        CODE_MEMORY_FILTER_ENABLED=1 AND CODE_MEMORY_GRAPH_SUPPLY=1 AND
+        code/documentation intent). This test pins the contract that:
+          * anchor_provenance is NEVER read at retrieval time (it is a
+            write-side provenance string only), and
+          * every anchor_symbol reference in routes_read.py is reachable ONLY
+            inside the CD-P3 gate (i.e. the file also references the
+            CODE_MEMORY_GRAPH_SUPPLY flag, and the CD-P0-A parity test
+            test_filter_off_parity_with_baseline proves the flags-off path
+            is byte-identical to P1a)."""
         routes_src = (BIN / "clm_lib" / "routes_read.py").read_text(
             encoding="utf-8")
-        assert "anchor_symbol" not in routes_src, (
-            "routes_read.py must not reference anchor_symbol — retrieval "
-            "path is anchor-agnostic"
-        )
         assert "anchor_provenance" not in routes_src, (
-            "routes_read.py must not reference anchor_provenance"
+            "routes_read.py must not reference anchor_provenance — "
+            "provenance is write-side only and must never be consulted at "
+            "retrieval time"
         )
+        # anchor_symbol MAY appear now (CD-P3), but ONLY alongside the CD-P3
+        # gate. If anchor_symbol is referenced without the CD-P3 gate flag,
+        # that is a containment regression.
+        if "anchor_symbol" in routes_src:
+            assert "CODE_MEMORY_GRAPH_SUPPLY" in routes_src, (
+                "anchor_symbol may be read at retrieval time ONLY inside "
+                "the CD-P3 gate (CODE_MEMORY_GRAPH_SUPPLY). The gate flag "
+                "must appear in routes_read.py whenever anchor_symbol does."
+            )
 
 
 # ---------------------------------------------------------------------------

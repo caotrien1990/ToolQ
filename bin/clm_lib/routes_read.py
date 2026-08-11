@@ -780,6 +780,86 @@ def _hybrid_retrieve(
             trace["stage_ms"]["retrieval_class_filter"] = round(
                 (time.perf_counter() - _rc_start) * 1000, 3
             )
+            # CD-P3 containment (2026-08-11): graph-anchored candidate supply,
+            # feature-gated OFF by default. This block runs ONLY when ALL of
+            # the following hold — belt-and-braces so default flags stay
+            # byte-identical to P1a:
+            #   * CODE_MEMORY_FILTER_ENABLED=1 (we are already inside the
+            #     CD-P0-A gate above — this block is unreachable when the
+            #     filter flag is OFF);
+            #   * CODE_MEMORY_GRAPH_SUPPLY=1 (new flag, default 0);
+            #   * _rc_intent is "code" or "documentation" (mixed/conversation
+            #     queries see zero behaviour change).
+            # When the gate passes we batch-join the surviving candidate ids
+            # to distilled_points.anchor_symbol (the same rag_chunks.point_id
+            # join CD-P0-A already uses — NO new schema, NO ToolA call, NO AST
+            # rebuild) and additively boost anchored hits' ranking_score via
+            # the pure clm_lib.graph_supply.apply_graph_supply helper. The
+            # boost is applied BEFORE _finalize_hit_ranking so the existing
+            # ranker sorts on the augmented score. The whole block is wrapped
+            # fail-open: ANY exception leaves `hits` untouched and retrieval
+            # continues as if the feature were OFF.
+            _gs_env = str(
+                os.environ.get("CODE_MEMORY_GRAPH_SUPPLY", "0") or "0"
+            ).strip().lower()
+            if _gs_env in ("1", "true", "on", "yes") and _rc_intent in (
+                "code", "documentation",
+            ):
+                try:
+                    from clm_lib.graph_supply import (
+                        apply_graph_supply as _gs_apply,
+                    )
+                    _gs_start = time.perf_counter()
+                    _gs_ids: list[int] = []
+                    for _h in hits:
+                        try:
+                            _gs_ids.append(int(_h["id"]))
+                        except Exception:
+                            continue
+                    _gs_anchor_by_chunk: dict[int, Any] = {}
+                    for _gs_off in range(0, len(_gs_ids), 500):
+                        _gs_batch = _gs_ids[_gs_off:_gs_off + 500]
+                        if not _gs_batch:
+                            continue
+                        _gs_ph = ",".join("?" * len(_gs_batch))
+                        try:
+                            for _gs_row in conn.execute(
+                                "SELECT r.id, d.anchor_symbol "
+                                "FROM rag_chunks r "
+                                "LEFT JOIN distilled_points d "
+                                "ON d.id = r.point_id "
+                                "WHERE r.id IN (" + _gs_ph + ")",
+                                _gs_batch,
+                            ).fetchall():
+                                _gs_anchor_by_chunk[int(_gs_row[0])] = _gs_row[1]
+                        except Exception:
+                            # anchor_symbol column missing on a pre-CD-P2 DB:
+                            # treat every row as un-anchored (no boost). This
+                            # preserves the additive-schema guarantee and is
+                            # fail-open by construction.
+                            _gs_anchor_by_chunk = {}
+                            break
+                    hits, _gs_stats = _gs_apply(
+                        hits, _gs_anchor_by_chunk, _rc_intent,
+                    )
+                    trace["graph_supply"] = _gs_stats
+                    trace["stage_ms"]["graph_supply"] = round(
+                        (time.perf_counter() - _gs_start) * 1000, 3
+                    )
+                except Exception as _gs_exc:
+                    # Fail-open: never let a graph-supply error break
+                    # retrieval. Record a minimal trace marker so operators
+                    # can see the block was attempted; hits stay untouched.
+                    trace["graph_supply"] = {
+                        "applied": False,
+                        "intent": _rc_intent,
+                        "boosted": 0,
+                        "no_anchor": 0,
+                        "total": len(hits),
+                        "error": (
+                            type(_gs_exc).__name__ + ":" + str(_gs_exc)[:150]
+                        ),
+                    }
         hits = _finalize_hit_ranking(hits, query, top_k)
         if "sparse_admission" in trace:
             trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
