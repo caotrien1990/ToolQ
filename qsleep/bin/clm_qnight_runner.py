@@ -1163,21 +1163,28 @@ def main():
                                   json.dumps(body).encode(), timeout).decode())
 
     _mode_ok, _mode_err = False, None
+    # T14 fix (2026-08-13): the mode FLAG alone is not enough - a manual QWake kills
+    # llama but leaves mode_state="low", so qnight used to proceed with NO model on
+    # :8088. When the QNight distill backend is local, also require llama_alive and
+    # force a launch (/ops_set_mode launches when llama is down) until :8088 serves.
+    _need_model = _read_pipeline_config("qnight").get("backend", "local") == "local"
     for _delay in (0, 5, 15):
         if _delay:
             time.sleep(_delay)
         try:
             _ms = _ops_call("/ops_mode_status", {}, 10)
-            if (_ms.get("state") or {}).get("mode") == args.gpu_mode:
+            _alive = bool(_ms.get("llama_alive"))
+            if (_ms.get("state") or {}).get("mode") == args.gpu_mode and (not _need_model or _alive):
                 _mode_ok = True
                 break
             _ops_call("/ops_set_mode", {"mode": args.gpu_mode}, 120)
             _ms = _ops_call("/ops_mode_status", {}, 10)
             _got = (_ms.get("state") or {}).get("mode")
-            if _got == args.gpu_mode:
+            _alive = bool(_ms.get("llama_alive"))
+            if _got == args.gpu_mode and (not _need_model or _alive):
                 _mode_ok = True
                 break
-            _mode_err = f"mode_not_confirmed: want={args.gpu_mode} got={_got}"
+            _mode_err = f"mode_not_confirmed: want={args.gpu_mode} got={_got} alive={_alive}"
         except Exception as _exc:
             _mode_err = f"{type(_exc).__name__}: {_exc}"
     if not _mode_ok:
@@ -1229,6 +1236,13 @@ def main():
         if name == "qsleep":
             os.environ["QSLEEP_MAX_AUDIT_FAILS"] = str(args.qsleep_max_audit_fails)
             os.environ["QSLEEP_HERMES_TIMEOUT_SEC"] = str(args.qsleep_hermes_timeout_sec)
+            # T14 fix (2026-08-13): QWake can kill llama mid-pass; the qsleep phase
+            # (distill + audit) needs :8088 on a local backend. Re-ensure the model
+            # here so a mid-run kill does not silently starve the phase.
+            if _read_pipeline_config("qnight").get("backend", "local") == "local":
+                _alive = bool((_ops_call("/ops_mode_status", {}, 10) or {}).get("llama_alive"))
+                if not _alive:
+                    _ops_call("/ops_set_mode", {"mode": args.gpu_mode}, 120)
             results[name] = run_qsleep_loop(args.qsleep_max)
         elif name == "maintenance":
             results[name] = _maintenance(str(HOME / "librarian.db"))

@@ -31,36 +31,95 @@ def _ledger_path(ledger_dir: str, *parts: str) -> Path:
 
 # ── public API ─────────────────────────────────────────────────────────
 
-def teardown_model_server(ledger_dir: str) -> bool:
-    """Kill llama-server iff QSleep owns it (pid file exists).
-
-    Reads ``ledger/llama.pid``, sends ``taskkill /F /PID``, deletes
-    the pid file.  Returns ``True`` if a pid file was actually found and
-    a kill was attempted.  No-op (returns ``False``) when the pid file
-    is absent — HermC started the model, not us.
-    """
-    # ledger_dir LA thu muc ledger (dong bo closeout_all/lease_manager/start_llama.bat);
-    # KHONG nest them 'ledger/' (bug cu lam teardown khong tim thay llama.pid).
-    pid_path = Path(ledger_dir).resolve() / "llama.pid"
-    if not pid_path.is_file():
-        return False  # HermC owns it — hands off
-
+def _pid_on_port(port: int = 8088) -> Optional[int]:
+    """PID LISTENING on ``port``, or None. Stdlib-only (netstat)."""
     try:
-        raw = pid_path.read_text(encoding="utf-8").strip()
-        pid = int(raw)
-        res = subprocess.run(
-            ["taskkill", "/F", "/PID", str(pid)],
-            capture_output=True, text=True, timeout=10,
-        )
-        output = ((res.stdout or "") + "\n" + (res.stderr or "")).lower()
-        if res.returncode == 0 or "not found" in output or "not running" in output:
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                             capture_output=True, text=True, timeout=10)
+        for line in (out.stdout or "").splitlines():
+            if f":{port} " in line and "LISTENING" in line.upper():
+                parts = line.split()
+                if parts:
+                    try:
+                        return int(parts[-1])
+                    except ValueError:
+                        continue
+    except Exception:
+        pass
+    return None
+
+
+def _image_name(pid: int) -> str:
+    """Lower-cased image name of a PID, or '' when undeterminable."""
+    if pid <= 0:
+        return ""
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=10)
+        for row in (out.stdout or "").splitlines():
+            if row.startswith('"'):
+                return row.split('","')[0].strip('"').lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=10)
+        return f'"{pid}"' in (out.stdout or "")
+    except Exception:
+        return False
+
+
+def teardown_model_server(ledger_dir: str) -> bool:
+    """Kill the Qwen llama-server on :8088. Returns True only when the model is
+    confirmed dead afterwards.
+
+    Prefers the legacy pid-file contract (``ledger/llama.pid``) when present;
+    otherwise falls back to a port-based lookup so a model launched by
+    mode_manager / start_llama.bat (which never writes llama.pid) is still
+    stopped - the 2026-08-13 silent-miss fix. Only ever targets a process whose
+    image is ``llama-server`` on :8088, so BGE (:8089) and the cloud gateway are
+    never touched.
+    """
+    pid_path = Path(ledger_dir).resolve() / "llama.pid"
+    pid = None
+    if pid_path.is_file():
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
             pid_path.unlink(missing_ok=True)
-            return True
-        return False
-    except ValueError:
-        pid_path.unlink(missing_ok=True)
-        return False
+            pid = None
+        if pid is not None and not _pid_alive(pid):
+            pid = None
+    if pid is None:
+        # Port fallback: current canonical launchers (mode_manager / start_llama.bat)
+        # record no pid file; find the :8088 listener instead.
+        found = _pid_on_port(8088)
+        if found is not None and "llama-server" in _image_name(found):
+            pid = found
+    if pid is None:
+        return False  # nothing llama-ish on :8088
+    if _image_name(pid) and "llama-server" not in _image_name(pid):
+        return False  # cloud gateway owns :8088 - hands off
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       capture_output=True, text=True, timeout=10)
+        t0 = time.time()
+        while time.time() - t0 < 8:
+            if not _pid_alive(pid):
+                break
+            time.sleep(1)
+        dead = not _pid_alive(pid)
+        if dead:
+            pid_path.unlink(missing_ok=True)
+        return dead
     except (OSError, subprocess.TimeoutExpired):
+        return False
         return False
 
 
@@ -167,8 +226,9 @@ def reclaim_expired_leases(ledger_dir: str) -> List[str]:
     return reclaimed
 
 
-def qwake(ledger_dir: str, kill_model: bool = True) -> None:
-    """Full QSleep shutdown sequence.
+def qwake(ledger_dir: str, kill_model: bool = True) -> bool:
+    """Full QSleep shutdown sequence. Returns True when the model was confirmed
+    stopped (meaningful only when *kill_model* is True).
 
     ``closeout_all()`` always runs.  ``teardown_model_server()`` runs
     only when *kill_model* is ``True`` (default).  Pass
@@ -179,7 +239,8 @@ def qwake(ledger_dir: str, kill_model: bool = True) -> None:
     runs_dir = str(Path(ledger_dir).resolve().parent / "runs")
     gc_orphan_runs(runs_dir)
     if kill_model:
-        teardown_model_server(ledger_dir)
+        return teardown_model_server(ledger_dir)
+    return False
 
 
 def main() -> None:
@@ -195,10 +256,11 @@ def main() -> None:
     keep = "--keep-model" in raw
     positional = [a for a in raw if not a.startswith("--")]
     ledger_dir = positional[0] if positional else default_ledger
-    qwake(ledger_dir, kill_model=not keep)
+    killed = qwake(ledger_dir, kill_model=not keep)
     print(json.dumps({
         "ok": True, "qwake": "done",
-        "ledger_dir": ledger_dir, "model_killed": not keep,
+        "ledger_dir": ledger_dir, "model_killed": killed,
+        "kill_requested": not keep,
     }, ensure_ascii=False))
 
 

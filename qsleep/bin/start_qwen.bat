@@ -38,7 +38,12 @@ if not errorlevel 1 (
 )
 
 echo [Qwen] Starting expected model hidden via PowerShell...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl 40 -ExtraArgs "--jinja --temp 0.5"
+REM Fix 2026-08-13 (Anh): default to LOW VRAM at logon. This logon Qwen launcher
+REM (Q_S.bat -> start_qwen.bat) hardcoded -Ngl 40 = partial GPU offload ~15.94GB VRAM
+REM spike at every logon. ToolQ is locked to low (mode_manager MODE_LOCKED_LOW_ONLY),
+REM so force CPU_MOE=1 -> start_llama_hidden.ps1 emits -ngl 0 --cpu-moe (experts on CPU).
+set "CPU_MOE=1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl 0 -ExtraArgs "--jinja --temp 0.5"
 if errorlevel 1 (
     echo [Qwen] ERROR: Launcher returned exit=%ERRORLEVEL%
     exit /b 1
