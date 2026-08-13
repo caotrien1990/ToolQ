@@ -451,9 +451,20 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
           {' '.join(trust_filters)}
           AND LENGTH(TRIM(COALESCE(r.chunk_text, ''))) > 0
           AND v.id IS NULL
+          -- 2026-08-13: a near-duplicate chunk gets embedded then TOMBSTONED
+          -- (deleted_reason 'near_duplicate_of:*') and merged into the kept point.
+          -- That vector is not live (deleted_at set), so the v.id IS NULL guard
+          -- above re-selected it every pass -> it was re-embedded + re-tombstoned
+          -- forever and `remaining` never drained (the 191 poison items). Exclude
+          -- chunks already resolved as near-duplicate merges.
+          AND NOT EXISTS (
+              SELECT 1 FROM vector_chunks_semantic v2
+              WHERE v2.chunk_id = r.id AND v2.model_version = ?
+                AND v2.deleted_reason LIKE 'near_duplicate%'
+          )
         ORDER BY r.id ASC
     """
-    return conn.execute(sql, (model_version,)).fetchall()
+    return conn.execute(sql, (model_version, model_version)).fetchall()
 
 
 # ---------------------------------------------------------------------------

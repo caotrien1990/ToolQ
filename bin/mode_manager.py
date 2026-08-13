@@ -82,6 +82,28 @@ def llama_alive() -> bool:
         return False
 
 
+def _llama_running_low() -> bool:
+    """True when the llama-server on PORT was launched with --cpu-moe.
+
+    Bug A fix (2026-08-13): set_mode('low') used to short-circuit on llama_alive()
+    alone, so an instance started WITHOUT --cpu-moe (a leftover full-VRAM launch)
+    reported "unchanged" and kept burning VRAM. Verify the actual launch flag.
+    """
+    pid = _llama_pid_on_port(PORT)
+    if pid is None:
+        return False
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_Process -Filter 'ProcessId={}').CommandLine".format(pid)],
+            capture_output=True, text=True, timeout=10,
+            creationflags=_no_window_flags())
+        cmd = (out.stdout or "") + (out.stderr or "")
+        return "--cpu-moe" in cmd
+    except Exception:
+        return False
+
+
 def _llama_pid_on_port(port: int = PORT) -> int | None:
     """Find the PID listening on the Qwen port (8088).
 
@@ -250,8 +272,11 @@ def set_mode(mode: str, source: str = "manual", wait_health: float = 60.0) -> di
                 "error": "" if healthy else "q_agent generation gateway :8090 is not healthy",
                 "note": "cloud-only: no local model is started for low mode"}
     if read_mode().get("mode") == "low" and llama_alive():
-        return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
-                "healthy": True, "unchanged": True}
+        if _llama_running_low():
+            return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
+                    "healthy": True, "unchanged": True}
+        # Bug A (2026-08-13): llama alive but NOT running with --cpu-moe (a leftover
+        # full-VRAM instance). Fall through to kill + restart so low mode is applied.
     if not kill_llama():
         return {"ok": False, "error_name": "KILL_FAILED", "error": "llama-server.exe khong tat duoc (zombie)"}
     write_mode("low", source)

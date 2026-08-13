@@ -38,9 +38,15 @@ def classify(row, stale_cut):
     if not (row["evidence_snippet"] or "").strip():
         return "junk", "empty evidence"
     created_at = row["created_at"] or ""
+    # Fix 2026-08-13: code/file-sourced points mirror a live source file and never
+    # accrue observation_count/assist_score (those are conversational signals), so
+    # the age-staleness rule must NOT purge them (was silently deleting live Z2/code
+    # rag_chunks after 30d). True file removals are handled by the folder watcher.
+    src_type = row["source_type"] if "source_type" in row.keys() else None
     if (created_at and created_at < stale_cut
             and (row["observation_count"] or 1) < 2
-            and row["assist_score"] is None):
+            and row["assist_score"] is None
+            and src_type != "file"):
         return "stale", "old >30d, obs<2, no assist_score"
     return None, None
 
@@ -87,9 +93,11 @@ def make_process_fn(clusters, mode, stale_cut, job):
         candidates = []
         for point_id in clusters.get(cid, []):
             row = conn.execute(
-                "SELECT id, point, point_type, confidence, evidence_snippet, created_at, "
-                "observation_count, assist_score FROM distilled_points "
-                "WHERE id=? AND COALESCE(deleted_at,'')=''", (point_id,)
+                "SELECT dp.id, dp.point, dp.point_type, dp.confidence, dp.evidence_snippet, "
+                "dp.created_at, dp.observation_count, dp.assist_score, "
+                "rt.source_type AS source_type "
+                "FROM distilled_points dp LEFT JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+                "WHERE dp.id=? AND COALESCE(dp.deleted_at,'')=''", (point_id,)
             ).fetchone()
             if not row:
                 continue

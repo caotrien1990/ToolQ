@@ -1284,13 +1284,23 @@ def main():
                         "started": started, "updated": time.time()})
                 raise RuntimeError(results[name + "_apply"])
         if phase_result.get("incomplete"):
-            _state({"running": False, "partial": True, "incomplete": True,
-                    "stopped_before": name, "done": done, "results": results,
-                    "started": started, "updated": time.time()})
-            print(json.dumps({"ok": True, "partial": True, "incomplete": True,
-                              "done": done, "stopped_before": name,
-                              "remaining": phase_result.get("remaining")}, ensure_ascii=False))
-            return
+            if name == "p5_embed":
+                # 2026-08-13 fix: p5_embed drains incrementally, so a residual backlog is the
+                # NORMAL steady state (191 items were persistently un-embeddable). Treating it
+                # as a pass-stopping "incomplete" aborted every pass BEFORE maintenance+qsleep
+                # ran — the root cause of qsleep going dark (qnight never "finished" because
+                # embed never fully drains). Record partial progress and fall through so the
+                # downstream maintenance/qsleep still run; embed catches up over passes.
+                _state({"running": True, "current": name + ":partial", "done": done,
+                        "results": results, "started": started, "updated": time.time()})
+            else:
+                _state({"running": False, "partial": True, "incomplete": True,
+                        "stopped_before": name, "done": done, "results": results,
+                        "started": started, "updated": time.time()})
+                print(json.dumps({"ok": True, "partial": True, "incomplete": True,
+                                  "done": done, "stopped_before": name,
+                                  "remaining": phase_result.get("remaining")}, ensure_ascii=False))
+                return
         done.append(name)
         _state({"running": True, "current": name + ":done", "done": done, "results": results,
                 "started": started, "updated": time.time()})

@@ -20,7 +20,7 @@
 #
 # 2026-08-08 (health-fix): the supervisor now parses the q_agent gateway /health
 # payload (not just 2xx). An upstream_LTNAI outage flips the gateway to
-# degraded=true while the LOCAL process stays alive — we must NOT restart the
+# degraded=true while the LOCAL process stays alive - we must NOT restart the
 # local process for that; restart is reserved for local-down. Upstream-down is
 # logged as a DEGRADED warning so soak audits can count it.
 $ErrorActionPreference = "Continue"
@@ -106,7 +106,7 @@ foreach ($gwPort in 8088, 8090) {
   } elseif ($gw.upstream_ok -eq $false) {
     $errSnippet = if ($gw.error) { $gw.error } else { '?' }
     $errClass   = if ($gw.upstream_error_class) { $gw.upstream_error_class } else { 'unknown' }
-    Write-Sup ("DEGRADED :{0} upstream=LTNAI_DOWN class={1} err={2} (no restart — local process alive)" -f $gwPort, $errClass, $errSnippet)
+    Write-Sup ("DEGRADED :{0} upstream=LTNAI_DOWN class={1} err={2} (no restart - local process alive)" -f $gwPort, $errClass, $errSnippet)
   }
 }
 

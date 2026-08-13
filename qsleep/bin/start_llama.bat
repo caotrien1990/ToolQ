@@ -9,7 +9,7 @@ if exist "%~dp0..\ledger\qbackend_cloud.flag" (
     exit /b 0
 )
 REM === Qwen Generative Server Launcher (HIDDEN WINDOW) ===
-set "MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
+set "MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 set "EXE=C:\Users\ADMIN\llama.cpp\bin\llama-server.exe"
 
 if not exist "%MODEL%" (
@@ -20,15 +20,19 @@ if not exist "%MODEL%" (
 REM Port 8088: LISTENING alone is NOT enough (root-cause #2, Anh 13-07).
 REM A hung/zombie llama-server keeps the port LISTENING but never serves, and
 REM the old "skip on LISTENING" meant QWake could never restart it. Probe the
-REM health endpoint; only skip when it actually responds, else kill + restart.
+REM health endpoint; only skip when it is a real OpenAI /v1/models response.
+REM Foreign holders (Premiere CEPHtmlEngine) answer HTTP 200 with an empty body,
+REM so verify the JSON actually contains "models", else kill + restart.
 netstat -ano | findstr ":8088 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
-    curl -s -o nul --max-time 8 "http://127.0.0.1:8088/v1/models"
+    curl -s --max-time 8 "http://127.0.0.1:8088/v1/models" > "%TEMP%\qwen_probe_8088.json" 2>nul
+    findstr /C:"models" "%TEMP%\qwen_probe_8088.json" >nul 2>&1
     if not errorlevel 1 (
         echo [Qwen] Healthy on :8088 - skip
         exit /b 0
     )
-    echo [Qwen] :8088 LISTENING but not responding - killing zombie then restart
+    echo [Qwen] :8088 LISTENING but NOT an OpenAI model endpoint - killing zombie/foreign then restart
+    del "%TEMP%\qwen_probe_8088.json" >nul 2>&1
     for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":8088 " ^| findstr "LISTENING"') do taskkill /F /PID %%p >nul 2>&1
     ping -n 3 127.0.0.1 >nul
 )

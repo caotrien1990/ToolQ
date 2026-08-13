@@ -12,9 +12,9 @@ if exist "%~dp0..\ledger\qbackend_mode.json" (
 )
 REM Qwen launcher. Readiness means /v1/models returns the expected model id,
 REM not merely that an arbitrary process owns TCP 8088.
-set "QWEN_MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
+set "QWEN_MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 set "QWEN_EXE=C:\Users\ADMIN\llama.cpp\bin\llama-server.exe"
-set "QWEN_EXPECTED=Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf"
+set "QWEN_EXPECTED=Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 
 call :probe_model
 if not errorlevel 1 (
