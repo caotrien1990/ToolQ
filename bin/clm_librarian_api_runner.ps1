@@ -45,11 +45,14 @@ try {
   # --- CD (code-distill) activation 2026-08-13 (Anh): anchor_symbol + retrieval_class
   # are backfilled in librarian.db; GRAPH_SUPPLY lets /query use them (anchored-code
   # RRF +0.05 boost) and TAXONOMY_ENABLED lets distill populate retrieval_class for
-  # new points. Fail-open + legacy-compat; class FILTER stays OFF (boost-only, never
-  # drops golden results). GRAPH_ANCHOR (JIT, needs runtime DTO) is a follow-up.
+  # new points. Fail-open + legacy-compat. FILTER_ENABLED=1 turns on the CD-P0-A
+  # retrieval-class gate (intent-scoped: drops only on a detected specific intent;
+  # NL/mixed queries are unchanged) AND unlocks the nested CD-P3 anchored-code RRF
+  # +0.05 boost. GRAPH_ANCHOR (JIT anchoring of new points, needs runtime DTO) = follow-up.
   $env:CODE_MEMORY_GRAPH_SUPPLY = "1"
   $env:CODE_MEMORY_TAXONOMY_ENABLED = "1"
   $env:CODE_MEMORY_LEGACY_COMPAT = "1"
+  $env:CODE_MEMORY_FILTER_ENABLED = "1"  # validated 2026-08-14: recall@10 0.35->0.425 on code-intent A/B
 
   $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
   $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"
