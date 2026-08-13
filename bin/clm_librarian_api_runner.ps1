@@ -42,6 +42,14 @@ try {
   $env:PYTHONUTF8 = "1"
   $env:CLM_LIBRARIAN_API_PORT = "8082"
   $env:CLAUDE_MEM_HOME = $ClaudeMemHome
+  # --- CD (code-distill) activation 2026-08-13 (Anh): anchor_symbol + retrieval_class
+  # are backfilled in librarian.db; GRAPH_SUPPLY lets /query use them (anchored-code
+  # RRF +0.05 boost) and TAXONOMY_ENABLED lets distill populate retrieval_class for
+  # new points. Fail-open + legacy-compat; class FILTER stays OFF (boost-only, never
+  # drops golden results). GRAPH_ANCHOR (JIT, needs runtime DTO) is a follow-up.
+  $env:CODE_MEMORY_GRAPH_SUPPLY = "1"
+  $env:CODE_MEMORY_TAXONOMY_ENABLED = "1"
+  $env:CODE_MEMORY_LEGACY_COMPAT = "1"
 
   $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
   $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"
