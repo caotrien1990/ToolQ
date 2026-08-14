@@ -46,9 +46,13 @@ def interactive_gate_active(gate_path=INTERACTIVE_GATE):
 
 
 def qpause_requested(pause_signal=PAUSE_SIGNAL):
-    # Pause distill khi: (a) user/ops pause thủ công (PAUSE_SIGNAL) HOẶC
-    # (b) đang có interactive /query|/ask (I1 phân luồng — nhường CPU+Qwen slot).
-    return Path(pause_signal).exists() or interactive_gate_active()
+    # CHỈ pause thủ công (user/ops). I1 phân luồng KHÔNG dùng đường này: overload
+    # gate ở đây khiến distill EXIT ở group-boundary -> scheduler relaunch runner ->
+    # ensure-gpu-mode kill+relaunch Qwen :8088 (churn + /query timeout trong lúc load).
+    # Thay vào đó phân luồng dùng _yield_to_interactive() ở loop_orchestrator: distill
+    # SỐNG nhưng CHỜ (không phát request Qwen) -> nhả CPU mà không restart. Xem
+    # interactive_gate_active() (giữ làm helper dùng chung, không gọi trong qpause).
+    return Path(pause_signal).exists()
 
 
 WAREHOUSE_CURSOR_SCHEMA_VERSION = 1
