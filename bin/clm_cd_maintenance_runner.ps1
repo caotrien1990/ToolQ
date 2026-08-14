@@ -11,10 +11,12 @@ $LogDir = Join-Path $MemHome "logs"
 $Log    = Join-Path $LogDir "cd_maintenance.log"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
-# Prefer the hermes venv python (has clm_lib + graph deps used by the anchor
-# backfill); fall back to the py launcher.
-$Py = "C:\Users\ADMIN\AppData\Local\hermes\hermes-agent\venv\Scripts\python.exe"
-if (-not (Test-Path $Py)) {
+# I2 độc lập hermes (2026-08-14, Anh): dùng base CPython 3.11 của uv trực tiếp —
+# KHÔNG còn trỏ hermes-agent\venv (hermes có thể bị gỡ). Đây chính là base mà venv
+# stub của hermes chỉ wrap quanh (xem QnightResidentRunner.ps1 / IdleWatcherRunner.ps1).
+# Fallback py/python trên PATH nếu base uv vắng.
+$Py = "C:\Users\ADMIN\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe"
+if (-not (Test-Path -LiteralPath $Py)) {
     $pc = Get-Command py -ErrorAction SilentlyContinue
     if (-not $pc) { $pc = Get-Command python -ErrorAction SilentlyContinue }
     $Py = if ($pc) { $pc.Source } else { "py" }

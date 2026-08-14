@@ -659,10 +659,16 @@ def _resolve_distill_env(base_env=None):
         else:
             env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
     else:
+        # I2 độc lập hermes (2026-08-14, Anh): backend "local" (mặc định) giờ đi
+        # THẲNG Qwen local :8088 qua api (_run_api_model) thay vì hermes CLI
+        # (HERMES_BASE) — ToolQ không còn phụ thuộc hermes-agent (có thể bị gỡ).
+        # Qwen là thinking model -> QSLEEP_API_NO_THINK=1 để _run_api_model gửi
+        # enable_thinking:False (không thì khối <think> ăn hết token -> reply rỗng).
         env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
-        env.pop("QSLEEP_DISTILL_BACKEND", None)
-        env.pop("QSLEEP_DISTILL_MODEL", None)
-        env.pop("QSLEEP_AUDIT_MODEL", None)
+        env["QSLEEP_DISTILL_BACKEND"] = "api"
+        env["QSLEEP_DISTILL_MODEL"] = distill_model or "qwen-local"
+        env["QSLEEP_AUDIT_MODEL"] = audit_model or distill_model or "qwen-local"
+        env["QSLEEP_API_NO_THINK"] = "1"
         env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
     return env, backend, distill_model
 

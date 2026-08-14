@@ -15,6 +15,11 @@ LEDGER = HOME / "qsleep" / "ledger"
 QUEUE = HOME / "qsleep" / "queue"
 PROCESSED = LEDGER / "processed_clusters.jsonl"
 PAUSE_SIGNAL = LEDGER / "qnight_pause.json"
+# I1 phân luồng (2026-08-14, Anh): /query & /ask (interactive) chạm gate này với
+# until=epoch (TTL). Trong lúc gate còn hiệu lực, distill (qnight/qsleep) TỰ NHƯỜNG
+# — nhả CPU (Qwen MoE experts ngừng generate) + slot Qwen :8088 cho /ask synthesis.
+# Gate hết hạn (idle vài chục giây không query) -> distill tự chạy lại (resume-safe).
+INTERACTIVE_GATE = LEDGER / "interactive_gate.json"
 
 sys.path.insert(0, str(HOME / "qsleep" / "ledger"))
 try:
@@ -27,8 +32,23 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def interactive_gate_active(gate_path=INTERACTIVE_GATE):
+    """True khi có /query hoặc /ask interactive đang được ưu tiên (gate.until còn ở
+    tương lai). Fail-open: mọi lỗi đọc/parse -> False (distill chạy bình thường)."""
+    try:
+        p = Path(gate_path)
+        if not p.exists():
+            return False
+        until = float(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
+        return time.time() < until
+    except Exception:
+        return False
+
+
 def qpause_requested(pause_signal=PAUSE_SIGNAL):
-    return Path(pause_signal).exists()
+    # Pause distill khi: (a) user/ops pause thủ công (PAUSE_SIGNAL) HOẶC
+    # (b) đang có interactive /query|/ask (I1 phân luồng — nhường CPU+Qwen slot).
+    return Path(pause_signal).exists() or interactive_gate_active()
 
 
 WAREHOUSE_CURSOR_SCHEMA_VERSION = 1

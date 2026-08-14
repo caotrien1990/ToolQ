@@ -231,6 +231,26 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# I1 phân luồng (2026-08-14, Anh): mỗi /query|/pre_search|/ask (interactive) chạm
+# interactive_gate.json với until = now + cooldown. Distill (qnight/qsleep, process
+# riêng) đọc gate qua qpause_requested() -> tự nhường CPU + slot Qwen :8088 trong
+# lúc phục vụ. Chỉ ghi ở HTTP layer nên distill nội bộ không tự trigger. Fail-open.
+_INTERACTIVE_GATE_HOME = Path(os.environ.get("CLAUDE_MEM_HOME")
+                             or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+_INTERACTIVE_GATE_PATH = _INTERACTIVE_GATE_HOME / "qsleep" / "ledger" / "interactive_gate.json"
+
+
+def touch_interactive_gate(reason: str = "query") -> None:
+    try:
+        cooldown = clamp_int(os.environ.get("CLM_INTERACTIVE_COOLDOWN_SEC"), 45, 5, 600)
+        payload = {"until": time.time() + cooldown, "reason": reason, "ts": utc_now()}
+        tmp = _INTERACTIVE_GATE_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, _INTERACTIVE_GATE_PATH)
+    except Exception:
+        pass  # fail-open: gate là tối ưu, không được làm hỏng request
+
+
 def source_sha256() -> str:
     try:
         return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -3498,9 +3518,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_json()
             if path in ("/pre_search", "/api/pre_search"):
+                touch_interactive_gate("pre_search")
                 self._send(200, handle_pre_search(body))
                 return
             if path in ("/query", "/api/query"):
+                touch_interactive_gate("query")
                 self._send(200, handle_query(body))
                 return
             if path in ("/qwen_feedback", "/api/qwen_feedback"):
@@ -3513,6 +3535,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_graph3d(body))
                 return
             if path in ("/ask", "/api/ask"):
+                touch_interactive_gate("ask")
                 self._send(200, handle_ask(body))
                 return
             if path in ("/librarian_adjudication", "/api/librarian_adjudication"):
