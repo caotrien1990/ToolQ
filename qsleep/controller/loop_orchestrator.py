@@ -306,10 +306,14 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     payload = {'model': model, 'messages': [{'role': 'user', 'content': api_prompt}],
                'temperature': 0.0, 'max_tokens': _positive_int_env('QSLEEP_API_MAX_TOKENS', 16384)}
     # I2 (2026-08-14): khi trỏ thẳng Qwen local :8088 (thinking model) qua api backend,
-    # tắt thinking để khối <think> không nuốt hết token budget -> reply rỗng. Chỉ thêm
-    # khi QSLEEP_API_NO_THINK=1 (không đụng path qgen :8090/cloud vốn không hiểu field này).
+    # điều khiển thinking để khối <think> không nuốt hết token budget -> reply rỗng. Chỉ
+    # thêm khi QSLEEP_API_NO_THINK=1 (không đụng path qgen :8090/cloud vốn không hiểu field).
+    # P6 (Anh 2026-08-14): THEO PHASE — audit qdreamer1 BẬT thinking (reasoning là quality
+    # gate của QSleep); distill qremer/qdreamer2 TẮT thinking (chống <think> nuốt token).
+    # qdreamer1 cần max_tokens đủ lớn cho think+JSON (QSLEEP_API_MAX_TOKENS mặc 8192).
     if os.environ.get('QSLEEP_API_NO_THINK', '').strip() == '1':
-        payload['chat_template_kwargs'] = {'enable_thinking': False}
+        _think = (phase == 'qdreamer1')
+        payload['chat_template_kwargs'] = {'enable_thinking': _think}
     # Watchdog-style retry: a slow/failing proxy call is retried with backoff rather
     # than failing the whole cluster on the first timeout. Each attempt keeps the
     # generous per-call deadline; QSLEEP_API_ATTEMPTS bounds the total.
