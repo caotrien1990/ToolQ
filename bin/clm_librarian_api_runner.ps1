@@ -59,8 +59,12 @@ try {
   # misses at rank 51/132/161). POOL_SIZE 30->50: widen the rerank pool so a gold
   # at fused rank 31-50 gets reranked. RESULT_DEDUP=1: collapse near-duplicate /
   # same-point / meaningless hits so the returned top_k is clean.
+  # POOL_SIZE dialed back 50->30 (2026-08-14): pool=50 pushed online_rerank to
+  # ~15s/query (bge-reranker is CPU-bound); under a burst of queries this
+  # backlogged and made /query appear to hang. 30 keeps rerank ~9s. candidate_k
+  # stays 200 (wider fusion is cheap; the reranker pool is the latency driver).
   $env:CLM_QUERY_CANDIDATE_K = "200"
-  $env:CLM_POOL_SIZE = "50"
+  $env:CLM_POOL_SIZE = "30"
   $env:CLM_RESULT_DEDUP = "1"
 
   $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
