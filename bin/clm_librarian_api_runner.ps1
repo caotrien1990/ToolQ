@@ -53,6 +53,15 @@ try {
   $env:CODE_MEMORY_TAXONOMY_ENABLED = "1"
   $env:CODE_MEMORY_LEGACY_COMPAT = "1"
   $env:CODE_MEMORY_FILTER_ENABLED = "1"  # validated 2026-08-14: recall@10 0.35->0.425 on code-intent A/B
+  # Retrieval quality (2026-08-14, Anh): widen candidate pool + clean results.
+  # CANDIDATE_K 50->200: the semantic channel was hard-cut at 50, so a gold chunk
+  # ranked 51-200 in the ~16K-vector space never entered RRF fusion (measured
+  # misses at rank 51/132/161). POOL_SIZE 30->50: widen the rerank pool so a gold
+  # at fused rank 31-50 gets reranked. RESULT_DEDUP=1: collapse near-duplicate /
+  # same-point / meaningless hits so the returned top_k is clean.
+  $env:CLM_QUERY_CANDIDATE_K = "200"
+  $env:CLM_POOL_SIZE = "50"
+  $env:CLM_RESULT_DEDUP = "1"
 
   $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
   $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"

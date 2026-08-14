@@ -1060,15 +1060,61 @@ def _finalize_hit_ranking(
         ),
         reverse=True,
     )
+    # Result cleanliness (2026-08-14): collapse near-duplicate / duplicate-value
+    # hits and drop meaningless (too-short) ones so the returned list is clean.
+    # The corpus carries many near-identical chunks (high-overlap distilled points
+    # from repeated council/session turns); without this, top_k fills with echoes
+    # of the same content. Hits are already sorted by ranking_score above, so we
+    # keep the HIGHEST-ranked member of each duplicate group and let the freed
+    # slots surface genuinely distinct results. Env-gated CLM_RESULT_DEDUP
+    # (default ON); fully fail-open (any error on a hit => it is kept, never
+    # dropped by a dedup bug).
+    try:
+        _dedup_on = str(os.environ.get("CLM_RESULT_DEDUP", "1") or "1").strip().lower() \
+            not in ("0", "false", "off", "no")
+    except Exception:
+        _dedup_on = True
+    _DEDUP_MIN_SIG = 15
+    _DEDUP_JACCARD = 0.85
     selected: list[dict[str, Any]] = []
     raw_counts: dict[int, int] = {}
+    _seen_points: set[int] = set()
+    _kept_toksets: list[frozenset] = []
     for hit in hits:
         raw_id = int(hit.get("raw_turn_id") or 0)
         if raw_id and raw_counts.get(raw_id, 0) >= max_per_raw_turn:
             continue
+        _pid = 0
+        _toks = None
+        if _dedup_on:
+            try:
+                _sig = " ".join(
+                    str(hit.get(_k) or "")
+                    for _k in ("subtopic", "snippet", "subject")
+                ).casefold()
+                _sig = re.sub(r"\s+", " ", _sig).strip()
+                if len(_sig) < _DEDUP_MIN_SIG:
+                    continue  # meaningless / too-short content
+                _pid = int(hit.get("point_id") or 0)
+                if _pid and _pid in _seen_points:
+                    continue  # duplicate value: same distilled point already kept
+                _toks = frozenset(re.findall(r"\w+", _sig))
+                if _toks and any(
+                    (len(_toks & _kt) / len(_toks | _kt)) >= _DEDUP_JACCARD
+                    for _kt in _kept_toksets
+                ):
+                    continue  # near-duplicate text of an already-selected hit
+            except Exception:
+                _pid = 0
+                _toks = None
         selected.append(hit)
         if raw_id:
             raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
+        if _dedup_on:
+            if _pid:
+                _seen_points.add(_pid)
+            if _toks:
+                _kept_toksets.append(_toks)
         if len(selected) >= top_k:
             break
     return selected
