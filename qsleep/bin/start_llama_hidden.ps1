@@ -28,6 +28,11 @@ if ($env:CPU_MOE -eq "1") {
     # Override -ngl Ngl to 0 so we don't double-book VRAM (hybrid + cpu-moe).
     $argString = $argString -replace '-ngl \d+', '-ngl 0'
     $argString += " --cpu-moe"
+    # 2026-08-14 (Anh: ToolQ CPU <=50%): cap CPU threads so low-mode Qwen (experts
+    # on CPU) does not saturate all 20 physical cores and starve the reranker /
+    # Premiere. ~50% of physical cores. Override via QWEN_CPU_THREADS.
+    $_qthr = if ($env:QWEN_CPU_THREADS) { $env:QWEN_CPU_THREADS } else { "10" }
+    $argString += " --threads $_qthr --threads-batch $_qthr"
 } elseif ($env:N_CPU_MOE) {
     $argString += " --n-cpu-moe $env:N_CPU_MOE"
 }
