@@ -1241,6 +1241,7 @@ const G=(()=>{
   let yaw=.7,pitch=-.28,dist=640,auto=true,labels=false,raf=null,lastMove=0,dragging=false,lx=0,ly=0,hover=null;
   let sizeMul=1.0,linkLen=95,glowOn=false,matchOnly=false,nodeLimit=180; /* v4 · graph controls */
   let focusNode=null,physFrame=0,largeWarn=false,lastRealN=0; /* v6 · zoom-to-node, hub zones, perf guardrails */
+  let ZANCHOR={}; /* P1-b (2026-08-14 Anh): zone -> {x,y,z} anchor trải trên vòng tròn — TÁCH VÙNG spatial (hub pin vào anchor + node center về anchor vùng, không dồn về 1 tâm chung nên các vùng không dính vào nhau) */
   /* D5 · khoảng cách camera tối thiểu — cho phép zoom sâu vào node (trước clamp 80
      quá xa). Dùng chung cho wheel/keys/zoomToNode. fitView floor 120 GIỮ NGUYÊN. */
   const MIN_CAMERA_DIST=28;
@@ -1284,12 +1285,16 @@ const G=(()=>{
       (r.links||[]).forEach(l=>{if(ids.has(l.source)&&ids.has(l.target))edges.push([l.source,l.target])})
       /* v6 · hub zone ảo khi chọn "Mọi vùng" — gom cụm theo zone
          v6-fix1 · nối hub với MỌI node THẬT (non-virtual) có zone, kể cả dp/rc — vì chúng thuộc zone */
+      ZANCHOR={}; /* P1-b: reset mỗi load; chọn 1 vùng -> {} -> node center về origin như cũ */
       if(!zone){
         const zc={};nodes.forEach(n=>{if(n.zone)zc[n.zone]=(zc[n.zone]||0)+1})
         /* P1 (2026-08-14 Anh): CHIA VÙNG bằng MÀU node — bản đồ zone->màu (màu config của zone, hoặc palette dự phòng), gán n.zcol cho MỌI node thật để mỗi vùng một màu (trước đây node tô theo type nên mọi vùng cùng màu = "gộp") */
         const _zpal=['#5b8cff','#4ade80','#f472b6','#fbbf24','#a78bfa','#22d3ee','#fb7185','#34d399'];
         const _zcol={};Object.keys(zc).sort().forEach((z,i)=>{const _zm=(TQ.zones||[]).find(x=>x.name===z);_zcol[z]=(_zm&&_zm.color)?_zm.color:_zpal[i%_zpal.length]});
         nodes.forEach(n=>{if(!n.virtual&&n.zone&&_zcol[n.zone])n.zcol=_zcol[n.zone]})
+        /* P1-b: anchor mỗi vùng trải đều trên vòng tròn (bán kính tăng theo số vùng) -> TÁCH VÙNG spatial */
+        const _zk=Object.keys(zc).sort(); const _Rz=Math.max(280,95*_zk.length);
+        _zk.forEach((z,i)=>{const _ang=2*Math.PI*i/_zk.length; ZANCHOR[z]={x:Math.cos(_ang)*_Rz,y:Math.sin(_ang)*_Rz,z:((i%2)?1:-1)*_Rz*0.35}});
         Object.keys(zc).forEach(z=>{
           let hid='z_'+z
           /* v6-fix1 · phòng collision: nếu backend đã trả node thật có id 'z_'+zone → đổi suffix */
@@ -1297,8 +1302,9 @@ const G=(()=>{
           if(ids.has(hid))return /* đã trùng cả 2 → bỏ qua, không tạo hub */
           const zm=(TQ.zones||[]).find(x=>x.name===z)
           const col=_zcol[z]||((zm&&zm.color)?zm.color:'#4ade80')
-          nodes.push({id:hid,type:'zone',label:'VÙNG '+z,meta:'hub · '+zc[z]+' nút',detail:'',zone:z,virtual:true,col:col,
-            x:(Math.random()*2-1)*220,y:(Math.random()*2-1)*180,z:(Math.random()*2-1)*220,vx:0,vy:0,vz:0})
+          const _a=ZANCHOR[z]||{x:0,y:0,z:0}
+          nodes.push({id:hid,type:'zone',label:'VÙNG '+z,meta:'hub · '+zc[z]+' nút',detail:'',zone:z,virtual:true,col:col,anchor:_a,
+            x:_a.x,y:_a.y,z:_a.z,vx:0,vy:0,vz:0})
           ids.add(hid)
         })
         nodes.forEach(n=>{if(!n.virtual&&n.zone){const h1='z_'+n.zone,h2=h1+'@hub';if(ids.has(h1))edges.push([n.id,h1]);else if(ids.has(h2))edges.push([n.id,h2])}})
@@ -1353,7 +1359,10 @@ const G=(()=>{
       let dx=B.x-A.x,dy=B.y-A.y,dz=B.z-A.z;const d=Math.sqrt(dx*dx+dy*dy+dz*dz)||1
       const f=(d-linkLen)*.012;dx/=d;dy/=d;dz/=d
       A.vx+=dx*f;A.vy+=dy*f;A.vz+=dz*f;B.vx-=dx*f;B.vy-=dy*f;B.vz-=dz*f})
-    nodes.forEach(n=>{n.vx-=n.x*.0022;n.vy-=n.y*.0022;n.vz-=n.z*.0022
+    nodes.forEach(n=>{
+      if(n.virtual&&n.anchor){n.x=n.anchor.x;n.y=n.anchor.y;n.z=n.anchor.z;n.vx=0;n.vy=0;n.vz=0;return} /* P1-b: PIN hub vào anchor vùng */
+      const _c=(n.zone&&ZANCHOR[n.zone])||{x:0,y:0,z:0}; /* center về anchor VÙNG thay origin chung -> các vùng KHÔNG dính vào nhau */
+      n.vx-=(n.x-_c.x)*.0055;n.vy-=(n.y-_c.y)*.0055;n.vz-=(n.z-_c.z)*.0055
       n.vx*=.85;n.vy*=.85;n.vz*=.85;const _s=Math.hypot(n.vx,n.vy,n.vz);if(_s>40){const _k=40/_s;n.vx*=_k;n.vy*=_k;n.vz*=_k}
       /* v7-fix2 · pin node đang kéo: bỏ qua integrate (vị trí do chuột quyết), vẫn nhận lực để frame sau có velocity ổn định */
       if(dragNode&&n===dragNode){n.vx=0;n.vy=0;n.vz=0;return}
