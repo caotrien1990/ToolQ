@@ -94,6 +94,30 @@ def regenerate_dto(dto_out: str) -> dict:
     return {"exit": out.returncode, "error": (out.stderr or "")[-160:]}
 
 
+def reindex_graph() -> dict:
+    """Ask the running [A] orchestrator to incrementally re-index ToolA's CBM
+    graph (cbm_incremental_index) so the DTO regen below reflects current code.
+    [A]'s graph indexer is on-demand, NOT scheduled -- without this the graph
+    (and therefore anchoring) lags the codebase (root cause of "graph 2 days
+    stale"). Fail-open: if [A] is down/unreachable, skip and let the DTO
+    regenerate from whatever graph.db state already exists."""
+    import urllib.request
+    base = os.environ.get("CODE_MEMORY_ORCH_URL", "http://localhost:8083")
+    body = json.dumps({"project_path": TOOLA_PROJECT, "scope": "full"}).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            base + "/api/call/cbm_incremental_index", data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        r = d.get("result", {}) if isinstance(d, dict) else {}
+        return {"reindexed": r.get("reindexed"), "deleted": r.get("deleted"),
+                "status": r.get("status")}
+    except Exception as exc:
+        return {"skipped": "orchestrator_unreachable", "error": str(exc)[:120]}
+
+
 def reclassify_legacy(db: str) -> int:
     """Classify live points whose retrieval_class is NULL/'legacy'. Returns count."""
     from clm_lib.code_classifier import classify_record, classify_retrieval_class
@@ -180,6 +204,10 @@ def main() -> int:
         # Regenerate the DTO from ToolA's live graph so anchoring tracks the
         # current codebase (not a frozen snapshot). Fail-open: keep prior DTO.
         if not args.skip_regen:
+            try:
+                res["reindex_graph"] = reindex_graph()
+            except Exception as exc:
+                res["reindex_graph"] = {"error": str(exc)[:160]}
             try:
                 res["regen_dto"] = regenerate_dto(str(DEFAULT_DTO))
             except Exception as exc:
