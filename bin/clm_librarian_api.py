@@ -2724,6 +2724,7 @@ async function _g3lib(flat){if(flat){if(!window.ForceGraph)await _g3load(G3LIBS.
 async function _g3fetch(){const p={agent_id:'ui',limit:Number(document.getElementById('g3limit').value)||60};const q=document.getElementById('g3q').value.trim();const z=document.getElementById('g3zone').value;if(q)p.query=q;if(z)p.zone=z;return await post('/graph3d',p)}
 const G3ZONECOLORS=['--color-graph-zone-1','--color-graph-zone-2','--color-graph-zone-3','--color-graph-zone-4','--color-graph-zone-5','--color-graph-zone-6'].map(_g3token);
 const G3COLOR={raw:_g3token('--color-graph-source'),dp:_g3token('--color-graph-memory'),rc:_g3token('--color-graph-rag')};
+let _g3ZoneColorMap={};  // P1 (2026-08-14): node tô màu THEO ZONE (chia vùng) — điền ở _g3build; loại raw/dp/rc phân biệt bằng kích thước (val) + tooltip.
 function _g3prep(d){
  /* second-brain graph chuẩn: cluster by zone (hub node như folder của Obsidian),
     size theo degree, adjacency map để panel hiện "id - id links". */
@@ -2732,10 +2733,13 @@ function _g3prep(d){
  const adj={};
  links.forEach(function(l){(adj[l.source]=adj[l.source]||[]).push(l.target);(adj[l.target]=adj[l.target]||[]).push(l.source)});
  nodes.forEach(function(n){n.deg=(adj[n.id]||[]).length;n.val=1+(n.val||1)+n.deg*0.8});
+ // P1: bản đồ zone->màu (dùng cho mọi node, kể cả khi tắt cluster) để CHIA VÙNG bằng màu.
+ const _zlist=[...new Set(nodes.filter(function(n){return n.zone}).map(function(n){return n.zone}))].sort();
+ _g3ZoneColorMap={}; _zlist.forEach(function(z,i){_g3ZoneColorMap[z]=G3ZONECOLORS[i%G3ZONECOLORS.length]});
  if(document.getElementById('g3cluster').checked){
-   const zones=[...new Set(nodes.filter(function(n){return n.zone}).map(function(n){return n.zone}))].sort();
+   const zones=_zlist;
    zones.forEach(function(z,i){
-     const zc=G3ZONECOLORS[i%G3ZONECOLORS.length];
+     const zc=_g3ZoneColorMap[z];
      nodes.push({id:'z_'+z,group:'zone',zone:z,label:'VÙNG '+z,meta:'Cụm vùng · '+z,
                  detail:'Nút trung tâm của vùng '+z,val:14,color:zc});
      nodes.forEach(function(n){if(n.zone===z&&n.group==='raw'){links.push({source:'z_'+z,target:n.id,kind:'hub'});(adj['z_'+z]=adj['z_'+z]||[]).push(n.id);(adj[n.id]=adj[n.id]||[]).push('z_'+z)}});
@@ -2743,10 +2747,14 @@ function _g3prep(d){
  }
  return {nodes:nodes,links:links,adj:adj};
 }
-function _g3nodeColor(n){return n.__kbd?G3LABEL:(n.color||G3COLOR[n.group]||_g3token('--color-muted'))}
+function _g3nodeColor(n){
+ if(n.__kbd)return G3LABEL;
+ if(n.zone&&_g3ZoneColorMap[n.zone])return _g3ZoneColorMap[n.zone];  // P1: CHIA VÙNG bằng màu
+ return n.color||G3COLOR[n.group]||_g3token('--color-muted');
+}
 function _g3tip(n){
  return '<div class="graph-tooltip__content">'
-  +'<div class="graph-tooltip__meta">● '+esc(G3KIND[n.group]||n.zone||n.group)+' · '+esc(n.id)+'</div>'
+  +'<div class="graph-tooltip__meta">● '+esc(G3KIND[n.group]||n.group)+(n.zone?(' · vùng '+esc(n.zone)):'')+' · '+esc(n.id)+'</div>'
   +'<div class="graph-tooltip__title">'+esc(n.label||'')+'</div>'
   +(n.detail&&n.detail!==n.label?('<div class="graph-tooltip__detail">'+esc(n.detail)+'</div>'):'')
   +'</div>'}

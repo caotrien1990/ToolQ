@@ -1286,13 +1286,17 @@ const G=(()=>{
          v6-fix1 · nối hub với MỌI node THẬT (non-virtual) có zone, kể cả dp/rc — vì chúng thuộc zone */
       if(!zone){
         const zc={};nodes.forEach(n=>{if(n.zone)zc[n.zone]=(zc[n.zone]||0)+1})
+        /* P1 (2026-08-14 Anh): CHIA VÙNG bằng MÀU node — bản đồ zone->màu (màu config của zone, hoặc palette dự phòng), gán n.zcol cho MỌI node thật để mỗi vùng một màu (trước đây node tô theo type nên mọi vùng cùng màu = "gộp") */
+        const _zpal=['#5b8cff','#4ade80','#f472b6','#fbbf24','#a78bfa','#22d3ee','#fb7185','#34d399'];
+        const _zcol={};Object.keys(zc).sort().forEach((z,i)=>{const _zm=(TQ.zones||[]).find(x=>x.name===z);_zcol[z]=(_zm&&_zm.color)?_zm.color:_zpal[i%_zpal.length]});
+        nodes.forEach(n=>{if(!n.virtual&&n.zone&&_zcol[n.zone])n.zcol=_zcol[n.zone]})
         Object.keys(zc).forEach(z=>{
           let hid='z_'+z
           /* v6-fix1 · phòng collision: nếu backend đã trả node thật có id 'z_'+zone → đổi suffix */
           if(ids.has(hid))hid='z_'+z+'@hub'
           if(ids.has(hid))return /* đã trùng cả 2 → bỏ qua, không tạo hub */
           const zm=(TQ.zones||[]).find(x=>x.name===z)
-          const col=(zm&&zm.color)?zm.color:'#4ade80'
+          const col=_zcol[z]||((zm&&zm.color)?zm.color:'#4ade80')
           nodes.push({id:hid,type:'zone',label:'VÙNG '+z,meta:'hub · '+zc[z]+' nút',detail:'',zone:z,virtual:true,col:col,
             x:(Math.random()*2-1)*220,y:(Math.random()*2-1)*180,z:(Math.random()*2-1)*220,vx:0,vy:0,vz:0})
           ids.add(hid)
@@ -1425,7 +1429,7 @@ const G=(()=>{
       let alpha=(hot?1:dimm*.85)
       if(q&&!matched)alpha*=(matchOnly?0.05:0.08)
       ctx.globalAlpha=alpha
-      const ncol=n.virtual?(n.col||'#4ade80'):g.col
+      const ncol=n.virtual?(n.col||'#4ade80'):(n.zcol||g.col)
       ctx.shadowColor=ncol;ctx.shadowBlur=hot||(q&&matched)||glowOn?22:(n.type==='rc'?4:10)
       ctx.fillStyle=ncol;ctx.beginPath();ctx.arc(p.x,p.y,Math.max(1.2,r),0,7);ctx.fill()
       ctx.shadowBlur=0

@@ -30,13 +30,22 @@ try {
     exit 2
   }
 
-  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-  if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
-  if (-not $pyCmd) {
-    Write-Crash "FATAL python interpreter not found on PATH"
-    exit 3
+  # 2026-08-14 (regression sau khi XÓA hermes): `python` trên PATH của task giờ trỏ
+  # Python310 HỎNG (`ModuleNotFoundError: No module named 'encodings'`) — trước đây
+  # bị hermes/uv shadow. API cũ sống nhờ process cpython-3.11 cũ; mọi restart chọn
+  # Python310 -> API chết. Fix: dùng base cpython-3.11 uv TRỰC TIẾP (interpreter mà
+  # clm_lib + deps của API được cài) như QnightResidentRunner/IdleWatcherRunner. Chỉ
+  # fallback PATH khi uv vắng.
+  $Python = "C:\Users\ADMIN\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe"
+  if (-not (Test-Path -LiteralPath $Python)) {
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
+    if (-not $pyCmd) {
+      Write-Crash "FATAL python interpreter not found on PATH"
+      exit 3
+    }
+    $Python = $pyCmd.Source
   }
-  $Python = $pyCmd.Source
 
   $env:PYTHONIOENCODING = "utf-8"
   $env:PYTHONUTF8 = "1"
