@@ -1245,6 +1245,7 @@ const G=(()=>{
   /* D5 · khoảng cách camera tối thiểu — cho phép zoom sâu vào node (trước clamp 80
      quá xa). Dùng chung cho wheel/keys/zoomToNode. fitView floor 120 GIỮ NGUYÊN. */
   const MIN_CAMERA_DIST=28;
+  const ZOOM_MIN=-800; /* 2026-08-14 (Anh): cho phép ZOOM VÀO TỐI ĐA (zoom sát node). per=900/Math.max(120,900+z2+dist) → floor 120 cap zoom ~7.5x; dist tới ~-780 đạt max, âm vẫn an toàn nhờ floor. Wheel/keyboard zoom-in dùng ZOOM_MIN thay MIN_CAMERA_DIST(28). */
   let dragNode=null,dragStart=null,dragMoved=false; /* v7 · drag node + suppress click */
   const GT={raw:{col:'#f5b453',r:6,lbl:'lượt thô'},dp:{col:'#5b8cff',r:7,lbl:'điểm tri thức'},rc:{col:'#a78bfa',r:3.4,lbl:'mảnh RAG'},zone:{col:'#4ade80',r:9,lbl:'vùng'}};
   function fillZone(){
@@ -1412,8 +1413,10 @@ const G=(()=>{
   function zoomToNode(n){
     if(!n)return
     focusNode=n
-    /* W3(1): 1-click zoom-to-node — đưa thẳng về MIN_CAMERA_DIST (không còn dist*.3 dừng giữa đường) */
-    dist=MIN_CAMERA_DIST
+    /* W3(1): 1-click zoom-to-node. 2026-08-14 (Anh): zoom SÁT node — dist=-500
+       (per≈2.25x, node ở tâm) thay vì 28 (per≈0.97, hầu như không phóng). Wheel/keyboard
+       vẫn tới ZOOM_MIN(-800) nếu muốn sát hơn nữa. */
+    dist=-500
   }
   function draw(){
     if(!W||!H)return
@@ -1530,7 +1533,7 @@ const G=(()=>{
         tip.style.left=(mx+16)+'px';tip.style.top=(my+10)+'px';tip.style.opacity=1;cv.style.cursor='pointer'}
       else{tip.style.opacity=0;cv.style.cursor='grab'}})
     cv.addEventListener('click',()=>{if(dragMoved){dragMoved=false;return}if(hover){if(hover.virtual)return;zoomToNode(hover);openNode(hover)}})
-    cv.addEventListener('wheel',e=>{e.preventDefault();focusNode=null;dist=Math.max(MIN_CAMERA_DIST,Math.min(1600,dist+e.deltaY*.6))},{passive:false})
+    cv.addEventListener('wheel',e=>{e.preventDefault();focusNode=null;dist=Math.max(ZOOM_MIN,Math.min(1600,dist+e.deltaY*.6))},{passive:false})
     const zsel=$('#gZoneSel');if(zsel)zsel.onchange=()=>{zone=zsel.value;loaded=false;load()}
     const gsearch=$('#gSearch');if(gsearch){let t;gsearch.oninput=()=>{clearTimeout(t);t=setTimeout(()=>{search=gsearch.value;if(!loaded)load()},500)}
       gsearch.addEventListener('keydown',e=>{if(e.key==='Enter'){search=gsearch.value;loaded=false;load()}})}
@@ -1567,7 +1570,7 @@ const G=(()=>{
       if(k==='ArrowRight'){yaw+=.08;e.preventDefault();return}
       if(k==='ArrowUp'){pitch=Math.max(-1.2,pitch-.06);e.preventDefault();return}
       if(k==='ArrowDown'){pitch=Math.min(1.2,pitch+.06);e.preventDefault();return}
-      if(k==='+'||k==='='||k==='PageUp'){focusNode=null;dist=Math.max(MIN_CAMERA_DIST,dist-60);e.preventDefault();return}
+      if(k==='+'||k==='='||k==='PageUp'){focusNode=null;dist=Math.max(ZOOM_MIN,dist-60);e.preventDefault();return}
       if(k==='-'||k==='_'||k==='PageDown'){focusNode=null;dist=Math.min(1600,dist+60);e.preventDefault();return}
       if(k==='f'||k==='F'){fitView();e.preventDefault();return}
       if(k==='Enter'){if(hover&&!hover.virtual){zoomToNode(hover);openNode(hover)}e.preventDefault();return}
