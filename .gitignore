@@ -115,3 +115,4 @@ venv/
 /bench_p6/handoff_upgrade_p6.txt
 /bin/clm_librarian_api_backup_v5.ts.py
 /qsleep/bin/kimi_run_qsleep_only.py
+dto/

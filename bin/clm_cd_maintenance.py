@@ -43,11 +43,55 @@ BIN = HOME / "bin"
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
-DEFAULT_DTO = (
+DEFAULT_DTO = HOME / "dto" / "toola_orchestrator_cbm_graph_current.json"
+_FROZEN_DTO = (
     HOME / ".codex" / "missions" / "toolq_child_native_20260811" / "P1_FROZEN"
     / "toola_orchestrator_cbm_graph_v1.regenerated.json"
 )
+# ToolA project whose CBM graph anchors ToolQ's code points.
+TOOLA_PROJECT = os.environ.get("CODE_MEMORY_GRAPH_PROJECT") or (
+    r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator"
+)
 LEDGER = HOME / "qsleep" / "ledger"
+
+
+def regenerate_dto(dto_out: str) -> dict:
+    """Regenerate the cbm.graph/v1 DTO from ToolA's LIVE graph.db so anchoring
+    tracks the current codebase instead of a frozen snapshot. Runs ToolA's uv
+    cpython-3.12 (which carries the orchestrator.graph deps) in a subprocess,
+    read-only on graph.db. Fully fail-open: on any problem the previous DTO is
+    left in place and re-anchor simply uses whatever DTO exists."""
+    import glob
+    if not os.path.isdir(TOOLA_PROJECT):
+        return {"skipped": "no_toola_project"}
+    cands = glob.glob(
+        r"C:\Users\*\AppData\Roaming\uv\python\cpython-3.12-*\python.exe"
+    )
+    pyexe = next((c for c in cands if os.path.exists(c)), None)
+    if not pyexe:
+        return {"skipped": "no_uv_python312"}
+    graph_dir = os.path.join(TOOLA_PROJECT, ".orchestrator_cache")
+    code = (
+        "import json\n"
+        "from orchestrator.graph.dto import normalize_graph_dto\n"
+        "d = normalize_graph_dto(r%r, include_disabled=True)\n"
+        "json.dump(d, open(r%r, 'w', encoding='utf-8'), ensure_ascii=False)\n"
+        "print(len(d.get('symbols', [])))\n" % (TOOLA_PROJECT, dto_out)
+    )
+    env = dict(os.environ)
+    env["GRAPH_ENABLED"] = "1"
+    env["GRAPH_DB_DIR"] = graph_dir
+    os.makedirs(os.path.dirname(dto_out), exist_ok=True)
+    try:
+        out = subprocess.run(
+            [pyexe, "-c", code], cwd=TOOLA_PROJECT, env=env,
+            capture_output=True, text=True, timeout=900,
+        )
+    except Exception as exc:
+        return {"error": str(exc)[:160]}
+    if out.returncode == 0 and os.path.exists(dto_out):
+        return {"symbols": (out.stdout or "").strip()[:12]}
+    return {"exit": out.returncode, "error": (out.stderr or "")[-160:]}
 
 
 def reclassify_legacy(db: str) -> int:
@@ -121,6 +165,8 @@ def main() -> int:
         default=os.environ.get("CODE_MEMORY_GRAPH_DTO_PATH") or str(DEFAULT_DTO),
     )
     ap.add_argument("--skip-anchor", action="store_true")
+    ap.add_argument("--skip-regen", action="store_true",
+                    help="do not regenerate the DTO from ToolA's live graph first")
     args = ap.parse_args()
 
     res: dict = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "db": args.db}
@@ -131,8 +177,18 @@ def main() -> int:
     if args.skip_anchor:
         res["reanchor"] = {"skipped": "--skip-anchor"}
     else:
+        # Regenerate the DTO from ToolA's live graph so anchoring tracks the
+        # current codebase (not a frozen snapshot). Fail-open: keep prior DTO.
+        if not args.skip_regen:
+            try:
+                res["regen_dto"] = regenerate_dto(str(DEFAULT_DTO))
+            except Exception as exc:
+                res["regen_dto"] = {"error": str(exc)[:160]}
+        dto = args.dto
+        if not os.path.exists(dto) and os.path.exists(str(_FROZEN_DTO)):
+            dto = str(_FROZEN_DTO)  # fall back to the frozen snapshot
         try:
-            res["reanchor"] = reanchor_missing(args.db, args.dto)
+            res["reanchor"] = reanchor_missing(args.db, dto)
         except Exception as exc:
             res["reanchor_error"] = str(exc)[:200]
 
