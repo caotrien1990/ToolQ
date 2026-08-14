@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +28,46 @@ from stop_conditions import check as check_stop
 from artifact_schemas import validate_candidate, validate_audit
 
 HERMES_BASE = ['hermes', 'chat', '-p', 'qsleep', '-Q', '-t', 'file']
+
+# I1 phân luồng (2026-08-14, Anh): interactive gate mà /query|/ask chạm (xem
+# clm_qnight_common.interactive_gate_active). Trước MỖI LLM call của distill, nếu
+# gate còn hiệu lực thì distill NHƯỜNG — không gửi request tới Qwen :8088 -> CPU +
+# Qwen rảnh cho interactive. Granularity per-call (~1 item) thay vì per-group.
+_INTERACTIVE_GATE = (Path(os.environ.get('CLAUDE_MEM_HOME')
+                     or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+                     / "qsleep" / "ledger" / "interactive_gate.json")
+
+
+def _interactive_gate_active() -> bool:
+    try:
+        p = _INTERACTIVE_GATE
+        if not p.exists():
+            return False
+        until = float(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
+        return time.time() < until
+    except Exception:
+        return False
+
+
+def _yield_to_interactive(run_dir, phase):
+    """Chờ (không gửi request Qwen) trong khi có /query|/ask, tối đa
+    QSLEEP_INTERACTIVE_MAX_WAIT giây (mặc định 300) để distill không starve."""
+    try:
+        max_wait = int(os.environ.get('QSLEEP_INTERACTIVE_MAX_WAIT', '300'))
+    except Exception:
+        max_wait = 300
+    waited = 0.0
+    logged = False
+    while waited < max_wait and _interactive_gate_active():
+        if not logged:
+            try:
+                _log_event(run_dir, 'interactive_yield', phase=phase)
+            except Exception:
+                pass
+            logged = True
+        time.sleep(2.0)
+        waited += 2.0
+    return waited
 
 
 def _hidden_process_flags():
@@ -312,6 +353,8 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
         f'QSLEEP_{phase.upper()}_TIMEOUT_SEC',
         os.environ.get('QSLEEP_HERMES_TIMEOUT_SEC', str(timeout)),
     ))
+    # I1: nhường CPU + Qwen :8088 cho /query|/ask đang chờ TRƯỚC khi phát LLM call.
+    _yield_to_interactive(run_dir, phase)
     distill_backend = os.environ.get('QSLEEP_DISTILL_BACKEND', '').strip().lower()
     if distill_backend == 'api':
         return _run_api_model(prompt, run_dir, timeout, phase)

@@ -2060,6 +2060,9 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         backend = "cli"  # legacy alias -> route through the gen gateway
     headers = {"Content-Type": "application/json"}
     api_model = ""  # legacy downstream fallback; gateway/qwen set resp["model"]
+    # I3 (2026-08-14, Anh): bound synthesis length -> bound latency. NotebookLM-style
+    # answers ngắn gọn; 1024 mặc định (cũ 1600). Chỉnh qua CLM_ASK_MAX_TOKENS.
+    _ask_max_tokens = clamp_int(os.environ.get("CLM_ASK_MAX_TOKENS"), 1024, 128, 4096)
     if backend in ("api", "cli"):
         # Route inference through the explicitly selected QNight/QSleep slot.
         url = "http://127.0.0.1:8090/v1/chat/completions"
@@ -2069,14 +2072,14 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         payload = {"model": "q",
                    "messages": [{"role": "system", "content": sys_prompt},
                                 {"role": "user", "content": user_prompt}],
-                   "temperature": 0.3, "max_tokens": 1600}
+                   "temperature": 0.3, "max_tokens": _ask_max_tokens}
         req_timeout = 300
     else:
         url = "http://127.0.0.1:8088/v1/chat/completions"
         payload = {"model": "qwen-local",
                    "messages": [{"role": "system", "content": sys_prompt},
                                 {"role": "user", "content": user_prompt}],
-                   "temperature": 0.3, "max_tokens": 1600,
+                   "temperature": 0.3, "max_tokens": _ask_max_tokens,
                    "chat_template_kwargs": {"enable_thinking": False}}
         req_timeout = 180
     import urllib.request as _ur

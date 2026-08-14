@@ -669,6 +669,12 @@ def _resolve_distill_env(base_env=None):
         env["QSLEEP_DISTILL_MODEL"] = distill_model or "qwen-local"
         env["QSLEEP_AUDIT_MODEL"] = audit_model or distill_model or "qwen-local"
         env["QSLEEP_API_NO_THINK"] = "1"
+        # Qwen local ~7.8 tok/s: cap output để 1 call không kéo ~35 phút (default
+        # 16384). 8192 đủ cho JSON audit/candidate mà bounded ~worst 17' (chạy lúc
+        # idle qua phân luồng). Chỉnh QSLEEP_LOCAL_MAX_TOKENS. Muốn distill NHANH +
+        # output lớn -> đặt slot backend="api" (qgen :8090 cloud) trong qsleep_backend.json.
+        env.setdefault("QSLEEP_API_MAX_TOKENS",
+                       os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"))
         env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
     return env, backend, distill_model
 
