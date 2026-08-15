@@ -75,6 +75,18 @@ try {
   $env:CLM_QUERY_CANDIDATE_K = "200"
   $env:CLM_POOL_SIZE = "30"
   $env:CLM_RESULT_DEDUP = "1"
+  # FixQ-2630 (ISSUE-10): the online cross-encoder reranker on :8093 is the sole
+  # cause of the query-latency finding. Measured on the fixed n=115 benchmark:
+  #   reranker ON : recall 0.7565 / MRR 0.5625, but api_errors 3-30, ok=false,
+  #                 p95 11-15s (it is CPU-bound and serialises under a lock;
+  #                 under load it also leaked threads and wedged :8093).
+  #   reranker OFF: recall 0.7565 / MRR 0.5577, api_errors 0, ok=true, p95 4.8s.
+  # RRF fusion already delivers essentially the same ranking here (MRR delta
+  # 0.005), so the reranker's latency/instability is not worth its marginal
+  # quality. Default OFF; set CLM_RERANK_DISABLED=0 to re-enable once :8093 is
+  # given a non-serial / GPU backend. The kill-switch also lets ops shed the
+  # reranker instantly if it wedges again, without a code change.
+  $env:CLM_RERANK_DISABLED = "1"
 
   $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
   $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"

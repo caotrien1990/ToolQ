@@ -210,6 +210,15 @@ def _read_rerank_cache(
         return {}, "cache_miss"
 
 
+class _RerankDisabled(Exception):
+    """Internal signal: the reranker kill-switch (CLM_RERANK_DISABLED) is on.
+
+    Raised and caught within _hybrid_retrieve so the reranker network call is
+    skipped while the rest of the pipeline (zone/class filter, finalize) runs
+    unchanged. Never propagates to a caller.
+    """
+
+
 def _hybrid_retrieve(
     conn: Any,
     query: str,
@@ -550,7 +559,21 @@ def _hybrid_retrieve(
         # Online reranker (fail-open): on success the reranked pool BECOMES the
         # candidate list so finalize ranks it; if the service is down rerank()
         # returns None and the RRF-fused order stands.
+        #
+        # FixQ-2630 (ISSUE-10): a hard kill-switch. If the reranker process is
+        # wedged (e.g. a thread leak leaves it accepting sockets but never
+        # answering), every /query would otherwise block on it until the socket
+        # timeout and pile threads up in this API. CLM_RERANK_DISABLED=1 skips it
+        # entirely and serves the RRF-fused order, which keeps retrieval alive
+        # (at some MRR cost) while the reranker is recovered out of band.
+        _rerank_disabled = str(os.environ.get("CLM_RERANK_DISABLED", "0")
+                               or "0").strip().lower() in ("1", "true", "on", "yes")
         try:
+            if _rerank_disabled:
+                # Skip only the reranker network call; the RRF-fused order in
+                # `hits` stands and the rest of the pipeline (zone filter,
+                # class filter, finalize) runs exactly as in the fail-open path.
+                raise _RerankDisabled()
             from clm_lib.rerank import rerank as _online_rerank
             _cand_ids = {int(h["id"]) for h in _cand}
             _min_cache = min(top_k, len(_cand))
@@ -702,6 +725,14 @@ def _hybrid_retrieve(
                     "reason": _reason,
                     "ndocs": len(_cand),
                 }
+        except _RerankDisabled:
+            # FixQ-2630 (ISSUE-10): reranker turned off by kill-switch. Keep the
+            # RRF-fused ordering (hits unchanged) and continue the pipeline.
+            trace["reranker"] = {
+                "applied": False,
+                "source": "disabled",
+                "reason": "CLM_RERANK_DISABLED",
+            }
         except Exception as _rex:
             trace["reranker"] = {
                 "applied": False,
