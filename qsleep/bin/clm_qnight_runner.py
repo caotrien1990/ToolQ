@@ -436,6 +436,11 @@ def _state(d):
                     "paused", "stopped_before", "partial", "incomplete",
                     "top_level_exception"):
             merged.pop(key, None)
+    if d.get("current") == "start" or d.get("finished"):
+        # Failure diagnostics describe one pass. Keeping them across a resumed
+        # partial pass makes the live UI blame an already-successful old phase.
+        for key in ("last_failed", "failed_phases", "phase_error"):
+            merged.pop(key, None)
     merged.update(d)
     merged.update(state_envelope(
         _RUN_ID, phase, status,

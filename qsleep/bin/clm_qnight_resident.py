@@ -25,6 +25,7 @@ PAUSE = LED / "qnight_pause.json"
 QSLOCK = LED / "qsleep.lock"
 LOG = LED / "qnight_resident.log"
 RUNNER = HOME / "qsleep" / "bin" / "clm_qnight_runner.py"
+STATE = LED / "qnight_state.json"
 DB = str(HOME / "librarian.db")
 PY = sys.executable
 POLL = 90
@@ -91,6 +92,20 @@ def singleton():
 
 def qsleep_active():
     return QSLOCK.exists() or PAUSE.exists()
+
+
+def resume_pending():
+    """Return True when a bounded runner pass yielded with resumable backlog."""
+    try:
+        state = json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return False
+    return (
+        state.get("status") == "partial"
+        and state.get("incomplete") is True
+        and not state.get("paused")
+        and not state.get("failed")
+    )
 
 
 def has_work():
@@ -343,11 +358,17 @@ def cycle():
     if mm and mm.job_running():
         return "paused(job)"
     n_distill = distill_pending()
-    if n_distill or has_work():
+    resume_partial = resume_pending()
+    if n_distill or has_work() or resume_partial:
         _recover_gen_circuit()
-        _log("work found (distill_raw=%d) -> qnight low pass" % n_distill)
-        run_qnight_low(with_qsleep=n_distill > 0)
-        _run_post_dedup()  # merge fresh template-dupes in the same cycle
+        _log("work found (distill_raw=%d resume_partial=%d) -> qnight low pass"
+             % (n_distill, int(resume_partial)))
+        # A partial pass can have stopped before QSleep even when the current raw
+        # selector is empty, so preserve the full sequence while resuming.
+        if not run_qnight_low(with_qsleep=n_distill > 0 or resume_partial):
+            _log("qnight low pass failed; skip post-dedup and preserve failure")
+            return "failed"
+        _run_post_dedup()
         return "ran"
     return "idle"
 
