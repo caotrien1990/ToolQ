@@ -255,20 +255,35 @@ def run_qnight_low(with_qsleep=False):
             # and only the audit quality-gate pays for pro.
     except Exception:
         pass
+    # FixQ-2613 (ISSUE-09): every pass now ends with exactly one terminal event.
+    # FixQ-2607 bound both streams to DEVNULL and discarded the CompletedProcess,
+    # so a runner that exited nonzero was indistinguishable from a clean pass and
+    # its diagnostics were gone. We still must hand Python valid handles (the
+    # runner print()s its result JSON), so capture into a bounded buffer instead.
+    _pass_id = time.strftime("%Y%m%dT%H%M%S")
+    _t0 = time.time()
     try:
-        # FixQ-2607: bind stdout/stderr to DEVNULL. The runner print()s its result JSON
-        # (clm_qnight_runner.py:676/832); until now those writes landed in the console
-        # window this launch was accidentally allocating. Removing the window without
-        # giving Python a valid handle would turn sys.stdout into None and make that
-        # final print raise instead.
-        subprocess.run(cmd, cwd=str(RUNNER.parent), env=env, timeout=21600,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                                      getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0)
+        proc = subprocess.run(cmd, cwd=str(RUNNER.parent), env=env, timeout=21600,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
+                                             getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0)
     except subprocess.TimeoutExpired:
-        _log("qnight low pass timeout 21600s (hard cap)")
+        _log("qnight pass %s RESULT=timeout rc=none elapsed=%.1fs (hard cap 21600s)"
+             % (_pass_id, time.time() - _t0))
+        return False
     except Exception as e:
-        _log("qnight run err: %s" % str(e)[:80])
+        _log("qnight pass %s RESULT=error rc=none elapsed=%.1fs err=%s"
+             % (_pass_id, time.time() - _t0, str(e)[:120]))
+        return False
+    _elapsed = time.time() - _t0
+    _out = (proc.stdout or b"").decode("utf-8", "replace")
+    if proc.returncode == 0:
+        _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs out=%s"
+             % (_pass_id, _elapsed, _out.strip()[-400:]))
+        return True
+    _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs out=%s"
+         % (_pass_id, proc.returncode, _elapsed, _out.strip()[-1200:]))
+    return False
 
 
 def _recover_gen_circuit():

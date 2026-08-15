@@ -274,10 +274,16 @@ class DistillPipeline:
             return {"result": "idle", "reason": "no eligible raw turns"}
         ids, input_hash = self.snapshot(turns)
         cfg = self.provider.config_store.load()
+        # FixQ-2614 (ISSUE-12): record the provider actually configured for this
+        # run. The literal "ltnai" was written even when the effective route was
+        # something else, so job lineage could not prove which provider produced
+        # a point — and provider_id has been a real config field all along.
         job = self.jobs.submit(kind="distill",
                                idempotency_key=f"distill:{input_hash[:32]}",
-                               input_ids=ids, input_hash=input_hash,
-                               provider="ltnai", model=cfg.get("model", ""),
+                               input_ids=ids,
+                               input_hash=input_hash,
+                               provider=str(cfg.get("provider_id") or "unknown"),
+                               model=cfg.get("model", ""),
                                prompt_version=PROMPT_VERSION)
         job_id = job["id"]
         if job.get("idempotent_replay") and job["status"] in ("completed", "quarantined"):

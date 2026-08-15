@@ -43,6 +43,11 @@ def ttl_db(tmp_path: Path):
         CREATE TABLE distilled_points (
             id INTEGER PRIMARY KEY,
             raw_turn_id INTEGER,
+            -- FixQ-2624 (ISSUE-05/ISSUE-03): soft_delete_subtree resets
+            -- rag_indexed in the same transaction to keep the invariant
+            -- "rag_indexed=1 implies a live chunk". This fixture predates that
+            -- column, so the production path raised "no such column".
+            rag_indexed INTEGER DEFAULT 0,
             deleted_at TEXT,
             deleted_by TEXT,
             deleted_reason TEXT

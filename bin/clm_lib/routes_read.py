@@ -236,6 +236,29 @@ def _hybrid_retrieve(
     trace.setdefault("semantic_errors", [])
     trace.setdefault("sparse_errors", [])
     trace.setdefault("bench", None)
+    # FixQ-2612 (ISSUE-10): a whole-query wall-clock budget. Callers were seeing
+    # 35 s hangs while /health stayed green, because each stage had its own
+    # generous timeout and nothing bounded their sum. The reranker (the dominant
+    # cost) now only gets whatever is left of this budget, and the deadline event
+    # is recorded in the trace so a slow query is diagnosable instead of silent.
+    _query_start = time.perf_counter()
+    trace.setdefault("deadline_events", [])
+    # 12 s default: callers (the benchmark harness, CA tooling) use a 15 s client
+    # deadline. A server budget above that guarantees the *client* gives up
+    # first, so the request is recorded as a hard timeout instead of returning
+    # the lexical/sparse results already in hand. Stay under the caller's limit
+    # with room for response serialisation.
+    try:
+        _budget_ms = int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
+                         or 12000)
+    except (TypeError, ValueError):
+        _budget_ms = 12000
+    _budget_ms = max(2000, min(120000, _budget_ms))
+    _query_budget_s = _budget_ms / 1000.0
+    trace["query_budget_ms"] = _budget_ms
+
+    def _budget_left() -> float:
+        return _query_budget_s - (time.perf_counter() - _query_start)
     if os.environ.get("CLM_BENCH_TRACE", "0") == "1":
         trace["bench"] = {
             "channel_candidates": {}, "rrf_fused": [],
@@ -571,11 +594,27 @@ def _hybrid_retrieve(
                     ).fetchall():
                         _rtext[int(_row[0])] = _row[1]
                 _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
-                _ranked = _online_rerank(query, _docs, top_n=len(_docs), timeout=15.0)
+                # Reranking is a refinement, not a requirement: give it only the
+                # remaining query budget and fall back to the fused ranking when
+                # there is no time left (FixQ-2612).
+                # Reserve time for response assembly so the reranker cannot use
+                # the entire remaining budget and still overshoot the caller.
+                _rerank_budget = min(15.0, max(0.0, _budget_left() - 1.0))
+                if _rerank_budget < 0.5:
+                    _ranked = None
+                    _rerank_source = "deadline_skipped"
+                    trace["deadline_events"].append(
+                        {"stage": "online_rerank", "action": "skipped",
+                         "budget_left_ms": round(_budget_left() * 1000, 1)})
+                else:
+                    _ranked = _online_rerank(
+                        query, _docs, top_n=len(_docs), timeout=_rerank_budget)
                 trace["stage_ms"]["online_rerank"] = round(
                     (time.perf_counter() - _rstart) * 1000, 3
                 )
-                if _ranked:
+                if _rerank_source == "deadline_skipped":
+                    pass
+                elif _ranked:
                     _rerank_source = "online_success"
                 else:
                     # rerank() collapses every failure into None, so the only way
@@ -1074,6 +1113,15 @@ def _finalize_hit_ranking(
             not in ("0", "false", "off", "no")
     except Exception:
         _dedup_on = True
+
+    def _has_provenance(hit: dict[str, Any]) -> bool:
+        """A short hit is still valid when it can be traced back to real memory."""
+        for _k in ("point_id", "anchor_symbol", "source_ref", "raw_turn_id"):
+            _v = hit.get(_k)
+            if _v not in (None, "", 0, "0"):
+                return True
+        return False
+
     _DEDUP_MIN_SIG = 15
     _DEDUP_JACCARD = 0.85
     selected: list[dict[str, Any]] = []
@@ -1093,8 +1141,15 @@ def _finalize_hit_ranking(
                     for _k in ("subtopic", "snippet", "subject")
                 ).casefold()
                 _sig = re.sub(r"\s+", " ", _sig).strip()
-                if len(_sig) < _DEDUP_MIN_SIG:
-                    continue  # meaningless / too-short content
+                if len(_sig) < _DEDUP_MIN_SIG and not _has_provenance(hit):
+                    # FixQ-2609 (ISSUE-06): length alone no longer disqualifies a
+                    # hit. A terse but anchored memory ("foo()", a symbol name) is
+                    # exactly what a code query wants, and a hit carrying a
+                    # point/raw/anchor reference is traceable memory whatever its
+                    # snippet looks like. Only short *unprovenanced* noise is
+                    # dropped here; empty content with no provenance falls into
+                    # the same branch because its signature is shorter still.
+                    continue
                 _pid = int(hit.get("point_id") or 0)
                 if _pid and _pid in _seen_points:
                     continue  # duplicate value: same distilled point already kept
@@ -1305,6 +1360,27 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
         conn.close()
 
 
+def semantic_capability() -> dict[str, Any]:
+    """Report whether the semantic vector channel can actually run.
+
+    FixQ-2608 (ISSUE-01): the semantic branch depends on numpy inside the very
+    interpreter that serves :8082. When numpy is missing the branch raises and
+    contributes zero candidates, yet /health still answered "healthy" — so a
+    whole retrieval channel could be dead while every probe stayed green.
+    """
+    try:
+        import clm_semantic_embed as _cse
+    except Exception as exc:
+        return {"semantic_ready": False,
+                "last_semantic_error": f"{type(exc).__name__}: {exc}"}
+    try:
+        _cse._require_numpy()
+    except Exception as exc:
+        return {"semantic_ready": False,
+                "last_semantic_error": f"{type(exc).__name__}: {exc}"}
+    return {"semantic_ready": True, "last_semantic_error": None}
+
+
 def handle_health() -> dict[str, Any]:
     _bind_api_globals()
     ok = DB_PATH.exists()
@@ -1317,9 +1393,16 @@ def handle_health() -> dict[str, Any]:
             ok = False
             error = f"{type(exc).__name__}: {exc}"
     log_event_failures, last_log_event_error = get_log_event_status()
+    _sem = semantic_capability()
+    if ok and not _sem["semantic_ready"]:
+        status = "degraded"
+    elif ok:
+        status = "healthy"
+    else:
+        status = "unavailable"
     result = {
         "ok": ok,
-        "status": "healthy" if ok else "unavailable",
+        "status": status,
         "service": "clm-librarian-api",
         "port": DEFAULT_PORT,
         "db": str(DB_PATH),
@@ -1327,6 +1410,8 @@ def handle_health() -> dict[str, Any]:
         "source_sha256": source_sha256(),
         "runtime_source_sha256": RUNTIME_SOURCE_SHA256,
         "features": {"schema_hint_fast_path": True, "zone_diagnostics": True},
+        "semantic_ready": _sem["semantic_ready"],
+        "last_semantic_error": _sem["last_semantic_error"],
         "log_event_failures": log_event_failures,
         "last_log_event_error": last_log_event_error,
     }
@@ -1624,11 +1709,17 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                 hits = _hybrid_retrieve(
                     conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
                 )
+            _t_enrich = time.perf_counter()
             hits = enrich_query_hits(conn, query, hits)
+            retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
+                (time.perf_counter() - _t_enrich) * 1000, 3)
+        _t_post = time.perf_counter()
         _record_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(query, hits)
+        retrieval_trace.setdefault("stage_ms", {})["post_search"] = round(
+            (time.perf_counter() - _t_post) * 1000, 3)
         accepted = hit_gate["accepted"] and not neg_gate["flagged"]
         if neg_gate["flagged"]:
             log_event({"kind": "negation_gate", "endpoint": "query", "agent_id": body.get("agent_id"), "hits": len(hits), "top_hit_id": neg_gate.get("top_hit_id")})
@@ -2032,7 +2123,12 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         backend = slot_backend
     if backend == "commandcode":
         backend = "cli"
-    if backend not in ("local", "api", "cli", "council"):
+    if backend not in ("local", "api", "cli"):
+        # FixQ-2611 (ISSUE-13): "council" used to pass this gate and then hit an
+        # unconditional BACKEND_NOT_IMPLEMENTED a few lines below, which made the
+        # council response parser downstream permanently unreachable. There is no
+        # council adapter, so reject it here with every other unsupported value
+        # instead of advertising a backend that cannot work.
         return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
                 "error": "backend must be auto, local, api, or cli",
                 "model_target": model_target}
@@ -2048,14 +2144,6 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error_name": "MODE_CLOUD_ONLY",
                 "error": ("backend=local is unavailable: this ToolQ build is cloud-only and "
                           "there is no local Qwen. Use backend=api (or cli).")}
-    if backend == "council":
-        # Q3-4: "council" passed validation and then fell into the else branch below,
-        # which POSTs an OpenAI chat payload to :8088 and parses the reply as a council
-        # response - so it deterministically failed or mis-parsed. Fail loudly instead of
-        # pretending the route exists.
-        return {"ok": False, "result": "error", "error_name": "BACKEND_NOT_IMPLEMENTED",
-                "error": ("backend=council is not wired to the orchestrator council "
-                          "endpoint yet; use backend=api or cli.")}
     if backend == "commandcode":
         backend = "cli"  # legacy alias -> route through the gen gateway
     headers = {"Content-Type": "application/json"}
@@ -2086,51 +2174,42 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     req = _ur.Request(url, data=json.dumps(payload).encode("utf-8"),
                       headers=headers, method="POST")
     _hints = {"api": "cloud endpoint lỗi — check CLM_ASK_API_* env",
-              "council": "[A] :8083 không phản hồi hoặc worker treo — check /health của [A]",
               "local": "Qwen :8088 chưa chạy hoặc đang bận — bật GPU mode mid/full hoặc chạy start_qwen.bat rồi thử lại."}
     try:
         resp = json.loads(_ur.urlopen(req, timeout=req_timeout).read().decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "result": "error",
-                "error_name": {"api": "ASK_API_ERROR", "council": "COUNCIL_ERROR"}.get(backend, "QWEN_UNAVAILABLE"),
+                "error_name": {"api": "ASK_API_ERROR"}.get(backend, "QWEN_UNAVAILABLE"),
                 "error": f"{type(exc).__name__}: {exc}",
                 "hint": _hints.get(backend, _hints["local"]),
                 "sources": sources, "question": question, "backend": backend,
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-    if backend == "council":
-        if not resp.get("ok"):
-            return {"ok": False, "result": "error",
-                    "error_name": resp.get("error_name") or "COUNCIL_ERROR",
-                    "error": resp.get("error") or "council dispatch failed",
-                    "hint": ("worker chưa set model — chạy council_worker_model set cho worker này trước"
-                             if (resp.get("error_name") == "WORKER_MODEL_NOT_SET")
-                             else resp.get("ca_next_action") or _hints["council"]),
-                    "sources": sources, "question": question, "backend": backend,
-                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-        answer = (resp.get("reply_text") or resp.get("reply") or "").strip()
-        # dọn residual council formatting nếu worker vẫn lỡ chèn
-        import re as _re
-        answer = "\n".join(
-            ln for ln in answer.splitlines()
-            if not _re.match(r"^\s*(RES\b|\[RES|END_[A-Z_]+|ARTIFACT[_ :])", ln))
-        answer = _re.sub(r"\n{3,}", "\n\n", answer).strip()[:2400]
-        model_used = f"council/{worker}" + (f" · {resp.get('model')}" if resp.get("model") else "")
-        usage = resp.get("response_tokens")
-    else:
-        _msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
-        answer = (_msg.get("content") or "").strip()
-        if not answer:
-            # thinking model fallback: budget exhausted inside the think block —
-            # surface the reasoning tail rather than a silent empty answer.
-            _rc = (_msg.get("reasoning_content") or "").strip()
-            if _rc:
-                answer = "(model chưa chốt câu trả lời cuối — phần suy luận):\n" + _rc[-1200:]
-        model_used = resp.get("model") or ("qwen-local" if backend == "local" else api_model)
-        usage = resp.get("usage")
+    _msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
+    answer = (_msg.get("content") or "").strip()
+    if not answer:
+        # thinking model fallback: budget exhausted inside the think block —
+        # surface the reasoning tail rather than a silent empty answer.
+        _rc = (_msg.get("reasoning_content") or "").strip()
+        if _rc:
+            answer = "(model chưa chốt câu trả lời cuối — phần suy luận):\n" + _rc[-1200:]
+    model_used = resp.get("model") or ("qwen-local" if backend == "local" else api_model)
+    usage = resp.get("usage")
     log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
                "retrieval": "librarian/pre_search", "backend": backend,
                "model_target": model_target, "model": model_used,
                "answer_chars": len(answer)})
+    if not answer.strip():
+        # FixQ-2610 (ISSUE-08): an empty answer is a failure, not a success.
+        # Returning ok=true here made callers cache blank responses and stopped
+        # every retry/fallback and monitoring path from ever firing.
+        return {"ok": False, "result": "error", "error_name": "ASK_EMPTY_ANSWER",
+                "error": ("backend returned an empty answer (no content and no "
+                          "reasoning_content); treat this as a failed generation"),
+                "sources": sources, "question": question,
+                "retrieval": "librarian/pre_search", "backend": backend,
+                "model_target": model_target, "model": model_used, "usage": usage,
+                "graph_status": (pre or {}).get("graph_status"),
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
     return {"ok": True, "result": "answer", "answer": answer.strip(),
             "sources": sources, "question": question,
             "retrieval": "librarian/pre_search", "backend": backend,

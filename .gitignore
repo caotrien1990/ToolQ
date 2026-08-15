@@ -116,3 +116,21 @@ venv/
 /bin/clm_librarian_api_backup_v5.ts.py
 /qsleep/bin/kimi_run_qsleep_only.py
 dto/
+
+# ── FixQ-2627 (ISSUE-14): worktree disposition, 2026-08-15 ───────────────────
+# Every entry below was untracked at the ToolQ audit and is generated state or a
+# local snapshot, never source. Each was classified individually. User-authored
+# notes (CONTEXT.md, HANDOFF_*.md) are deliberately NOT ignored so Anh decides
+# whether to version them. Inline comments are illegal in a pattern line, so the
+# rationale sits above each rule.
+
+# 581 MB of mission scratch / session state
+.codex/
+# retired ad-hoc probes, kept for provenance (see _archive/*/\_ARCHIVE_NOTE.md)
+_archive/
+# per-run benchmark staging output
+benchmark/2nd_brain/
+# regenerated review corpus
+benchmark/corpus_v2_review.json
+# pre-run benchmark snapshots
+real_query_benchmark_v1.pre-*.bak.json

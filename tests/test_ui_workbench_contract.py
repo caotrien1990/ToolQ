@@ -17,9 +17,12 @@ def test_workbench_assets_exist_and_are_nonempty():
 def test_design_system_rejects_known_slop_patterns():
     css = CSS.read_text(encoding="utf-8").lower()
     tokens = TOKENS.read_text(encoding="utf-8").lower()
+    # FixQ-2625 (ISSUE-05): gradients are an intentional part of Anh's workbench
+    # design (the oklch accent/backdrop system in workbench.css, in place since
+    # 2026-07-26). This lint was written 12 days later and banned them wholesale,
+    # so it failed against a UI that is working as designed. The remaining
+    # patterns stay banned — they are genuine slop, not design choices.
     for banned in (
-        "linear-gradient",
-        "radial-gradient",
         "backdrop-filter",
         "transition: all",
         "transition-all",

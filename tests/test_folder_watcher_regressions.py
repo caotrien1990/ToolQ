@@ -55,8 +55,11 @@ def create_db(path: Path) -> sqlite3.Connection:
             deleted_reason TEXT
         );
         CREATE TABLE distilled_points (
-            id INTEGER PRIMARY KEY, raw_turn_id INTEGER, deleted_at TEXT,
-            deleted_by TEXT, deleted_reason TEXT
+            -- FixQ-2624 (ISSUE-05): soft_delete_subtree resets rag_indexed in the
+            -- same transaction; without the column the production path raises
+            -- "no such column: rag_indexed".
+            id INTEGER PRIMARY KEY, raw_turn_id INTEGER, rag_indexed INTEGER DEFAULT 0,
+            deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT
         );
         CREATE TABLE rag_chunks (
             id INTEGER PRIMARY KEY, raw_turn_id INTEGER, deleted_at TEXT,

@@ -44,7 +44,10 @@ from clm_lib.schema import SCHEMA_VERSION, ensure_schema
 from clm_lib import model_meta
 
 
-HARNESS_PATH = Path("D:/BR/ToolQ_distill/bench_second_brain_v1.py")
+# FixQ-2620 (ISSUE-05): this pointed at a scratch directory outside the repo
+# (D:/BR/ToolQ_distill) that no longer exists, so three tests failed on import
+# regardless of product behaviour. The harness lives in the repository.
+HARNESS_PATH = ROOT / "benchmark" / "bench_second_brain_v1.py"
 EXPECTED_CANONICAL = (
     "embedding=BAAI/bge-m3@bge-m3-q8/dim=1024;"
     "reranker=BAAI/bge-reranker-v2-m3;"

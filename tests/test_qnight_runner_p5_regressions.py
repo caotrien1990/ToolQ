@@ -434,7 +434,15 @@ def _prepare_runner_main(monkeypatch, tmp_path, p1_result):
 
     def fake_post(url, body, timeout):
         if url.endswith("/ops_mode_status"):
-            return b'{"state":{"mode":"low"}}'
+            # llama_alive is required: the runner treats a mode as unconfirmed
+            # unless the model is actually up (clm_qnight_runner.py:1218-1226).
+            return b'{"state":{"mode":"low"},"llama_alive":true}'
+        if url.endswith("/ops_set_mode"):
+            # FixQ-2622 (ISSUE-05): the runner pins the GPU mode through
+            # /ops_set_mode (clm_qnight_runner.py:1222/1287). This stub predates
+            # that call, so it raised and the runner aborted with
+            # gpu_mode_switch_failed long before the behaviour under test ran.
+            return b'{"ok":true,"state":{"mode":"low"}}'
         if url.endswith("/qjobs/apply_all"):
             apply_calls.append(json.loads(body.decode("utf-8")))
             return b'{"ok":true,"failed":0,"applied":1,"rejected":0}'

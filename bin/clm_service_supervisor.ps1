@@ -33,6 +33,17 @@ function Write-Sup([string]$m) {
   try { Add-Content -LiteralPath $Log -Value ("[{0}] {1}" -f (Get-Date -Format "s"), $m) -Encoding utf8 } catch { }
 }
 
+# PID currently listening on a port, or "none". Used to prove a restart really
+# replaced the process instead of reporting success on the same dead PID.
+function Get-PortOwnerPid([int]$Port) {
+  try {
+    $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+         Select-Object -First 1
+    if ($c) { return [string]$c.OwningProcess }
+  } catch { }
+  return "none"
+}
+
 # LOCAL liveness only: process serves HTTP 2xx. Returned as bool for restart gates.
 function Test-Up([int]$Port) {
   try {
@@ -96,17 +107,86 @@ if (-not (Test-Up 8094)) {
 }
 
 # q_agent gateways (8088 cloud drop-in, 8090 generation): 3-state check.
-# - local_up = $false           -> DOWN, restart path is owned by QAgentWatchdog.ps1 (log only here)
+# - local_up = $false           -> DOWN, restart per the port-owner map below
 # - local_up + upstream_ok=$false -> DEGRADED, do NOT restart; log so soak can count it
 # - local_up + upstream_ok=$true  -> healthy
+#
+# FixQ-2615 (ISSUE-04): this block used to delegate BOTH ports to
+# QAgentWatchdog.ps1, but that watchdog only ever probes and restarts :8090
+# (QAgentWatchdog.ps1 L13/L35/L44/L57). :8088 therefore had no actual owner and
+# stayed down until someone ran a launcher by hand. Ownership is now explicit:
+# this supervisor owns :8088 via start_qwen.bat, the watchdog keeps :8090.
+$PortOwners = @{
+  8088 = @{ owner = 'supervisor';      launcher = 'qsleep\bin\start_qwen.bat' }
+  8090 = @{ owner = 'QAgentWatchdog';  launcher = $null }
+}
+# Restart-storm guard: at most one restart attempt per port per window. A model
+# that is legitimately loading must not be killed by a second attempt.
+$RestartStateDir = Join-Path $MemHome "logs"
+$RestartBackoffSec = 300
+
+function Test-RestartAllowed([int]$Port) {
+  $stamp = Join-Path $RestartStateDir ("supervisor_restart_{0}.stamp" -f $Port)
+  try {
+    if (Test-Path -LiteralPath $stamp) {
+      $age = (Get-Date) - (Get-Item -LiteralPath $stamp).LastWriteTime
+      if ($age.TotalSeconds -lt $RestartBackoffSec) { return $false }
+    }
+  } catch { }
+  try {
+    New-Item -ItemType Directory -Force $RestartStateDir | Out-Null
+    Set-Content -LiteralPath $stamp -Value (Get-Date -Format "s") -Encoding utf8
+  } catch { }
+  return $true
+}
+
 foreach ($gwPort in 8088, 8090) {
   $gw = Get-GwHealth $gwPort
+  $spec = $PortOwners[$gwPort]
   if (-not $gw.local_up) {
-    Write-Sup ("DOWN :{0} q_agent gateway local (QAgentWatchdog owns restart)" -f $gwPort)
+    if ($spec.owner -ne 'supervisor') {
+      Write-Sup ("DOWN :{0} q_agent gateway local ({1} owns restart)" -f $gwPort, $spec.owner)
+      continue
+    }
+    $pidBefore = Get-PortOwnerPid $gwPort
+    if (-not (Test-RestartAllowed $gwPort)) {
+      Write-Sup ("DOWN :{0} restart SUPPRESSED by {1}s backoff pid_before={2}" -f $gwPort, $RestartBackoffSec, $pidBefore)
+      continue
+    }
+    $launcher = Join-Path $MemHome $spec.launcher
+    Write-Sup ("DOWN :{0} q_agent gateway local -> {1} (supervisor owns restart) pid_before={2}" -f $gwPort, $spec.launcher, $pidBefore)
+    if (-not (Test-Path -LiteralPath $launcher)) {
+      Write-Sup ("restart {0} FAILED: launcher missing {1}" -f $gwPort, $launcher)
+      continue
+    }
+    # start_qwen.bat already waits up to 120 s for identity readiness. Calling it
+    # inline would block this supervisor for minutes on every sweep (it is run on
+    # a schedule), so dispatch it detached and record the launch; the NEXT sweep
+    # observes the outcome and the backoff stamp prevents a restart storm.
+    try {
+      $spawn = Start-Process -FilePath "cmd.exe" `
+                             -ArgumentList @("/c", "`"$launcher`"") `
+                             -WindowStyle Hidden -PassThru
+      Write-Sup ("restart {0} dispatched launcher_pid={1} pid_before={2} (readiness verified next sweep)" -f `
+                 $gwPort, $spawn.Id, $pidBefore)
+      Set-Content -LiteralPath (Join-Path $RestartStateDir ("supervisor_restart_{0}.pending" -f $gwPort)) `
+                  -Value $pidBefore -Encoding utf8
+    } catch {
+      Write-Sup ("restart {0} FAILED: {1}" -f $gwPort, $_.Exception.Message)
+    }
   } elseif ($gw.upstream_ok -eq $false) {
     $errSnippet = if ($gw.error) { $gw.error } else { '?' }
     $errClass   = if ($gw.upstream_error_class) { $gw.upstream_error_class } else { 'unknown' }
     Write-Sup ("DEGRADED :{0} upstream=LTNAI_DOWN class={1} err={2} (no restart - local process alive)" -f $gwPort, $errClass, $errSnippet)
+  } else {
+    # Close the loop on a restart this supervisor dispatched earlier: without
+    # this the log would only ever show the attempt, never the recovery.
+    $pending = Join-Path $RestartStateDir ("supervisor_restart_{0}.pending" -f $gwPort)
+    if (Test-Path -LiteralPath $pending) {
+      Write-Sup ("restart {0} result success=true pid_after={1} (recovery confirmed)" -f `
+                 $gwPort, (Get-PortOwnerPid $gwPort))
+      Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 

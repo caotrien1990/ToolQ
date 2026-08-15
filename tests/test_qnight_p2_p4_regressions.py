@@ -50,6 +50,15 @@ def _create_db(path: Path) -> None:
             decided_by TEXT,
             applied_point_id INTEGER
         );
+        -- FixQ-2621 (ISSUE-05): the purge/dedup query LEFT JOINs raw_turns for
+        -- source_type. The fixture predates that join, so every test here died
+        -- with "no such table: raw_turns" before reaching its assertion.
+        CREATE TABLE raw_turns(
+            id INTEGER PRIMARY KEY,
+            source_type TEXT,
+            status TEXT,
+            deleted_at TEXT
+        );
         """
     )
     conn.commit()

@@ -587,6 +587,31 @@ def _normalize_backend(value) -> str:
     return backend if backend in ("local", "api", "cli") else ""
 
 
+def _resolve_local_model_identity() -> str:
+    """Ask the local llama-server which model it actually serves.
+
+    FixQ-2614 (ISSUE-12): the local route persisted an empty model string, so
+    ledger/job rows could not name the weights that produced a point. This is a
+    provenance lookup only — it never selects or changes a route, and any
+    failure degrades to the honest marker rather than inventing a name.
+    """
+    import urllib.request as _ur
+    try:
+        with _ur.urlopen("http://127.0.0.1:8088/v1/models", timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        # llama-server answers with "models"; the OpenAI shape uses "data".
+        entries = data.get("models") or data.get("data") or []
+        if entries:
+            first = entries[0] if isinstance(entries[0], dict) else {}
+            served = str(first.get("model") or first.get("name")
+                         or first.get("id") or "").strip()
+            if served:
+                return served
+    except Exception:
+        pass
+    return "unresolved-local"
+
+
 def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
     """Read independent QNight/QSleep model routing with migration fallback.
 
@@ -621,6 +646,11 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
                 break
 
     cfg = {"backend": backend, "model": model}
+    # FixQ-2614 (ISSUE-12): a local route leaves model empty, so ledger rows
+    # recorded a generic placeholder and no audit could prove which weights
+    # answered. Carry the served identity alongside; provenance only.
+    if backend == "local" and not model:
+        cfg["model_resolved"] = _resolve_local_model_identity()
     if persist_migration and target == "qsleep" and migrated_from:
         try:
             payload = dict(cfg)

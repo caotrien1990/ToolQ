@@ -1,15 +1,32 @@
 [build-system]
 requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.backends._legacy:_Backend"
+# FixQ-2618 (ISSUE-11): setuptools.backends._legacy:_Backend does not exist in
+# any installed setuptools, so `uv build` / `uv sync` failed before reaching any
+# project code. build_meta is the supported entry point.
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "toolq"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    # Required by the semantic retrieval channel (clm_semantic_embed._require_numpy).
+    # Leaving it unpinned let the serving interpreter drift without numpy, which
+    # silently disabled semantic search while /health still reported healthy.
+    "numpy>=1.26,<3",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
+# Single source of truth for pytest. pytest.ini used to exist alongside this
+# table; pytest.ini silently wins over pyproject.toml, so testpaths here was
+# dead configuration and collection scope depended on which file you read.
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
+
+# setuptools must not try to auto-discover a top-level package: this repository
+# is a collection of scripts (bin/, qsleep/, q_agent/), not an importable dist.
+[tool.setuptools]
+packages = []

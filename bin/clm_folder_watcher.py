@@ -19,6 +19,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+# FixQ-2623 (ISSUE-11): this module imports clm_lib but never put bin/ on
+# sys.path, so it only worked when the caller's cwd happened to be bin/. Any
+# other entry point — pytest, or a scheduled task with a different working
+# directory — died at import with ModuleNotFoundError. Same guard the other
+# bin/ scripts already use (see clm_cd_maintenance.py).
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
 from clm_lib.schema import ensure_schema, soft_delete_subtree
 from clm_lib.code_classifier import classify_record, is_code_dump
 

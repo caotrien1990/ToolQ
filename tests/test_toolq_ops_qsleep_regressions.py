@@ -48,8 +48,12 @@ class StartupContractTests(unittest.TestCase):
         self.assertNotIn("start_bge_m3.bat", startup.lower())
 
     def test_model_launchers_validate_expected_identity(self) -> None:
+        # FixQ-2619 (ISSUE-05): the expected Qwen identity was still the retired
+        # Q3_K_M quantisation. The launcher, the file on disk and :8088 all serve
+        # MXFP4_MOE, so this fixture — not the launcher — was stale. The contract
+        # under test is unchanged: a launcher must assert model identity.
         cases = (
-            ("start_qwen.bat", "Qwen_Qwen3.6-35B-A3B-Q3_K_M.gguf", "8088"),
+            ("start_qwen.bat", "Qwen3.6-35B-A3B-MXFP4_MOE.gguf", "8088"),
             ("start_bge_m3.bat", "bge-m3-Q8_0.gguf", "8089"),
         )
         for filename, expected_model, port in cases:

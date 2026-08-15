@@ -76,7 +76,16 @@ def _embed_segment(text: str, model_url: str) -> np.ndarray:
         data=payload,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    # FixQ-2628 (ISSUE-10): a hardcoded 30 s here outlived the whole-query
+    # deadline (12 s), so one slow embedding call could push a /query past the
+    # caller's client timeout even though every other stage was bounded.
+    # Offline batch embedding can raise this again via CLM_EMBED_TIMEOUT_SEC.
+    try:
+        _timeout = float(os.environ.get("CLM_EMBED_TIMEOUT_SEC") or 8.0)
+    except (TypeError, ValueError):
+        _timeout = 8.0
+    _timeout = max(1.0, min(60.0, _timeout))
+    with urllib.request.urlopen(req, timeout=_timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     vec = np.array(data["data"][0]["embedding"], dtype=np.float32)
     if vec.shape[0] != DIM:
