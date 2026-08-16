@@ -1133,6 +1133,29 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     "error": "no source_ref maps to an existing raw_turns.id"}
         point = str(payload.get("point") or payload.get("evidence_excerpt")
                     or payload.get("suggested_action") or "(redistill candidate)").strip()
+        existing_point = conn.execute(
+            "SELECT id FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
+            (anchor, str(point)[:2000]),
+        ).fetchone()
+        if existing_point:
+            pid = int(existing_point[0])
+            conn.execute(
+                "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                "WHERE id=?", (pid,))
+            conn.execute(
+                "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                "WHERE point_id=?", (pid,))
+            conn.execute(
+                "INSERT OR REPLACE INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                "FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (pid,))
+            conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
+                         (pid, qid))
+            conn.commit()
+            return {"ok": True, "result": "review_apply", "queue_id": qid,
+                    "applied_point_id": pid, "anchor_raw_turn_id": anchor,
+                    "mode": "already_applied", "idempotent": True}
         # Legacy queue records omitted point/point_type. Preserve the historical
         # corrective fallback, but never coerce an explicit unknown type.
         raw_point_type = payload.get("point_type")

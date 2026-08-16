@@ -62,3 +62,23 @@ def test_fault_before_rolls_back_and_after_commit_replays(tmp_path):
     p=tmp_path/"after.db"; seed(p,"qa",{"point":"durable memory","point_type":"extractive"})
     with pytest.raises(RuntimeError,match="after commit"): route(p,lambda:FaultConn(p,"after")).handle_review_apply({"queue_id":"qa"})
     assert state(p)[0]==(1,1,1); out=route(p).handle_review_apply({"queue_id":"qa"}); assert out["replayed"] and state(p)[0]==(1,1,1)
+
+
+def test_duplicate_pending_queue_reuses_existing_point_idempotently(tmp_path):
+    p = tmp_path / "duplicate.db"
+    seed(p, "first", {"point": "same memory", "point_type": "extractive"})
+    first = route(p).handle_review_apply({"queue_id": "first", "actor": "self_adjudicate"})
+    seed(p, "duplicate", {"point": "same memory", "point_type": "extractive"})
+
+    duplicate = route(p).handle_review_apply(
+        {"queue_id": "duplicate", "actor": "self_adjudicate"})
+
+    assert duplicate["ok"] and duplicate["idempotent"]
+    assert duplicate["mode"] == "already_applied"
+    assert duplicate["applied_point_id"] == first["applied_point_id"]
+    c = sqlite3.connect(p)
+    assert c.execute("SELECT COUNT(*) FROM distilled_points").fetchone()[0] == 1
+    assert c.execute("SELECT status, applied_point_id FROM review_queue "
+                     "WHERE queue_id='duplicate'").fetchone() == (
+                         "applied", first["applied_point_id"])
+    c.close()
