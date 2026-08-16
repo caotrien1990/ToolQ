@@ -123,7 +123,18 @@ def test_distill_pending_excludes_processed_and_deferred(resident, tmp_path):
     conn.commit()
     n = resident.distill_pending_count(conn, processed={1}, deferred={3})
     conn.close()
-    assert n == 1  # only id 2 remains
+    assert n == 2  # processed receipt is not completion; ids 1 and 2 remain
+
+
+def test_runner_selector_ignores_processed_but_excludes_deferred(runner, tmp_path):
+    db = _make_db(tmp_path)
+    conn = _db_conn(db)
+    for rid in (1, 2, 3):
+        _insert_raw(conn, rid)
+    conn.commit()
+    conn.close()
+    rows = runner._eligible_qsleep_rows(str(db), processed_raw={1}, deferred_raw={3})
+    assert [row["id"] for row in rows] == [1, 2]
 
 
 def test_distill_pending_missing_distilled_table_counts_alive(resident, tmp_path):

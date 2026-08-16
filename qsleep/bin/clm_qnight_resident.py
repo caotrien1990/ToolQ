@@ -142,16 +142,15 @@ def _dp_cols(c):
         return set()
 
 
-def distill_pending_count(c, processed, deferred):
-    """DB truth: so raw_turns THUC SU can distill — khop semantics voi
-    clm_qnight_runner._eligible_qsleep_rows() (raw ton tai + chua deleted +
-    NOT EXISTS live distilled_points), tru processed/deferred BO SUNG.
+def distill_pending_count(c, processed=None, deferred=None):
+    """Count active raw rows without a live distilled point.
 
-    WS2 fix 2026-08-06: logic cu dem `SELECT id FROM raw_turns` tru
-    processed_clusters.jsonl (file CU chi 1.838 dong) -> bao ~10.7k "pending"
-    trong khi chi ~300 raw that can distill. Bay gio distilled_points la nguon
-    su that chinh; processed_clusters.jsonl chi la exclusion phu (giu nguyen de
-    khong drift voi runner)."""
+    processed_clusters.jsonl is only a queue-publication receipt, not proof
+    that review ingest/apply committed a distilled point. Keep processed as a
+    compatibility argument, but deliberately do not use it. Active retry
+    deferrals and quarantines remain excluded.
+    """
+    deferred = deferred or set()
     names = _table_names(c)
     raw_cols = _raw_cols(c)
     where = []
@@ -170,7 +169,7 @@ def distill_pending_count(c, processed, deferred):
             i = int(rid)
         except Exception:
             continue
-        if i in processed or i in deferred:
+        if i in deferred:
             continue
         n += 1
     return n
@@ -181,22 +180,6 @@ def distill_pending():
     DB truth (xem distill_pending_count); processed_clusters.jsonl + deferred failed-groups
     chi la exclusion BO SUNG — khong phai nguon su that chinh (WS2 2026-08-06)."""
     try:
-        processed = set()
-        pc = LED / "processed_clusters.jsonl"
-        if pc.exists():
-            for line in open(pc, encoding="utf-8"):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                if "job_type" in d:
-                    continue
-                for seg in str(d.get("cluster_id") or "").split("-"):
-                    if seg.isdigit():
-                        processed.add(int(seg))
         deferred = set()
         fp = LED / "qsleep_failed_groups.jsonl"
         now = time.time()
@@ -235,7 +218,7 @@ def distill_pending():
                     continue
         c = sqlite3.connect(DB, timeout=20)
         try:
-            return distill_pending_count(c, processed, deferred)
+            return distill_pending_count(c, deferred=deferred)
         finally:
             c.close()
     except Exception:

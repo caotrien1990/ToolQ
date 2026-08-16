@@ -752,8 +752,18 @@ def _table_columns(conn, table: str) -> set[str]:
         return set()
 
 
-def _eligible_qsleep_rows(db_path: str, processed_raw: set[int], deferred_raw: set[int]) -> list[dict]:
+def _eligible_qsleep_rows(
+    db_path: str,
+    processed_raw: set[int] | None = None,
+    deferred_raw: set[int] | None = None,
+) -> list[dict]:
+    """Return DB-truth redistill candidates.
+
+    processed_raw is retained for caller compatibility but intentionally ignored:
+    a processed-cluster receipt proves queue publication, not point commit.
+    """
     import sqlite3 as _sq
+    deferred_raw = deferred_raw or set()
     con = _sq.connect(db_path, timeout=30)
     con.row_factory = _sq.Row
     con.execute("PRAGMA busy_timeout=30000")
@@ -786,7 +796,7 @@ def _eligible_qsleep_rows(db_path: str, processed_raw: set[int], deferred_raw: s
                 rid = int(row["id"])
             except Exception:
                 continue
-            if rid in processed_raw or rid in deferred_raw:
+            if rid in deferred_raw:
                 continue
             rows.append({
                 "id": rid,
@@ -1061,9 +1071,10 @@ def run_qsleep_loop(max_clusters):
     qroot = HOME / "qsleep"
     ctrl = qroot / "controller"
     db = str(HOME / "librarian.db")
-    pc = HOME / "qsleep" / "ledger" / "processed_clusters.jsonl"
     failed_path = HOME / "qsleep" / "ledger" / "qsleep_failed_groups.jsonl"
-    processed_raw = _load_processed_raw_ids(pc)
+    # Queue-publication receipts are not completion. DB live-point truth below
+    # decides eligibility; only active retry deferrals suppress selection.
+    processed_raw = set()
     deferred_raw = _load_deferred_raw(failed_path)
     try:
         # Bigger batches = fewer dispatches: pack more raw into each LLM call so the
@@ -1125,9 +1136,14 @@ def run_qsleep_loop(max_clusters):
             code, stdout, stderr = None, "", ""
         rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown",
                "cluster_id": res.get("cluster_id")}
-        if res.get("ok"):
+        if res.get("ok") and int(res.get("approved") or 0) > 0:
             processed.append(res.get("cluster_id"))
             rec["result"] = "ok"
+        elif res.get("ok"):
+            skipped += 1
+            rec["result"] = "skipped"
+            rec["reason"] = "no_approved_candidates"
+            _defer_group(failed_path, g, rec["reason"])
         elif res.get("error"):
             errors += 1
             rec["result"] = "error"
@@ -1143,14 +1159,43 @@ def run_qsleep_loop(max_clusters):
             rec["stdout_tail"] = (stdout or "")[-240:]
             rec["stderr_tail"] = (stderr or "")[-240:]
         detail.append(rec)
+    review_ingest = {}
+    redistill_apply = {}
+    try:
+        review_ingest = json.loads(_ka_post(
+            "http://127.0.0.1:8082/review_ingest",
+            json.dumps({"queue_dir": str(qroot / "queue")}).encode(),
+            120,
+        ).decode())
+        if not review_ingest.get("ok"):
+            raise RuntimeError("review_ingest_failed:%s" % review_ingest.get("error"))
+        redistill_apply = json.loads(_ka_post(
+            "http://127.0.0.1:8082/qjobs/apply_all",
+            json.dumps({"candidate_type": "redistill_candidate", "limit": 5000}).encode(),
+            1800,
+        ).decode())
+        if not redistill_apply.get("ok"):
+            raise RuntimeError("redistill_apply_failed:%s" % redistill_apply.get("error"))
+    except Exception as exc:
+        errors += 1
+        if not redistill_apply:
+            redistill_apply = {"ok": False, "error": str(exc)[:200]}
+
+    # Completion is database truth after review ingest/apply, never queue receipts.
+    post_apply = _select_qsleep_groups(
+        db, processed_raw=set(), deferred_raw=_load_deferred_raw(failed_path),
+        max_groups=0, group_size=group_size,
+    )
     pending_total = int(selection.get("eligible_groups_total", 0) or 0)
-    remaining = max(0, pending_total - len(processed))
+    remaining = int(post_apply.get("eligible_groups_total", 0) or 0)
     drained = remaining == 0 and errors == 0 and skipped == 0
     result = {"processed_clusters": processed, "new": len(processed), "skipped": skipped,
               "errors": errors, "groups_tried": tried, "pending_total": pending_total,
               "remaining": remaining, "drained": drained, "incomplete": not drained,
               "paused": paused, "unprocessed_groups_total": pending_total,
-              "backend": distill_backend, "model": distill_model, "detail": detail,
+              "backend": distill_backend, "model": distill_model,
+              "review_ingest": review_ingest, "redistill_apply": redistill_apply,
+              "detail": detail,
               "scheduler": {k: selection[k] for k in (
                   "eligible_raw_total", "eligible_by_zone", "selected_by_zone",
                   "zone_quota_default", "zone_quotas", "group_size")}}

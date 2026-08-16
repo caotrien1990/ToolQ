@@ -124,8 +124,11 @@ def run_one_cluster(
             rp_dst.write_text(rp_src.read_text(encoding="utf-8"), encoding="utf-8")
 
         # ── (3) processed_clusters.jsonl skip ───────────────────────
+        # An explicit raw-id replay is QNight repairing an uncommitted queue
+        # receipt, so it must be allowed to revisit the same cluster id.
         processed_path = Path(ledger_dir) / "processed_clusters.jsonl"
-        if processed_path.exists():
+        explicit_raw_retry = bool(os.environ.get("QSLEEP_RAW_IDS", "").strip())
+        if not explicit_raw_retry and processed_path.exists():
             for line in processed_path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line:
