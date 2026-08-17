@@ -495,7 +495,7 @@ html.rm *{animation:none!important;transition:none!important}
   <div class="pghead rv" style="--i:0">
     <div><h1>✦ Hỏi Thủ thư</h1><div class="cm">truy vấn → truy xuất → trích dẫn nguồn</div></div>
     <div style="display:flex;gap:8px;align-items:center">
-      <span class="chip"><i class="dot ok"></i>backend: <b id="askBe">API · LTNAI</b></span>
+      <span class="chip"><i class="dot ok"></i>backend: <b id="askBe">Local Qwen</b></span>
       <span class="chip">index: <b id="askCount2">…</b> tri thức · <b id="askCount3">…</b> lượt thô</span>
     </div>
   </div>
@@ -509,6 +509,16 @@ html.rm *{animation:none!important;transition:none!important}
     <div class="g c21" style="height:calc(100% - 0px)">
       <div class="pnl" style="display:flex;flex-direction:column;min-height:420px">
         <div style="flex:1;overflow:auto;padding:18px" id="chatScroll"><div id="chat"></div></div>
+        <div id="askCtl" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px 0">
+          <select class="inp" id="askBackendSel" title="Backend trả lời" style="width:auto;min-width:130px;flex:none">
+            <option value="local" selected>Local Qwen</option>
+            <option value="auto">Auto (theo slot)</option>
+            <option value="api">API · LTNAI</option>
+            <option value="cli">CommandCode</option>
+          </select>
+          <select class="inp" id="askZoneSel" title="Giới hạn vùng" style="width:auto;min-width:120px;flex:none"><option value="">Mọi vùng</option></select>
+          <input class="inp" id="askTopK" type="number" value="6" min="1" max="16" title="Số nguồn ngữ cảnh (top_k)" style="width:72px;flex:none">
+        </div>
         <div id="askBar">
           <textarea id="askIn" placeholder="Hỏi kho tri thức… (Enter gửi · Shift+Enter xuống dòng)"></textarea>
           <button class="btn pri" id="askSend" style="height:44px"><svg class="i" viewBox="0 0 24 24"><path d="m4.5 11 15-6.5L14 19.5l-2.6-6z"/><path d="m11.4 13.5 8.1-8"/></svg>Gửi</button>
@@ -1607,8 +1617,15 @@ async function ask(q){
   marks.forEach(m=>m.classList.add('run'));
   const markDone=k=>{for(let i=0;i<=k&&i<marks.length;i++){marks[i].classList.remove('run');marks[i].classList.add('done');marks[i].querySelector('.mk').textContent='✓'}};
   try{
-    /* G3: không đọc prefs().be — mọi câu hỏi đi API · LTNAI (model_target qnight) */
-    const r=await TQ.api.post('/ask',{question:q,backend:'api',model_target:'qnight'},300000);
+    /* Đọc backend/zone/top_k từ panel (mặc định local — API cloud không ổn định, dồn về local) */
+    const be=(($('#askBackendSel')||{}).value)||'local';
+    const zoneV=(($('#askZoneSel')||{}).value)||'';
+    const kV=parseInt((($('#askTopK')||{}).value),10)||6;
+    const beLbl={local:'Local Qwen',auto:'Auto',api:'API · LTNAI',cli:'CommandCode'}[be]||be;
+    const beEl=$('#askBe');if(beEl)beEl.textContent=beLbl;
+    const p={question:q,backend:be,model_target:'qnight',top_k:kV};
+    if(zoneV)p.zone=zoneV;
+    const r=await TQ.api.post('/ask',p,300000);
     markDone(STEPS.length-1);
     let body;
     if(r.result==='no_context'){
@@ -1641,6 +1658,12 @@ function fillKwZone(){
   const z=$('#kwZone');if(!z)return
   const cur=z.value
   z.innerHTML='<option value="">mọi vùng</option>'+TQ.zones.map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name)+'</option>').join('')
+  if(cur)z.value=cur
+}
+function fillAskZone(){
+  const z=$('#askZoneSel');if(!z)return
+  const cur=z.value
+  z.innerHTML='<option value="">Mọi vùng</option>'+TQ.zones.map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name)+'</option>').join('')
   if(cur)z.value=cur
 }
 function kwCard(h){
@@ -1725,6 +1748,7 @@ function initAsk(){
     }catch(e){toast('Hoàn tác thất bại: '+TQ.api.err(e),'err',6000)}
   }
   fillKwZone()
+  fillAskZone()
   addMsg('bot','Chào <b>Jerry</b>. Kho thật đang có <b id="askCount">…</b> điểm tri thức chắt lọc. Hỏi về quy trình, cấu hình hoặc quy tắc — câu trả lời luôn kèm nguồn [n].<div class="sim" style="margin-top:10px">backend trả lời hiện tại: <span id="askBeInline">'+esc(beLabel())+'</span></div>')
   refreshAskCount()
 }
@@ -2485,7 +2509,7 @@ async function loadZones(){
     const r=await TQ.api.get('/zone/list');
     if(!r.ok)throw r;
     TQ.zones=(r.zones||[]).map((z,i)=>({...z,color:ZCOLORS[i%ZCOLORS.length]}));
-    renderZones();renderZoneSel();renderCmZone();fillKwZone();renderOverview();
+    renderZones();renderZoneSel();renderCmZone();fillKwZone();fillAskZone();renderOverview();
     if(typeof G!=='undefined'&&G&&typeof G.fillZone==='function')G.fillZone();
   }catch(e){toast('Không tải được danh sách vùng: '+TQ.api.err(e),'err')}
 }
