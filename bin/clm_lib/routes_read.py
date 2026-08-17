@@ -2113,13 +2113,25 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         # raw_turn -> source_path -> line, so the renderer can show path:line.
         # Pre-existing legacy path was dropping source_ref at the answer boundary.
         src_ref = clean_space(h.get("source_ref") or h.get("source_friendly") or "")
+        # source_path/source_line_start may be absent when the winning hit came
+        # from a fusion channel (fts/sparse/graph) that only carries source_ref.
+        # source_ref is always "path:line"; derive the split so a citation UI can
+        # open path at line without re-parsing. Windows paths contain ':' so split
+        # on the LAST ':' and only accept a trailing integer as the line.
+        s_path = h.get("source_path")
+        s_line = h.get("source_line_start")
+        if (s_path is None or s_line is None) and src_ref:
+            _p, _sep, _ln = src_ref.rpartition(":")
+            if _sep and _ln.isdigit():
+                s_path = s_path if s_path is not None else _p
+                s_line = s_line if s_line is not None else int(_ln)
         ctx_lines.append(f"[{i}] {_one(point, 160)} — {_one(text, 620)}")
         sources.append({"n": i, "raw_turn_id": h.get("raw_turn_id"),
                         "chunk_id": h.get("chunk_id") or h.get("id"), "zone": h.get("zone"),
                         "score": h.get("score"),
                         "source_ref": src_ref,
-                        "source_path": h.get("source_path"),
-                        "source_line_start": h.get("source_line_start"),
+                        "source_path": s_path,
+                        "source_line_start": s_line,
                         "writer": h.get("writer"),
                         "snippet": _one(text, 220)})
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
