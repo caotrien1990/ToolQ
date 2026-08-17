@@ -985,6 +985,8 @@ def _semantic_hits(
                 "subtopic": clean_space(row["subtopic"])[:180],
                 "snippet": clean_space(row["chunk_text"])[:700],
                 "source_ref": f"{row['source_path']}:{row['source_line_start']}",
+                "source_path": row["source_path"],
+                "source_line_start": row["source_line_start"],
                 "mood": row["mood"],
                 "priority": int(row["priority"] or 1),
             })
