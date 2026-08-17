@@ -4,10 +4,8 @@ P1-P4 = subprocess generator scripts; QSleep = local controller run over unproce
 Usage: python clm_qnight_runner.py [--skip-qsleep] [--p2-llm] [--release-after]
        [--qsleep-max N] [--qsleep-max-audit-fails N] [--qsleep-hermes-timeout-sec N]
 """
-import argparse, json, os, subprocess, sys, time, urllib.request
+import argparse, hashlib, json, os, subprocess, sys, threading, time, urllib.request
 try:
-    from urllib.request import build_opener, Request as _URLRequest
-    from urllib.error import URLError as _URLError, HTTPError as _HTTPError
     from http.client import HTTPConnection as _HTTPConnection
     _KEEPALIVE_AVAILABLE = True
 except Exception:
@@ -81,53 +79,147 @@ PY = sys.executable
 
 
 def _semantic_python():
-    """Resolve a project-local interpreter that can execute P5 vector operations."""
+    """Resolve a project-local interpreter that can execute P5 vector operations.
+
+    Under heavy load (qsleep + generation running concurrently) a cold numpy
+    import-probe can exceed a tight timeout and fail the whole embed phase even
+    though numpy imports fine (~3s cold, <0.2s warm). So the probe gets a
+    generous timeout and one retry before failing loud. Not cached: each call
+    re-resolves so an env/HOME change (and the test contract) is honored.
+    """
     configured = os.environ.get("QNIGHT_SEMANTIC_PYTHON", "").strip()
     default = HOME / ".venv_bge_m3" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     candidate = Path(configured) if configured else default
     if not candidate.is_file():
         raise RuntimeError(f"Semantic Python not found: {candidate}")
-    probe = subprocess.run(
-        [str(candidate), "-c", "import numpy"], capture_output=True, text=True,
-        timeout=30, creationflags=_hidden_process_flags(),
-    )
-    if probe.returncode != 0:
-        raise RuntimeError(f"Semantic Python cannot import numpy: {candidate}")
-    return str(candidate)
+    last_err = None
+    for _attempt in range(2):
+        try:
+            probe = subprocess.run(
+                [str(candidate), "-c", "import numpy"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=90, creationflags=_hidden_process_flags(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            last_err = exc
+            continue
+        if probe.returncode != 0:
+            raise RuntimeError(f"Semantic Python cannot import numpy: {candidate}")
+        return str(candidate)
+    raise RuntimeError(f"Semantic Python numpy probe timed out: {candidate} ({last_err})")
 
 
 def _hidden_process_flags():
-    """Prevent Windows console allocation for QNight background children."""
-    return (getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-            getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0
+    """Hide Windows children without DETACHED_PROCESS, which breaks PIPE handles."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
-def _run_capture_tree(cmd, timeout, env=None):
-    """Run a child command and kill the whole Windows process tree on timeout."""
-    proc = None
+_CAPTURE_STDOUT_LIMIT = 16000
+_CAPTURE_STDERR_LIMIT = 4000
+
+
+class _BoundedTail:
+    """Thread-safe byte tail that never grows beyond its configured limit."""
+
+    def __init__(self, limit: int):
+        self.limit = max(1, int(limit))
+        self.buffer = bytearray()
+        self.lock = threading.Lock()
+
+    def append(self, chunk: bytes) -> None:
+        with self.lock:
+            self.buffer.extend(chunk)
+            if len(self.buffer) > self.limit:
+                del self.buffer[:-self.limit]
+
+    def text(self) -> str:
+        with self.lock:
+            return bytes(self.buffer).decode("utf-8", "replace")
+
+
+def _drain_pipe(pipe, tail: _BoundedTail) -> None:
     try:
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-            creationflags=_hidden_process_flags(),
-        )
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout or "", stderr or "", None
-    except subprocess.TimeoutExpired:
-        if proc is not None:
-            try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                               capture_output=True, text=True, timeout=15,
-                               creationflags=_hidden_process_flags())
-            except Exception as kill_exc:
-                return "timeout", "", "", "kick_timeout_kill_failed:%s" % str(kill_exc)[:160]
-            try:
-                stdout, stderr = proc.communicate(timeout=5)
-            except Exception:
-                stdout, stderr = "", ""
-        else:
-            stdout, stderr = "", ""
-        return "timeout", stdout or "", stderr or "", "kick_timeout"
+        while True:
+            chunk = pipe.read(8192)
+            if not chunk:
+                break
+            tail.append(chunk)
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
+def _spawn_bounded(cmd, env=None, cwd=None):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=_hidden_process_flags(),
+    )
+    stdout_tail = _BoundedTail(_CAPTURE_STDOUT_LIMIT)
+    stderr_tail = _BoundedTail(_CAPTURE_STDERR_LIMIT)
+    threads = [
+        threading.Thread(target=_drain_pipe, args=(proc.stdout, stdout_tail), daemon=True),
+        threading.Thread(target=_drain_pipe, args=(proc.stderr, stderr_tail), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    return proc, stdout_tail, stderr_tail, threads
+
+
+def _finish_bounded(proc, stdout_tail, stderr_tail, threads):
+    try:
+        proc.wait(timeout=15)
+    except Exception:
+        pass
+    for thread in threads:
+        thread.join(timeout=5)
+    return stdout_tail.text(), stderr_tail.text()
+
+
+def _kill_process_tree(proc) -> str:
+    kill_error = ""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                creationflags=_hidden_process_flags(),
+            )
+        except Exception as exc:
+            kill_error = type(exc).__name__
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception as exc:
+        kill_error = kill_error or type(exc).__name__
+    return kill_error
+
+
+def _run_capture_tree(cmd, timeout, env=None, cwd=None):
+    """Run a child with continuously drained, strictly bounded output tails."""
+    try:
+        proc, out_tail, err_tail, threads = _spawn_bounded(cmd, env=env, cwd=cwd)
     except OSError as exc:
         return "oserror", "", str(exc), "kick_oserror:%s" % str(exc)[:160]
+    try:
+        proc.wait(timeout=timeout)
+        out, err = _finish_bounded(proc, out_tail, err_tail, threads)
+        return proc.returncode, out, err, None
+    except subprocess.TimeoutExpired:
+        kill_error = _kill_process_tree(proc)
+        out, err = _finish_bounded(proc, out_tail, err_tail, threads)
+        reason = "kick_timeout"
+        if kill_error:
+            reason += "_kill_failed:" + kill_error
+        return "timeout", out, err, reason
+
 
 def _phase_failed(result):
     payload = _normalize_phase_result(result)
@@ -153,12 +245,10 @@ def _normalize_phase_result(result):
 
 
 def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec=14400):
-    """Popen + poll progress updated_at. Kill chi khi stale > stale_sec. Hard cap chong vo han.
-    Thay the subprocess.run(timeout=3600) cuc - bo phu thuoc timeout cung, dung heartbeat progress."""
+    """Watch progress while output is drained into bounded tails."""
     prog_file = os.path.join(ledger_dir, "%s_progress.json" % job_key)
     try:
-        proc = subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                creationflags=_hidden_process_flags())
+        proc, out_tail, err_tail, threads = _spawn_bounded(run_cmd)
     except OSError as exc:
         return "err: popen_fail %s" % str(exc)[:160]
     last_ts = 0
@@ -167,37 +257,26 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
     while True:
         rc = proc.poll()
         if rc is not None:
-            out, err = proc.communicate()
-            output = (out or "").strip()[-16000:]
-            err_tail = (err or out or "").strip()[-4000:]
+            out, err = _finish_bounded(proc, out_tail, err_tail, threads)
+            output = out.strip()
+            err_tail_text = (err or out).strip()[-_CAPTURE_STDERR_LIMIT:]
             if rc != 0:
-                return "err: exit=%s %s" % (rc, err_tail)
+                return "err: exit=%s %s" % (rc, err_tail_text)
             return output or "ok: exit=0"
         try:
             with open(prog_file, encoding="utf-8") as f:
-                d = json.load(f)
-            ts = d.get("updated_at", 0)
+                data = json.load(f)
+            ts = data.get("updated_at", 0)
             if isinstance(ts, (int, float)) and ts > last_ts:
                 last_ts = ts
                 deadline = time.time() + stale_sec
         except Exception:
             pass
-        if time.time() > deadline or time.time() > hard_deadline:
-            try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                               capture_output=True, timeout=10,
-                               creationflags=_hidden_process_flags())
-            except Exception:
-                pass
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.communicate(timeout=15)
-            except Exception:
-                pass
-            reason = "stale_kill_%ss" % stale_sec if time.time() > deadline else "hardcap_%ss" % hard_cap_sec
+        now = time.time()
+        if now > deadline or now > hard_deadline:
+            _kill_process_tree(proc)
+            _finish_bounded(proc, out_tail, err_tail, threads)
+            reason = "stale_kill_%ss" % stale_sec if now > deadline else "hardcap_%ss" % hard_cap_sec
             return "err: watchdog %s (last_progress_ts=%s)" % (reason, last_ts)
         time.sleep(poll_sec)
 
@@ -442,6 +521,16 @@ def _state(d):
         for key in ("last_failed", "failed_phases", "phase_error"):
             merged.pop(key, None)
     merged.update(d)
+    try:
+        merged["model_routing"] = {
+            "qnight": _read_pipeline_config("qnight", persist_migration=True),
+            "qsleep": _read_pipeline_config("qsleep", persist_migration=True),
+        }
+        merged.pop("model_routing_error", None)
+    except Exception as exc:
+        merged["model_routing_error"] = "%s: %s" % (
+            type(exc).__name__, str(exc)[:240]
+        )
     merged.update(state_envelope(
         _RUN_ID, phase, status,
         started_at=previous.get("started_at") or d.get("started") or time.time(),
@@ -592,38 +681,71 @@ def _normalize_backend(value) -> str:
     return backend if backend in ("local", "api", "cli") else ""
 
 
-def _resolve_local_model_identity() -> str:
-    """Ask the local llama-server which model it actually serves.
+def _thinking_policy(target: str) -> dict:
+    """Persist the intentional phase split for the shared local Qwen model."""
+    if target == "qsleep":
+        return {"mode": "audit_only", "distill": False, "audit": True}
+    return {"mode": "off", "distill": False, "audit": False}
 
-    FixQ-2614 (ISSUE-12): the local route persisted an empty model string, so
-    ledger/job rows could not name the weights that produced a point. This is a
-    provenance lookup only — it never selects or changes a route, and any
-    failure degrades to the honest marker rather than inventing a name.
-    """
-    import urllib.request as _ur
+
+_LOCAL_MODEL_PROVENANCE = None
+
+
+def _resolve_local_model_provenance() -> dict:
+    """Resolve the exact live llama.cpp model and a stable metadata fingerprint."""
+    global _LOCAL_MODEL_PROVENANCE
+    if isinstance(_LOCAL_MODEL_PROVENANCE, dict):
+        return dict(_LOCAL_MODEL_PROVENANCE)
+
+    endpoint = "http://127.0.0.1:8088/v1"
+    first: dict = {}
+    error_class = ""
     try:
-        with _ur.urlopen("http://127.0.0.1:8088/v1/models", timeout=3) as resp:
+        with urllib.request.urlopen(endpoint + "/models", timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        # llama-server answers with "models"; the OpenAI shape uses "data".
-        entries = data.get("models") or data.get("data") or []
-        if entries:
-            first = entries[0] if isinstance(entries[0], dict) else {}
-            served = str(first.get("model") or first.get("name")
-                         or first.get("id") or "").strip()
-            if served:
-                return served
-    except Exception:
-        pass
-    return "unresolved-local"
+        entries = data.get("data") or data.get("models") or []
+        if entries and isinstance(entries[0], dict):
+            first = entries[0]
+    except Exception as exc:
+        error_class = type(exc).__name__
+
+    _meta = first.get("meta")
+    meta: dict = _meta if isinstance(_meta, dict) else {}
+    served = str(
+        first.get("model") or first.get("name") or first.get("id")
+        or meta.get("model") or "unresolved-local"
+    ).strip()
+    owned_by = str(first.get("owned_by") or meta.get("owned_by") or "llamacpp").strip()
+    fingerprint_data = {
+        "served_model": served,
+        "owned_by": owned_by,
+        "n_params": meta.get("n_params", first.get("n_params")),
+        "size_bytes": meta.get("size", meta.get("size_bytes", first.get("size"))),
+        "n_ctx_train": meta.get("n_ctx_train", first.get("n_ctx_train")),
+        "n_ctx": meta.get("n_ctx", first.get("n_ctx")),
+    }
+    if error_class:
+        fingerprint_data["resolution_error"] = error_class
+    canonical = json.dumps(fingerprint_data, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    fingerprint = dict(fingerprint_data)
+    fingerprint["sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    _LOCAL_MODEL_PROVENANCE = {
+        "model": served,
+        "provider_id": "local-llamacpp",
+        "endpoint": endpoint,
+        "model_fingerprint": fingerprint,
+    }
+    return dict(_LOCAL_MODEL_PROVENANCE)
+
+
+
+def _resolve_local_model_identity() -> str:
+    """Compatibility helper for callers that only need the served model name."""
+    return str(_resolve_local_model_provenance()["model"])
 
 
 def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
-    """Read independent QNight/QSleep model routing with migration fallback.
-
-    Older installs only had qnight_backend.json plus qgen_backend.json.  QSleep
-    now owns qsleep_backend.json so QNight P1-P5 and QSleep audit/distill can be
-    routed independently after the first migration read.
-    """
+    """Read and, when requested, canonically persist one pipeline route."""
     target = "qsleep" if target == "qsleep" else "qnight"
     target_path = _pipeline_config_path(target)
     data = _json_dict(target_path)
@@ -635,7 +757,10 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
         old_qnight = _json_dict(LEDGER / "qnight_backend.json")
         backend = _normalize_backend(old_qnight.get("backend"))
         if not model:
-            model = str(old_qnight.get("model") or old_qnight.get("model_id") or old_qnight.get("cc_model") or "").strip()
+            model = str(
+                old_qnight.get("model") or old_qnight.get("model_id")
+                or old_qnight.get("cc_model") or ""
+            ).strip()
         if backend:
             migrated_from.append("qnight_backend.json")
 
@@ -645,45 +770,45 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
     if backend in ("api", "cli") and not model:
         for candidate in (LEDGER / "qgen_backend.json", LEDGER / "qnight_backend.json"):
             old = _json_dict(candidate)
-            model = str(old.get("model") or old.get("model_id") or old.get("cc_model") or "").strip()
+            model = str(
+                old.get("model") or old.get("model_id") or old.get("cc_model") or ""
+            ).strip()
             if model:
                 migrated_from.append(candidate.name)
                 break
 
-    cfg = {"backend": backend, "model": model}
-    # FixQ-2614 (ISSUE-12): a local route leaves model empty, so ledger rows
-    # recorded a generic placeholder and no audit could prove which weights
-    # answered. Carry the served identity alongside; provenance only.
-    if backend == "local" and not model:
-        cfg["model_resolved"] = _resolve_local_model_identity()
-    if persist_migration and target == "qsleep" and migrated_from:
-        try:
-            payload = dict(cfg)
-            payload["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            payload["migrated_from"] = sorted(set(migrated_from))  # type: ignore[assignment]
-            atomic_write_json(target_path, payload)
-        except Exception:
-            pass
+    cfg = {"backend": backend, "model": model, "thinking": _thinking_policy(target)}
+    if backend == "local":
+        local = _resolve_local_model_provenance()
+        cfg.update(local)
+        cfg["model"] = local["model"]
+    else:
+        if data.get("provider_id"):
+            cfg["provider_id"] = data["provider_id"]
+        if data.get("endpoint"):
+            cfg["endpoint"] = data["endpoint"]
+        if isinstance(data.get("model_fingerprint"), dict):
+            cfg["model_fingerprint"] = data["model_fingerprint"]
+
+    canonical_changed = any(data.get(key) != value for key, value in cfg.items())
+    if persist_migration and (canonical_changed or migrated_from):
+        payload = dict(data)
+        payload.update(cfg)
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if migrated_from:
+            payload["migrated_from"] = sorted(set(migrated_from))
+        atomic_write_json(target_path, payload)
     return cfg
 
 
 def _resolve_distill_env(base_env=None):
-    """Resolve independent persisted model routing for the QSleep phase.
-
-    The phase runs two roles with different cost/quality targets, so they route
-    to two different models (see the loop_orchestrator phase split):
-      * raw distill (qremer / qdreamer2) -> QNight model = qnight_backend.json
-        (cheap, high volume; e.g. deepseek-v4-flash)
-      * audit       (qdreamer1)          -> QSleep model = qsleep_backend.json
-        (expensive quality gate; e.g. deepseek-v4-pro)
-    Previously BOTH env vars were set to the single qsleep model, so the raw
-    distill ran on the expensive audit model (deepseek-v4-pro) instead of flash.
-    The QSleep (audit) config still owns the backend/URL for the whole phase.
-    """
+    """Resolve persisted QNight distill and QSleep audit routes."""
     env = dict(base_env or os.environ)
     audit_cfg = _read_pipeline_config("qsleep", persist_migration=True)
+    night_cfg = _read_pipeline_config("qnight", persist_migration=True)
     backend, audit_model = audit_cfg["backend"], audit_cfg["model"]
-    distill_model = (_read_pipeline_config("qnight").get("model") or "").strip() or audit_model
+    distill_model = str(night_cfg.get("model") or "").strip() or audit_model
+
     if backend in ("api", "cli"):
         env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
         env["QSLEEP_DISTILL_BACKEND"] = backend
@@ -694,23 +819,22 @@ def _resolve_distill_env(base_env=None):
         else:
             env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
     else:
-        # I2 độc lập hermes (2026-08-14, Anh): backend "local" (mặc định) giờ đi
-        # THẲNG Qwen local :8088 qua api (_run_api_model) thay vì hermes CLI
-        # (HERMES_BASE) — ToolQ không còn phụ thuộc hermes-agent (có thể bị gỡ).
-        # Qwen là thinking model -> QSLEEP_API_NO_THINK=1 để _run_api_model gửi
-        # enable_thinking:False (không thì khối <think> ăn hết token -> reply rỗng).
         env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
         env["QSLEEP_DISTILL_BACKEND"] = "api"
-        env["QSLEEP_DISTILL_MODEL"] = distill_model or "qwen-local"
-        env["QSLEEP_AUDIT_MODEL"] = audit_model or distill_model or "qwen-local"
+        env["QSLEEP_DISTILL_MODEL"] = distill_model
+        env["QSLEEP_AUDIT_MODEL"] = audit_model
         env["QSLEEP_API_NO_THINK"] = "1"
-        # Qwen local ~7.8 tok/s: cap output để 1 call không kéo ~35 phút (default
-        # 16384). 8192 đủ cho JSON audit/candidate mà bounded ~worst 17' (chạy lúc
-        # idle qua phân luồng). Chỉnh QSLEEP_LOCAL_MAX_TOKENS. Muốn distill NHANH +
-        # output lớn -> đặt slot backend="api" (qgen :8090 cloud) trong qsleep_backend.json.
-        env.setdefault("QSLEEP_API_MAX_TOKENS",
-                       os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"))
+        env.setdefault(
+            "QSLEEP_API_MAX_TOKENS",
+            os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"),
+        )
         env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
+
+    env["QSLEEP_MODEL_PROVENANCE"] = json.dumps(
+        {"qnight": night_cfg, "qsleep": audit_cfg},
+        ensure_ascii=True,
+        sort_keys=True,
+    )
     return env, backend, distill_model
 
 
@@ -1189,13 +1313,17 @@ def run_qsleep_loop(max_clusters):
     pending_total = int(selection.get("eligible_groups_total", 0) or 0)
     remaining = int(post_apply.get("eligible_groups_total", 0) or 0)
     drained = remaining == 0 and errors == 0 and skipped == 0
+    try:
+        model_provenance = json.loads(env.get("QSLEEP_MODEL_PROVENANCE", "{}"))
+    except (TypeError, ValueError):
+        model_provenance = {}
     result = {"processed_clusters": processed, "new": len(processed), "skipped": skipped,
               "errors": errors, "groups_tried": tried, "pending_total": pending_total,
               "remaining": remaining, "drained": drained, "incomplete": not drained,
               "paused": paused, "unprocessed_groups_total": pending_total,
               "backend": distill_backend, "model": distill_model,
               "review_ingest": review_ingest, "redistill_apply": redistill_apply,
-              "detail": detail,
+              "model_provenance": model_provenance, "detail": detail,
               "scheduler": {k: selection[k] for k in (
                   "eligible_raw_total", "eligible_by_zone", "selected_by_zone",
                   "zone_quota_default", "zone_quotas", "group_size")}}
@@ -1293,6 +1421,7 @@ def main():
     resumable = previous.get("status") in ("running", "paused", "failed", "partial")
     done = [str(item) for item in previous.get("done", [])] if resumable else []
     results = dict(previous.get("results") or {}) if resumable else {}
+    failed_phases: list[str] = []
     _state({"running": True, "current": "start", "done": done, "results": results,
             "started": previous.get("started") or started, "resumed": bool(done),
             "updated": time.time()})
@@ -1363,13 +1492,13 @@ def main():
                               "stopped_before": name}, ensure_ascii=False))
             return
         if _phase_failed(phase_result):
-            # Resilience (2026-07-31): a transient phase failure — e.g. an enrich/
-            # distill LLM returning 502/503 while the LTNAI provider is degraded —
-            # must NOT abort the whole nightly pass and leave qnight_state stuck at
-            # 'failed'. Record it and continue so independent phases and the next
-            # pass still make progress; failures are surfaced via last_failed.
+            # Continue independent phases, but preserve the failure and make the
+            # final process/state fail instead of reporting a false completion.
+            failed_phases.append(name)
             _state({"running": True, "last_failed": name,
-                    "error": str(phase_result)[:500], "done": done, "results": results,
+                    "failed_phases": list(failed_phases),
+                    "phase_error": str(phase_result)[:500],
+                    "done": done, "results": results,
                     "started": started, "updated": time.time()})
             print(json.dumps({"phase_failed": name, "error": str(phase_result)[:200]},
                              ensure_ascii=False), flush=True)
@@ -1420,9 +1549,19 @@ def main():
             results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
         except Exception as _e:
             results["redistill_self_adjudicate"] = "err: %s" % str(_e)[:120]
+    if failed_phases:
+        failed_at = failed_phases[-1]
+        _state({"running": False, "failed": True, "failed_at": failed_at,
+                "failed_phases": failed_phases, "done": done, "results": results,
+                "started": started, "updated": time.time()})
+        print(json.dumps({"ok": False, "failed_at": failed_at,
+                          "failed_phases": failed_phases, "done": done,
+                          "results": results}, ensure_ascii=False))
+        return 1
     _state({"running": False, "finished": True, "done": done, "results": results,
             "started": started, "updated": time.time()})
     print(json.dumps({"ok": True, "done": done, "results": results}, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":

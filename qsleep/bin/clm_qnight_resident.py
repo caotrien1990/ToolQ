@@ -18,6 +18,7 @@ try:
     import mode_manager as mm
 except Exception:
     mm = None
+from clm_qnight_runner import _run_capture_tree
 
 LED = HOME / "qsleep" / "ledger"
 LOCK = LED / "qnight_resident.lock"
@@ -91,7 +92,25 @@ def singleton():
 
 
 def qsleep_active():
-    return QSLOCK.exists() or PAUSE.exists()
+    if PAUSE.exists():
+        return True
+    if not QSLOCK.exists():
+        return False
+    # Lock present: only treat as active if the holder is still alive. A stale
+    # lock (holder crashed before _cleanup_kick_timeout unlinked it) would
+    # otherwise pause the resident forever, so self-heal by reclaiming it.
+    try:
+        pid = int(json.loads(QSLOCK.read_text(encoding="utf-8")).get("pid") or 0)
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+        pid = 0
+    if pid > 0 and _pid_alive(pid):
+        return True
+    try:
+        QSLOCK.unlink(missing_ok=True)
+        _log("cleared stale qsleep.lock (dead pid=%d)" % pid)
+    except OSError:
+        pass
+    return False
 
 
 def resume_pending():
@@ -176,9 +195,11 @@ def distill_pending_count(c, processed=None, deferred=None):
 
 
 def distill_pending():
-    """C-A bridge: dem raw_turns CHUA distill (folder-watcher ingest xong la nam day).
-    DB truth (xem distill_pending_count); processed_clusters.jsonl + deferred failed-groups
-    chi la exclusion BO SUNG — khong phai nguon su that chinh (WS2 2026-08-06)."""
+    """Count DB-truth redistill work, excluding only active retry deferrals.
+
+    processed_clusters.jsonl is not completion: it records queue publication
+    before review ingest/self-adjudication creates distilled_points.
+    """
     try:
         deferred = set()
         fp = LED / "qsleep_failed_groups.jsonl"
@@ -189,11 +210,7 @@ def distill_pending():
                     d = json.loads(line)
                 except Exception:
                     continue
-                # WS2 R2 (2026-08-06) — RISK 4 fix: parse each record
-                # independently so one bad field (e.g. unparseable
-                # next_retry_at) cannot cut off the rest of the ledger.
                 try:
-                    # WS2: quarantined groups are permanently excluded regardless of timestamp.
                     if d.get("quarantined"):
                         for rid in d.get("raw_ids") or []:
                             try:
@@ -204,8 +221,6 @@ def distill_pending():
                     try:
                         retry_at = float(d.get("next_retry_at") or 0)
                     except Exception:
-                        # Malformed retry timestamp: treat as deferred (not yet
-                        # due) rather than crashing the whole ledger scan.
                         retry_at = now + 1
                     if retry_at <= now:
                         continue
@@ -253,34 +268,23 @@ def run_qnight_low(with_qsleep=False):
             # and only the audit quality-gate pays for pro.
     except Exception:
         pass
-    # FixQ-2613 (ISSUE-09): every pass now ends with exactly one terminal event.
-    # FixQ-2607 bound both streams to DEVNULL and discarded the CompletedProcess,
-    # so a runner that exited nonzero was indistinguishable from a clean pass and
-    # its diagnostics were gone. We still must hand Python valid handles (the
-    # runner print()s its result JSON), so capture into a bounded buffer instead.
+    # Capture only bounded tails while preserving the runner return code.
     _pass_id = time.strftime("%Y%m%dT%H%M%S")
     _t0 = time.time()
-    try:
-        proc = subprocess.run(cmd, cwd=str(RUNNER.parent), env=env, timeout=21600,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                                             getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0)
-    except subprocess.TimeoutExpired:
-        _log("qnight pass %s RESULT=timeout rc=none elapsed=%.1fs (hard cap 21600s)"
-             % (_pass_id, time.time() - _t0))
-        return False
-    except Exception as e:
-        _log("qnight pass %s RESULT=error rc=none elapsed=%.1fs err=%s"
-             % (_pass_id, time.time() - _t0, str(e)[:120]))
-        return False
+    code, out, err, run_error = _run_capture_tree(
+        cmd, timeout=21600, env=env, cwd=str(RUNNER.parent)
+    )
     _elapsed = time.time() - _t0
-    _out = (proc.stdout or b"").decode("utf-8", "replace")
-    if proc.returncode == 0:
+    if run_error:
+        _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs err=%s"
+             % (_pass_id, run_error, code, _elapsed, (err or out).strip()[-1200:]))
+        return False
+    if code == 0:
         _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs out=%s"
-             % (_pass_id, _elapsed, _out.strip()[-400:]))
+             % (_pass_id, _elapsed, out.strip()[-400:]))
         return True
     _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs out=%s"
-         % (_pass_id, proc.returncode, _elapsed, _out.strip()[-1200:]))
+         % (_pass_id, code, _elapsed, (err or out).strip()[-1200:]))
     return False
 
 
@@ -358,9 +362,10 @@ def cycle():
 
 def main():
     if "--once" in sys.argv:
-        print(json.dumps({"cycle": cycle(), "qsleep_active": qsleep_active(),
+        cycle_result = cycle()
+        print(json.dumps({"cycle": cycle_result, "qsleep_active": qsleep_active(),
                           "has_work": has_work(), "distill_pending": distill_pending()}))
-        return
+        return 1 if cycle_result == "failed" else 0
     if not singleton():
         print("another qnight resident running; exit")
         return

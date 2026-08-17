@@ -10,6 +10,7 @@ Lock stale > 10 min → silently cleared so a new run can proceed.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,7 +24,6 @@ from state_io import atomic_write_json, heartbeat_is_stale, read_json, state_env
 
 LOCK_STALE_SECONDS = 600  # 10 minutes
 
-
 def _state_path(ledger_dir: str) -> Path:
     return Path(ledger_dir) / "qsleep_state.json"
 
@@ -32,9 +32,28 @@ def _lock_path(ledger_dir: str) -> Path:
     return Path(ledger_dir) / "qsleep.lock"
 
 
+def _model_provenance() -> dict:
+    import os
+    try:
+        value = json.loads(os.environ.get("QSLEEP_MODEL_PROVENANCE", "{}"))
+    except (TypeError, ValueError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _state_with_provenance(run_id: str, phase: str, status: str, **extra) -> dict:
+    payload = state_envelope(run_id, phase, status, **extra)
+    provenance = _model_provenance()
+    if provenance:
+        payload["model_provenance"] = provenance
+    return payload
+
 def set_running(ledger_dir: str, run_id: str = "legacy") -> None:
     """Publish a versioned running state atomically."""
-    atomic_write_json(_state_path(ledger_dir), state_envelope(run_id, "cluster", "running"))
+    atomic_write_json(
+        _state_path(ledger_dir),
+        _state_with_provenance(run_id, "cluster", "running"),
+    )
 
 
 def clear_running(ledger_dir: str, run_id: str = "legacy",
@@ -42,7 +61,9 @@ def clear_running(ledger_dir: str, run_id: str = "legacy",
     """Publish a versioned terminal state atomically."""
     atomic_write_json(
         _state_path(ledger_dir),
-        state_envelope(run_id, "cluster", "stopped", terminal_reason=reason),
+        _state_with_provenance(
+            run_id, "cluster", "stopped", terminal_reason=reason
+        ),
     )
 
 

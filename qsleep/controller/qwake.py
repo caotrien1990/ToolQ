@@ -120,7 +120,6 @@ def teardown_model_server(ledger_dir: str) -> bool:
         return dead
     except (OSError, subprocess.TimeoutExpired):
         return False
-        return False
 
 
 
@@ -151,14 +150,23 @@ def closeout_all(ledger_dir: str) -> None:
             if child.suffix == ".lease":
                 mgr.rollback_pending(child.stem)
 
-    # Write shutdown state
+    # Preserve model provenance across teardown so shutdown remains auditable.
     state_path = ledger_root / "qsleep_state.json"
     state_path.parent.mkdir(parents=True, exist_ok=True)
+    previous = {}
+    try:
+        previous = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        previous = {}
+    shutdown_state = {
+        "status": "shutdown",
+        "shutdown_at": time.time(),
+    }
+    for key in ("model_provenance", "model_routing"):
+        if isinstance(previous.get(key), dict):
+            shutdown_state[key] = previous[key]
     state_path.write_text(
-        json.dumps({
-            "status": "shutdown",
-            "shutdown_at": time.time(),
-        }, ensure_ascii=False),
+        json.dumps(shutdown_state, ensure_ascii=False),
         encoding="utf-8",
     )
 
