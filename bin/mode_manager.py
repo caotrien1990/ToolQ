@@ -169,8 +169,24 @@ def kill_llama(timeout: float = 8.0) -> bool:
 
 def job_running() -> bool:
     """True if a QSleep/BM25 job holds the lock or an active lease (don't switch)."""
-    if (LEDGER / "qsleep.lock").exists():
-        return True
+    qlock = LEDGER / "qsleep.lock"
+    if qlock.exists():
+        # a4-followup (2026-08-17): only a lock whose holder PID is ALIVE counts.
+        # A qsleep pass killed mid-flight (e.g. the 6h kick_timeout) leaves the
+        # lock behind; treating a dead-holder lock as "running" made every later
+        # qnight pass skip p2_dedup with job_running:qsleep and fail forever.
+        # Self-heal: reclaim the stale lock so the pipeline recovers, same shape
+        # as clm_qnight_resident.qsleep_active().
+        try:
+            _pid = int(json.loads(qlock.read_text(encoding="utf-8")).get("pid") or 0)
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+            _pid = 0
+        if _pid > 0 and _proc_name(_pid):
+            return True
+        try:
+            qlock.unlink(missing_ok=True)
+        except OSError:
+            pass
     leases = LEDGER / "cluster_leases"
     if leases.is_dir():
         now = time.time()
