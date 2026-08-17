@@ -212,14 +212,11 @@ class ReconcileDryRunTest(unittest.TestCase):
         summary = recon.run(conn, str(self.db_path), apply=False)
         conn.close()
 
-        # Buckets: only rt1/dp1 meets strict scope (verify ok, not qwen).
+        # Physical backfill accepts pending/metadata_reviewed points; only an
+        # explicit Qwen rejection/quarantine is excluded.
         self.assertEqual(summary.mode, "dry-run")
         self.assertEqual(summary.applied_count, 0)
         self.assertEqual(summary.skipped_count, 0)
-        # 4 candidates in scope (live dp+rt, no live chunk):
-        #   dp1 (legit_never_indexed), dp2 (excluded verify), dp3 (excluded qwen),
-        #   +rt6's dp (rt tombstoned — does NOT appear because JOIN rt + rt.deleted_at filter).
-        # So we expect 3 candidates: dp1, dp2, dp3.
         ids = sorted(c.dp_id for c in summary.candidates)
         self.assertEqual(
             ids,
@@ -227,11 +224,10 @@ class ReconcileDryRunTest(unittest.TestCase):
         )
         buckets = {c.dp_id: c.bucket for c in summary.candidates}
         self.assertEqual(buckets[self._ids["dp1"]], "legit_never_indexed")
-        self.assertEqual(buckets[self._ids["dp2"]], "excluded")
+        self.assertEqual(buckets[self._ids["dp2"]], "legit_never_indexed")
         self.assertEqual(buckets[self._ids["dp3"]], "excluded")
-        # Exclusion reason recorded.
         excl = {c.dp_id: c.exclusion for c in summary.candidates if c.exclusion}
-        self.assertIn("verify_status", excl[self._ids["dp2"]])
+        self.assertNotIn(self._ids["dp2"], excl)
         self.assertIn("qwen_verify_status", excl[self._ids["dp3"]])
 
     def test_dry_run_does_not_mutate_db(self) -> None:
@@ -295,33 +291,27 @@ class ReconcileApplyTest(unittest.TestCase):
     def test_apply_inserts_for_actionable_only(self) -> None:
         conn = recon.open_db(str(self.db_path), readonly=False)
         summary = recon.run(conn, str(self.db_path), apply=True)
-        # 2 actionable (dp1 legit_never_indexed + dp2 recoverable), 2 excluded.
-        self.assertEqual(summary.applied_count, 2)
+        # dp1 + recoverable dp2 + metadata_reviewed dp3 are actionable; qwen-rejected dp4 is excluded.
+        self.assertEqual(summary.applied_count, 3)
         self.assertEqual(summary.skipped_count, 0)
-        # Exclude buckets stayed un-touched.
         live = {r[0] for r in conn.execute(
             "SELECT point_id FROM rag_chunks WHERE COALESCE(deleted_at,'')=''"
         )}
-        self.assertEqual(live, {self.dp1, self.dp2})
-        # dp3 / dp4 still have no live chunk.
-        self.assertNotIn(self.dp3, live)
+        self.assertEqual(live, {self.dp1, self.dp2, self.dp3})
         self.assertNotIn(self.dp4, live)
-        # rag_indexed flipped on inserted rows only.
         idx = {r[0]: r[1] for r in conn.execute(
             "SELECT id, rag_indexed FROM distilled_points"
         )}
         self.assertEqual(idx[self.dp1], 1)
         self.assertEqual(idx[self.dp2], 1)
-        self.assertEqual(idx[self.dp3], 0)
+        self.assertEqual(idx[self.dp3], 1)
         self.assertEqual(idx[self.dp4], 0)
-        # FTS mirror row count == live chunk count (contract from clm_librarian_distill).
         fts_n = conn.execute("SELECT COUNT(*) FROM rag_chunks_fts").fetchone()[0]
         live_n = conn.execute(
             "SELECT COUNT(*) FROM rag_chunks WHERE COALESCE(deleted_at,'')=''"
         ).fetchone()[0]
         self.assertEqual(fts_n, live_n)
-        # Inverse ops recorded for rollback.
-        self.assertEqual(len(summary.inverse_ops), 2)
+        self.assertEqual(len(summary.inverse_ops), 3)
         conn.close()
 
     def test_apply_is_idempotent(self) -> None:

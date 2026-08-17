@@ -810,17 +810,16 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
         run_id = int(cur.lastrowid)
         conn.commit()
 
-    stats = {"raw_seen": len(raw_turns), "points_created": 0, "chunks_indexed": 0, "skipped": 0}
-    # STT-13: process the whole batch inside one transaction and commit once at the
-    # end instead of committing every turn. index_chunk uses SAVEPOINTs internally,
-    # so partial-chunk failures still roll back cleanly. Crash safety stays
-    # reasonable: an interrupted run leaves raw_turns un-flagged and is reprocessed
-    # idempotently (unique index on (raw_turn_id, point)).
+    stats = {
+        "raw_seen": len(raw_turns),
+        "points_created": 0,
+        "chunks_indexed": 0,
+        "skipped": 0,
+        "retryable_turns": 0,
+    }
+    # A raw turn may become distilled only when its complete extracted point set
+    # and every corresponding live rag chunk commit together.
     for turn in raw_turns:
-        # D1 ingress: refuse to promote raw code-dump turns (e.g. a whole *.py
-        # source file ingested by an older watcher build before CLM_CODE_DUMP_FILTER
-        # landed). Scoped to the file-watch route only; session/capture flows are
-        # distilled by design and must keep working. Flag OFF restores legacy.
         is_dump, dump_reason = _turn_is_code_dump(turn)
         if is_dump:
             stats["skipped"] += 1
@@ -832,27 +831,58 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                 )
                 _record_code_dump_skip(conn, turn, dump_reason)
             continue
+
         points = distill_turn(turn, args.max_points_per_turn)
         if not points:
             stats["skipped"] += 1
             if not args.dry_run:
-                conn.execute("UPDATE raw_turns SET status = 'skipped' WHERE id = ?", (turn.id,))
+                conn.execute(
+                    "UPDATE raw_turns SET status = 'skipped' WHERE id = ?",
+                    (turn.id,),
+                )
             continue
         if args.dry_run:
             stats["points_created"] += len(points)
             stats["chunks_indexed"] += len(points)
             continue
-        for point in points:
-            point_id = insert_point(conn, turn, point)
-            if point_id is None:
-                stats["skipped"] += 1
-                continue
-            if index_chunk(conn, turn, point_id, point):
-                stats["chunks_indexed"] += 1
+
+        savepoint = "distill_turn_%d" % int(turn.id)
+        conn.execute("SAVEPOINT %s" % savepoint)
+        created = 0
+        indexed = 0
+        turn_ok = True
+        try:
+            for point in points:
+                point_id = insert_point(conn, turn, point)
+                if point_id is None or not index_chunk(conn, turn, point_id, point):
+                    turn_ok = False
+                    break
+                created += 1
+                indexed += 1
+            if turn_ok:
+                conn.execute("RELEASE %s" % savepoint)
             else:
-                stats["skipped"] += 1
-            stats["points_created"] += 1
-        conn.execute("UPDATE raw_turns SET status = 'distilled' WHERE id = ?", (turn.id,))
+                conn.execute("ROLLBACK TO %s" % savepoint)
+                conn.execute("RELEASE %s" % savepoint)
+        except Exception:
+            conn.execute("ROLLBACK TO %s" % savepoint)
+            conn.execute("RELEASE %s" % savepoint)
+            raise
+
+        if turn_ok and created and indexed == created:
+            stats["points_created"] += created
+            stats["chunks_indexed"] += indexed
+            conn.execute(
+                "UPDATE raw_turns SET status = 'distilled' WHERE id = ?",
+                (turn.id,),
+            )
+        else:
+            stats["skipped"] += 1
+            stats["retryable_turns"] += 1
+            conn.execute(
+                "UPDATE raw_turns SET status = 'captured' WHERE id = ?",
+                (turn.id,),
+            )
 
     if not args.dry_run:
         conn.commit()

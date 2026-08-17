@@ -1153,7 +1153,6 @@ def _finalize_hit_ranking(
                 return True
         return False
 
-    _DEDUP_MIN_SIG = 15
     _DEDUP_JACCARD = 0.85
     selected: list[dict[str, Any]] = []
     raw_counts: dict[int, int] = {}
@@ -1172,14 +1171,10 @@ def _finalize_hit_ranking(
                     for _k in ("subtopic", "snippet", "subject")
                 ).casefold()
                 _sig = re.sub(r"\s+", " ", _sig).strip()
-                if len(_sig) < _DEDUP_MIN_SIG and not _has_provenance(hit):
-                    # FixQ-2609 (ISSUE-06): length alone no longer disqualifies a
-                    # hit. A terse but anchored memory ("foo()", a symbol name) is
-                    # exactly what a code query wants, and a hit carrying a
-                    # point/raw/anchor reference is traceable memory whatever its
-                    # snippet looks like. Only short *unprovenanced* noise is
-                    # dropped here; empty content with no provenance falls into
-                    # the same branch because its signature is shorter still.
+                if not _sig and not _has_provenance(hit):
+                    # Empty, untraceable placeholders are noise. A non-empty hit
+                    # must never be dropped solely because it is shorter than an
+                    # arbitrary character threshold (for example "foo()" or "x").
                     continue
                 _pid = int(hit.get("point_id") or 0)
                 if _pid and _pid in _seen_points:

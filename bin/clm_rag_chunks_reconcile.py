@@ -240,19 +240,14 @@ def discover_candidates(conn: sqlite3.Connection) -> list[Candidate]:
          live_chunk_count, tombstoned_chunk_count, any_chunk_count) = row
 
         # ---- bucket + exclusion ------------------------------------------
-        # Check qwen FIRST — it's the more specific editorial gate. A row that
-        # is BOTH qwen-quarantined AND verify!='ok' should surface as the qwen
-        # reason so post-apply audits see the editorial intent, not just the
-        # slower verify pipeline's status.
+        # Qwen rejection/quarantine is the only editorial exclusion.
+        # pending/metadata_reviewed points are valid physical-backfill targets;
+        # otherwise lifecycle bucket B can never converge.
         exclusion: str | None = None
         if qwen_verify_status in QWEN_BLOCK_STATUSES:
             bucket = "excluded"
             exclusion = f"qwen_verify_status={qwen_verify_status!r}"
             reason = "qwen quality gate blocked this point"
-        elif verify_status != "ok":
-            bucket = "excluded"
-            exclusion = f"verify_status={verify_status!r} != 'ok'"
-            reason = "point not verified; routes filter anyway"
         elif tombstoned_chunk_count > 0:
             bucket = "recoverable"
             reason = "had live chunk before; was soft-deleted (dedup/purge); re-index to restore"

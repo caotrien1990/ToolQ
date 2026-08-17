@@ -52,6 +52,7 @@ CREATE INDEX IF NOT EXISTS idx_raw_turns_status ON raw_turns(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_distilled_points_unique ON distilled_points(raw_turn_id, point);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_subject ON rag_chunks(subject);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_project ON rag_chunks(project);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_point_id ON rag_chunks(point_id);
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_model ON vector_chunks(model);
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_v2_model ON vector_chunks_v2(model);
 CREATE INDEX IF NOT EXISTS idx_vcs_chunk_model ON vector_chunks_semantic(chunk_id, model_version);

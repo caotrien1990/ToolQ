@@ -174,6 +174,22 @@ def _run_pool(
     return captured.get("ids", []), out, trace
 
 
+
+def test_short_unprovenanced_nonempty_hit_is_not_dropped(monkeypatch):
+    hit = _hit(1)
+    hit.update({
+        "raw_turn_id": 0,
+        "source_ref": "",
+        "subject": "",
+        "subtopic": "",
+        "snippet": "doc-1",
+    })
+    pool, out, _trace = _run_pool(
+        monkeypatch, fts=[hit], fused_order=[hit], pool_mode="rrf",
+    )
+    assert pool == [1]
+    assert [item["id"] for item in out] == [1]
+
 # --- Lever A: CLM_POOL_SIZE pool bound ---------------------------------------
 
 
