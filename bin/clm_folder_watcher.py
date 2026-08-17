@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -764,6 +765,26 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         except Exception:
             pass
     return stats
+    return stats
+
+
+def _refresh_tool_surface_doc() -> None:
+    """Regenerate ToolA's canonical tool-surface doc from the live API.
+
+    The tool count is runtime-computed in the orchestrator, so it exists nowhere
+    as distill-able text; this doc (in the Z2-watched ToolA project) is the only
+    way ToolQ learns the CURRENT total. Run the generator with a numpy-free
+    interpreter (this watcher's own sys.executable) and a short timeout; any
+    failure is swallowed by the caller so it never blocks the folder scan.
+    """
+    gen = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/8. ToolA/project-orchestrator/docs/gen_tool_surface_doc.py")
+    if not gen.is_file():
+        return
+    subprocess.run(
+        [sys.executable, str(gen)],
+        capture_output=True, text=True, timeout=30,
+        creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
+    )
 
 
 def main() -> int:
@@ -808,6 +829,16 @@ def main() -> int:
     # blocking every per-folder folder_db write for 30s -> "database is locked".
     # Commit now to release the schema-owner write lock before the loop.
     conn.commit()
+
+    # 2026-08-18 (Anh): regenerate ToolA's canonical tool-surface doc BEFORE the
+    # scan so the watcher picks up the current runtime tool count in the same
+    # cycle. The number is runtime-computed (no static text to distill), so this
+    # doc is the only place ToolQ can learn the current total. Best-effort: a
+    # failure (script missing, A down) must never block the folder scan.
+    try:
+        _refresh_tool_surface_doc()
+    except Exception as _tsd_exc:
+        print(json.dumps({"tool_surface_doc": "skip", "error": str(_tsd_exc)[:120]}))
 
     rows = conn.execute(
         "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders"
