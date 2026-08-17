@@ -461,7 +461,15 @@ def run(conn: sqlite3.Connection, db_path: str, *, apply: bool) -> ReconcileSumm
     # ---- apply mode -------------------------------------------------------
     actionable = [c for c in candidates if c.bucket in ("recoverable", "legit_never_indexed")]
     for c in actionable:
-        new_id = apply_one(conn, c)
+        try:
+            new_id = apply_one(conn, c)
+        except Exception as exc:
+            # A single corrupt point (e.g. chunk_text integrity / mojibake) must
+            # not abort the whole reconcile: its SAVEPOINT already rolled back, so
+            # skip it and keep indexing the clean candidates. Record the reason.
+            summary.skipped_count += 1
+            c.exclusion = f"apply_error:{type(exc).__name__}:{str(exc)[:120]}"
+            continue
         if new_id is None:
             summary.skipped_count += 1
         else:
