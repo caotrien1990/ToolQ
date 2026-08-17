@@ -956,7 +956,7 @@ def _semantic_hits(
             placeholders = ",".join("?" * len(batch))
             for row in conn.execute(
                 "SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic, "
-                "r.chunk_text, r.source_path, r.source_line_start, "
+                "r.chunk_text, r.source_path, r.source_line_start, rt.created_at AS rt_created_at, "
                 "COALESCE(v.mood, 'neutral') AS mood, "
                 "COALESCE(v.priority, 1) AS priority "
                 "FROM rag_chunks r "
@@ -988,6 +988,7 @@ def _semantic_hits(
                 "source_path": row["source_path"],
                 "source_line_start": row["source_line_start"],
                 "mood": row["mood"],
+                "created_at": row["rt_created_at"],
                 "priority": int(row["priority"] or 1),
             })
         return hits, None
@@ -1121,6 +1122,32 @@ def _finalize_hit_ranking(
         rank_score += 0.006 * len(identifier_hits)
         if rerank_rank > 0:
             rank_score += 0.015 / rerank_rank
+        # Recency boost (2026-08-18, Anh): when several memories are similarly
+        # relevant, newer knowledge should surface first — the store has no
+        # supersede-by-recency at cleanup, so a stale fact otherwise outranks the
+        # current one forever. Exponential decay by age (half-life ~30d), capped
+        # at +0.02 (~one literal-phrase hit) so it breaks ties without overriding
+        # a genuinely more relevant older memory. Tunable via CLM_RECENCY_BOOST
+        # (max, default 0.02) and CLM_RECENCY_HALFLIFE_DAYS (default 30); set the
+        # max to 0 to disable.
+        try:
+            _rec_max = float(os.environ.get("CLM_RECENCY_BOOST", "0.02") or 0.02)
+        except (TypeError, ValueError):
+            _rec_max = 0.02
+        if _rec_max > 0:
+            _ca = hit.get("created_at")
+            if _ca:
+                try:
+                    from datetime import datetime as _rdt
+                    _age_days = max(0.0, (time.time() - _rdt.fromisoformat(str(_ca)).timestamp()) / 86400.0)
+                    try:
+                        _hl = float(os.environ.get("CLM_RECENCY_HALFLIFE_DAYS", "30") or 30)
+                    except (TypeError, ValueError):
+                        _hl = 30.0
+                    _hl = _hl if _hl > 0 else 30.0
+                    rank_score += _rec_max * (0.5 ** (_age_days / _hl))
+                except (ValueError, OverflowError, OSError):
+                    pass
         hit["literal_phrase_matches"] = phrase_hits
         hit["identifier_matches"] = identifier_hits
         hit["ranking_score"] = round(rank_score, 6)
