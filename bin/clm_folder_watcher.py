@@ -56,6 +56,18 @@ MAX_IMAGE_MB = 20.0
 VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "0").strip().lower() in ("1", "true", "on", "yes")
 VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
 VISION_PDF_DPI = 150
+# PDF vision-augment (2026-08-18): a page WITH a text layer still loses all its
+# purely-graphic content (logo shapes, colour swatches, photos, diagrams). When
+# CLM_VISION_PDF_AUGMENT=1, a text page whose extracted text is SHORTER than
+# VISION_PDF_AUGMENT_MAX_CHARS is ALSO rendered and described by vision, and the
+# description is appended under a "[trang N · vision]" marker. Pages already rich
+# in text are left text-only (vision adds little there and costs ~1-2 min/page).
+# Requires CLM_VISION_INGEST=1 (the vision runtime gate) to have any effect.
+VISION_PDF_AUGMENT = os.environ.get("CLM_VISION_PDF_AUGMENT", "0").strip().lower() in ("1", "true", "on", "yes")
+try:
+    VISION_PDF_AUGMENT_MAX_CHARS = int(os.environ.get("CLM_VISION_PDF_AUGMENT_MAX_CHARS", "60"))
+except (TypeError, ValueError):
+    VISION_PDF_AUGMENT_MAX_CHARS = 60
 SKIP_DIRS = {
     "__pycache__", "node_modules", ".git", ".hg", ".svn", "venv",
     ".venv", "site-packages", "dist", "build", ".tox", ".mypy_cache",
@@ -242,6 +254,19 @@ def _read_pdf_text(path: str) -> str | None:
         return None
     parts: list[str] = []
     _doc = None
+
+    def _render(page_index: int) -> bytes | None:
+        # Lazily open the pymupdf doc once and rasterise one page to PNG.
+        nonlocal _doc
+        try:
+            if _doc is None:
+                import importlib
+                _fitz = importlib.import_module("pymupdf")
+                _doc = _fitz.open(path)
+            return _doc[page_index].get_pixmap(dpi=VISION_PDF_DPI).tobytes("png")
+        except Exception:
+            return None
+
     for i, page in enumerate(reader.pages, 1):
         try:
             txt = (page.extract_text() or "").strip()
@@ -249,18 +274,27 @@ def _read_pdf_text(path: str) -> str | None:
             txt = ""
         if txt:
             parts.append("[trang %d]\n%s" % (i, txt))
+            # Vision-augment: a text page that is graphic-heavy (little extracted
+            # text) also gets a vision description so logo/colour/photo content is
+            # not lost. Rich-text pages are skipped — vision adds little there.
+            if (VISION_INGEST_ENABLED and VISION_PDF_AUGMENT
+                    and len(txt) < VISION_PDF_AUGMENT_MAX_CHARS):
+                png = _render(i - 1)
+                if png is not None:
+                    desc = _vision_describe(
+                        png,
+                        "Đây là một trang trong tài liệu thiết kế/cẩm nang. Phần chữ "
+                        "đã được trích riêng, hãy TẬP TRUNG mô tả phần đồ họa: hình "
+                        "ảnh, logo, biểu đồ, bố cục, màu sắc — bằng tiếng Việt, ngắn gọn.",
+                    )
+                    if desc:
+                        parts.append("[trang %d · vision]\n%s" % (i, desc))
             continue
         # No text layer on this page -> vision (only if enabled).
         if not VISION_INGEST_ENABLED:
             continue
-        try:
-            if _doc is None:
-                import importlib
-                _fitz = importlib.import_module("pymupdf")
-                _doc = _fitz.open(path)
-            pix = _doc[i - 1].get_pixmap(dpi=VISION_PDF_DPI)
-            png = pix.tobytes("png")
-        except Exception:
+        png = _render(i - 1)
+        if png is None:
             continue
         desc = _vision_describe(
             png,
