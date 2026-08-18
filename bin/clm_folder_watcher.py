@@ -902,12 +902,30 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # transaction across a full folder scan held the DB write lock for
         # MINUTES on large folders, starving every other writer (capture,
         # distill, API rule-bridge refresh, even API startup DDL).
+        #
+        # 2026-08-18 (vision root fix, §4a): the batch threshold alone is not
+        # enough now that vision is on by default. _read_file() below runs the
+        # Qwen-VL describe for images / augmented PDF pages, which takes 40-90s
+        # PER PAGE. Any uncommitted INSERT from a prior file keeps the single
+        # SQLite writer lock held for the WHOLE of that vision decode, so a
+        # graphic PDF could pin the lock for many minutes and starve metadata /
+        # capture / API writers (observed as "database is locked"). Fix: commit
+        # any pending batch BEFORE each _read_file so no write transaction is
+        # ever open while vision runs. Threshold also dropped 50 -> 8 so a burst
+        # of cheap text inserts still can't hold the lock across the next slow
+        # read. The two together bound lock-hold to a single file's write, ~ms.
         _batch = 0
 
         def _tick():
             nonlocal _batch
             _batch += 1
-            if _batch >= 50 and not dry_run:
+            if _batch >= 8 and not dry_run:
+                folder_db.commit()
+                _batch = 0
+
+        def _flush():
+            nonlocal _batch
+            if _batch and not dry_run:
                 folder_db.commit()
                 _batch = 0
 
@@ -915,6 +933,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # turn order. Reading first guarantees a transient read failure cannot
         # delete the last good copy.
         for fp in current_files:
+            # Release the writer lock before the (possibly minute-long) vision
+            # decode inside _read_file, so no other writer is starved meanwhile.
+            _flush()
             content = _read_file(fp)
             if content is None:
                 stats["errors"].append(f"read error; kept existing rows: {fp}")

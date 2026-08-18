@@ -290,7 +290,7 @@ def make_process_fn(url, clusters, job):
                        "suggested_subjects": res["subjects"], "suggested_tags": res["tags"],
                        "suggested_aliases": res["aliases"], "suggested_confidence": res["confidence"],
                        "old_subject": row["subject"], "evidence": (row["evidence_snippet"] or "")[:400]}
-            for lock_attempt in range(3):
+            for lock_attempt in range(20):
                 try:
                     conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
                                  "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",

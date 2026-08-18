@@ -1370,6 +1370,24 @@ def handle_qjobs_run(body):
     try:
         ensure_bin_path()
         import mode_manager as _mm
+        # §4b guard (2026-08-18): refuse to launch a manual p-job while a QSleep
+        # job OR a QNight pass is already running. Two writers on the single
+        # librarian.db writer lock is exactly the contention that made metadata
+        # fail with "database is locked". job_running() covers qsleep.lock (pid-
+        # alive) + cluster leases + bm25; qnight_state.running covers an in-flight
+        # qnight pass (p1..p5) whose embedded qsleep may not have set qsleep.lock.
+        if _mm.job_running():
+            return {"ok": False, "result": "error", "error_name": "JOB_RUNNING",
+                    "error": "mot QSleep/BM25 job dang chay — doi xong roi chay lai (tranh DB lock contention)"}
+        try:
+            _qn = json.loads((HOME / "qsleep" / "ledger" / "qnight_state.json").read_text(encoding="utf-8"))
+            _qn_running = bool(_qn.get("running")) if isinstance(_qn, dict) else False
+            _qn_current = str(_qn.get("current") or "") if isinstance(_qn, dict) else ""
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+            _qn_running, _qn_current = False, ""
+        if _qn_running:
+            return {"ok": False, "result": "error", "error_name": "QNIGHT_RUNNING",
+                    "error": f"QNight pass dang chay ({_qn_current or 'p-job'}) — doi xong roi chay lai (tranh DB lock contention)"}
         _be, _env, _need_llama = _qnight_spawn_env()
         if needs_model and _need_llama and not _mm.llama_alive():
             return {"ok": False, "result": "error", "error_name": "NO_MODEL", "error": "chon GPU mode truoc (hoac QNight backend api/cli)"}
