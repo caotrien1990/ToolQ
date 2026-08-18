@@ -14,6 +14,10 @@ dependencies = [
     # Leaving it unpinned let the serving interpreter drift without numpy, which
     # silently disabled semantic search while /health still reported healthy.
     "numpy>=1.26,<3",
+    # PDF text extraction for the folder watcher (source_type=file .pdf ingest).
+    # Pure-Python, no binary wheel; enough for text-layer PDFs. Scan/image PDFs
+    # fall through to the vision path.
+    "pypdf>=4.0",
 ]
 
 [project.optional-dependencies]

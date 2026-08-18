@@ -39,7 +39,12 @@ TEXT_EXT_ALLOWLIST = {
     ".txt", ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml",
     ".csv", ".log", ".py", ".js", ".ts", ".tsx", ".jsx", ".html",
     ".css", ".xml", ".toml", ".ini", ".cfg", ".ps1", ".bat", ".sh", ".sql",
+    ".pdf",
 }
+# PDF text extraction (pypdf) is read through _read_file like any text file, but
+# books/docs routinely exceed the 5 MB text cap, so PDFs get a wider size limit.
+PDF_EXT = {".pdf"}
+MAX_PDF_MB = 50.0
 SKIP_DIRS = {
     "__pycache__", "node_modules", ".git", ".hg", ".svn", "venv",
     ".venv", "site-packages", "dist", "build", ".tox", ".mypy_cache",
@@ -155,7 +160,8 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             except OSError as exc:
                 errors.append(f"stat error; inventory incomplete: {fp}: {exc}")
                 continue
-            if st.st_size > MAX_FILE_MB * 1024 * 1024:
+            _cap_mb = MAX_PDF_MB if ext in PDF_EXT else MAX_FILE_MB
+            if st.st_size > _cap_mb * 1024 * 1024:
                 continue
             yield (str(fp), st.st_mtime, st.st_size)
         if not recursive:
@@ -166,7 +172,39 @@ def _content_digest(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def _read_pdf_text(path: str) -> str | None:
+    """Extract the text layer of a PDF, one page per block with a page marker.
+
+    Text-layer only (pypdf, pure-Python, imported lazily via importlib so this
+    module loads even where pypdf is absent). Returns None when the PDF has no
+    extractable text (scanned/image-only) or on any error, so the caller skips
+    it cleanly — scan/image PDFs are handled by the vision path, never ingested
+    as empty rows here. The '[trang N]' marker survives chunking so /ask answers
+    can cite the page.
+    """
+    try:
+        import importlib
+        _pypdf = importlib.import_module("pypdf")
+        reader = _pypdf.PdfReader(path)
+    except Exception:
+        return None
+    parts: list[str] = []
+    for i, page in enumerate(reader.pages, 1):
+        try:
+            txt = page.extract_text() or ""
+        except Exception:
+            txt = ""
+        txt = txt.strip()
+        if txt:
+            parts.append("[trang %d]\n%s" % (i, txt))
+    if not parts:
+        return None
+    return "\n\n".join(parts)
+
+
 def _read_file(path: str) -> str | None:
+    if os.path.splitext(path)[1].lower() in PDF_EXT:
+        return _read_pdf_text(path)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             return f.read()
