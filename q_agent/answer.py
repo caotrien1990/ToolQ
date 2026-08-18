@@ -52,6 +52,24 @@ class AnswerService:
             blocks.append(f"[{item['n']}] ({item['subject'] or 'no-subject'}) {item['quote']}")
         return "EVIDENCE:\n" + "\n\n".join(blocks) + f"\n\nCÂU HỎI: {question}"
 
+    @staticmethod
+    def _user_content(text: str, image_urls: list[str] | None) -> Any:
+        """Text-only -> plain str (unchanged wire format). With images ->
+        OpenAI typed-content parts.
+
+        llama.cpp #24303: two adjacent image parts are merged into a single
+        "super-frame" and the model then answers about one blended image. A
+        text part between every pair of images keeps them separate, so each
+        image is captioned "[ảnh k]" before it is attached.
+        """
+        if not image_urls:
+            return text
+        parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        for k, url in enumerate(image_urls, 1):
+            parts.append({"type": "text", "text": f"[ảnh {k}]"})
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+        return parts
+
     # ---- citation validation (spec 8) --------------------------------------
     @staticmethod
     def validate_citations(answer: str,
@@ -79,7 +97,11 @@ class AnswerService:
 
     # ---- main flow ---------------------------------------------------------
     def answer(self, question: str, *, top_k: int = 8,
-               zones: list[str] | None = None) -> dict[str, Any]:
+               zones: list[str] | None = None,
+               image_urls: list[str] | None = None) -> dict[str, Any]:
+        # image_urls: data: or http(s) URLs attached to the user turn. They ride
+        # ALONGSIDE the retrieved evidence — they never replace it, so the
+        # no_evidence refusal below still applies to an image-only question.
         request_id = uuid.uuid4().hex[:16]
         search = self.retrieval.search(question, top_k=top_k, zones=zones)
         evidence = build_evidence(search["hits"])
@@ -93,9 +115,11 @@ class AnswerService:
                     "request_id": request_id,
                     "note": "no grounded evidence found; refusing to answer without sources"}
 
-        prompt_messages = [
+        prompt_messages: list[dict[str, Any]] = [
             {"role": "system", "content": _SYS_PROMPT},
-            {"role": "user", "content": self._user_prompt(question, evidence)}]
+            {"role": "user",
+             "content": self._user_content(self._user_prompt(question, evidence),
+                                           image_urls)}]
         try:
             gen = self.provider.generate(prompt_messages, max_tokens=900, temperature=0.2)
         except QAgentError as exc:

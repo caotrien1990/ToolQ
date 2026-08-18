@@ -245,7 +245,10 @@ class LTNAIClient:
         ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
         return ProviderResult(True, "ok", res.status, data=ids)
 
-    def chat(self, model: str, messages: list[dict[str, str]], *,
+    # Vision (2026-08-18): message content may be an OpenAI typed-content list
+    # ([{"type":"text"},{"type":"image_url"}]) for multimodal turns, so the
+    # value type is Any, not str. The payload is forwarded verbatim to upstream.
+    def chat(self, model: str, messages: list[dict[str, Any]], *,
              max_tokens: int = 1024, temperature: float = 0.3,
              timeout: float | None = None) -> ProviderResult:
         res = self._request("POST", "/chat/completions", {
@@ -583,7 +586,8 @@ class ProviderService:
             "upstream_last_error": upstream["upstream_last_error"],
         }
 
-    def generate(self, messages: list[dict[str, str]], *, max_tokens: int = 1024,
+    # Vision (2026-08-18): content may be typed-content list (image parts).
+    def generate(self, messages: list[dict[str, Any]], *, max_tokens: int = 1024,
                  temperature: float = 0.3, target: str | None = None,
                  requested_model: str | None = None) -> dict[str, Any]:
         target = self._target(target)

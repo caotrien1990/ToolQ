@@ -1015,6 +1015,11 @@ _QUERY_INTENT_DOC_RE = re.compile(
     re.I,
 )
 
+# Vision query-time (2026-08-18): cap images per /ask turn. Each image costs a
+# full CLIP encode plus ~1k prompt tokens on :8088, so an unbounded list would
+# let one request monopolise the single-slot llama-server.
+_ASK_MAX_IMAGES = 4
+
 
 def _detect_query_intent(query: str) -> str:
     """Return one of 'code' | 'documentation' | 'mixed'.
@@ -2170,6 +2175,20 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     # '/no_think' soft-switch is NOT honored by this template — the
     # chat_template_kwargs flag is, verified against llama-server 8088).
     user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
+    # Vision query-time (2026-08-18): body.images = list of data:/http(s) URLs.
+    # Images ride ALONGSIDE the retrieved CONTEXT, never replacing it. Only the
+    # local Qwen-VL (:8088 with mmproj) can see them; api/cli slots stay text.
+    # llama.cpp #24303: adjacent image parts merge into one "super-frame", so a
+    # "[ảnh k]" text part is inserted before every image to keep them separate.
+    _imgs_raw = body.get("images") or body.get("image_urls") or []
+    image_urls: list[str] = []
+    if isinstance(_imgs_raw, str):
+        _imgs_raw = [_imgs_raw]
+    if isinstance(_imgs_raw, list):
+        for _u in _imgs_raw[:_ASK_MAX_IMAGES]:
+            _u = str(_u or "").strip()
+            if _u.startswith(("data:image/", "http://", "https://")):
+                image_urls.append(_u)
     # Ask is always Librarian retrieval first; inference then follows one explicit
     # pipeline slot. The selected QNight/QSleep slot owns backend, model, and API key.
     model_target = clean_space(body.get("model_target") or body.get("target") or "qnight").lower()
@@ -2231,12 +2250,20 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         req_timeout = 300
     else:
         url = "http://127.0.0.1:8088/v1/chat/completions"
+        _user_content: Any = user_prompt
+        if image_urls:
+            _parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+            for _k, _u in enumerate(image_urls, 1):
+                _parts.append({"type": "text", "text": f"[ảnh {_k}]"})
+                _parts.append({"type": "image_url", "image_url": {"url": _u}})
+            _user_content = _parts
         payload = {"model": "qwen-local",
                    "messages": [{"role": "system", "content": sys_prompt},
-                                {"role": "user", "content": user_prompt}],
+                                {"role": "user", "content": _user_content}],
                    "temperature": 0.3, "max_tokens": _ask_max_tokens,
                    "chat_template_kwargs": {"enable_thinking": False}}
-        req_timeout = 180
+        # Vision decode is far slower than text; give it headroom per image.
+        req_timeout = 180 + 120 * len(image_urls)
     import urllib.request as _ur
     req = _ur.Request(url, data=json.dumps(payload).encode("utf-8"),
                       headers=headers, method="POST")
