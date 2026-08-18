@@ -1908,17 +1908,17 @@ def handle_qagent_mode(body):
     mode = (body.get("mode") or "").strip().lower()
     if mode == "cloud":
         try:
-            import mode_manager as _mm  # sanctioned llama stop truoc khi chiem 8088
+            import mode_manager as _mm  # sanctioned llama stop truoc khi chiem 8188
             _mm.kill_llama()
         except Exception:
             pass
         out = _qagent_forward("POST", "/api/v2/gateway/start", {}, timeout=120)
         if out.get("ok"):
-            out["hint"] = "Cloud ON: moi call site :8088 gio di qua gateway len LTNAI."
+            out["hint"] = "Cloud ON: moi call site :8188 gio di qua gateway len LTNAI."
         return out
     if mode == "local":
         # Q3-1: in the cloud-only build this was a foot-gun. Stopping the gateway takes
-        # :8088 (query), :8090 (generation) and :8092 (staging) down together - they are
+        # :8188 (query), :8090 (generation) and :8092 (staging) down together - they are
         # one q_agent process - and the hint told the operator to start a local Qwen that
         # no longer exists. Retrieval simply lost its gateway with no replacement. Guard
         # it behind the same cloud marker Q_S.bat uses, so a genuine local build can
@@ -1930,7 +1930,7 @@ def handle_qagent_mode(body):
         if _cloud_only:
             return {
                 "ok": False,
-                "error": ("ToolQ is running cloud-only: :8088/:8090/:8092 are one q_agent "
+                "error": ("ToolQ is running cloud-only: :8188/:8090/:8092 are one q_agent "
                           "process and there is no local Qwen to fall back to. Delete "
                           "qsleep/ledger/qbackend_cloud.flag first if you really want a "
                           "local build."),
@@ -1950,7 +1950,7 @@ _QNIGHT_BACKEND_FILE = "qnight_backend.json"
 _QSLEEP_BACKEND_FILE = "qsleep_backend.json"
 _QGEN_BACKEND_FILE = "qgen_backend.json"  # Ask/heartbeat/gateway fallback; dong bo theo qnight
 _GEN_GATEWAY_URL = "http://127.0.0.1:8090/v1/chat/completions"
-_LOCAL_QWEN_URL = "http://127.0.0.1:8088/v1/chat/completions"
+_LOCAL_QWEN_URL = "http://127.0.0.1:8188/v1/chat/completions"
 
 def _write_pipeline_marker(path, payload):
     import json as _j
@@ -2066,7 +2066,7 @@ def handle_qnight_backend(body):
         if target == 'qnight':
             # qgen owns Ask/heartbeat/gateway fallback and follows qnight only.
             _write_pipeline_marker(led / _QGEN_BACKEND_FILE, dict(marker))
-        note = {"local": "Qwen local :8088",
+        note = {"local": "Qwen local :8188",
                 "api": "API %s via :8090" % model,
                 "cli": "CommandCode %s via :8090" % model}[backend]
         return {"ok": True, "result": "pipeline_backend", "target": target,

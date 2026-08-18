@@ -43,10 +43,10 @@ try {
   Log 'invoked (HighIL single-flight kill+relaunch)'
 
   # Restart scope: the librarian API owns :8082; the q_agent staging API owns
-  # :8088 (gateway) / :8090 (health) / :8092 (staging). Killing only the 8082
+  # :8188 (gateway) / :8090 (health) / :8092 (staging). Killing only the 8082
   # listener used to leave the old pythonw q_agent process (one PID holds all
   # three ports) alive, so q_agent code/config changes never got loaded.
-  $restartPorts = @(8082, 8088, 8090, 8092)
+  $restartPorts = @(8082, 8188, 8090, 8092)
 
   # Kill every current listener on the restart ports. Merge the native API and
   # netstat fallback, then de-duplicate so one PID is never killed twice.
@@ -56,7 +56,7 @@ try {
       Select-Object -ExpandProperty OwningProcess |
       ForEach-Object { if ($_ -and $_ -ne 0) { $pids.Add([int]$_) } }
   }
-  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':(8082|8088|8090|8092)\s')) {
+  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':(8082|8188|8090|8092)\s')) {
     $cols = ($line.ToString().Trim() -split '\s+')
     if ($cols.Length -ge 4 -and $cols[3] -eq 'LISTENING') {
       $pidValue = $cols[-1]

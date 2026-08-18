@@ -234,7 +234,7 @@ def utc_now() -> str:
 
 # I1 phân luồng (2026-08-14, Anh): mỗi /query|/pre_search|/ask (interactive) chạm
 # interactive_gate.json với until = now + cooldown. Distill (qnight/qsleep, process
-# riêng) đọc gate qua qpause_requested() -> tự nhường CPU + slot Qwen :8088 trong
+# riêng) đọc gate qua qpause_requested() -> tự nhường CPU + slot Qwen :8188 trong
 # lúc phục vụ. Chỉ ghi ở HTTP layer nên distill nội bộ không tự trigger. Fail-open.
 _INTERACTIVE_GATE_HOME = Path(os.environ.get("CLAUDE_MEM_HOME")
                              or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
@@ -2255,7 +2255,7 @@ _BROWSE_HTML = '''<!doctype html>
 <div class="system-popover">
 <p class="system-popover__title">Trạng thái dịch vụ</p>
 <div class="server-status" role="status" aria-live="polite">
-<span class="srv unknown" id="srv-8088"><span class="srv-name">Qwen 8088</span><span class="srv-dot" aria-hidden="true">â—</span></span>
+<span class="srv unknown" id="srv-8188"><span class="srv-name">Qwen 8188</span><span class="srv-dot" aria-hidden="true">â—</span></span>
 <span class="srv unknown" id="srv-8089"><span class="srv-name">BGE-M3 8089</span><span class="srv-dot" aria-hidden="true">â—</span></span>
 <span class="srv unknown" id="srv-8082"><span class="srv-name">Q API 8082</span><span class="srv-dot" aria-hidden="true">â—</span></span>
 <span class="srv unknown" id="srv-8090"><span class="srv-name">Gen API/CLI 8090</span><span class="srv-dot" aria-hidden="true">â—</span></span>
@@ -2356,7 +2356,7 @@ _BROWSE_HTML = '''<!doctype html>
 <div class="form-row"><label for="qaBase">Base URL</label><input id="qaBase" placeholder="https://host/v1" autocomplete="off"></div>
 <div class="form-row"><label for="qaKey">API key (write-only — bỏ trống = giữ key cũ)</label><input id="qaKey" type="password" placeholder="sk-..." autocomplete="new-password"></div>
 <div class="form-row"><label for="qaModel">Model</label><select id="qaModel"></select></div>
-<div class="btn-group"><button class="btn btn-primary" onclick="qaSave()">Lưu (probe hết mới lưu)</button><button class="btn btn-safe" onclick="qaMode('cloud')">Bật Cloud (:8088)</button><button class="btn btn-danger" onclick="qaMode('local')">Về Local</button></div>
+<div class="btn-group"><button class="btn btn-primary" onclick="qaSave()">Lưu (probe hết mới lưu)</button><button class="btn btn-safe" onclick="qaMode('cloud')">Bật Cloud (:8188)</button><button class="btn btn-danger" onclick="qaMode('local')">Về Local</button></div>
 <pre id="qaOut"></pre></section>
 <section class="card" data-panel="diagnostics" id="panel-diagnostics"><h2>Maintenance diagnostics</h2>
 <div class="btn-group"><button class="btn btn-primary" onclick="loadDiagnostics()">Run read-only checks</button><button class="btn" onclick="loadAcceptedReview()">Accepted review</button></div>
@@ -2554,11 +2554,11 @@ async function loadProgress(){
 }
 async function loadMode(){const d=await post('/ops_mode_status',{});const badge=document.getElementById('modebadge');if(!d.ok){badge.textContent='mode: STALE';badge.title=d.error||'mode status failed';badge.className='badge badge-warn';return;}const st=d.state||{};badge.textContent='mode: '+(st.mode||'?')+' | llama:'+(d.llama_alive?'on':'off')+(d.job_running?' | JOB':'');badge.title='';}
 async function loadDiagnostics(){const box=document.getElementById('diagSummary');const out=document.getElementById('diagOut');box.innerHTML='<div class="status-item muted">Đang kiểm tra...</div>';const d=await post('/maintenance_diagnostics',{});out.textContent=JSON.stringify(d,null,2);const coverage=d.coverage||{};const orphans=d.orphans||{};const cards=[['Trạng thái',d.status||'?'],['Raw',((d.counts||{}).raw_turns||0)],['Unknown source',((d.contamination||{}).unknown_source||0)],['Orphan total',((d.contamination||{}).orphan_total||0)]];for(const key of Object.keys(orphans)){if(orphans[key])cards.push(['orphan '+key,orphans[key]])}for(const key of Object.keys(coverage)){const m=coverage[key]||{};cards.push([key,m.ratio==null?'n/a':Math.round(m.ratio*100)+'%'])}const fk=(d.foreign_key_violations||{}).count||0;if(fk)cards.push(['FK violations',fk]);let banner='';const why=(d.failures&&d.failures.length?d.failures.join(', '):'')||d.error||((d.schema_issues||[]).join(', '));if(!d.ok||d.status==='failed'){banner='<div class="status-item qw">FAILED: '+esc(why||'integrity failure')+'</div>'}else if(d.status==='degraded'){banner='<div class="status-item qw">DEGRADED: '+esc(why||'coverage below threshold')+'</div>'}box.innerHTML=banner+cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>'}).join('')}
-async function qaLoad(){const box=document.getElementById('qaSummary');const out=document.getElementById('qaOut');box.innerHTML='<div class="status-item muted">Đang tải...</div>';const d=await post('/qagent_status',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok){box.innerHTML='<div class="status-item qw">FAIL: '+esc(d.error||d.error_name||'không rõ')+(d.hint?' — '+esc(d.hint):'')+'</div>';return}const p=d.provider||{};const sec=p.secret||{};const gw=d.gateway||{};const cards=[['Provider',(p.configured?'Đã cấu hình':'chưa cấu hình')],['Model',p.model||'—'],['Key',sec.configured?('có '+(sec.fingerprint||'')):'chưa có'],['Circuit',(p.circuit||{}).state||'?'],['Gateway :8088',gw.running?('ON port '+gw.port):'off'],['Readiness',d.readiness||'?']];box.innerHTML=cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>';}).join('');const base=document.getElementById('qaBase');if(base&&p.base_url)base.value=p.base_url;await qaModels(p.model||'')}
+async function qaLoad(){const box=document.getElementById('qaSummary');const out=document.getElementById('qaOut');box.innerHTML='<div class="status-item muted">Đang tải...</div>';const d=await post('/qagent_status',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok){box.innerHTML='<div class="status-item qw">FAIL: '+esc(d.error||d.error_name||'không rõ')+(d.hint?' — '+esc(d.hint):'')+'</div>';return}const p=d.provider||{};const sec=p.secret||{};const gw=d.gateway||{};const cards=[['Provider',(p.configured?'Đã cấu hình':'chưa cấu hình')],['Model',p.model||'—'],['Key',sec.configured?('có '+(sec.fingerprint||'')):'chưa có'],['Circuit',(p.circuit||{}).state||'?'],['Gateway :8188',gw.running?('ON port '+gw.port):'off'],['Readiness',d.readiness||'?']];box.innerHTML=cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>';}).join('');const base=document.getElementById('qaBase');if(base&&p.base_url)base.value=p.base_url;await qaModels(p.model||'')}
 async function qaModels(preferred){const out=document.getElementById('qaOut');out.textContent='Đang lấy catalog...';const d=await post('/qagent_models',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok)return;const sel=document.getElementById('qaModel');const cur=preferred||sel.value;sel.innerHTML='';(d.models||[]).forEach(function(m){const o=document.createElement('option');o.value=m;o.textContent=m;sel.appendChild(o)});if(cur&&Array.from(sel.options).some(function(o){return o.value===cur}))sel.value=cur}
 async function qaSave(){if(!ToolQWorkbench.methods.validateFields(['qaBase']))return;const base=document.getElementById('qaBase').value.trim();const key=document.getElementById('qaKey').value;const model=(document.getElementById('qaModel').value||'').trim();const out=document.getElementById('qaOut');out.textContent='Đang xác thực key + kiểm tra model + probe generation (§6.1)...';const d=await post('/qagent_save',{base_url:base,key:key,model:model});document.getElementById('qaKey').value='';out.textContent=JSON.stringify(d,null,2);await qaLoad()}
 async function qaProbe(){const out=document.getElementById('qaOut');out.textContent='Đang probe catalog + generation...';const d=await post('/qagent_probe',{});out.textContent=JSON.stringify(d,null,2);await qaLoad()}
-async function qaMode(m){if(m==='cloud'&&!confirm('Bật CLOUD: dừng Qwen local, gateway chiếm :8088 — mọi call site giữ nguyên URL. Tiếp tục?'))return;if(m==='local'&&!confirm('Về LOCAL: tắt gateway :8088; bật lại Qwen bằng GPU mode khi cần. Tiếp tục?'))return;const out=document.getElementById('qaOut');out.textContent='Đang chuyển chế độ...';const d=await post('/qagent_mode',{mode:m});out.textContent=JSON.stringify(d,null,2);await qaLoad()}
+async function qaMode(m){if(m==='cloud'&&!confirm('Bật CLOUD: dừng Qwen local, gateway chiếm :8188 — mọi call site giữ nguyên URL. Tiếp tục?'))return;if(m==='local'&&!confirm('Về LOCAL: tắt gateway :8188; bật lại Qwen bằng GPU mode khi cần. Tiếp tục?'))return;const out=document.getElementById('qaOut');out.textContent='Đang chuyển chế độ...';const d=await post('/qagent_mode',{mode:m});out.textContent=JSON.stringify(d,null,2);await qaLoad()}
 async function loadAcceptedReview(){const out=document.getElementById('diagOut');const d=await post('/review_list',{accepted_only:true,limit:100});out.textContent=JSON.stringify(d,null,2);const shown=(d.items||[]).length,total=d.counts&&Number.isFinite(Number(d.counts.applied))?Number(d.counts.applied):shown;document.getElementById('diagSummary').innerHTML=d.ok?'<div class="status-item"><span>Accepted review</span> <b>'+esc(total)+'</b> <small>showing '+esc(shown)+'</small></div>':'<div class="status-item qw">FAIL: '+esc(d.error||'review unavailable')+'</div>'}
 async function setMode(m){if(m!=='low'){document.getElementById('modeout').textContent='Mid/Full đã khóa; ToolQ chỉ cho phép Low.';return}document.getElementById('modeout').textContent='Đang bảo đảm Low mode...';const d=await post('/ops_set_mode',{mode:'low'});document.getElementById('modeout').textContent=d.ok?('mode=low healthy='+d.healthy):('FAIL '+(d.error_name||'')+' '+(d.error||''));loadMode()}
 async function runBM25(){const rel=confirm('Khi BM25 hoàn tất, dừng các model? OK = dừng; Cancel = giữ chạy.');const b=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;const out=document.getElementById('modeout');if(b)b.disabled=true;out.textContent='Đang khởi động BM25...';const d=await post('/ops_bm25',{limit:200,release_after:rel});if(d.ok){out.textContent='BM25 đã bắt đầu. Theo dõi tại Hoạt động mô hình.';await loadMode()}else out.textContent='Không thể chạy BM25: '+(d.error_name||d.error||'không rõ lỗi');if(b)b.disabled=false}
@@ -2911,7 +2911,7 @@ async function doAsk(){if(!ToolQWorkbench.methods.validateFields(['askQ','askK']
 ;async function checkServers(){
  let payload={ok:false,services:{}};
  try{const r=await fetch('/service_health',{method:'GET',cache:'no-cache'});payload=await r.json()}catch(e){payload={ok:false,error:String((e&&e.message)||e||'unreachable'),services:{}}}
- const services=[['srv-8088','qwen','Qwen'],['srv-8089','bge','bge-m3'],['srv-8090','qgen','Gen API/CLI'],['srv-8082','api','Q API'],['srv-8093','reranker','Reranker']];
+ const services=[['srv-8188','qwen','Qwen'],['srv-8089','bge','bge-m3'],['srv-8090','qgen','Gen API/CLI'],['srv-8082','api','Q API'],['srv-8093','reranker','Reranker']];
  for(const item of services){const el=document.getElementById(item[0]);if(!el)continue;const service=(payload.services||{})[item[1]]||{};const state=service.ok?'up':'down';const dot=el.querySelector('.srv-dot');if(dot)dot.textContent='*';el.className='srv '+state;el.title=item[2]+': '+state+(service.error?' ('+service.error+')':'')}
  document.getElementById('srv-update').textContent='Cập nhật lúc '+new Date().toLocaleTimeString();
 }
@@ -3286,7 +3286,7 @@ class Handler(BaseHTTPRequestHandler):
             "default-src 'self'; "
             "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
             "style-src 'self' 'unsafe-inline'; "
-            "connect-src 'self' http://127.0.0.1:8082 http://127.0.0.1:8088 http://127.0.0.1:8089; "
+            "connect-src 'self' http://127.0.0.1:8082 http://127.0.0.1:8188 http://127.0.0.1:8089; "
             "img-src 'self' data: blob:; font-src 'self' data:; "
             "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
         )
@@ -3351,7 +3351,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _probe_gateway_health(port: int, timeout: float = 1.5) -> dict[str, Any]:
-        """Fetch the full /health payload from a q_agent gateway (8088/8090).
+        """Fetch the full /health payload from a q_agent gateway (8188/8090).
 
         Returns both the LOCAL probe verdict (is the gateway process alive and
         serving HTTP 2xx) AND the UPSTREAM verdict (is the LTNAI provider
@@ -3395,10 +3395,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _service_health(self) -> dict[str, Any]:
         api_health = handle_health()
-        qwen_local = self._probe_local_service(8088, "/v1/models")
+        qwen_local = self._probe_local_service(8188, "/v1/models")
         bge_local = self._probe_local_service(8089, "/v1/models")
         reranker_local = self._probe_local_service(8093, "/v1/models")
-        # For gateway-served services (qwen=8088 cloud drop-in, qgen=8090 gen
+        # For gateway-served services (qwen=8188 cloud drop-in, qgen=8090 gen
         # gateway) ALSO fetch the upstream verdict from the q_agent background
         # probe. A service tile is "ok" only when BOTH the local process is
         # alive AND the upstream provider is reachable. If the local probe
@@ -3411,7 +3411,7 @@ class Handler(BaseHTTPRequestHandler):
             # it: if /health answers with a parsed payload, prefer its verdict;
             # otherwise treat upstream as unknown (legacy local Qwen) so we do
             # NOT flash a red tile on a healthy local server.
-            qwen_gw = self._probe_gateway_health(8088)
+            qwen_gw = self._probe_gateway_health(8188)
             if qwen_gw.get("local_ok"):
                 qwen_tile.update({
                     "upstream_ok": qwen_gw.get("upstream_ok"),

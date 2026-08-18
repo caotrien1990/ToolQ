@@ -93,7 +93,7 @@ class QAgentService:
         self.pipeline_paused = True   # phase 1: resident pipeline not yet enabled
         self.generation_paused = False
         self.preflight_report: dict[str, Any] = {}
-        self.gateway_server = None    # cloud-mode OpenAI gateway (owns 8088)
+        self.gateway_server = None    # cloud-mode OpenAI gateway (owns 8188)
         self.gen_gateway_server = None  # always-on generation gateway (8090)
 
     # ---- preflight (spec 5.3) -------------------------------------------

@@ -15,7 +15,7 @@
 # is healthy this no-ops in well under a second (three fast /health probes).
 #
 # :8082 is restarted through the sanctioned HighIL kill+relaunch task. That task also
-# cycles the gateway ports (8088/8090/8092); the gateway is brought back by the
+# cycles the gateway ports (8188/8090/8092); the gateway is brought back by the
 # QAgentWatchdog.ps1 step that QnightResidentRunner.ps1 runs right after this script.
 #
 # 2026-08-08 (health-fix): the supervisor now parses the q_agent gateway /health
@@ -106,18 +106,18 @@ if (-not (Test-Up 8094)) {
   catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
 }
 
-# q_agent gateways (8088 cloud drop-in, 8090 generation): 3-state check.
+# q_agent gateways (8188 cloud drop-in, 8090 generation): 3-state check.
 # - local_up = $false           -> DOWN, restart per the port-owner map below
 # - local_up + upstream_ok=$false -> DEGRADED, do NOT restart; log so soak can count it
 # - local_up + upstream_ok=$true  -> healthy
 #
 # FixQ-2615 (ISSUE-04): this block used to delegate BOTH ports to
 # QAgentWatchdog.ps1, but that watchdog only ever probes and restarts :8090
-# (QAgentWatchdog.ps1 L13/L35/L44/L57). :8088 therefore had no actual owner and
+# (QAgentWatchdog.ps1 L13/L35/L44/L57). :8188 therefore had no actual owner and
 # stayed down until someone ran a launcher by hand. Ownership is now explicit:
-# this supervisor owns :8088 via start_qwen.bat, the watchdog keeps :8090.
+# this supervisor owns :8188 via start_qwen.bat, the watchdog keeps :8090.
 $PortOwners = @{
-  8088 = @{ owner = 'supervisor';      launcher = 'qsleep\bin\start_qwen.bat' }
+  8188 = @{ owner = 'supervisor';      launcher = 'qsleep\bin\start_qwen.bat' }
   8090 = @{ owner = 'QAgentWatchdog';  launcher = $null }
 }
 # Restart-storm guard: at most one restart attempt per port per window. A model
@@ -140,7 +140,7 @@ function Test-RestartAllowed([int]$Port) {
   return $true
 }
 
-foreach ($gwPort in 8088, 8090) {
+foreach ($gwPort in 8188, 8090) {
   $gw = Get-GwHealth $gwPort
   $spec = $PortOwners[$gwPort]
   if (-not $gw.local_up) {

@@ -41,7 +41,7 @@ TEXT_EXT_ALLOWLIST = {
     ".css", ".xml", ".toml", ".ini", ".cfg", ".ps1", ".bat", ".sh", ".sql",
     ".pdf",
     # Vision (2026-08-18): images + scan PDFs are described by the Qwen-VL model
-    # on :8088 (mmproj). Only ingested when CLM_VISION_INGEST=1 so the text-only
+    # on :8188 (mmproj). Only ingested when CLM_VISION_INGEST=1 so the text-only
     # pipeline is unchanged by default.
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
 }
@@ -53,12 +53,12 @@ MAX_PDF_MB = 50.0
 MAX_IMAGE_MB = 20.0
 # Vision runtime (Qwen-VL via mmproj on the local Qwen server). ON by default
 # (2026-08-18, Anh: the system should run vision automatically) — the watcher
-# describes images / scan PDFs via :8088. Set CLM_VISION_INGEST=0 to force off.
-# Fail-open: if :8088 is down or has no mmproj, _vision_describe returns None and
+# describes images / scan PDFs via :8188. Set CLM_VISION_INGEST=0 to force off.
+# Fail-open: if :8188 is down or has no mmproj, _vision_describe returns None and
 # the file is skipped cleanly, so a missing vision backend never blocks the text
 # pipeline.
 VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "1").strip().lower() in ("1", "true", "on", "yes")
-VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
+VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8188/v1/chat/completions")
 VISION_PDF_DPI = 150
 # PDF vision-augment (2026-08-18): a page WITH a text layer still loses all its
 # purely-graphic content (logo shapes, colour swatches, photos, diagrams). A text
@@ -230,7 +230,7 @@ def _content_digest(content: str) -> str:
 
 
 def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -> str | None:
-    """Describe an image via the local Qwen-VL server (mmproj on :8088).
+    """Describe an image via the local Qwen-VL server (mmproj on :8188).
 
     OpenAI typed-content + base64 data URI (verified format). enable_thinking is
     forced off or the thinking block eats the token budget and content is empty.

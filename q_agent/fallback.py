@@ -29,7 +29,7 @@ STATE_STARTING = "starting"
 STATE_READY = "ready"
 STATE_DRAINING = "draining"
 
-QWEN_BASE = "http://127.0.0.1:8088/v1"
+QWEN_BASE = "http://127.0.0.1:8188/v1"
 QWEN_MODEL = "qwen-local"
 
 

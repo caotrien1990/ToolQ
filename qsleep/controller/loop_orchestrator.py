@@ -31,7 +31,7 @@ HERMES_BASE = ['hermes', 'chat', '-p', 'qsleep', '-Q', '-t', 'file']
 
 # I1 phân luồng (2026-08-14, Anh): interactive gate mà /query|/ask chạm (xem
 # clm_qnight_common.interactive_gate_active). Trước MỖI LLM call của distill, nếu
-# gate còn hiệu lực thì distill NHƯỜNG — không gửi request tới Qwen :8088 -> CPU +
+# gate còn hiệu lực thì distill NHƯỜNG — không gửi request tới Qwen :8188 -> CPU +
 # Qwen rảnh cho interactive. Granularity per-call (~1 item) thay vì per-group.
 _INTERACTIVE_GATE = (Path(os.environ.get('CLAUDE_MEM_HOME')
                      or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
@@ -305,7 +305,7 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     api_prompt = _api_prompt_with_context(prompt, task, run_dir)
     payload = {'model': model, 'messages': [{'role': 'user', 'content': api_prompt}],
                'temperature': 0.0, 'max_tokens': _positive_int_env('QSLEEP_API_MAX_TOKENS', 16384)}
-    # I2 (2026-08-14): khi trỏ thẳng Qwen local :8088 (thinking model) qua api backend,
+    # I2 (2026-08-14): khi trỏ thẳng Qwen local :8188 (thinking model) qua api backend,
     # điều khiển thinking để khối <think> không nuốt hết token budget -> reply rỗng. Chỉ
     # thêm khi QSLEEP_API_NO_THINK=1 (không đụng path qgen :8090/cloud vốn không hiểu field).
     # P6 (Anh 2026-08-14): THEO PHASE — audit qdreamer1 BẬT thinking (reasoning là quality
@@ -357,7 +357,7 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
         f'QSLEEP_{phase.upper()}_TIMEOUT_SEC',
         os.environ.get('QSLEEP_HERMES_TIMEOUT_SEC', str(timeout)),
     ))
-    # I1: nhường CPU + Qwen :8088 cho /query|/ask đang chờ TRƯỚC khi phát LLM call.
+    # I1: nhường CPU + Qwen :8188 cho /query|/ask đang chờ TRƯỚC khi phát LLM call.
     _yield_to_interactive(run_dir, phase)
     distill_backend = os.environ.get('QSLEEP_DISTILL_BACKEND', '').strip().lower()
     if distill_backend == 'api':

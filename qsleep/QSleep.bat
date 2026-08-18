@@ -16,12 +16,12 @@ set "QUERY=%~1"
 if "%QUERY%"=="" set "QUERY=machine cluster report"
 
 rem 1) Bao dam llama-server GPU dang chay
-curl -s -o nul -w "%%{http_code}" http://127.0.0.1:8088/v1/models 2>nul | findstr "200" >nul
+curl -s -o nul -w "%%{http_code}" http://127.0.0.1:8188/v1/models 2>nul | findstr "200" >nul
 if errorlevel 1 (
     echo [QSleep] llama-server chua chay -^> start GPU server...
     call "%ROOT%bin\start_llama.bat"
 ) else (
-    echo [QSleep] llama-server da online :8088
+    echo [QSleep] llama-server da online :8188
 )
 
 rem 2) Manual run: bypass idle-gate

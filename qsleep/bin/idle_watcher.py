@@ -174,7 +174,7 @@ def loop(max_cycles=None):
             if mm.job_running():
                 ci = ca = 0
                 continue
-            # Cloud-mode gate (2026-07-17): Q Agent gateway owns :8088 — llama
+            # Cloud-mode gate (2026-07-17): Q Agent gateway owns :8188 — llama
             # watchdog + GPU mode switching are meaningless, but QNight MUST
             # still launch on idle (distill flows through the cloud gateway).
             _cloud = False

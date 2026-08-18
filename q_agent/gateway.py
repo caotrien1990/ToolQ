@@ -153,9 +153,9 @@ def commandcode_generate(messages, *, model: str = COMMANDCODE_MODEL,
                       f"commandcode CLI failed: {redact(err, 200)}")
 # Drop-in contract: in cloud mode the gateway owns the SAME port local Qwen
 # used, so every existing consumer (QNight distill, ask, rerank, verify)
-# keeps its URL untouched. Local and cloud are mutually exclusive on 8088;
+# keeps its URL untouched. Local and cloud are mutually exclusive on 8188;
 # the mode switch stops one owner before starting the other.
-DEFAULT_GATEWAY_PORT = 8088
+DEFAULT_GATEWAY_PORT = 8188
 MODE_FILE = "qbackend_mode.json"          # under <root>/qsleep/ledger/
 
 

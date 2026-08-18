@@ -697,7 +697,7 @@ def _resolve_local_model_provenance() -> dict:
     if isinstance(_LOCAL_MODEL_PROVENANCE, dict):
         return dict(_LOCAL_MODEL_PROVENANCE)
 
-    endpoint = "http://127.0.0.1:8088/v1"
+    endpoint = "http://127.0.0.1:8188/v1"
     first: dict = {}
     error_class = ""
     try:
@@ -819,7 +819,7 @@ def _resolve_distill_env(base_env=None):
         else:
             env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
     else:
-        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
+        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8188/v1/chat/completions"
         env["QSLEEP_DISTILL_BACKEND"] = "api"
         env["QSLEEP_DISTILL_MODEL"] = distill_model
         env["QSLEEP_AUDIT_MODEL"] = audit_model
@@ -1385,8 +1385,8 @@ def main():
     _mode_ok, _mode_err = False, None
     # T14 fix (2026-08-13): the mode FLAG alone is not enough - a manual QWake kills
     # llama but leaves mode_state="low", so qnight used to proceed with NO model on
-    # :8088. When the QNight distill backend is local, also require llama_alive and
-    # force a launch (/ops_set_mode launches when llama is down) until :8088 serves.
+    # :8188. When the QNight distill backend is local, also require llama_alive and
+    # force a launch (/ops_set_mode launches when llama is down) until :8188 serves.
     _need_model = _read_pipeline_config("qnight").get("backend", "local") == "local"
     for _delay in (0, 5, 15):
         if _delay:
@@ -1458,7 +1458,7 @@ def main():
             os.environ["QSLEEP_MAX_AUDIT_FAILS"] = str(args.qsleep_max_audit_fails)
             os.environ["QSLEEP_HERMES_TIMEOUT_SEC"] = str(args.qsleep_hermes_timeout_sec)
             # T14 fix (2026-08-13): QWake can kill llama mid-pass; the qsleep phase
-            # (distill + audit) needs :8088 on a local backend. Re-ensure the model
+            # (distill + audit) needs :8188 on a local backend. Re-ensure the model
             # here so a mid-run kill does not silently starve the phase.
             if _read_pipeline_config("qnight").get("backend", "local") == "local":
                 _alive = bool((_ops_call("/ops_mode_status", {}, 10) or {}).get("llama_alive"))

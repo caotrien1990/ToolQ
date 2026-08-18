@@ -38,7 +38,7 @@ try {
 }
 
 # FixQ-2607: piggyback the q_agent liveness check on this 15-minute task instead of
-# adding another scheduled task. q_agent owns :8088/:8090/:8092 in one process and had
+# adding another scheduled task. q_agent owns :8188/:8090/:8092 in one process and had
 # NO supervisor at all — when it died, every cloud path of ToolQ went down silently and
 # stayed down. The watchdog no-ops in well under a second when :8090 is healthy.
 try {

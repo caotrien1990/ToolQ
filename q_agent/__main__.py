@@ -79,7 +79,7 @@ def main() -> int:
     # consumers never notice a Q Agent restart.
     marker = read_mode(root) if (root / "qsleep").is_dir() else {"mode": "local"}
     if marker.get("mode") == "cloud":
-        gport = int(cfg.get("gateway_port", 8088))
+        gport = int(cfg.get("gateway_port", 8188))
         try:
             gateway = build_gateway(service.provider, port=gport, root=root,
                                     allow_cli=True)
