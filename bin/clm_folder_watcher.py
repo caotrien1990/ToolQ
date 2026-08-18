@@ -40,11 +40,22 @@ TEXT_EXT_ALLOWLIST = {
     ".csv", ".log", ".py", ".js", ".ts", ".tsx", ".jsx", ".html",
     ".css", ".xml", ".toml", ".ini", ".cfg", ".ps1", ".bat", ".sh", ".sql",
     ".pdf",
+    # Vision (2026-08-18): images + scan PDFs are described by the Qwen-VL model
+    # on :8088 (mmproj). Only ingested when CLM_VISION_INGEST=1 so the text-only
+    # pipeline is unchanged by default.
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
 }
 # PDF text extraction (pypdf) is read through _read_file like any text file, but
 # books/docs routinely exceed the 5 MB text cap, so PDFs get a wider size limit.
 PDF_EXT = {".pdf"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 MAX_PDF_MB = 50.0
+MAX_IMAGE_MB = 20.0
+# Vision runtime (Qwen-VL via mmproj on the local Qwen server). Gated OFF by
+# default; set CLM_VISION_INGEST=1 to let the watcher describe images / scan PDFs.
+VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "0").strip().lower() in ("1", "true", "on", "yes")
+VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
+VISION_PDF_DPI = 150
 SKIP_DIRS = {
     "__pycache__", "node_modules", ".git", ".hg", ".svn", "venv",
     ".venv", "site-packages", "dist", "build", ".tox", ".mypy_cache",
@@ -148,6 +159,10 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             ext = os.path.splitext(fn)[1].lower()
             if ext not in TEXT_EXT_ALLOWLIST:
                 continue
+            # Image files only enter the inventory when vision ingest is enabled;
+            # otherwise the text-only pipeline ignores them (no empty rows).
+            if ext in IMAGE_EXT and not VISION_INGEST_ENABLED:
+                continue
             fp = Path(dirpath) / fn
             if fp.name == "librarian.db" or fp.suffix in (".db", ".db-wal", ".db-shm", ".bak", ".pyc"):
                 continue
@@ -160,7 +175,12 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             except OSError as exc:
                 errors.append(f"stat error; inventory incomplete: {fp}: {exc}")
                 continue
-            _cap_mb = MAX_PDF_MB if ext in PDF_EXT else MAX_FILE_MB
+            if ext in PDF_EXT:
+                _cap_mb = MAX_PDF_MB
+            elif ext in IMAGE_EXT:
+                _cap_mb = MAX_IMAGE_MB
+            else:
+                _cap_mb = MAX_FILE_MB
             if st.st_size > _cap_mb * 1024 * 1024:
                 continue
             yield (str(fp), st.st_mtime, st.st_size)
@@ -172,15 +192,47 @@ def _content_digest(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _read_pdf_text(path: str) -> str | None:
-    """Extract the text layer of a PDF, one page per block with a page marker.
+def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -> str | None:
+    """Describe an image via the local Qwen-VL server (mmproj on :8088).
 
-    Text-layer only (pypdf, pure-Python, imported lazily via importlib so this
-    module loads even where pypdf is absent). Returns None when the PDF has no
-    extractable text (scanned/image-only) or on any error, so the caller skips
-    it cleanly — scan/image PDFs are handled by the vision path, never ingested
-    as empty rows here. The '[trang N]' marker survives chunking so /ask answers
-    can cite the page.
+    OpenAI typed-content + base64 data URI (verified format). enable_thinking is
+    forced off or the thinking block eats the token budget and content is empty.
+    Best-effort: any failure (vision off, server down, no mmproj) returns None so
+    the caller skips the file — never blocks the folder scan.
+    """
+    if not VISION_INGEST_ENABLED:
+        return None
+    try:
+        import base64 as _b64
+        import urllib.request as _ur
+        b64 = _b64.b64encode(image_bytes).decode("ascii")
+        payload = {
+            "model": "qwen-local",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}},
+            ]}],
+            "temperature": 0.2, "max_tokens": 900,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        req = _ur.Request(VISION_URL, data=json.dumps(payload).encode("utf-8"),
+                          headers={"Content-Type": "application/json"}, method="POST")
+        resp = json.loads(_ur.urlopen(req, timeout=300).read().decode("utf-8"))
+        msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
+        text = (msg.get("content") or "").strip()
+        return text or None
+    except Exception:
+        return None
+
+
+def _read_pdf_text(path: str) -> str | None:
+    """Extract a PDF's text, one block per page with a '[trang N]' marker.
+
+    Text-layer pages use pypdf. Pages with no text layer (scanned/image) are
+    rendered to PNG (pymupdf) and described by the Qwen-VL vision model when
+    CLM_VISION_INGEST=1; otherwise they are skipped. Returns None only when no
+    page yields any text at all, so a pure-scan PDF with vision OFF is skipped
+    cleanly (no empty rows).
     """
     try:
         import importlib
@@ -189,22 +241,67 @@ def _read_pdf_text(path: str) -> str | None:
     except Exception:
         return None
     parts: list[str] = []
+    _doc = None
     for i, page in enumerate(reader.pages, 1):
         try:
-            txt = page.extract_text() or ""
+            txt = (page.extract_text() or "").strip()
         except Exception:
             txt = ""
-        txt = txt.strip()
         if txt:
             parts.append("[trang %d]\n%s" % (i, txt))
+            continue
+        # No text layer on this page -> vision (only if enabled).
+        if not VISION_INGEST_ENABLED:
+            continue
+        try:
+            if _doc is None:
+                import importlib
+                _fitz = importlib.import_module("pymupdf")
+                _doc = _fitz.open(path)
+            pix = _doc[i - 1].get_pixmap(dpi=VISION_PDF_DPI)
+            png = pix.tobytes("png")
+        except Exception:
+            continue
+        desc = _vision_describe(
+            png,
+            "Đây là một trang tài liệu dạng ảnh/scan. Trích xuất toàn bộ chữ đọc được "
+            "và mô tả ngắn gọn hình ảnh/bố cục bằng tiếng Việt.",
+        )
+        if desc:
+            parts.append("[trang %d]\n%s" % (i, desc))
     if not parts:
         return None
     return "\n\n".join(parts)
 
 
+def _read_image_file(path: str) -> str | None:
+    """Describe a standalone image file via vision; None when disabled/failed."""
+    if not VISION_INGEST_ENABLED:
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception:
+        return None
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    mime = "image/jpeg" if ext in ("jpg", "jpeg") else "image/%s" % (ext or "png")
+    desc = _vision_describe(
+        data,
+        "Mô tả nội dung ảnh này bằng tiếng Việt: trích mọi chữ đọc được và mô tả "
+        "ngắn gọn hình ảnh/biểu đồ/bố cục.",
+        mime=mime,
+    )
+    if not desc:
+        return None
+    return "[ảnh] %s\n%s" % (os.path.basename(path), desc)
+
+
 def _read_file(path: str) -> str | None:
-    if os.path.splitext(path)[1].lower() in PDF_EXT:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in PDF_EXT:
         return _read_pdf_text(path)
+    if ext in IMAGE_EXT:
+        return _read_image_file(path)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             return f.read()

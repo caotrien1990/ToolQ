@@ -13,6 +13,7 @@ if exist "%~dp0..\ledger\qbackend_mode.json" (
 REM Qwen launcher. Readiness means /v1/models returns the expected model id,
 REM not merely that an arbitrary process owns TCP 8088.
 set "QWEN_MODEL=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
+set "QWEN_MMPROJ=D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\mmproj-F16.gguf"
 set "QWEN_EXE=C:\Users\ADMIN\llama.cpp\bin\llama-server.exe"
 set "QWEN_EXPECTED=Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 
@@ -43,7 +44,14 @@ REM (Q_S.bat -> start_qwen.bat) hardcoded -Ngl 40 = partial GPU offload ~15.94GB
 REM spike at every logon. ToolQ is locked to low (mode_manager MODE_LOCKED_LOW_ONLY),
 REM so force CPU_MOE=1 -> start_llama_hidden.ps1 emits -ngl 0 --cpu-moe (experts on CPU).
 set "CPU_MOE=1"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl 0 -ExtraArgs "--jinja --temp 0.5"
+REM Vision (2026-08-18 Anh): load Qwen-VL projector so :8088 accepts images.
+REM --mmproj-offload puts the ~0.88GB CLIP tower on GPU while --cpu-moe keeps the
+REM MoE experts on CPU (low-mode -ngl 0 unchanged). Only if the mmproj file exists.
+if exist "%QWEN_MMPROJ%" (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl 0 -MmprojPath "%QWEN_MMPROJ%" -ExtraArgs "--jinja --temp 0.5"
+) else (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl 0 -ExtraArgs "--jinja --temp 0.5"
+)
 if errorlevel 1 (
     echo [Qwen] ERROR: Launcher returned exit=%ERRORLEVEL%
     exit /b 1

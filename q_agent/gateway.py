@@ -279,8 +279,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             for m in messages:
                 if not isinstance(m, dict):
                     continue
+                # Vision (2026-08-18): OpenAI typed content is a list of parts
+                # ([{"type":"text"...},{"type":"image_url"...}]). Preserve the list
+                # so image parts survive to llama-server; only coerce to str when
+                # content is a scalar (the text-only path, unchanged).
+                _c = m.get("content")
+                _content = _c if isinstance(_c, list) else str(_c or "")
                 clean_messages.append({"role": str(m.get("role") or "user"),
-                                       "content": str(m.get("content") or "")})
+                                       "content": _content})
             try:
                 max_tokens = int(payload.get("max_tokens") or 1600)
             except (TypeError, ValueError):

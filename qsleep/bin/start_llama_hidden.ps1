@@ -5,7 +5,8 @@ param(
     [int]$Ngl = 40,
     [string]$ExtraArgs = "",
     [int]$Ctx = 32768,
-    [string]$FitTarget = ""
+    [string]$FitTarget = "",
+    [string]$MmprojPath = ""
 )
 
 # R (2026-08-12): PowerShell 5.1 `Start-Process -ArgumentList <array>` mangles array
@@ -38,6 +39,10 @@ if ($env:CPU_MOE -eq "1") {
 }
 
 if ($ExtraArgs) { $argString += " $ExtraArgs" }
+# Vision (2026-08-18): quote the mmproj path inline exactly like -m ModelPath so
+# the space-bearing ".MODELS" path survives as one argv token. --mmproj-offload
+# puts the ~0.88GB CLIP tower on GPU (mmproj is small; --cpu-moe keeps experts on CPU).
+if ($MmprojPath) { $argString += " --mmproj `"$MmprojPath`" --mmproj-offload" }
 if ($FitTarget) { $argString += " --fit-target $FitTarget" }
 
 # Post-mortem logs: one file per port, overwritten each launch (no spam accumulation).
