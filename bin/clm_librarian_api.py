@@ -87,6 +87,7 @@ from clm_lib.config import (
     LATEST_RESPONSE_RE,
     LEXICAL_MIN_DENOM,
     LOG_PATH,
+    MAX_ASK_BODY_BYTES,
     MAX_BODY_BYTES,
     MAX_QUERY_CHARS,
     NEGATION_QUERY_RE,
@@ -3296,14 +3297,16 @@ class Handler(BaseHTTPRequestHandler):
             {"Content-Security-Policy": csp, "Referrer-Policy": "no-referrer"},
         )
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any]:
         # STT-15: if a Content-Type is declared it must be JSON-ish. Absent
         # header stays lenient (legacy clients), but a wrong type fails clearly.
         ctype = clean_space(self.headers.get("Content-Type") or "").casefold()
         if ctype and "json" not in ctype:
             raise UnsupportedMediaTypeError(f"unsupported Content-Type {ctype!r}; expected application/json")
         length = int(self.headers.get("Content-Length") or "0")
-        if length > MAX_BODY_BYTES:
+        # Vision query-time (2026-08-18): /ask passes the larger MAX_ASK_BODY_BYTES
+        # so base64 images fit; every other route keeps the tight 256 KiB text cap.
+        if length > max_bytes:
             raise PayloadTooLargeError("request body too large")
         if length <= 0:
             raise ValueError("missing JSON body")
@@ -3524,7 +3527,9 @@ class Handler(BaseHTTPRequestHandler):
                              "error_name": "HOST_NOT_ALLOWED"})
             return
         try:
-            body = self._read_json()
+            # /ask can carry base64 images (vision query-time) → larger body cap.
+            _max_body = MAX_ASK_BODY_BYTES if path in ("/ask", "/api/ask") else MAX_BODY_BYTES
+            body = self._read_json(_max_body)
             if path in ("/pre_search", "/api/pre_search"):
                 touch_interactive_gate("pre_search")
                 self._send(200, handle_pre_search(body))

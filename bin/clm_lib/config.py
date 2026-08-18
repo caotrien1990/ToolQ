@@ -14,6 +14,10 @@ LOG_PATH = HOME / "logs" / "librarian-api.jsonl"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("CLM_LIBRARIAN_API_PORT", "8082"))
 MAX_BODY_BYTES = 256 * 1024
+# Vision query-time (2026-08-18): /ask may carry base64 images alongside the
+# question. A 4-image turn (_ASK_MAX_IMAGES) at ~1MB each base64 needs headroom
+# well above the 256 KiB text cap, so /ask uses this larger ceiling instead.
+MAX_ASK_BODY_BYTES = int(os.environ.get("CLM_ASK_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
 MAX_QUERY_CHARS = 8192
 DEFAULT_TOP_K = 5
 WEAK_HIT_SCORE_THRESHOLD = float(os.environ.get("CLM_LIBRARIAN_WEAK_HIT_SCORE_THRESHOLD", "0.35"))
@@ -34,7 +38,7 @@ LEXICAL_MIN_DENOM = 3
 ANGRY_LEXICAL_BONUS = 0.05
 
 # ── A_Q Phase 4 (2026-07-05): Step 19 BM25 shadow + Step 20 graph pre_search ─
-def _env_float(name: str, default: str, min_value: float = None) -> float:
+def _env_float(name: str, default: str, min_value: float | None = None) -> float:
     """Safe env float parse — malformed values fall back to the default
     instead of crashing the whole server at import time (P4 SUSPECT-1).
     P4 verify fix (STT-2/3/5/12): reject negative / non-finite values and
