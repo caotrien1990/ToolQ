@@ -32,10 +32,19 @@ if not exist "%QWEN_EXE%" (
     exit /b 1
 )
 
+REM Port 8088: LISTENING alone is NOT proof of a healthy Qwen. probe_model above
+REM already confirmed the expected model is NOT healthy, so anything holding :8088
+REM now is foreign (e.g. a stray CEP debug server) or a wedged zombie llama —
+REM reclaim it instead of giving up. Adobe's CEP debug port was moved to 9088
+REM (extensions/MCPBridgeCEP/.debug) so it should no longer land here, but this
+REM keeps the launcher self-healing for any future squatter. Previously only
+REM start_llama.bat killed foreign holders, but the supervisor/Q_S run THIS
+REM script, so that guard never executed and the conflict kept recurring.
 netstat -ano | findstr ":8088 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
-    echo [Qwen] ERROR: Port 8088 is occupied but expected model identity is unavailable
-    exit /b 2
+    echo [Qwen] :8088 occupied but NOT a healthy Qwen endpoint - reclaiming foreign/zombie holder
+    for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":8088 " ^| findstr "LISTENING"') do taskkill /F /PID %%p >nul 2>&1
+    ping -n 3 127.0.0.1 >nul
 )
 
 echo [Qwen] Starting expected model hidden via PowerShell...
