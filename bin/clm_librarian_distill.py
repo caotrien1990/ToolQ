@@ -63,6 +63,16 @@ DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-m
 MAX_POINT_CHARS = 700
 MIN_POINT_CHARS = 24
 DEFAULT_WRITERS = ("claude", "codex", "A")  # +A: distill memory do [A] orchestrator capture (P0 bridge)
+# File/vision-route turns (source_type='file') carry their whole payload in
+# user_prompt (assistant_response is empty), so a chat-turn point cap of 3 throws
+# away most of a PDF page or vision description — the "xe SUV / logo vàng" detail
+# vanished this way. These turns get a much higher per-turn cap so every distinct
+# line (colour code, layout note, graphic description) becomes its own retrievable
+# point. Tunable via CLM_FILE_MAX_POINTS_PER_TURN.
+try:
+    FILE_MAX_POINTS_PER_TURN = int(os.environ.get("CLM_FILE_MAX_POINTS_PER_TURN", "40"))
+except (TypeError, ValueError):
+    FILE_MAX_POINTS_PER_TURN = 40
 
 # STT-29: sentence terminators now cover Vietnamese/CJK/fullwidth punctuation,
 # the ellipsis, and the semicolon â€” not just ASCII . ! ? and the CJK full stop.
@@ -477,7 +487,17 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
     subject = detect_subject(combined)
     subtopic = compact(turn.user_prompt, 120)
     tags = extract_tags(combined, subject)
-    lines = candidate_lines(turn.assistant_response)
+    # File/vision-route turns keep their content in user_prompt (assistant_response
+    # is empty for a watched-folder ingest). Distilling from an empty response fell
+    # through to a single truncated fallback point, so PDF-page / vision detail was
+    # lost. Detect file-route and distill from user_prompt with the higher cap.
+    is_file = (turn.source_type or "").strip().lower() == "file"
+    if is_file:
+        body = turn.user_prompt
+        max_points_per_turn = max(max_points_per_turn, FILE_MAX_POINTS_PER_TURN)
+    else:
+        body = turn.assistant_response
+    lines = candidate_lines(body)
     ranked = sorted(enumerate(lines), key=lambda item: (score_line(item[1]), -item[0]), reverse=True)
 
     points: list[Point] = []
@@ -505,7 +525,7 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
             break
 
     if not points:
-        line = compact(turn.assistant_response or turn.user_prompt, MAX_POINT_CHARS)
+        line = compact(body or turn.assistant_response or turn.user_prompt, MAX_POINT_CHARS)
         points.append(
             Point(
                 subject=subject,

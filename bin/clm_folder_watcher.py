@@ -51,9 +51,13 @@ PDF_EXT = {".pdf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 MAX_PDF_MB = 50.0
 MAX_IMAGE_MB = 20.0
-# Vision runtime (Qwen-VL via mmproj on the local Qwen server). Gated OFF by
-# default; set CLM_VISION_INGEST=1 to let the watcher describe images / scan PDFs.
-VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "0").strip().lower() in ("1", "true", "on", "yes")
+# Vision runtime (Qwen-VL via mmproj on the local Qwen server). ON by default
+# (2026-08-18, Anh: the system should run vision automatically) — the watcher
+# describes images / scan PDFs via :8088. Set CLM_VISION_INGEST=0 to force off.
+# Fail-open: if :8088 is down or has no mmproj, _vision_describe returns None and
+# the file is skipped cleanly, so a missing vision backend never blocks the text
+# pipeline.
+VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "1").strip().lower() in ("1", "true", "on", "yes")
 VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
 VISION_PDF_DPI = 150
 # PDF vision-augment (2026-08-18): a page WITH a text layer still loses all its
@@ -64,13 +68,15 @@ VISION_PDF_DPI = 150
 # costs ~1-2 min/page). Requires CLM_VISION_INGEST=1 (the vision runtime gate).
 #
 # CLM_VISION_PDF_AUGMENT accepts:
-#   0/off   - never augment (default; the fast text pipeline is unchanged).
+#   0/off   - never augment (the fast text pipeline is unchanged).
 #   1/on    - always augment every short page of every PDF.
-#   auto    - per-file decision: a cheap pypdf-only pre-scan measures how graphic
-#             a PDF is (fraction of short-text pages). Augment ONLY files whose
-#             graphic fraction >= VISION_PDF_AUGMENT_AUTO_RATIO, so a text-heavy
-#             book skips vision entirely while a design deck opts in by itself.
-_augment_raw = os.environ.get("CLM_VISION_PDF_AUGMENT", "0").strip().lower()
+#   auto    - (DEFAULT, 2026-08-18 Anh) per-file decision: a cheap pypdf-only
+#             pre-scan measures how graphic a PDF is (fraction of short-text
+#             pages). Augment ONLY files whose graphic fraction >=
+#             VISION_PDF_AUGMENT_AUTO_RATIO, so a text-heavy book skips vision
+#             entirely while a design deck opts in by itself — self-tuning, no
+#             per-file flag needed.
+_augment_raw = os.environ.get("CLM_VISION_PDF_AUGMENT", "auto").strip().lower()
 VISION_PDF_AUGMENT_MODE = (
     "on" if _augment_raw in ("1", "true", "on", "yes")
     else "auto" if _augment_raw == "auto"
