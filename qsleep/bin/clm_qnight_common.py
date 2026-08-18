@@ -10,14 +10,14 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
 DEFAULT_DB = str(HOME / "librarian.db")
-DEFAULT_URL = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8188/v1/chat/completions")
+DEFAULT_URL = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8088/v1/chat/completions")
 LEDGER = HOME / "qsleep" / "ledger"
 QUEUE = HOME / "qsleep" / "queue"
 PROCESSED = LEDGER / "processed_clusters.jsonl"
 PAUSE_SIGNAL = LEDGER / "qnight_pause.json"
 # I1 phân luồng (2026-08-14, Anh): /query & /ask (interactive) chạm gate này với
 # until=epoch (TTL). Trong lúc gate còn hiệu lực, distill (qnight/qsleep) TỰ NHƯỜNG
-# — nhả CPU (Qwen MoE experts ngừng generate) + slot Qwen :8188 cho /ask synthesis.
+# — nhả CPU (Qwen MoE experts ngừng generate) + slot Qwen :8088 cho /ask synthesis.
 # Gate hết hạn (idle vài chục giây không query) -> distill tự chạy lại (resume-safe).
 INTERACTIVE_GATE = LEDGER / "interactive_gate.json"
 
@@ -48,7 +48,7 @@ def interactive_gate_active(gate_path=INTERACTIVE_GATE):
 def qpause_requested(pause_signal=PAUSE_SIGNAL):
     # CHỈ pause thủ công (user/ops). I1 phân luồng KHÔNG dùng đường này: overload
     # gate ở đây khiến distill EXIT ở group-boundary -> scheduler relaunch runner ->
-    # ensure-gpu-mode kill+relaunch Qwen :8188 (churn + /query timeout trong lúc load).
+    # ensure-gpu-mode kill+relaunch Qwen :8088 (churn + /query timeout trong lúc load).
     # Thay vào đó phân luồng dùng _yield_to_interactive() ở loop_orchestrator: distill
     # SỐNG nhưng CHỜ (không phát request Qwen) -> nhả CPU mà không restart. Xem
     # interactive_gate_active() (giữ làm helper dùng chung, không gọi trong qpause).

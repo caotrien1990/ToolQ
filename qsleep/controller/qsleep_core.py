@@ -80,7 +80,7 @@ def get_idle_seconds() -> float:
 
 MIN_RAM_FREE_GB = 7.0  # GPU era: model o VRAM; RAM chi can cho KV (--no-kv-offload ~6GB) + overhead
 MIN_IDLE_SECONDS = 300
-MODEL_HEALTH_URL = "http://127.0.0.1:8188/v1/models"
+MODEL_HEALTH_URL = "http://127.0.0.1:8088/v1/models"
 
 
 def check_ram(min_gb: float = MIN_RAM_FREE_GB) -> Tuple[bool, str]:

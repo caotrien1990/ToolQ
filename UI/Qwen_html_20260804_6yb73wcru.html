@@ -1613,7 +1613,7 @@ function addMsg(role,html){
 }
 const STEPS=['truy xuất ngữ cảnh','vector hoá + rerank','tổng hợp câu trả lời (Qwen)','trích dẫn nguồn'];
 /* Vision query-time (2026-08-18): ảnh đính kèm dạng data:URL. Chỉ Local Qwen-VL
-   :8188 đọc được — backend api/cli bỏ qua. Tối đa 4 ảnh (khớp _ASK_MAX_IMAGES). */
+   :8088 đọc được — backend api/cli bỏ qua. Tối đa 4 ảnh (khớp _ASK_MAX_IMAGES). */
 const ASK_MAX_IMAGES=4;
 let askImgs=[]; /* [{name,url}] */
 function renderAskImgChips(){

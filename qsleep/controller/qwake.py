@@ -31,7 +31,7 @@ def _ledger_path(ledger_dir: str, *parts: str) -> Path:
 
 # ── public API ─────────────────────────────────────────────────────────
 
-def _pid_on_port(port: int = 8188) -> Optional[int]:
+def _pid_on_port(port: int = 8088) -> Optional[int]:
     """PID LISTENING on ``port``, or None. Stdlib-only (netstat)."""
     try:
         out = subprocess.run(["netstat", "-ano", "-p", "TCP"],
@@ -76,14 +76,14 @@ def _pid_alive(pid: int) -> bool:
 
 
 def teardown_model_server(ledger_dir: str) -> bool:
-    """Kill the Qwen llama-server on :8188. Returns True only when the model is
+    """Kill the Qwen llama-server on :8088. Returns True only when the model is
     confirmed dead afterwards.
 
     Prefers the legacy pid-file contract (``ledger/llama.pid``) when present;
     otherwise falls back to a port-based lookup so a model launched by
     mode_manager / start_llama.bat (which never writes llama.pid) is still
     stopped - the 2026-08-13 silent-miss fix. Only ever targets a process whose
-    image is ``llama-server`` on :8188, so BGE (:8089) and the cloud gateway are
+    image is ``llama-server`` on :8088, so BGE (:8089) and the cloud gateway are
     never touched.
     """
     pid_path = Path(ledger_dir).resolve() / "llama.pid"
@@ -98,14 +98,14 @@ def teardown_model_server(ledger_dir: str) -> bool:
             pid = None
     if pid is None:
         # Port fallback: current canonical launchers (mode_manager / start_llama.bat)
-        # record no pid file; find the :8188 listener instead.
-        found = _pid_on_port(8188)
+        # record no pid file; find the :8088 listener instead.
+        found = _pid_on_port(8088)
         if found is not None and "llama-server" in _image_name(found):
             pid = found
     if pid is None:
-        return False  # nothing llama-ish on :8188
+        return False  # nothing llama-ish on :8088
     if _image_name(pid) and "llama-server" not in _image_name(pid):
-        return False  # cloud gateway owns :8188 - hands off
+        return False  # cloud gateway owns :8088 - hands off
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                        capture_output=True, text=True, timeout=10)

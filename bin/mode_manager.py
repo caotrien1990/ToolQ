@@ -17,7 +17,7 @@ HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
 STATE = HOME / "qsleep" / "ledger" / "mode_state.json"
 START_BAT = HOME / "qsleep" / "bin" / "start_llama.bat"
 LEDGER = HOME / "qsleep" / "ledger"
-PORT = 8188
+PORT = 8088
 MODES = {"low": {"CPU_MOE": "1"}}
 
 
@@ -65,9 +65,9 @@ def _proc_name(pid: int | None) -> str:
 
 
 def llama_alive() -> bool:
-    """True only when :8188 is served by an actual llama-server process.
+    """True only when :8088 is served by an actual llama-server process.
 
-    Cloud-only (2026-07-24): the Q Agent gateway now owns :8188 and answers /v1/models
+    Cloud-only (2026-07-24): the Q Agent gateway now owns :8088 and answers /v1/models
     itself, so the old HTTP-only probe reported "llama alive" while no Qwen existed at
     all. Two callers depend on this being honest: set_mode() short-circuits on it, and
     kill_llama() uses the same port to pick its target.
@@ -105,7 +105,7 @@ def _llama_running_low() -> bool:
 
 
 def _llama_pid_on_port(port: int = PORT) -> int | None:
-    """Find the PID listening on the Qwen port (8188).
+    """Find the PID listening on the Qwen port (8088).
 
     Targeted kill by PID avoids killing the bge-m3 embedding server on 8089,
     which shares the same process name 'llama-server.exe'.
@@ -149,11 +149,11 @@ def kill_llama(timeout: float = 8.0) -> bool:
     # Kill by PID on the Qwen port only; never touch bge-m3 (8089).
     pid = _llama_pid_on_port(PORT)
     if pid is None:
-        # Nothing listening on 8188 -> nothing to kill. Do NOT broad-kill by image name.
+        # Nothing listening on 8088 -> nothing to kill. Do NOT broad-kill by image name.
         return True
     owner = _proc_name(pid).lower()
     if owner and "llama-server" not in owner:
-        # Cloud-only guard: :8188 now belongs to the Q Agent gateway (pythonw), which
+        # Cloud-only guard: :8088 now belongs to the Q Agent gateway (pythonw), which
         # also serves :8090 and :8092. Killing it would take the entire cloud path down
         # in order to "restart" a local model that is not even running.
         return True

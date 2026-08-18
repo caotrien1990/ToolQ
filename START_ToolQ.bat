@@ -11,7 +11,7 @@ set "RC=%ERRORLEVEL%"
 echo(
 echo   ================================================
 if "%RC%"=="0" (
-  echo    [OK] API :8082 + Gateway :8188/:8090 + BGE :8089 ready.
+  echo    [OK] API :8082 + Gateway :8088/:8090 + BGE :8089 ready.
 ) else (
   echo    [WARN] Composite readiness RC=%RC%
   echo           check logs\q_s_restart.log for details.

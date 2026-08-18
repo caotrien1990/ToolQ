@@ -7,9 +7,9 @@ if (-not (Test-Path $modelPath)) {
 }
 
 # Check port
-$portInUse = Get-NetTCPConnection -LocalPort 8188 -ErrorAction SilentlyContinue
+$portInUse = Get-NetTCPConnection -LocalPort 8088 -ErrorAction SilentlyContinue
 if ($portInUse) {
-    Write-Host "[Qwen] Already running on :8188 - skip"
+    Write-Host "[Qwen] Already running on :8088 - skip"
     exit 0
 }
 
@@ -19,22 +19,22 @@ $argList = @(
     "--jinja",
     "-c", "8192",
     "--host", "127.0.0.1",
-    "--port", "8188",
+    "--port", "8088",
     "--temp", "0.5",
     "-ngl", "20",
     "--cache-ram", "0"
 )
 
 Start-Process -FilePath $exePath -ArgumentList $argList -WindowStyle Hidden
-Write-Host "[Qwen] Started hidden on :8188"
+Write-Host "[Qwen] Started hidden on :8088"
 
 # Wait and verify
 Start-Sleep -Seconds 8
-$check = Get-NetTCPConnection -LocalPort 8188 -ErrorAction SilentlyContinue
+$check = Get-NetTCPConnection -LocalPort 8088 -ErrorAction SilentlyContinue
 if ($check) {
-    Write-Host "[Qwen] OK: Port 8188 is listening (hidden)"
+    Write-Host "[Qwen] OK: Port 8088 is listening (hidden)"
     exit 0
 } else {
-    Write-Host "[Qwen] WARNING: Port 8188 not listening after 8s"
+    Write-Host "[Qwen] WARNING: Port 8088 not listening after 8s"
     exit 1
 }

@@ -39,10 +39,10 @@ DEFAULTS: dict[str, Any] = {
     # proxied verbatim to the relocated legacy runtime (no route removed).
     "compat_proxy_enabled": False,
     # Cloud-mode gateway owns local Qwen's own port (drop-in, no caller changes).
-    "gateway_port": 8188,
-    # Generation gateway: ALWAYS on when configured, independent of the 8188
+    "gateway_port": 8088,
+    # Generation gateway: ALWAYS on when configured, independent of the 8088
     # drop-in toggle. QNight "api"/"cli" backends point here so they can be
-    # compared against local Qwen (:8188) without stopping it. Serves LTNAI or
+    # compared against local Qwen (:8088) without stopping it. Serves LTNAI or
     # commandcode per the qgen_backend.json marker.
     "gen_gateway_port": 8090,
     "state_version": 0,

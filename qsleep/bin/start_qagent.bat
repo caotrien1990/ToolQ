@@ -1,5 +1,5 @@
 @echo off
-REM Q Agent staging API (:8092). Marker cloud -> __main__ tu bat gateway :8188.
+REM Q Agent staging API (:8092). Marker cloud -> __main__ tu bat gateway :8088.
 REM Single lifecycle: chi start khi 8092 chua listening.
 netstat -ano | findstr ":8092 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (

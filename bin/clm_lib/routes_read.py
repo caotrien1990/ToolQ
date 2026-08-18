@@ -1016,7 +1016,7 @@ _QUERY_INTENT_DOC_RE = re.compile(
 )
 
 # Vision query-time (2026-08-18): cap images per /ask turn. Each image costs a
-# full CLIP encode plus ~1k prompt tokens on :8188, so an unbounded list would
+# full CLIP encode plus ~1k prompt tokens on :8088, so an unbounded list would
 # let one request monopolise the single-slot llama-server.
 _ASK_MAX_IMAGES = 4
 
@@ -2098,7 +2098,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
 def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     """Second-brain RAG answer (phase 2, 2026-07-11).
 
-    pre_search top-k -> build cited CONTEXT -> local Qwen (8188, OpenAI-compat)
+    pre_search top-k -> build cited CONTEXT -> local Qwen (8088, OpenAI-compat)
     synthesizes a Vietnamese answer grounded ONLY in that context, citing [n].
     Fail-loud when Qwen is down (no silent empty answer)."""
     _bind_api_globals()
@@ -2173,11 +2173,11 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     # Qwen thinking model: without this the think block eats the whole token
     # budget and message.content comes back EMPTY (observed live 11-07;
     # '/no_think' soft-switch is NOT honored by this template — the
-    # chat_template_kwargs flag is, verified against llama-server 8188).
+    # chat_template_kwargs flag is, verified against llama-server 8088).
     user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
     # Vision query-time (2026-08-18): body.images = list of data:/http(s) URLs.
     # Images ride ALONGSIDE the retrieved CONTEXT, never replacing it. Only the
-    # local Qwen-VL (:8188 with mmproj) can see them; api/cli slots stay text.
+    # local Qwen-VL (:8088 with mmproj) can see them; api/cli slots stay text.
     # llama.cpp #24303: adjacent image parts merge into one "super-frame", so a
     # "[ảnh k]" text part is inserted before every image to keep them separate.
     _imgs_raw = body.get("images") or body.get("image_urls") or []
@@ -2249,7 +2249,7 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                    "temperature": 0.3, "max_tokens": _ask_max_tokens}
         req_timeout = 300
     else:
-        url = "http://127.0.0.1:8188/v1/chat/completions"
+        url = "http://127.0.0.1:8088/v1/chat/completions"
         _user_content: Any = user_prompt
         if image_urls:
             _parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
@@ -2268,7 +2268,7 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     req = _ur.Request(url, data=json.dumps(payload).encode("utf-8"),
                       headers=headers, method="POST")
     _hints = {"api": "cloud endpoint lỗi — check CLM_ASK_API_* env",
-              "local": "Qwen :8188 chưa chạy hoặc đang bận — bật GPU mode mid/full hoặc chạy start_qwen.bat rồi thử lại."}
+              "local": "Qwen :8088 chưa chạy hoặc đang bận — bật GPU mode mid/full hoặc chạy start_qwen.bat rồi thử lại."}
     try:
         resp = json.loads(_ur.urlopen(req, timeout=req_timeout).read().decode("utf-8"))
     except Exception as exc:

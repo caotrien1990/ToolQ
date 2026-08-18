@@ -31,10 +31,10 @@ REVIEW_THRESHOLD = 0.40
 DEFAULT_VERIFY_LATENCY_BUDGET_MS = 3000.0
 DEFAULT_CALIBRATION_MIN_SAMPLE = 300
 # Cloud opt-in (Anh 13-07): QBACKEND=cloud + QBACKEND_URL/_KEY redirect the verify
-# LLM call to a cloud model. Unset / != cloud keeps local :8188. --qwen-server-url
+# LLM call to a cloud model. Unset / != cloud keeps local :8088. --qwen-server-url
 # still overrides. For cloud, also pass --qwen-model (e.g. glm-5.2).
 _QCLOUD = os.environ.get("QBACKEND", "").strip().lower() == "cloud"
-DEFAULT_QWEN_SERVER_URL = (os.environ.get("QBACKEND_URL", "").strip() or "http://127.0.0.1:8188") if _QCLOUD else "http://127.0.0.1:8188"
+DEFAULT_QWEN_SERVER_URL = (os.environ.get("QBACKEND_URL", "").strip() or "http://127.0.0.1:8088") if _QCLOUD else "http://127.0.0.1:8088"
 DEFAULT_QWEN_KEY = os.environ.get("QBACKEND_KEY", "").strip() if _QCLOUD else ""
 VALID_VERDICTS = {"semantic_verified", "needs_review", "rejected", "quarantine"}
 CONSENSUS_REQUIRED_VOTES = 2
