@@ -57,17 +57,36 @@ VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "0").strip().lower()
 VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
 VISION_PDF_DPI = 150
 # PDF vision-augment (2026-08-18): a page WITH a text layer still loses all its
-# purely-graphic content (logo shapes, colour swatches, photos, diagrams). When
-# CLM_VISION_PDF_AUGMENT=1, a text page whose extracted text is SHORTER than
-# VISION_PDF_AUGMENT_MAX_CHARS is ALSO rendered and described by vision, and the
-# description is appended under a "[trang N · vision]" marker. Pages already rich
-# in text are left text-only (vision adds little there and costs ~1-2 min/page).
-# Requires CLM_VISION_INGEST=1 (the vision runtime gate) to have any effect.
-VISION_PDF_AUGMENT = os.environ.get("CLM_VISION_PDF_AUGMENT", "0").strip().lower() in ("1", "true", "on", "yes")
+# purely-graphic content (logo shapes, colour swatches, photos, diagrams). A text
+# page whose extracted text is SHORTER than VISION_PDF_AUGMENT_MAX_CHARS is ALSO
+# rendered and described by vision, appended under a "[trang N · vision]" marker.
+# Pages already rich in text are left text-only (vision adds little there and
+# costs ~1-2 min/page). Requires CLM_VISION_INGEST=1 (the vision runtime gate).
+#
+# CLM_VISION_PDF_AUGMENT accepts:
+#   0/off   - never augment (default; the fast text pipeline is unchanged).
+#   1/on    - always augment every short page of every PDF.
+#   auto    - per-file decision: a cheap pypdf-only pre-scan measures how graphic
+#             a PDF is (fraction of short-text pages). Augment ONLY files whose
+#             graphic fraction >= VISION_PDF_AUGMENT_AUTO_RATIO, so a text-heavy
+#             book skips vision entirely while a design deck opts in by itself.
+_augment_raw = os.environ.get("CLM_VISION_PDF_AUGMENT", "0").strip().lower()
+VISION_PDF_AUGMENT_MODE = (
+    "on" if _augment_raw in ("1", "true", "on", "yes")
+    else "auto" if _augment_raw == "auto"
+    else "off"
+)
+# Back-compat alias: truthy in on/auto, falsy in off.
+VISION_PDF_AUGMENT = VISION_PDF_AUGMENT_MODE in ("on", "auto")
 try:
     VISION_PDF_AUGMENT_MAX_CHARS = int(os.environ.get("CLM_VISION_PDF_AUGMENT_MAX_CHARS", "60"))
 except (TypeError, ValueError):
     VISION_PDF_AUGMENT_MAX_CHARS = 60
+# auto mode: augment a PDF only when this fraction of its pages are short-text.
+try:
+    VISION_PDF_AUGMENT_AUTO_RATIO = float(os.environ.get("CLM_VISION_PDF_AUGMENT_AUTO_RATIO", "0.30"))
+except (TypeError, ValueError):
+    VISION_PDF_AUGMENT_AUTO_RATIO = 0.30
 SKIP_DIRS = {
     "__pycache__", "node_modules", ".git", ".hg", ".svn", "venv",
     ".venv", "site-packages", "dist", "build", ".tox", ".mypy_cache",
@@ -267,18 +286,35 @@ def _read_pdf_text(path: str) -> str | None:
         except Exception:
             return None
 
-    for i, page in enumerate(reader.pages, 1):
+    # Pre-scan the text layer once (pypdf only, no vision cost) so both the loop
+    # below and the 'auto' augment decision share it. page_texts[i] is page i+1.
+    page_texts: list[str] = []
+    for page in reader.pages:
         try:
-            txt = (page.extract_text() or "").strip()
+            page_texts.append((page.extract_text() or "").strip())
         except Exception:
-            txt = ""
+            page_texts.append("")
+
+    # Decide augmentation for THIS file. 'on' always augments short pages; 'auto'
+    # only does so when the PDF is graphic-heavy — the fraction of short-text
+    # pages (that still have SOME text, i.e. not full-scan) meets the ratio. A
+    # text-heavy book therefore skips vision entirely; a design deck opts in.
+    augment_this_file = False
+    if VISION_INGEST_ENABLED and VISION_PDF_AUGMENT_MODE == "on":
+        augment_this_file = True
+    elif VISION_INGEST_ENABLED and VISION_PDF_AUGMENT_MODE == "auto" and page_texts:
+        _short = sum(1 for t in page_texts if 0 < len(t) < VISION_PDF_AUGMENT_MAX_CHARS)
+        _with_text = sum(1 for t in page_texts if t)
+        if _with_text:
+            augment_this_file = (_short / _with_text) >= VISION_PDF_AUGMENT_AUTO_RATIO
+
+    for i, txt in enumerate(page_texts, 1):
         if txt:
             parts.append("[trang %d]\n%s" % (i, txt))
             # Vision-augment: a text page that is graphic-heavy (little extracted
             # text) also gets a vision description so logo/colour/photo content is
             # not lost. Rich-text pages are skipped — vision adds little there.
-            if (VISION_INGEST_ENABLED and VISION_PDF_AUGMENT
-                    and len(txt) < VISION_PDF_AUGMENT_MAX_CHARS):
+            if augment_this_file and len(txt) < VISION_PDF_AUGMENT_MAX_CHARS:
                 png = _render(i - 1)
                 if png is not None:
                     desc = _vision_describe(
