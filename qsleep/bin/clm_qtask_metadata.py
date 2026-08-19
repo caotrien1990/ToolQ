@@ -301,7 +301,7 @@ def make_process_fn(url, clusters, job):
                     break
                 except sqlite3.OperationalError as exc:
                     conn.rollback()
-                    if "locked" not in str(exc).casefold() or lock_attempt == 2:
+                    if "locked" not in str(exc).casefold() or lock_attempt == 19:
                         raise
                     time.sleep(0.05 * (lock_attempt + 1))
             cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
