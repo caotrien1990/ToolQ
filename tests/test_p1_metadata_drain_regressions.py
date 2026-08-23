@@ -7,6 +7,7 @@ claiming a drained phase.
 """
 from __future__ import annotations
 
+import email.message
 import importlib.util
 import io
 import json
@@ -92,6 +93,9 @@ def test_main_reports_no_work_as_drained(monkeypatch, capsys, tmp_path):
     """An empty selection is the only zero-work path that may claim immediate drain."""
     monkeypatch.setattr(metadata.argparse.ArgumentParser, "parse_args", lambda self: _main_args(str(tmp_path / "none.sqlite")))
     monkeypatch.setattr(metadata, "other_job_running", lambda name: None)
+    # Fix-D 2026-08-20 them cong _model_ready() TRUOC build_clusters. Khong stub
+    # thi main() re sang nhanh 'model_not_ready' (payload khong co khoa remaining).
+    monkeypatch.setattr(metadata, "_model_ready", lambda url, timeout=8: (True, ""))
     monkeypatch.setattr(metadata, "build_clusters", lambda db, limit: {})
     monkeypatch.setattr(
         metadata,
@@ -130,6 +134,9 @@ def test_main_reports_backlog_as_incomplete(monkeypatch, capsys, tmp_path):
 
     monkeypatch.setattr(metadata.argparse.ArgumentParser, "parse_args", lambda self: _main_args(str(tmp_path / "backlog.sqlite")))
     monkeypatch.setattr(metadata, "other_job_running", lambda name: None)
+    # Fix-D 2026-08-20 them cong _model_ready() TRUOC build_clusters. Khong stub
+    # thi main() re sang nhanh 'model_not_ready' (payload khong co khoa remaining).
+    monkeypatch.setattr(metadata, "_model_ready", lambda url, timeout=8: (True, ""))
     monkeypatch.setattr(metadata, "build_clusters", lambda db, limit: {"meta-b1": [101]})
     monkeypatch.setattr(metadata, "QNightJob", FakeJob)
     monkeypatch.setattr(metadata, "count_metadata_remaining", lambda db: 7)
@@ -147,6 +154,9 @@ def test_main_reports_backlog_as_incomplete(monkeypatch, capsys, tmp_path):
 def _process_db() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
+    # Fix-B 2026-08-20: make_process_fn doc lai row voi COALESCE(deleted_at,'')=''
+    # nen fixture PHAI co cot deleted_at (bang that co). Thieu cot -> sqlite3
+    # OperationalError 'no such column: deleted_at'.
     conn.executescript(
         """
         CREATE TABLE distilled_points (
@@ -155,7 +165,8 @@ def _process_db() -> sqlite3.Connection:
             subject TEXT,
             point TEXT,
             evidence_snippet TEXT,
-            tags TEXT
+            tags TEXT,
+            deleted_at TEXT
         );
         CREATE TABLE review_queue (
             queue_id TEXT PRIMARY KEY,
@@ -189,6 +200,17 @@ class _Job:
     def log(self, message):
         self.logs.append(message)
 
+    def cap_reached(self):
+        """Fix-AAM 2026-08-23: stub thieu hang nay nen 2 test do AttributeError.
+
+        Fix-AAB (commit f1347e5) them phase time cap: clm_qtask_metadata.py:280
+        goi job.cap_reached() sau moi DIEM trong cluster. QNightJob that
+        (clm_qnight_common.py:536) tra False khi khong co QNIGHT_PHASE_MAX_SEC,
+        va 2 test nay khong dat env do -> False la hanh vi dung cua ban that,
+        khong phai gia lap de test xanh.
+        """
+        return False
+
 
 def _enriched():
     return {
@@ -215,7 +237,14 @@ def test_make_process_fn_honors_pause_between_records(monkeypatch):
 
     candidates, stats = process(conn, "meta-b0")
 
-    assert stats == {"candidates": 1, "attempted": 1, "errors": 0, "paused": True}
+    # Fix-B 2026-08-20 them 2 khoa vao stats (skipped_dead, cluster_failed) nen
+    # so sanh dict tuyet doi khong con dung. Kiem tra tung khoa co y nghia.
+    assert stats["candidates"] == 1
+    assert stats["attempted"] == 1
+    assert stats["errors"] == 0
+    assert stats["paused"] is True
+    assert stats["skipped_dead"] == 0
+    assert stats["cluster_failed"] is None
     assert len(candidates) == 1
     assert len(model_calls) == 1
     assert conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0] == 1
@@ -234,15 +263,44 @@ def test_make_process_fn_model_errors_fail_loud(monkeypatch):
     monkeypatch.setattr(metadata, "enrich_one", fail_request)
     process = metadata.make_process_fn("http://unused", {"meta-b0": [1]}, job)
 
-    with pytest.raises(RuntimeError, match="MODEL_REQUEST_FAILURES attempted=1 errors=1"):
-        process(conn, "meta-b0")
+    # Fix-B 2026-08-20 doi hop dong: process_fn KHONG con raise khi ca cluster loi
+    # model. Mot diem chet lam raise -> run_clusters bat exception -> thoat CA job,
+    # nen 1 cluster xau sap toan phase. Nay tra ve stats['cluster_failed'] va
+    # run_clusters gom vao failed_clusters roi DI TIEP; cluster loi khong duoc
+    # mark_processed nen lan sau van thu lai. Van fail loud, chi la loud o tang
+    # run_clusters (ok=False + error_name=CLUSTER_FAILURES) thay vi vo vong lap.
+    # Doi ve phia sau nam o tests/test_qnight_common_cluster_failed.py.
+    candidates, stats = process(conn, "meta-b0")
 
+    assert candidates == []
+    assert stats["attempted"] == 1
+    assert stats["errors"] == 1
+    assert stats["paused"] is False
+    assert "MODEL_REQUEST_FAILURES attempted=1 errors=1" in stats["cluster_failed"]
+    assert "TimeoutError" in stats["cluster_failed"]
     assert conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0] == 0
     assert any("TimeoutError" in line for line in job.logs)
 
 
 # --- Bounded retry tests for 401/429/5xx ---
 
+def _hdrs(pairs: dict[str, str] | None = None) -> email.message.Message:
+    """HTTPError.hdrs phai la email.message.Message, KHONG phai dict.
+
+    Ban cu truyen dict nen pyright bao 4 loi reportArgumentType. Loi nay CO SAN
+    tu truoc Fix-AAM: da xac nhan bang cach chay pyright tren dung ban HEAD
+    3c4d7b4 cua file (cung 4 loi, chi lech so dong). Runtime van chay duoc vi
+    HTTPError chi luu .hdrs roi tra qua .headers, va dict cung co .get() -
+    nhung hop dong kieu thi sai, va hook pre-commit chay pyright tren file
+    staged nen no chan commit.
+
+    Message la thu that urllib tra ve, va .get("Retry-After") hoat dong y nhu
+    dict, nen clm_qtask_metadata.py:157 (_e.headers.get("Retry-After")) khong doi.
+    """
+    msg = email.message.Message()
+    for key, value in (pairs or {}).items():
+        msg[key] = value
+    return msg
 def _make_success_response():
     """Create a fake successful response for enrich_one."""
     payload = {
@@ -272,7 +330,7 @@ def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status):
                 url="http://test",
                 code=status,
                 msg="transient",
-                hdrs={},
+                hdrs=_hdrs(),
                 fp=None
             )
         return _make_success_response()
@@ -304,7 +362,7 @@ def test_enrich_one_does_not_retry_client_errors(monkeypatch, status):
             url="http://test",
             code=status,
             msg="client error",
-            hdrs={},
+            hdrs=_hdrs(),
             fp=None
         )
 
@@ -333,7 +391,7 @@ def test_enrich_one_persistent_401_eventually_raises(monkeypatch):
             url="http://test",
             code=401,
             msg="unauthorized",
-            hdrs={},
+            hdrs=_hdrs(),
             fp=None
         )
 
@@ -365,7 +423,7 @@ def test_enrich_one_respects_retry_after_header(monkeypatch):
                 url="http://test",
                 code=429,
                 msg="rate limited",
-                hdrs={"Retry-After": "7"},
+                hdrs=_hdrs({"Retry-After": "7"}),
                 fp=None
             )
         return _make_success_response()

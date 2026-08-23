@@ -362,8 +362,17 @@ def test_semantic_cli_returns_nonzero_when_index_reports_errors(monkeypatch, cap
         apply=True,
         limit=10,
         model_url="unused",
+        max_seconds=None,
+        # Fix-L 2026-08-20: main() doc args.force de goi _acquire_embed_slot(force=...).
+        force=False,
     )
     monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
+    # Guard tuan tu (Fix-L/O) khong phai thu dang test o day, va no ghi flag vao
+    # LEDGER THAT. Stub theo dung nhanh "bo qua guard": slot=None + reason bat dau
+    # bang "qnight_common" => main() chay tiep chu khong nhuong luot.
+    monkeypatch.setattr(semantic, "_acquire_embed_slot",
+                        lambda force=False: (None, "qnight_common khong import duoc - bo qua guard"))
+    monkeypatch.setattr(semantic, "_release_embed_slot", lambda flag: None)
     monkeypatch.setattr(
         semantic,
         "index",
@@ -403,7 +412,8 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
         return FakeConnection()
 
     args = SimpleNamespace(
-        db=":memory:", search=None, index=False, apply=False, limit=10, model_url="unused"
+        db=":memory:", search=None, index=False, apply=False, limit=10,
+        model_url="unused", max_seconds=None, force=False
     )
     monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
     monkeypatch.setattr(semantic.sqlite3, "connect", fake_connect)
@@ -411,7 +421,11 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
 
     assert semantic.main([]) == 0
     assert calls["connect"] == (":memory:", 30.0)
-    assert calls["statements"] == ["PRAGMA busy_timeout=30000"]
+    # Fix-S 2026-08-21: synchronous=NORMAL di kem busy_timeout - FULL fsync moi
+    # commit xuong HDD D: giu write-lock lau hon 30s va gay 'database is locked'.
+    # busy_timeout PHAI la lenh dau tien (dat truoc moi truy van thuc).
+    assert calls["statements"][0] == "PRAGMA busy_timeout=30000"
+    assert "PRAGMA synchronous=NORMAL" in calls["statements"]
     assert calls["closed"] is True
 
 
@@ -447,7 +461,9 @@ def _prepare_runner_main(monkeypatch, tmp_path, p1_result):
     monkeypatch.setattr(runner, "LEDGER", tmp_path / "ledger")
     monkeypatch.setattr(runner, "_semantic_python", lambda: sys.executable)
     monkeypatch.setattr(runner, "_maintenance", lambda *_: {"ok": True})
-    monkeypatch.setattr(runner, "_embed_pending", lambda *_: {"ok": True})
+    # Fix-V 2026-08-21: main() goi _embed_pending(db, budget_sec=<con lai cua pass>),
+    # nen stub phai nhan keyword - `lambda *_` cu raise TypeError va lam ca test do.
+    monkeypatch.setattr(runner, "_embed_pending", lambda *_, **__: {"ok": True})
     monkeypatch.setattr(
         runner,
         "_run_phase_with_retry",
@@ -475,7 +491,19 @@ def _prepare_runner_main(monkeypatch, tmp_path, p1_result):
 
 
 def test_runner_applies_p1_before_returning_partial(monkeypatch, tmp_path, capsys):
-    """Generated P1 candidates need one apply pass even when more source backlog remains."""
+    """Generated P1 candidates need one apply pass even when more source backlog remains.
+
+    Fix-AAM 2026-08-23: test nay viet cho hanh vi TRUOC Fix-AAC (commit f1347e5).
+    Hoi do `incomplete` lam main() `return` ngay tai phase do, nen assert cu la
+    result is None / stopped_before == "p1_metadata" / done == []. Fix-AAC da co y
+    doi dieu do: p1_metadata co remaining = 455,152 diem (62.7 s/diem = 330 ngay)
+    nen no VINH VIEN incomplete; neu return thi maintenance/qsleep/p5_embed CHUA
+    BAO GIO chay - bang chung trong ledger/qnight_resident.log. Nay `incomplete`
+    la steady state: pass di tiep va bao cao that qua partial_phases.
+
+    Bat bien GOC cua test van duoc giu nguyen va la phan quan trong nhat:
+    ung vien p1 da sinh ra PHAI duoc apply mot luot du con backlog.
+    """
     states, apply_calls = _prepare_runner_main(
         monkeypatch,
         tmp_path,
@@ -485,14 +513,19 @@ def test_runner_applies_p1_before_returning_partial(monkeypatch, tmp_path, capsy
     result = runner.main()
     printed = json.loads(capsys.readouterr().out)
 
-    assert result is None
-    assert apply_calls == [{"candidate_type": "metadata_enrich", "limit": 5000}]
-    assert printed["partial"] is True
-    assert printed["incomplete"] is True
-    assert printed["stopped_before"] == "p1_metadata"
-    assert printed["done"] == []
-    assert states[-1]["partial"] is True
-    assert states[-1]["done"] == []
+    # Bat bien goc: apply cua p1 xay ra, va xay ra TRUOC cac apply sau no.
+    assert apply_calls[0] == {"candidate_type": "metadata_enrich", "limit": 5000}
+    # Fix-AAC: pass khong dung o p1 nua -> khong con stopped_before, khong con return None.
+    assert result == 0
+    assert printed["ok"] is True
+    assert "stopped_before" not in printed
+    assert printed["done"] == ["p1_metadata", "p2_dedup", "p3_rerank", "p4_purge",
+                               "maintenance", "p5_embed"]
+    # Backlog con lai duoc bao cao that, khong bi im lang.
+    p1_partial = [p for p in printed["partial_phases"] if p["phase"] == "p1_metadata"]
+    assert p1_partial == [{"phase": "p1_metadata", "remaining": 4, "stopped_by_cap": False}]
+    assert states[-1]["finished"] is True
+    assert "p1_metadata" in states[-1]["done"]
 
 
 def test_runner_pause_never_auto_applies(monkeypatch, tmp_path, capsys):
@@ -588,11 +621,20 @@ def test_semantic_python_default_venv_bge_m3_when_env_unset(monkeypatch, tmp_pat
 
 
 def test_main_p5_embed_carries_semantic_python_in_command0():
-    """main() p5_embed job resolves _semantic_python() at construction time
-    (regression: previously inherited PY=sys.executable for the P5 semantic worker)."""
-    source = inspect.getsource(runner.main)
-    marker = "p5_embed"
-    line = next((line for line in source.splitlines() if marker in line), None)
-    assert line is not None
-    assert "_semantic_python()" in line
-    assert "PY" not in line
+    """The P5 semantic worker must run on _semantic_python(), never on PY=sys.executable.
+
+    Fix-V 2026-08-21 moved p5_embed out of the `seq` command tuples: main() now
+    dispatches it as `_embed_pending(db, budget_sec=_left)` so the phase can take
+    the REMAINING pass budget instead of a hard --limit. The interpreter choice
+    therefore lives in _embed_pending, and that is where this regression is
+    guarded now. main() must still hand p5_embed no PY-based command.
+    """
+    embed_src = inspect.getsource(runner._embed_pending)
+    assert "_semantic_python()" in embed_src
+    assert "PY," not in embed_src and "[PY" not in embed_src
+
+    main_src = inspect.getsource(runner.main)
+    dispatch = next((line for line in main_src.splitlines()
+                     if "_embed_pending(" in line), None)
+    assert dispatch is not None
+    assert "PY" not in dispatch

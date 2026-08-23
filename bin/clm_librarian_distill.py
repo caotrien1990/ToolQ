@@ -207,6 +207,41 @@ def _record_code_dump_skip(conn: sqlite3.Connection, turn: "RawTurn", reason: st
     except sqlite3.OperationalError:
         pass
 
+def _record_unindexable_skip(conn: sqlite3.Connection, turn: "RawTurn", n_bad: int) -> None:
+    """Fix-AAI: audit mot turn bi loai VINH VIEN vi text hong (mojibake/utf8).
+
+    Khac code_dump_reject: day khong phai quyet dinh loc noi dung, day la mat
+    du lieu that tren dia (U+FFFD). Ghi lai de con duong sua duy nhat - re-ingest
+    file goc bang encoding dung - van con dau vet, thay vi bien mat im lang.
+    """
+    try:
+        import hashlib as _hl
+        event_id = _hl.sha256(
+            f"distill_unindexable|{turn.id}".encode("utf-8")
+        ).hexdigest()[:32]
+        conn.execute(
+            "INSERT OR IGNORE INTO filter_events(event_id, action, actor, reason, query, match_json, "
+            "affected_json, affected_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                f"distill_unindexable-{event_id}",
+                "unindexable_reject",
+                "distill",
+                "text_integrity_permanent",
+                turn.source_path or "",
+                json.dumps({
+                    "raw_turn_id": turn.id,
+                    "path": turn.source_path or "",
+                    "writer": turn.writer or "",
+                    "points_dropped": int(n_bad),
+                }, ensure_ascii=False),
+                "[]",
+                int(n_bad),
+                utc_now(),
+            ),
+        )
+    except sqlite3.OperationalError:
+        pass
+
 
 SUBJECT_RULES: list[tuple[str, list[str]]] = [
     ("clau-mem/librarian", ["clau-mem", "claude-mem", "librarian", "memory", "rag", "vector", "chroma"]),
@@ -966,39 +1001,73 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
         conn.execute("SAVEPOINT %s" % savepoint)
         created = 0
         indexed = 0
-        turn_ok = True
+        transient_fail = False
+        permanent_skip = 0
         try:
             for point in points:
+                # Fix-AAI 2026-08-23 (Bug 1): mot point HONG VINH VIEN khong duoc
+                # keo ca turn xuong. Truoc day bat ky point nao fail cung ROLLBACK
+                # ca turn roi UPDATE status='captured' -> turn quay ve dau hang doi
+                # (load_raw_turns ORDER BY rt.id ASC) va an het ngan sach 500 row
+                # moi chu ky, mai mai. Do live: retryable_turns = 408 trong CA 12
+                # run gan nhat; 1077/53676 turn co U+FFFD ngay tren dia = mat that,
+                # khong bao gio distill duoc. Nhieu turn chi 1/36 point hong.
+                # Phan biet 2 loai loi:
+                #   - VINH VIEN (build_chunk_text ValueError: mojibake/utf8): bo
+                #     rieng point do, giu cac point con lai, KHONG retry.
+                #   - TAM THOI (insert_point None, verify gate, IntegrityError):
+                #     van rollback ca turn + tra ve 'captured' de thu lai sau.
+                try:
+                    build_chunk_text(turn, point)
+                except ValueError:
+                    permanent_skip += 1
+                    continue
                 point_id = insert_point(conn, turn, point)
                 if point_id is None or not index_chunk(conn, turn, point_id, point):
-                    turn_ok = False
+                    transient_fail = True
                     break
                 created += 1
                 indexed += 1
-            if turn_ok:
-                conn.execute("RELEASE %s" % savepoint)
-            else:
+            if transient_fail:
                 conn.execute("ROLLBACK TO %s" % savepoint)
-                conn.execute("RELEASE %s" % savepoint)
+            conn.execute("RELEASE %s" % savepoint)
         except Exception:
             conn.execute("ROLLBACK TO %s" % savepoint)
             conn.execute("RELEASE %s" % savepoint)
             raise
 
-        if turn_ok and created and indexed == created:
-            stats["points_created"] += created
-            stats["chunks_indexed"] += indexed
-            conn.execute(
-                "UPDATE raw_turns SET status = 'distilled' WHERE id = ?",
-                (turn.id,),
-            )
-        else:
+        if transient_fail:
+            # Loi tam thoi: giu 'captured' de chu ky sau thu lai.
             stats["skipped"] += 1
             stats["retryable_turns"] += 1
             conn.execute(
                 "UPDATE raw_turns SET status = 'captured' WHERE id = ?",
                 (turn.id,),
             )
+        elif created and indexed == created:
+            stats["points_created"] += created
+            stats["chunks_indexed"] += indexed
+            if permanent_skip:
+                stats["points_unindexable"] = (
+                    stats.get("points_unindexable", 0) + permanent_skip
+                )
+                stats["turns_partial"] = stats.get("turns_partial", 0) + 1
+            conn.execute(
+                "UPDATE raw_turns SET status = 'distilled' WHERE id = ?",
+                (turn.id,),
+            )
+        else:
+            # MOI point deu hong vinh vien -> status terminal, khong retry nua.
+            stats["skipped"] += 1
+            stats["points_unindexable"] = (
+                stats.get("points_unindexable", 0) + permanent_skip
+            )
+            stats["turns_unindexable"] = stats.get("turns_unindexable", 0) + 1
+            conn.execute(
+                "UPDATE raw_turns SET status = 'unindexable' WHERE id = ?",
+                (turn.id,),
+            )
+            _record_unindexable_skip(conn, turn, permanent_skip)
 
     if not args.dry_run:
         conn.commit()

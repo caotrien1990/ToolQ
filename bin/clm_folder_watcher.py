@@ -171,6 +171,56 @@ def _is_qsleep_runtime(dirpath: str) -> bool:
     )
 
 
+# Fix-AAJ 2026-08-23 (Bug 2): LOG CUA CHINH toolQ. Khac _QSLEEP_RUNTIME_SEGMENTS
+# (job flag / queue), day la log van hanh: rerank.log, metadata.log, embed.log,
+# clusters_manifest.jsonl, ledger cua qnight. Do duoc tren librarian.db ngay
+# 2026-08-23: <ToolQ>\qsleep\ledger 8582 row / 36 file (810 con captured),
+# <ToolQ>\logs 1769 row / 142 file (196 captured) = 10351 row tu chinh minh.
+# Rieng rerank.log sinh 377 row. Doc lai log cua minh khong tra loi duoc cau
+# hoi nao cua Anh, nhung no an ngan sach distill 500 row/chu ky.
+#
+# NEO THEO ROOT, KHONG THEO TEN: "logs" la ten qua pho bien - watched_folders co
+# the tro tao mot du an khac cung co thu muc logs, va do la tri thuc that. Chi
+# chan dung 2 cay duoi ROOT cua toolQ. Watcher khong co hang ROOT nao, chi co
+# _HERE = <ToolQ>\bin, nen root = _HERE.parent.
+#
+# CO Y KHONG prune (giong Fix-AAH, khac Fix-4): prune se lam 10351 row DANG SONG
+# roi khoi current_files -> removal-detect va apply_ttl() se soft-delete chung
+# voi nhan sai "source file removed". Duong dung la filtered_out: row cu giu
+# nguyen, chi chan file MOI vao. Xoa 10351 row cu la mot hanh dong DESTRUCTIVE
+# rieng, phai duoc Anh duyet theo dung tap da liet ke.
+_TOOLQ_ROOT_FOR_LOGS = _HERE.parent
+_SELF_LOG_DIRS = (
+    _TOOLQ_ROOT_FOR_LOGS / "logs",
+    _TOOLQ_ROOT_FOR_LOGS / "qsleep" / "ledger",
+)
+
+
+def _skip_self_logs_enabled() -> bool:
+    """CLM_SKIP_SELF_LOGS feature flag (lazy env, default ON)."""
+    return os.environ.get("CLM_SKIP_SELF_LOGS", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _is_self_log(dirpath: str) -> bool:
+    r"""True khi dirpath la <ToolQ>\logs / <ToolQ>\qsleep\ledger hoac con cua chung.
+
+    So khop theo TIEN TO DUONG DAN TUYET DOI (khong theo ten thu muc), nen mot
+    du an khac co thu muc "logs" van duoc ingest binh thuong.
+    """
+    norm = str(dirpath).replace("/", os.sep).replace(chr(92), os.sep).lower()
+    if not norm.endswith(os.sep):
+        norm += os.sep
+    for base in _SELF_LOG_DIRS:
+        b = str(base).replace("/", os.sep).replace(chr(92), os.sep).lower()
+        if not b.endswith(os.sep):
+            b += os.sep
+        if norm.startswith(b):
+            return True
+    return False
+
+
+
 def _dead_run_dirs_enabled() -> bool:
     """CLM_SKIP_DEAD_RUN_DIRS feature flag (lazy env, default ON)."""
     return os.environ.get("CLM_SKIP_DEAD_RUN_DIRS", "1").strip().lower() not in (
@@ -285,6 +335,7 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
 
     _skip_dead = _dead_run_dirs_enabled()
     _skip_qsleep_runtime = _skip_qsleep_runtime_enabled()
+    _skip_self_logs = _skip_self_logs_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
         # Fix-4: prune in place so os.walk never descends into a dead-run tree at
@@ -310,7 +361,11 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
         # Chi phi enumerate do duoc: 0.18 s cho 19355 file (0.74 s neu con stat).
         #
         # Tat bang CLM_SKIP_QSLEEP_RUNTIME=0.
-        if _skip_qsleep_runtime and _is_qsleep_runtime(dirpath):
+        # Fix-AAJ 2026-08-23 (Bug 2): cung ngu nghia "filter, dung prune" ap cho
+        # LOG CUA CHINH toolQ (<ToolQ>\logs, <ToolQ>\qsleep\ledger) - xem chu
+        # thich day du tai _is_self_log(). Tat bang CLM_SKIP_SELF_LOGS=0.
+        if (_skip_qsleep_runtime and _is_qsleep_runtime(dirpath)) or (
+                _skip_self_logs and _is_self_log(dirpath)):
             for fn in filenames:
                 if os.path.splitext(fn)[1].lower() in TEXT_EXT_ALLOWLIST:
                     _filtered(Path(dirpath) / fn)
@@ -544,6 +599,119 @@ def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: s
     for source, chunks in content_by_source.items():
         result[source] = _content_digest("".join(chunks))
     return result
+
+
+# ---------------------------------------------------------------------------
+# Fix-AAK 2026-08-23 (Bug 4): CHU KY NGUON cho file phai decode qua vision.
+#
+# GOC CUA BUG: _read_file() gui .png/.jpg/.pdf sang :8088 de vision-describe.
+# Bo decode do KHONG TIEN DINH - cung mot PNG, moi lan goi tra ve mot doan van
+# khac. Do live 2026-08-23: mcp_175_tool_rag_verify.png co 102 row trong
+# raw_turns voi 102 sha256 KHAC NHAU (do dai 2652-3193 ky tu); graph-ui-
+# screenshot.png co 98 row / 98 digest. Trong khi do get_db_file_state() dung
+# digest cua VAN BAN DA GIAI MA (raw_turns.user_prompt). Vong lap so digest do
+# voi digest cua mot lan decode MOI, nen db_digest != content_digest la LUON
+# LUON dung voi moi anh/PDF -> replace_file_atomic() -> cycle sau decode lai ->
+# vo han. Toan he tu 2026-08-16: 218 lan re-ingest thua ~ 10 GPU-gio, va 7197
+# distilled_points trung tu 13 file.
+#
+# NGUYEN LY SUA: change-detect phai khoa vao NGUON, khong khoa vao SAN PHAM
+# GIAI MA. Voi mot decoder khong tien dinh, so san pham thi khong bao gio hoi
+# tu duoc - do la loi kien truc, khong phai loi nguong. mtime+size cua file tren
+# dia la thu tien dinh duy nhat co san.
+#
+# KHONG can stat() them: walk_files() da yield (path, st.st_mtime, st.st_size)
+# tai L409 va watch_folder da luu current_files[fp] = (mtime, size). Truoc Fix
+# nay hai gia tri do bi nem di.
+#
+# TAI SAO BANG RIENG, KHONG DUNG file_state: bang file_state (schema.py:31) da
+# ton tai nhung `path` la PRIMARY KEY don va chu so huu duy nhat cua no la
+# clm_librarian_capture.update_file_state() (ghi qua ON CONFLICT(path) DO
+# UPDATE). Dung chung PK do thi watcher va capture se ghi de len nhau. Bang
+# source_signature khoa theo (source_path, zone) va chi watcher ghi.
+#
+# FAIL-OPEN CO Y: moi loi SQL o day deu tra ve "khong co chu ky" = coi nhu file
+# da doi = decode nhu truoc Fix. Bug quay lai thi cham, con fail-closed thi bo
+# qua file that -> mat du lieu. Chon cai cham.
+VISION_EXT = IMAGE_EXT | PDF_EXT
+
+# SQLite luu REAL la double 8-byte, giong float cua Python, nen mtime round-trip
+# chinh xac tung bit. Dung tolerance rat nho chi de phong sai so bieu dien.
+_MTIME_TOL = 1e-6
+
+
+def _source_signature_enabled() -> bool:
+    """CLM_SOURCE_SIGNATURE feature flag (lazy env, default ON)."""
+    return os.environ.get("CLM_SOURCE_SIGNATURE", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def get_source_signatures(
+    conn: sqlite3.Connection, zone: str | None = None
+) -> dict[str, tuple[int, float]]:
+    """Return {source_path: (size, mtime_epoch)} for one zone. Doc MOT lan/folder.
+
+    Tra {} khi flag tat hoac bang chua ton tai -> moi file coi nhu da doi, tuc la
+    hanh vi y nguyen truoc Fix-AAK.
+    """
+    if not _source_signature_enabled():
+        return {}
+    sql = "SELECT source_path, size, mtime_epoch FROM source_signature"
+    params: list = []
+    if zone:
+        sql += " WHERE zone=?"
+        params.append(zone)
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.Error:
+        return {}
+    out: dict[str, tuple[int, float]] = {}
+    for path, size, mtime in rows:
+        try:
+            out[path] = (int(size), float(mtime))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _source_unchanged(
+    sig: tuple[int, float] | None, size: int | float, mtime: int | float
+) -> bool:
+    """True khi chu ky da luu khop size + mtime hien tai cua file tren dia."""
+    if sig is None:
+        return False
+    try:
+        return int(sig[0]) == int(size) and abs(float(sig[1]) - float(mtime)) <= _MTIME_TOL
+    except (TypeError, ValueError):
+        return False
+
+
+def record_source_signature(conn: sqlite3.Connection, path: str, zone: str | None,
+                            size: int | float, mtime: int | float,
+                            text_digest: str | None = None) -> None:
+    """Ghi/cap nhat chu ky nguon sau khi file da duoc ingest hoac replace.
+
+    Loi SQL bi nuot co y (fail-open): thieu chu ky chi lam file bi decode lai o
+    cycle sau, con nem loi thi lam sap ca folder trong watch_folder.
+    """
+    if not _source_signature_enabled():
+        return
+    try:
+        conn.execute(
+            """
+            INSERT INTO source_signature(source_path, zone, size, mtime_epoch,
+                                         text_digest, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_path, zone) DO UPDATE SET
+                size=excluded.size, mtime_epoch=excluded.mtime_epoch,
+                text_digest=excluded.text_digest,
+                recorded_at=excluded.recorded_at
+            """,
+            (path, zone or "", int(size), float(mtime), text_digest,
+             datetime.now(timezone.utc).isoformat()),
+        )
+    except sqlite3.Error:
+        return
 
 
 def ingest_file(
@@ -1663,7 +1831,11 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
     """Process one watched_folders row. Returns stats."""
     path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
     stats = {"path": path, "zone": zone, "inserted": 0, "deleted": 0, "ttl_purged": 0,
-             "code_dump_rejected": 0, "errors": []}
+             "code_dump_rejected": 0,
+             # Fix-AAK 2026-08-23 (Bug 4): so file anh/PDF duoc bo qua nho chu ky
+             # nguon khop, va so file lan dau duoc gan chu ky (adopt).
+             "vision_skipped_unchanged": 0, "vision_adopted": 0,
+             "errors": []}
 
     if not os.path.isdir(path):
         stats["errors"].append(f"watched folder missing; skipped: {path}")
@@ -1747,7 +1919,13 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # Compare complete decoded content with all live chunks in deterministic
         # turn order. Reading first guarantees a transient read failure cannot
         # delete the last good copy.
-        for fp in current_files:
+        # Fix-AAK 2026-08-23 (Bug 4): chu ky nguon cua file phai decode qua
+        # vision. Doc MOT lan cho ca folder, giong db_state. Chot trang thai flag
+        # mot lan luon: env doc lazy nen neu doc lai moi file, mot lan doi env
+        # giua chu ky co the lam nua folder skip nua folder khong.
+        _sig_on = _source_signature_enabled()
+        sig_state = get_source_signatures(folder_db, zone=zone) if _sig_on else {}
+        for fp, (fp_mtime, fp_size) in current_files.items():
             # Fix-AAD 2026-08-23 (Bug #12): TRAN THOI GIAN CHO CA RUN.
             # Do live 01:16 ngay 23/08: watcher pid 51432 giu
             # q_runlock_folder_watcher.lock 88 phut lien tuc. No KHONG treo -
@@ -1776,6 +1954,31 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                        len(current_files) - list(current_files).index(fp)))
                 stats["budget_exhausted"] = True
                 break
+            # Fix-AAK 2026-08-23 (Bug 4): voi anh/PDF, quyet dinh TRUOC KHI ton
+            # mot giay GPU nao - xem chu thich day du tai VISION_EXT. Chu ky
+            # khop -> bo qua han (khong goi _read_file, do la cho tiet kiem
+            # that su). Chua co chu ky nhung da co row -> adopt mot lan.
+            #
+            # _sig_on phai gate CA HAI nhanh. Ban dau toi chi gate
+            # get_source_signatures(), nen khi tat flag thi sig_state = {} lam
+            # MOI anh da co row roi vao nhanh adopt -> continue: tat flag lai
+            # thanh bo qua vinh vien, tuc fail-CLOSED, nguoc han thiet ke. Test
+            # C bat duoc ("OFF: decode tang +0" thay vi +2).
+            _ext = os.path.splitext(fp)[1].lower()
+            if _sig_on and _ext in VISION_EXT:
+                _sig = sig_state.get(fp)
+                if _source_unchanged(_sig, fp_size, fp_mtime):
+                    stats["vision_skipped_unchanged"] += 1
+                    continue
+                if _sig is None and fp in db_state:
+                    if not dry_run:
+                        record_source_signature(
+                            folder_db, fp, zone, fp_size, fp_mtime,
+                            db_state.get(fp),
+                        )
+                        _tick()
+                    stats["vision_adopted"] += 1
+                    continue
             # Release the writer lock before the (possibly minute-long) vision
             # decode inside _read_file, so no other writer is starved meanwhile.
             _flush()
@@ -1794,11 +1997,24 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     stats["inserted"] += ingest_file(
                         folder_db, fp, zone, subzone, project, content=content
                     )
+                    if _sig_on and _ext in VISION_EXT:
+                        record_source_signature(folder_db, fp, zone, fp_size,
+                                                fp_mtime, content_digest)
                     _tick()
             elif db_digest != content_digest and not dry_run:
                 stats["inserted"] += replace_file_atomic(
                     folder_db, fp, zone, subzone, project, content
                 )
+                if _sig_on and _ext in VISION_EXT:
+                    record_source_signature(folder_db, fp, zone, fp_size,
+                                            fp_mtime, content_digest)
+                _tick()
+            elif _sig_on and _ext in VISION_EXT and not dry_run:
+                # Fix-AAK: digest trung (rat hiem voi vision non-deterministic,
+                # nhung co the xay ra voi PDF co lop text that). Van phai ghi
+                # chu ky, neu khong cycle sau lai decode lai tu dau.
+                record_source_signature(folder_db, fp, zone, fp_size,
+                                        fp_mtime, content_digest)
                 _tick()
 
         # Detect removals only after a complete inventory. A partial scan keeps

@@ -5,7 +5,13 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable
 
-SCHEMA_VERSION = 2026081102
+# Fix-AAK 2026-08-23: bump tu 2026081102 -> them bang source_signature.
+# BAT BUOC phai bump: clm_librarian_api._ensure_review_table() return SOM (khong
+# chay ensure_schema) khi max(version) FROM schema_versions >= SCHEMA_VERSION,
+# nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
+# ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
+# mot nua he thong.
+SCHEMA_VERSION = 2026082301
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -29,6 +35,16 @@ TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_registry(role TEXT PRIMARY KEY, model_id TEXT NOT NULL, model_version TEXT, dim INTEGER, build_time TEXT, recorded_at TEXT NOT NULL, notes TEXT);
 CREATE TABLE IF NOT EXISTS file_state(path TEXT PRIMARY KEY, writer TEXT NOT NULL, size INTEGER NOT NULL, mtime_epoch REAL NOT NULL, line_count INTEGER NOT NULL, last_seen_at TEXT NOT NULL);
+-- Fix-AAK 2026-08-23 (Bug 4): chu ky NGUON cua file phai decode qua vision.
+-- Rieng bang, KHONG dung file_state: file_state co `path` la PRIMARY KEY don va
+-- chu so huu duy nhat cua no la clm_librarian_capture.update_file_state() (ghi
+-- qua ON CONFLICT(path) DO UPDATE). Dung chung PK do thi watcher va capture ghi
+-- de len nhau. Day khoa (source_path, zone) va chi clm_folder_watcher ghi.
+-- Ly do ton tai: vision decode KHONG tien dinh (do live: 1 PNG -> 102 row voi
+-- 102 sha256 khac nhau), nen so digest van ban da giai ma khong bao gio hoi tu.
+-- mtime+size la thu tien dinh duy nhat de biet nguon co that su doi hay khong.
+-- text_digest chi de audit/doi chieu, KHONG dung de quyet dinh skip.
+CREATE TABLE IF NOT EXISTS source_signature(source_path TEXT NOT NULL, zone TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, mtime_epoch REAL NOT NULL, text_digest TEXT, recorded_at TEXT NOT NULL, PRIMARY KEY(source_path, zone));
 CREATE TABLE IF NOT EXISTS raw_turns(id INTEGER PRIMARY KEY AUTOINCREMENT, writer TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT, source_path TEXT NOT NULL, source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, source_user_id TEXT, source_assistant_id TEXT, turn_index INTEGER NOT NULL DEFAULT 0, user_timestamp TEXT, assistant_timestamp TEXT, user_prompt TEXT NOT NULL DEFAULT '', assistant_response TEXT NOT NULL DEFAULT '', prompt_sha256 TEXT NOT NULL DEFAULT '', response_sha256 TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL UNIQUE, redacted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'captured', created_at TEXT NOT NULL, zone TEXT DEFAULT 'Z3', source_type TEXT DEFAULT 'manual', deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
 CREATE TABLE IF NOT EXISTS distilled_points(id INTEGER PRIMARY KEY AUTOINCREMENT, raw_turn_id INTEGER NOT NULL, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, point TEXT NOT NULL, point_type TEXT NOT NULL DEFAULT 'candidate', confidence REAL NOT NULL DEFAULT 0.5, evidence_snippet TEXT, verify_status TEXT NOT NULL DEFAULT 'pending', rag_indexed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, observation_count INTEGER NOT NULL DEFAULT 1, session_ids TEXT NOT NULL DEFAULT '[]', last_seen TEXT, tags TEXT NOT NULL DEFAULT '[]', aliases TEXT NOT NULL DEFAULT '[]', mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, suggested_subjects TEXT, qwen_verify_status TEXT, vector_eligible INTEGER NOT NULL DEFAULT 0, verify_source TEXT, qwen_score REAL, qwen_scored_at TEXT, migration_batch_id TEXT, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
 CREATE TABLE IF NOT EXISTS rag_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, writer TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', project TEXT, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, chunk_text TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', aliases_json TEXT NOT NULL DEFAULT '[]', source_path TEXT NOT NULL DEFAULT '', source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, token_estimate INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
