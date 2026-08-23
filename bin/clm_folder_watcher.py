@@ -227,18 +227,32 @@ def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS):
     return chunks
 
 
-def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None = None):
-    """Yield allowed text files and report any incomplete inventory loudly."""
+def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None = None,
+               filtered_out: set[str] | None = None):
+    """Yield allowed text files and report any incomplete inventory loudly.
+
+    Fix-AAE 2026-08-23 (Bug #13): `filtered_out` thu cac duong dan CON TREN DIA
+    ma bi loai vi CHINH SACH (qua size cap, anh khi vision off, access.log).
+    Truoc day chung roi khoi inventory khong dau vet, nen removal-detect trong
+    watch_folder() coi la "da bi xoa khoi dia" va soft-delete voi nhan sai
+    "folder_watcher: source file removed". Ext ngoai TEXT_EXT_ALLOWLIST va
+    .db/.bak/.pyc KHONG duoc dua vao day: chung chua bao gio thuoc pham vi
+    ingest, nen mot row cua chung trong DB dung la rac can don.
+    """
     errors = scan_errors if scan_errors is not None else []
 
     def _on_walk_error(exc: OSError) -> None:
         errors.append(f"walk error: {exc}")
 
+    def _filtered(p: Path) -> None:
+        if filtered_out is not None:
+            filtered_out.add(str(p))
+
     _skip_dead = _dead_run_dirs_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
         # Fix-4: prune in place so os.walk never descends into a dead-run tree at
-        # all - that is what keeps the 13239-file archive\...\_failed_runs dump off
+        # all - that is what keeps the 13239-file archive\\...\\_failed_runs dump off
         # an HDD instead of merely discarding it after the stat.
         dirnames[:] = [
             d for d in dirnames
@@ -248,16 +262,21 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             ext = os.path.splitext(fn)[1].lower()
             if ext not in TEXT_EXT_ALLOWLIST:
                 continue
-            # Image files only enter the inventory when vision ingest is enabled;
-            # otherwise the text-only pipeline ignores them (no empty rows).
-            if ext in IMAGE_EXT and not VISION_INGEST_ENABLED:
-                continue
             fp = Path(dirpath) / fn
             if fp.name == "librarian.db" or fp.suffix in (".db", ".db-wal", ".db-shm", ".bak", ".pyc"):
+                continue
+            # Image files only enter the inventory when vision ingest is enabled;
+            # otherwise the text-only pipeline ignores them (no empty rows).
+            # Fix-AAE: van la "filtered", khong phai "removed" - neu khong, mot
+            # cycle chay voi CLM_VISION_INGEST=0 se xoa sach anh da ingest va
+            # bat lai phai vision-describe lai tu dau (~283 s/anh).
+            if ext in IMAGE_EXT and not VISION_INGEST_ENABLED:
+                _filtered(fp)
                 continue
             # FixQ-2807: HTTP access logs (e.g. orchestrator_access.log) are pure request-line
             # noise - they flooded Z2 with 1371 captured junk turns. Never ingest them.
             if "access.log" in fn.lower():
+                _filtered(fp)
                 continue
             try:
                 st = fp.stat()
@@ -271,6 +290,9 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             else:
                 _cap_mb = MAX_FILE_MB
             if st.st_size > _cap_mb * 1024 * 1024:
+                # Fix-AAE: file vuot cap van TON TAI. Bang chung: orchestrator.log
+                # 8.18 MB bi soft-delete 2026-08-21T11:31:13 du dang duoc ghi.
+                _filtered(fp)
                 continue
             yield (str(fp), st.st_mtime, st.st_size)
         if not recursive:
@@ -1621,10 +1643,17 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # Permission/share/stat errors are not evidence that a source was removed.
         scan_errors: list[str] = []
         current_files = {}
+        # Fix-AAE (Bug #13): duong dan CON TREN DIA nhung bi walk_files loai vi
+        # chinh sach (size cap / vision off / access.log). Removal-detect phai bo
+        # qua chung, neu khong se gan nhan "source file removed" cho file dang song.
+        filtered_files: set[str] = set()
         for fp, mtime, size in walk_files(
-            Path(path), recursive=recursive_bool, scan_errors=scan_errors
+            Path(path), recursive=recursive_bool, scan_errors=scan_errors,
+            filtered_out=filtered_files,
         ):
             current_files[fp] = (mtime, size)
+        stats["filtered_kept"] = 0
+        stats["filtered_seen"] = len(filtered_files)
         stats["errors"].extend(scan_errors)
 
         # F021 fix (2026-07-11): commit in small batches. One implicit write
@@ -1717,11 +1746,28 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
 
         # Detect removals only after a complete inventory. A partial scan keeps
         # every prior row and fails loud for operator follow-up.
+        #
+        # Fix-AAE 2026-08-23 (Bug #13): "khong co trong current_files" KHONG dong
+        # nghia "da bi xoa khoi dia". walk_files() con loai file vi CHINH SACH:
+        # qua MAX_FILE_MB / MAX_PDF_MB / MAX_IMAGE_MB, anh khi CLM_VISION_INGEST=0,
+        # va *access.log*. Ba nhom nay van nam tren dia. Truoc fix nay chung bi
+        # soft_delete_source() gan nhan "folder_watcher: source file removed" -
+        # mot nhan SAI SU THAT. Bang chung do duoc: orchestrator.log (8.18 MB >
+        # cap 5 MB) ingest 2026-08-21T07:58:28 roi bi soft-delete 11:31:13 du
+        # dang duoc ghi lien tuc (mtime 08/23). Nang hon: tat vision mot cycle se
+        # xoa TOAN BO anh da ingest, roi bat lai phai vision-describe lai tu dau
+        # (~283 s/anh).
+        #
+        # filtered_files = con tren dia nhung bi policy loai. Giu nguyen row.
         if not scan_errors:
             for fp in list(db_state.keys()):
-                if fp not in current_files and not dry_run:
-                    stats["deleted"] += soft_delete_source(folder_db, fp, zone)
-                    _tick()
+                if fp in current_files or dry_run:
+                    continue
+                if fp in filtered_files:
+                    stats["filtered_kept"] += 1
+                    continue
+                stats["deleted"] += soft_delete_source(folder_db, fp, zone)
+                _tick()
 
         # TTL cleanup is also absence-driven and must not run on partial scans.
         if ttl and not dry_run and not scan_errors:
@@ -1980,6 +2026,7 @@ def main() -> int:
     total_inserted = 0
     total_deleted = 0
     total_ttl = 0
+    total_filtered_kept = 0    # Fix-AAE (Bug #13)
     main_db_path = Path(args.db)
     for row in rows:
         # Fix-AAD 2026-08-23 (Bug #12): het budget thi dung GIUA cac folder, khong
@@ -1995,6 +2042,9 @@ def main() -> int:
         total_inserted += r["inserted"]
         total_deleted += r["deleted"]
         total_ttl += r["ttl_purged"]
+        # Fix-AAE: so file duoc GIU lai vi bi policy loai (khong phai bi xoa khoi
+        # dia). >0 lien tuc o cung mot folder = co file vuot cap can chu y.
+        total_filtered_kept += int(r.get("filtered_kept") or 0)
 
     if not _budget_exhausted():
         auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
@@ -2023,6 +2073,7 @@ def main() -> int:
         "total_inserted": total_inserted,
         "total_deleted": total_deleted,
         "total_ttl_purged": total_ttl,
+        "total_filtered_kept": total_filtered_kept,
         "run_budget_sec": int(RUN_MAX_SEC),
         "run_elapsed_sec": int(time.time() - _RUN_T0),
         "budget_exhausted": bool(_budget_exhausted()),
