@@ -27,8 +27,8 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clm_qnight_common import (QNightJob, other_job_running, qpause_requested,  # noqa: E402
-                                DEFAULT_DB, DEFAULT_URL)
+from clm_qnight_common import (QNightJob, QNightYielded, other_job_running,  # noqa: E402
+                                qpause_requested, DEFAULT_DB, DEFAULT_URL)
 
 BUCKET = 100
 SUBJECTS = ("general-session-memory", "clau-mem/librarian", "assistant-response-capture",
@@ -261,17 +261,37 @@ def make_process_fn(url, clusters, job):
     def process(conn, cid):
         cands = []
         attempted = 0
+        skipped_dead = 0
         errors: list[str] = []
         paused = False
+        # Fix-AAB 2026-08-23: budget cua phase phai duoc ton trong GIUA cluster.
+        # Mot cluster = toi 100 diem x ~11.4s ~ 19 phut, nen neu chi kiem o bien
+        # cluster (run_clusters) thi phase co the vuot cap den 19 phut va bi
+        # watchdog SIGKILL - dung cai ma cap muon tranh. Dung khuon
+        # qpause_requested ngay duoi: break sach, cluster nay KHONG
+        # mark_processed nen lan sau lam lai tu dau.
+        cap_stop = False
         for pid in clusters.get(cid, []):
             if qpause_requested(job.pause_signal):
                 paused = True
                 job.log("QPause -> stop metadata inside cluster %s after %d records"
                         % (cid, attempted))
                 break
+            if job.cap_reached():
+                cap_stop = True
+                job.log("time cap -> stop metadata inside cluster %s after %d records"
+                        % (cid, attempted))
+                break
+            # Fix-B 2026-08-20: LOC deleted_at ngay tai day. build_clusters() loc
+            # deleted_at nhung snapshot id co the cu hang gio; row nay doc lai KHONG
+            # loc -> gui diem DA soft-delete cho model. Do dem 2026-08-19: bucket
+            # meta-b453 co 44 diem, live=0/dead=44, dp 45353 chet tu 19/08 van bi
+            # enrich -> 503 -> MODEL_REQUEST_FAILURES -> sap ca phase, lap 2330 lan.
             row = conn.execute("SELECT id,raw_turn_id,subject,point,evidence_snippet,tags "
-                               "FROM distilled_points WHERE id=?", (pid,)).fetchone()
+                               "FROM distilled_points WHERE id=? "
+                               "AND COALESCE(deleted_at,'')=''", (pid,)).fetchone()
             if not row:
+                skipped_dead += 1
                 continue
             attempted += 1
             failure = None
@@ -282,6 +302,13 @@ def make_process_fn(url, clusters, job):
                 failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
                 job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
+            # Fix-A 2026-08-20: nhip tim sau MOI diem (khong doi het cluster) de
+            # watchdog stale_kill_1800s khong giet job dang chay tot.
+            try:
+                job.heartbeat(current_cluster=str(cid), attempted=attempted,
+                              cluster_errors=len(errors))
+            except Exception:
+                pass
             if not res:
                 errors.append(failure or "invalid_model_response")
                 continue
@@ -307,17 +334,54 @@ def make_process_fn(url, clusters, job):
             cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
                           "tags": res["tags"], "confidence": res["confidence"]})
             job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
-        # Only a COMPLETE failure (every attempted point errored) fails the cluster; a few
-        # transient point failures are reported in the result but must not discard the
-        # points that did enrich nor mark the whole phase failed.
-        if errors and len(errors) >= attempted and not paused:
-            raise RuntimeError(
-                "MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
-                % (attempted, len(errors), errors[0])
-            )
+        if skipped_dead:
+            job.log("cluster %s: skip %d diem da soft-delete" % (cid, skipped_dead))
+        # Fix-B 2026-08-20: cluster loi KHONG con raise (raise -> run_clusters bat
+        # exception -> thoat CA job, 1 diem chet lam sap toan phase). Nay tra ve
+        # cluster_failed trong stats: run_clusters ghi nhan roi DI TIEP cluster sau.
+        cluster_failed = None
+        if errors and attempted and len(errors) >= attempted and not paused and not cap_stop:
+            cluster_failed = ("MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
+                              % (attempted, len(errors), errors[0]))
+            job.log("cluster %s FAILED (di tiep): %s" % (cid, cluster_failed))
         return cands, {"candidates": len(cands), "attempted": attempted,
-                       "errors": len(errors), "paused": paused}
+                       "errors": len(errors), "paused": paused,
+                       "stopped_by_cap": cap_stop,
+                       "skipped_dead": skipped_dead,
+                       "cluster_failed": cluster_failed}
     return process
+
+
+def _model_ready(url, timeout=8):
+    """Preflight: model o `url` co san sang nhan request khong?
+
+    Fix-D 2026-08-20: P1 metadata KHONG he kiem tra model truoc khi chay (qsleep
+    loop co 'model_alive' gate, P1 thi khong). Sang 20/08 llama-server :8088 dang
+    o trang thai 'Loading model' -> tra 503 cho MOI request, nhung P1 van vao
+    vong lap va goi enrich_one cho tung diem; moi diem lai qua
+    _fetch_with_transient_retry 5 lan x backoff <=12s ~ 30s. Ket qua: 2330 dong
+    'enrich err ... 503' trong metadata.log, chay 7 tieng, khong ra mot candidate
+    nao. Preflight nay bien 7 tieng vo ich thanh mot lan skip trong 8 giay.
+
+    Tra ve (ready: bool, reason: str). Dung /v1/models tren cung host:port voi
+    url chat de khong doan sai endpoint.
+    """
+    try:
+        base = url.split("/v1/")[0] if "/v1/" in url else url.rstrip("/")
+        probe = base.rstrip("/") + "/v1/models"
+        with _u.urlopen(probe, timeout=timeout) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return True, ""
+            return False, "http_%s" % getattr(resp, "status", "?")
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = (exc.read() or b"")[:160].decode("utf-8", "replace")
+        except Exception:
+            pass
+        return False, "http_%s %s" % (exc.code, detail.strip())
+    except Exception as exc:
+        return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
 
 
 def main():
@@ -331,6 +395,16 @@ def main():
     if busy:
         print(json.dumps({"ok": False, "skipped": "job_running:%s" % busy}))
         return
+    # Fix-D 2026-08-20: gate model TRUOC khi build_clusters/enrich. ok=True vi day
+    # la skip co ly do (model chua len), khong phai loi logic cua phase; runner se
+    # thay incomplete=True + remaining>0 nen se chay lai lan sau.
+    _ready, _why = _model_ready(args.model_url)
+    if not _ready:
+        print(json.dumps({"ok": True, "candidates": 0,
+                          "skipped": "model_not_ready", "reason": _why,
+                          "model_url": args.model_url,
+                          "drained": False, "incomplete": True}, ensure_ascii=False))
+        return
     clusters = build_clusters(args.db, args.limit)
     if not clusters:
         print(json.dumps({"ok": True, "candidates": 0, "note": "no work",
@@ -343,6 +417,13 @@ def main():
         res["remaining"] = remaining
         res["drained"] = remaining == 0
         res["incomplete"] = bool(remaining)
+    except QNightYielded as y:
+        # Fix-Y 2026-08-21: guard #1 o tren da chay TU LAU (truoc _model_ready va
+        # build_clusters), nen mot job khac co the da claim trong khoang do.
+        # run_clusters claim-then-verify phat hien va nhuong. Day KHONG phai loi:
+        # in dung khuon skip cua guard #1 de runner coi la "chay lai lan sau".
+        res = {"ok": False, "skipped": "job_running:%s" % y.racer,
+               "race_lost_after_claim": True, "incomplete": True}
     finally:
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))

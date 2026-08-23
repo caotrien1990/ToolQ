@@ -60,6 +60,22 @@ MAX_IMAGE_MB = 20.0
 VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "1").strip().lower() in ("1", "true", "on", "yes")
 VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
 VISION_PDF_DPI = 150
+# Fix-AAD 2026-08-23 (Bug #12): TRAN THOI GIAN cho MOT run watcher.
+# Watcher giu q_runlock_folder_watcher.lock ca run, va qnight coi lock con song la
+# busy vinh vien (Fix-W, co ly), nen mot run dai = qtask p1..p4 khong chay. Vision
+# lam mot run dai vo han: ~165 s/anh x 351 anh trong Z6 = 16 gio. Tran nay bien
+# "watcher chay den khi xong" thanh "watcher chay 30 phut roi nha lock", con lai
+# de cycle sau (task ClaudeMemLibrarianFolderWatch chay moi 10 phut).
+# 1800s: du cho ~11 anh/run va nho hon 2h yield-max cua Fix-O mot bac ro rang.
+RUN_MAX_SEC = float(os.environ.get("CLM_WATCHER_RUN_MAX_SEC") or 1800)
+_RUN_T0 = time.time()
+
+
+def _budget_exhausted() -> bool:
+    """True khi run nay da tieu het RUN_MAX_SEC. 0/am = tat tran (test, backfill)."""
+    return RUN_MAX_SEC > 0 and (time.time() - _RUN_T0) >= RUN_MAX_SEC
+
+
 # PDF vision-augment (2026-08-18): a page WITH a text layer still loses all its
 # purely-graphic content (logo shapes, colour swatches, photos, diagrams). A text
 # page whose extracted text is SHORTER than VISION_PDF_AUGMENT_MAX_CHARS is ALSO
@@ -98,6 +114,34 @@ SKIP_DIRS = {
     ".venv", "site-packages", "dist", "build", ".tox", ".mypy_cache",
     ".pytest_cache", ".ruff_cache",
 }
+# Fix-4 (2026-08-20): dead-run artifact dirs. SKIP_DIRS above is about BUILD
+# output; this set is about RUNS THAT ALREADY FAILED - failed-run dumps, reject
+# piles, scratch trees. toolQ la thu thu tra loi, khong phai kho chua: mot lan
+# chay that bai hom 2026-08-02 khong con la tri thuc, no chi lam loang RAG va
+# ton embed budget.
+#
+# Do thuc te 2026-08-20 trong librarian.db (probe_junkdir): quy tac theo TEN
+# THU MUC nay khop 14062 raw_turns va TAT CA deu thuoc Z5 - zero collateral tren
+# Z1/Z2/Z3/Z4/Z6. Chi tiet: '_failed_runs' 11167 row (archive\campaign_qsleep_
+# failed_20260802T082531Z), '_failed' 2895 row (qsleep\runs\_failed).
+#
+# CO Y KHONG chan ten "archive": 33 row con lai duoi archive\cleanup-20260730\
+# la ban luu file that (manifest.json, bin\*.py) - do la lich su co ich, khac
+# han mot dong log cua run chet. Chan theo dau hieu "da that bai" chu khong chan
+# theo "da cu".
+#
+# Tat bang CLM_SKIP_DEAD_RUN_DIRS=0 neu can ingest lai ca cay failed-run.
+DEAD_RUN_DIRS = {
+    "_failed", "_failed_runs", "_rejected", "_trash", "_scratch",
+}
+
+
+def _dead_run_dirs_enabled() -> bool:
+    """CLM_SKIP_DEAD_RUN_DIRS feature flag (lazy env, default ON)."""
+    return os.environ.get("CLM_SKIP_DEAD_RUN_DIRS", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
 MAX_FILE_MB = 5.0
 
 
@@ -190,8 +234,16 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
     def _on_walk_error(exc: OSError) -> None:
         errors.append(f"walk error: {exc}")
 
+    _skip_dead = _dead_run_dirs_enabled()
+    _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        # Fix-4: prune in place so os.walk never descends into a dead-run tree at
+        # all - that is what keeps the 13239-file archive\...\_failed_runs dump off
+        # an HDD instead of merely discarding it after the stat.
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _blocked and d.lower() not in _blocked and not d.startswith(".")
+        ]
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
             if ext not in TEXT_EXT_ALLOWLIST:
@@ -487,6 +539,541 @@ def ingest_file(
     return inserted
 
 
+def hard_purge_dead(conn: sqlite3.Connection, missing_grace_days: int | None = None) -> dict:
+    """Hard-DELETE row da soft-delete (toolQ = thu thu tra loi + backup memory ngan).
+
+    Phan loai theo deleted_reason (Fix-2b 2026-08-20):
+      - REPLACE/stale (reason chua 'chunk changed'): ban moi da ingest ngay trong
+        cung scan -> khong can giu ban cu -> PURGE NGAY (thoi gian thuc).
+      - MISSING (file removed / TTL expired): giu lam backup ngan roi purge sau
+        missing_grace_days (mac dinh 5 ngay, env CLM_HARD_PURGE_MISSING_DAYS).
+      - reason khac (purge tay boi actor khac): giu grace missing de an toan.
+
+    Fix-2c 2026-08-20: watcher chay PRAGMA foreign_keys=ON (F026) nen ban dau tien
+    xoa parent truoc child -> 'FOREIGN KEY constraint failed', purge khong bao gio
+    chay. Nay xoa dung thu tu la->goc (grandchild -> child -> raw_turns) va phu het
+    bang con: vector_chunks_semantic, memory_tags, qwen_semantic_scores,
+    query_feedback. Batch 400 id/lan de khong vuot gioi han SQL variable.
+    Toan bo trong 1 savepoint: FK fail -> rollback sach, khong de DB nua voi."""
+    if missing_grace_days is None:
+        try:
+            missing_grace_days = int(os.environ.get("CLM_HARD_PURGE_MISSING_DAYS", "5"))
+        except Exception:
+            missing_grace_days = 5
+    missing_cutoff = f"-{int(missing_grace_days)} days"
+    stats: dict[str, int] = {}
+    try:
+        # REPLACE/stale: purge ngay (bat ky deleted_at nao).
+        dead = [int(r[0]) for r in conn.execute(
+            "SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL "
+            "AND deleted_reason LIKE '%chunk changed%'").fetchall()]
+        # MISSING/khac: chi purge khi da qua grace ngay.
+        dead += [int(r[0]) for r in conn.execute(
+            "SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL "
+            "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
+            "AND datetime(deleted_at) < datetime('now', ?)", (missing_cutoff,)).fetchall()]
+    except sqlite3.OperationalError:
+        return {"total": 0}
+    dead = sorted(set(dead))
+    if not dead:
+        return {"total": 0}
+
+    def _bump(key: str, n: int) -> None:
+        if n and n > 0:
+            stats[key] = stats.get(key, 0) + n
+
+    def _batches(ids: list[int], size: int = 400):
+        for i in range(0, len(ids), size):
+            yield ids[i:i + size]
+
+    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
+        """DELETE tbl WHERE col IN ids, theo batch; bo qua bang/cot khong ton tai."""
+        for part in _batches(ids):
+            qm = ",".join("?" * len(part))
+            try:
+                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
+                _bump(key or tbl, cur.rowcount)
+            except sqlite3.OperationalError:
+                return
+
+    conn.execute("SAVEPOINT folder_watcher_hard_purge")
+    try:
+        # 0) Thu id derived se bi xoa, de don grandchild truoc.
+        point_ids: list[int] = []
+        chunk_ids: list[int] = []
+        for part in _batches(dead):
+            qm = ",".join("?" * len(part))
+            try:
+                point_ids += [int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({qm})", part)]
+            except sqlite3.OperationalError:
+                pass
+            try:
+                chunk_ids += [int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({qm})", part)]
+            except sqlite3.OperationalError:
+                pass
+        if point_ids:
+            for part in _batches(sorted(set(point_ids))):
+                qm = ",".join("?" * len(part))
+                try:
+                    chunk_ids += [int(r[0]) for r in conn.execute(
+                        f"SELECT id FROM rag_chunks WHERE point_id IN ({qm})", part)]
+                except sqlite3.OperationalError:
+                    pass
+        point_ids = sorted(set(point_ids))
+        chunk_ids = sorted(set(chunk_ids))
+
+        # 1) Grandchild cua rag_chunks: vector_chunks* (chunk_id) + FTS.
+        if chunk_ids:
+            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                _del(tbl, "chunk_id", chunk_ids)
+            _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+
+        # 2) Con cua distilled_points (point_id / distilled_point_id).
+        if point_ids:
+            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                        "memory_tags"):
+                _del(tbl, "point_id", point_ids)
+            for tbl in ("qwen_semantic_scores", "query_feedback"):
+                _del(tbl, "distilled_point_id", point_ids)
+
+        # 3) Con truc tiep cua raw_turns (raw_turn_id).
+        for tbl in ("vector_chunks", "vector_chunks_v2", "memory_tags", "zone_index"):
+            _del(tbl, "raw_turn_id", dead)
+
+        # 4) rag_chunks roi distilled_points (parent cua nhom tren).
+        if chunk_ids:
+            _del("rag_chunks", "id", chunk_ids)
+        _del("rag_chunks", "raw_turn_id", dead)
+        if point_ids:
+            _del("distilled_points", "id", point_ids)
+        _del("distilled_points", "raw_turn_id", dead)
+
+        # 5) Cuoi cung: raw_turns.
+        _del("raw_turns", "id", dead)
+        conn.execute("RELEASE SAVEPOINT folder_watcher_hard_purge")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_hard_purge")
+        conn.execute("RELEASE SAVEPOINT folder_watcher_hard_purge")
+        raise
+    stats["total"] = stats.get("raw_turns", 0)
+    return stats
+
+
+def hard_purge_skipped_derived(conn: sqlite3.Connection) -> dict:
+    """Purge derived rows behind a raw_turn that distill REJECTED (status='skipped').
+
+    Fix-3 (2026-08-20), tra loi truc tiep cho "hard purge o distill thi db hard
+    purge theo". clm_librarian_distill.py co 2 duong tu choi mot raw turn:
+      - code-dump reject  (_turn_is_code_dump -> status='skipped')
+      - khong rut duoc point nao (distill_turn tra ve [] -> status='skipped')
+    Ca hai chi UPDATE status, KHONG set deleted_at. hard_purge_dead() lai loc
+    bang `deleted_at IS NOT NULL`, nen no khong bao gio nhin thay nhom nay =>
+    rac o lai vinh vien. Do thuc te 2026-08-20 trong librarian.db: 575 raw_turns
+    status='skipped' ma van con 251 distilled_points + 251 rag_chunks + 177
+    vector_chunks_semantic SONG - retrieval van tra ve dung thu tri thuc ma
+    distill da phan la rac.
+
+    Vi sao GIU raw_turns lai (khac hard_purge_dead - no xoa den tan raw_turns):
+    raw_turns.content_hash la UNIQUE va la tombstone DUY NHAT chan re-ingest.
+    Xoa raw_turns thi vong scan sau walk_files() gap lai dung file do, ingest lai,
+    distill lai reject -> churn vo han tren HDD. Vay: purge sach moi thu phai sinh
+    (point / chunk / vector / fts / tag / score), giu lai raw_turns nhu mot bia mo
+    re. Idempotent: sau lan dau moi scan sau khong tim thay gi.
+
+    Thu tu xoa la->goc giong hard_purge_dead vi watcher chay PRAGMA
+    foreign_keys=ON (F026); nguoc thu tu se 'FOREIGN KEY constraint failed'.
+    """
+    stats: dict[str, int] = {}
+    try:
+        skipped = [int(r[0]) for r in conn.execute(
+            "SELECT id FROM raw_turns WHERE status='skipped' AND deleted_at IS NULL"
+        ).fetchall()]
+    except sqlite3.OperationalError:
+        return {"total": 0}
+    if not skipped:
+        return {"total": 0}
+
+    def _bump(key: str, n: int) -> None:
+        if n and n > 0:
+            stats[key] = stats.get(key, 0) + n
+
+    def _batches(ids: list[int], size: int = 400):
+        for i in range(0, len(ids), size):
+            yield ids[i:i + size]
+
+    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
+        for part in _batches(ids):
+            qm = ",".join("?" * len(part))
+            try:
+                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
+                _bump(key or tbl, cur.rowcount)
+            except sqlite3.OperationalError:
+                return
+
+    conn.execute("SAVEPOINT folder_watcher_purge_skipped")
+    try:
+        point_ids: list[int] = []
+        chunk_ids: list[int] = []
+        for part in _batches(skipped):
+            qm = ",".join("?" * len(part))
+            try:
+                point_ids += [int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({qm})", part)]
+            except sqlite3.OperationalError:
+                pass
+            try:
+                chunk_ids += [int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({qm})", part)]
+            except sqlite3.OperationalError:
+                pass
+        if point_ids:
+            for part in _batches(sorted(set(point_ids))):
+                qm = ",".join("?" * len(part))
+                try:
+                    chunk_ids += [int(r[0]) for r in conn.execute(
+                        f"SELECT id FROM rag_chunks WHERE point_id IN ({qm})", part)]
+                except sqlite3.OperationalError:
+                    pass
+        point_ids = sorted(set(point_ids))
+        chunk_ids = sorted(set(chunk_ids))
+        if not point_ids and not chunk_ids:
+            conn.execute("RELEASE SAVEPOINT folder_watcher_purge_skipped")
+            return {"total": 0}
+
+        if chunk_ids:
+            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                _del(tbl, "chunk_id", chunk_ids)
+            _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+        if point_ids:
+            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                        "memory_tags"):
+                _del(tbl, "point_id", point_ids)
+            for tbl in ("qwen_semantic_scores", "query_feedback"):
+                _del(tbl, "distilled_point_id", point_ids)
+        for tbl in ("vector_chunks", "vector_chunks_v2", "memory_tags"):
+            _del(tbl, "raw_turn_id", skipped)
+        if chunk_ids:
+            _del("rag_chunks", "id", chunk_ids)
+        _del("rag_chunks", "raw_turn_id", skipped)
+        if point_ids:
+            _del("distilled_points", "id", point_ids)
+        _del("distilled_points", "raw_turn_id", skipped)
+        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_skipped")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_skipped")
+        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_skipped")
+        raise
+    stats["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
+    return stats
+
+
+def hard_purge_orphan_soft_deleted(conn: sqlite3.Connection,
+                                   grace_days: int | None = None) -> dict:
+    """Purge derived rows soft-deleted by ANOTHER actor while raw_turns stays live.
+
+    Fix-5 (2026-08-20) - Gap-3. hard_purge_dead() only ever enters on
+    raw_turns.deleted_at IS NOT NULL, and hard_purge_skipped_derived() only on
+    status='skipped'. A rag_chunk / distilled_point that some other actor retired
+    on its own verdict - dedup, too-short, too-old, corrupt - while its raw turn
+    stayed live is therefore unreachable by every purge in this file. It sits
+    soft-deleted forever, still paying for its row and its vector.
+
+    Do 2026-08-20 tren librarian.db: 843 rag_chunks + 1090 distilled_points +
+    616 vector_chunks_semantic dung o trang thai nay, cu nhat tu 2026-08-04.
+    deleted_by: 'apply_all' (dedup_parent_removed 695/902, 'old >30d obs<2'
+    83/88, 'too short (<15)' 62/63, low-confidence 2, filler 1) va
+    'clau_campaign' (corrupt_replacement_char 34). ZERO row la folder_watcher.
+
+    deleted_by='folder_watcher' bi LOAI TRU CO Y: revive_derived() hoi sinh dung
+    nhung row do khi replace_file_atomic() re-ingest text byte-identical, nen
+    purge chung se bat QNight distil lai cung mot chunk. Soft-delete cua moi
+    actor khac la mot phan quyet, khong phai trang thai trung gian.
+
+    An toan FK: chi purge distilled_point nao KHONG con rag_chunks nao ngoai tap
+    chunk_ids tro vao (mot chunk con song van giu point cua no). Grace
+    CLM_PURGE_ORPHAN_DERIVED_DAYS (mac dinh 5 ngay) de mot phan quyet vua ra con
+    kip dao nguoc bang tay. raw_turns KHONG bao gio bi cham o day."""
+    if grace_days is None:
+        try:
+            grace_days = int(os.environ.get("CLM_PURGE_ORPHAN_DERIVED_DAYS", "5"))
+        except Exception:
+            grace_days = 5
+    cutoff = f"-{int(grace_days)} days"
+    stats: dict[str, int] = {}
+
+    def _bump(key: str, n: int) -> None:
+        if n and n > 0:
+            stats[key] = stats.get(key, 0) + n
+
+    def _batches(ids: list[int], size: int = 400):
+        for i in range(0, len(ids), size):
+            yield ids[i:i + size]
+
+    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
+        if not ids:
+            return
+        for part in _batches(ids):
+            qm = ",".join("?" * len(part))
+            try:
+                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
+                _bump(key or tbl, cur.rowcount)
+            except sqlite3.OperationalError:
+                return
+
+    _orphan = (" AND {t}.deleted_at IS NOT NULL"
+               " AND ({t}.deleted_by IS NULL OR {t}.deleted_by <> 'folder_watcher')"
+               " AND datetime({t}.deleted_at) < datetime('now', ?)")
+    try:
+        chunk_ids = [int(r[0]) for r in conn.execute(
+            "SELECT ch.id FROM rag_chunks ch JOIN raw_turns rt ON rt.id=ch.raw_turn_id "
+            "WHERE rt.deleted_at IS NULL" + _orphan.format(t="ch"), (cutoff,)).fetchall()]
+        point_ids = [int(r[0]) for r in conn.execute(
+            "SELECT dp.id FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+            "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp"), (cutoff,)).fetchall()]
+    except sqlite3.OperationalError:
+        return {"total": 0}
+    if not chunk_ids and not point_ids:
+        return {"total": 0}
+
+    # FK guard: giu lai point nao con mot rag_chunks khac (khong nam trong
+    # chunk_ids) tro vao - xoa no se lam FK constraint failed va rollback ca lo.
+    if point_ids:
+        cset = set(chunk_ids)
+        pset = set(point_ids)
+        keep: set[int] = set()
+        for part in _batches(sorted(pset)):
+            qm = ",".join("?" * len(part))
+            try:
+                for pid, cid in conn.execute(
+                        f"SELECT point_id, id FROM rag_chunks WHERE point_id IN ({qm})", part):
+                    if pid is not None and int(cid) not in cset:
+                        keep.add(int(pid))
+            except sqlite3.OperationalError:
+                keep |= pset
+                break
+        point_ids = sorted(pset - keep)
+        if keep:
+            stats["points_kept_referenced"] = len(keep)
+
+    conn.execute("SAVEPOINT folder_watcher_purge_orphan")
+    try:
+        if chunk_ids:
+            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                _del(tbl, "chunk_id", chunk_ids)
+            _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+            _del("rag_chunks", "id", chunk_ids)
+        if point_ids:
+            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                        "memory_tags"):
+                _del(tbl, "point_id", point_ids)
+            for tbl in ("qwen_semantic_scores", "query_feedback"):
+                _del(tbl, "distilled_point_id", point_ids)
+            _del("distilled_points", "id", point_ids)
+        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_orphan")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_orphan")
+        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_orphan")
+        raise
+    stats["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
+    return stats
+
+
+def hard_purge_dead_run_derived(conn: sqlite3.Connection) -> dict:
+    """Retire derived rows whose source file lives in a dead-run directory.
+
+    Fix-6 (2026-08-20) - Gap-4, va la cau tra loi cho "Q phai tu clean rac".
+    Ba purge truoc do deu KHONG voi toi duoc loai rac nay:
+      hard_purge_dead()            vao bang raw_turns.deleted_at IS NOT NULL
+      hard_purge_skipped_derived() vao bang status='skipped'
+      hard_purge_orphan_...()      vao bang derived.deleted_at IS NOT NULL
+    Rac _failed_runs thi raw_turn SONG, status='captured'/'distilled', va derived
+    LIVE 100% - khong cua nao mo. Do 2026-08-20: 15785 raw_turns (11167
+    _failed_runs + 4618 _failed) sinh 92847 rag_chunks + 92847 distilled_points,
+    tat ca live. Toan bo vao DB trong DUNG mot gio 13:xx UTC, truoc khi Fix-4 kip
+    len - Fix-4 chi chan duong VAO (0 capture moi sau 13:50 UTC), khong don duoc
+    cai da lot.
+
+    Vi sao phai co ham nay chu khong xoa tay mot lan: distill van dang nhai 7308
+    raw_turns backlog, moi cycle 10 phut sinh ~10000 chunk moi tu chinh dong rac
+    ay, va moi chunk la mot viec embed. Do 2026-08-20: 97064 live chunk chua co
+    vector, 81090 trong so do la _failed_runs -> ~84% hang doi embed la rac. Xoa
+    tay chi sach mot lan roi lai day len; ham nay chay moi scan nen no tu can.
+
+    Nguon su that DUY NHAT la DEAD_RUN_DIRS - cung tap ma walk_files() dung de
+    prune. Khong hardcode duong dan thu hai: them mot ten vao DEAD_RUN_DIRS la ca
+    ingress (Fix-4) va cleanup (Fix-6) doi theo cung luc, khong bao gio lech nhau.
+
+    Khop theo SEGMENT, khong phai substring: pattern la BS + ten + BS tren ban sao
+    duong dan da boc hai dau. Do do file ledger THAT 'qsleep_failed_groups.jsonl'
+    duoc THA, du ten no co chua '_failed'. Do 2026-08-20:
+    substring match an oan dung 88 row nay; segment match = 15785, khop chinh xac
+    con so Python tinh duoc, va Z5-only (zero collateral tren Z1/Z2/Z3/Z4/Z6).
+
+    raw_turns KHONG bao gio bi xoa o day: content_hash UNIQUE la tombstone duy
+    nhat chan re-ingest. Thay vi xoa, danh status='skipped' - dung trang thai ma
+    distill dung cho rac - nen tu lan sau hard_purge_skipped_derived() (Fix-3) tu
+    nhan tiep, va distill khong con chon chung de nhai nua.
+
+    Tat bang CLM_PURGE_DEAD_RUN_DERIVED=0 (mac dinh ON, di cung Fix-4)."""
+    if os.environ.get("CLM_PURGE_DEAD_RUN_DERIVED", "1").strip().lower() in (
+            "0", "false", "off", "no"):
+        return {"total": 0, "disabled": True}
+    if not _dead_run_dirs_enabled():
+        # Fix-4 dang tat -> nguoi goi CO Y muon ingest lai cay failed-run. Don o
+        # day se dau lai chinh y do ay, nen im lang khong lam gi.
+        return {"total": 0, "skipped_ingress_off": True}
+
+    stats: dict[str, int] = {}
+    # Fix-7b: ly do dung som la mot chuoi, khong phai counter. Giu rieng o day
+    # de stats van la dict[str, int] thuan - _bump()/stats.get()+0 o duoi cong
+    # so, va mot union int|str se lam ca ba phep cong do khong con kiem tra duoc.
+    stopped_early: str | None = None
+    _bs = chr(92)
+    # Boc ca hai dau va doi / thanh \ de mot segment o dau/cuoi duong dan van co
+    # delimiter hai ben - neu khong, path bat dau bang '_failed\...' se truot.
+    _norm = ("('" + _bs + "' || replace(lower(rt.source_path), '/', '"
+             + _bs + "') || '" + _bs + "')")
+    _seg = " OR ".join("instr(" + _norm + ", ?)>0" for _ in DEAD_RUN_DIRS)
+    _pats = [_bs + d.lower() + _bs for d in sorted(DEAD_RUN_DIRS)]
+    _where = ("rt.source_type='file' AND rt.deleted_at IS NULL AND (" + _seg + ")")
+
+    def _batches(seq, size: int = 400):
+        for i in range(0, len(seq), size):
+            yield seq[i:i + size]
+
+    def _bump(key: str, n: int) -> None:
+        if n:
+            stats[key] = stats.get(key, 0) + n
+
+    try:
+        rt_ids = [int(r[0]) for r in conn.execute(
+            "SELECT rt.id FROM raw_turns rt WHERE " + _where, _pats).fetchall()]
+    except sqlite3.OperationalError:
+        return {"total": 0}
+    if not rt_ids:
+        return {"total": 0}
+
+    def _ids_for(tbl: str, rt_part: list[int]) -> list[int]:
+        """Live derived ids for ONE batch of raw_turn ids (Fix-7b: per-batch, so the
+        selection no longer materialises 191k ids before the first delete)."""
+        out: list[int] = []
+        for part in _batches(rt_part):
+            qm = ",".join("?" * len(part))
+            try:
+                out += [int(r[0]) for r in conn.execute(
+                    "SELECT id FROM " + tbl + " WHERE deleted_at IS NULL"
+                    " AND raw_turn_id IN (" + qm + ")", part).fetchall()]
+            except sqlite3.OperationalError:
+                return out
+        return out
+
+    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
+        """DELETE tbl WHERE col IN ids, theo batch.
+
+        Fix-7b: "bang khong ton tai" va "database is locked" la HAI viec khac nhau,
+        du sqlite3 nem cung mot OperationalError. qwen_semantic_scores va
+        query_feedback khong co trong moi schema, nen bo qua chung la dung. Nhung
+        lock thi PHAI noi len de vong lo ngoai rollback lo do va dung lai - neu
+        nuot ca hai (nhu ban dau) thi mot bang thieu se giet ca purge, va do dung
+        la loi verify_fix7b H1/H4 bat duoc: purge chi xoa 1 lo roi bao stopped_early.
+        """
+        if not ids:
+            return
+        for part in _batches(ids):
+            qm = ",".join("?" * len(part))
+            try:
+                cur = conn.execute(
+                    "DELETE FROM " + tbl + " WHERE " + col + " IN (" + qm + ")", part)
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc) or "no such column" in str(exc):
+                    return
+                raise
+            _bump(key or tbl, cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0)
+
+    now = utc_now()
+    # Fix-7b (2026-08-20): CHIA LO, khong mot savepoint khong lo.
+    #
+    # Ban dau ca ham nay nam trong DUNG mot SAVEPOINT. Do that 23:28-23:40 khi lan
+    # dau chay tren backlog tich 93h: 191568 chunk + 191568 point => ~640s CPU va
+    # WAL phinh 305MB, va vi WAL chi cho MOT writer, run watcher tiep theo chet ngay
+    # o ensure_schema voi "database is locked". Mot transaction cang dai thi cang
+    # nhieu tien trinh khac bi chan - va Q chay 24/24 nen "khong bao gio nhanh nhung
+    # phai on dinh" (Anh) co nghia la KHONG duoc giu lock lau.
+    #
+    # Nen: moi LO raw_turns (mac dinh 2000) la mot savepoint rieng, commit ngay sau
+    # do. Lo nao loi thi ROLLBACK dung lo ay va dung lai, cac lo truoc DA commit nen
+    # cong viec khong mat. Dieu nay an toan vi cac lo doc lap nhau: lo N chi xoa
+    # derived cua chinh rt_ids trong lo N, khong doc gi tu lo khac. Xoa nua roi dung
+    # giua duong khong tao trang thai xau - raw_turn con lai chi don gian la se duoc
+    # don o cycle sau, va cycle sau chay sau 10 phut.
+    #
+    # FK order trong tung lo van la leaf -> root (F026), khong doi.
+    RT_BATCH = 2000
+    for rt_part in _batches(rt_ids, RT_BATCH):
+        # Snapshot de rollback counter cung voi rollback DB (xem except ben duoi).
+        _snap = dict(stats)
+        chunk_ids = _ids_for("rag_chunks", rt_part)
+        point_ids = _ids_for("distilled_points", rt_part)
+        conn.execute("SAVEPOINT folder_watcher_purge_deadrun")
+        try:
+            if chunk_ids:
+                for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                    _del(tbl, "chunk_id", chunk_ids)
+                _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+                _del("rag_chunks", "id", chunk_ids)
+            if point_ids:
+                for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                            "memory_tags"):
+                    _del(tbl, "point_id", point_ids)
+                for tbl in ("qwen_semantic_scores", "query_feedback"):
+                    _del(tbl, "distilled_point_id", point_ids)
+                _del("distilled_points", "id", point_ids)
+            # Tombstone: giu raw_turns, chi doi status. 'skipped' la trang thai distill
+            # dung cho rac, nen Fix-3 nhan tiep tu lan sau va distill khong chon lai.
+            marked = 0
+            for part in _batches(rt_part):
+                qm = ",".join("?" * len(part))
+                cur = conn.execute(
+                    "UPDATE raw_turns SET status='skipped',"
+                    " deleted_reason=COALESCE(deleted_reason,?)"
+                    " WHERE status<>'skipped' AND id IN (" + qm + ")",
+                    ["folder_watcher: dead-run dir (Fix-6) " + now] + list(part))
+                if cur.rowcount and cur.rowcount > 0:
+                    marked += cur.rowcount
+            if marked:
+                stats["raw_turns_marked_skipped"] = (
+                    stats.get("raw_turns_marked_skipped", 0) + marked)
+            conn.execute("RELEASE SAVEPOINT folder_watcher_purge_deadrun")
+            conn.commit()
+        except sqlite3.OperationalError as _lock:
+            # Lock/busy la binh thuong khi Q chay 24/24: nhuong lai, cycle sau don
+            # tiep. Cac lo da commit van con.
+            #
+            # Fix-7b: phai HOAN LAI counter cua lo bi huy. _bump() da cong vao stats
+            # truoc khi biet lo nay se rollback, nen neu khong tra lai thi ham bao
+            # "da xoa N" trong khi DB khong xoa gi - operator doc log se tin la sach.
+            stats.clear()
+            stats.update(_snap)
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_deadrun")
+                conn.execute("RELEASE SAVEPOINT folder_watcher_purge_deadrun")
+            except sqlite3.OperationalError:
+                pass
+            stopped_early = str(_lock)[:80]
+            break
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_deadrun")
+            conn.execute("RELEASE SAVEPOINT folder_watcher_purge_deadrun")
+            raise
+    out: dict[str, int | str] = dict(stats)
+    out["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
+    if stopped_early is not None:
+        out["stopped_early"] = stopped_early
+    return out
+
+
 def reconcile_orphans(conn: sqlite3.Connection, reason: str = "folder_watcher: orphan of deleted raw_turn") -> dict:
     """Soft-delete derived rows whose raw_turn is already deleted.
 
@@ -633,18 +1220,117 @@ def replace_file_atomic(
     project: str,
     content: str,
 ) -> int:
-    """Replace one source inside a savepoint so its old rows survive failures."""
+    """Incremental replace (Fix-1 2026-08-20): chi distill lai chunk THAY DOI.
+
+    Cu: soft-delete het chunk cua file roi ingest lai -> QNight phai distill lai TOAN BO
+    du chi doi 1 dong (con lam shift turn_index -> content_hash doi hang loat). Moi:
+    so tung chunk theo prompt_sha256 (hash rieng NOI DUNG chunk, khong kem idx):
+      - chunk trung prompt_sha con song -> GIU NGUYEN row + distilled (chi update idx/line).
+      - chunk moi (prompt_sha chua co) -> INSERT (se duoc distill sau).
+      - chunk cu khong con trong ban moi -> soft-delete (cascade distilled/rag).
+    Tat ca trong 1 savepoint. Returns so chunk moi insert."""
     conn.execute("SAVEPOINT folder_watcher_replace")
     try:
-        soft_delete_source(conn, path, zone)
-        inserted = ingest_file(conn, path, zone, subzone, project, content=content)
+        # D1 code-dump gate: neu ban moi la code-dump, giu nguyen hanh vi cu (khong doi).
+        reject_reason = _code_dump_filter_reason("A", path, content)
+        if reject_reason is not None:
+            _record_code_dump_reject(conn, path, zone, reject_reason)
+            conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
+            return 0
+        new_chunks = chunk_text(content)
+        ts = utc_now()
+        session_id = f"watch-{hashlib.md5(path.encode()).hexdigest()[:12]}"
+        # prompt_sha -> (chunk, ls, le, idx) cho ban moi.
+        new_by_sha = {}
+        for idx, (chunk, ls, le) in enumerate(new_chunks):
+            psha = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+            new_by_sha.setdefault(psha, (chunk, ls, le, idx))
+        # Cac raw_turns LIVE cua source nay: prompt_sha256 -> (id, idx).
+        where = "source_path=? AND deleted_at IS NULL"
+        params = [path]
+        try:
+            if _has_column(conn, "raw_turns", "source_type"):
+                where += " AND source_type='file'"
+        except Exception:
+            pass
+        if zone is None:
+            where += " AND zone IS NULL"
+        else:
+            where += " AND zone=?"
+            params.append(zone)
+        live = {}
+        for rid, psha, tidx in conn.execute(
+            "SELECT id, prompt_sha256, turn_index FROM raw_turns WHERE " + where, params
+        ).fetchall():
+            live[psha] = (int(rid), tidx)
+        # 1) Chunk cu khong con -> soft-delete (cascade downstream).
+        stale_ids = [rid for psha, (rid, _t) in live.items() if psha not in new_by_sha]
+        if stale_ids:
+            soft_delete_subtree(conn, raw_turn_ids=stale_ids, actor="folder_watcher",
+                                reason="folder_watcher: chunk changed/removed (incremental)")
+        inserted = 0
+        # 2) Duyet chunk moi theo thu tu.
+        for psha, (chunk, ls, le, idx) in new_by_sha.items():
+            if psha in live:
+                # Chunk noi dung khong doi -> giu row + distilled; chi cap nhat vi tri.
+                rid = live[psha][0]
+                conn.execute(
+                    "UPDATE raw_turns SET turn_index=?, source_line_start=?, source_line_end=? WHERE id=?",
+                    (idx, ls, le, rid),
+                )
+                try:
+                    conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (rid,))
+                    conn.execute(
+                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+                        (rid, zone, subzone, ts),
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                continue
+            # 3) Chunk moi that su -> insert (co the revive neu tung ton tai va bi xoa).
+            ch = hashlib.sha256(
+                "|".join(["A", session_id, "file", path, psha, str(idx)]).encode("utf-8")
+            ).hexdigest()
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO raw_turns(writer,session_id,project,source_path,"
+                "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
+                "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
+                "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
+                "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ?)",
+                ("A", session_id, project, path, ls, le, idx, ts, chunk, psha, ch, ts, zone, "file"),
+            )
+            row_id = cur.lastrowid if cur.rowcount > 0 else None
+            if row_id is None:
+                existing = conn.execute(
+                    "SELECT id, deleted_at FROM raw_turns WHERE content_hash=?", (ch,)
+                ).fetchone()
+                if existing and existing[1] is not None:
+                    row_id = existing[0]
+                    conn.execute(
+                        "UPDATE raw_turns SET session_id=?, project=?, source_path=?, "
+                        "source_line_start=?, source_line_end=?, turn_index=?, user_timestamp=?, "
+                        "user_prompt=?, prompt_sha256=?, status='captured', created_at=?, zone=?, "
+                        "source_type='file', deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                        "WHERE id=?",
+                        (session_id, project, path, ls, le, idx, ts, chunk, psha, ts, zone, row_id),
+                    )
+                    revive_derived(conn, row_id)
+            if row_id is not None:
+                try:
+                    conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (row_id,))
+                    conn.execute(
+                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+                        (row_id, zone, subzone, ts),
+                    )
+                except sqlite3.OperationalError:
+                    pass
+                inserted += 1
         conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
         return inserted
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_replace")
         conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
         raise
-
 
 def apply_ttl(
     conn: sqlite3.Connection,
@@ -851,6 +1537,49 @@ def _scan_auto_zones(conn: sqlite3.Connection, main_db_path: Path, dry_run: bool
     return stats
 
 
+def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
+    """Chay ca 4 hard-purge, doc lap hoan toan voi viec quet thu muc.
+
+    Fix-7 (2026-08-20). Truoc do 4 purge nay nam INLINE trong watch_folder(), tuc
+    la "don rac" chi xay ra sau khi "quet xong mot thu muc". Do duoc 2026-08-20:
+    pid 107516 giu lock singleton folder_watcher tu 21:28 de ingest Z6 (8242 file,
+    ~93h o toc do do duoc 87 file/h). Suot 93h do moi run 10 phut chi in
+    {"skipped_overlap": true} nen KHONG mot purge nao chay, trong khi distill van
+    nhai 8932 raw_turns backlog va sinh ~65000 chunk rac moi gio. Ket qua: rac tu
+    92847 len 147806 chunk = 90.2% hang doi embed, va con ~220000 chunk dang tren
+    duong vao. Rac tu sinh nhanh hon toc do Q don duoc chinh la loi thiet ke, khong
+    phai loi so lieu.
+
+    Purge khong doc mot byte nao tu filesystem va khong can biet folder nao vua
+    quet - no chi doc DB. Nen no phai chay duoc DOC LAP, va day la ham do.
+
+    Thu tu KHONG doi ngau nhien; moi buoc thu hep dau vao cua buoc sau:
+      1. reconcile_orphans        - derived mo côi cua raw_turn da xoa
+      2. hard_purge_dead          - raw_turns.deleted_at IS NOT NULL
+      3. hard_purge_skipped_derived   - status='skipped'
+      4. hard_purge_orphan_soft_deleted - derived.deleted_at trong khi rt song
+      5. hard_purge_dead_run_derived   - path trong DEAD_RUN_DIRS, rt SONG
+    Buoc 5 dat status='skipped' nen tu lan sau buoc 3 tu dong nhan tiep - khong
+    ton tai duong nao de mot row vua bi buoc 5 danh dau lai roi ra ngoai.
+
+    Moi buoc tu bat exception rieng: mot purge loi khong duoc keo 4 cai kia xuong
+    theo, va loi phai noi ro ten purge nao de operator khong phai doan.
+    """
+    stats: dict = {"errors": []}
+    steps = (
+        ("orphans_cleaned", reconcile_orphans, "reconcile_orphans"),
+        ("hard_purged", hard_purge_dead, "hard_purge"),
+        ("skipped_derived_purged", hard_purge_skipped_derived, "hard_purge_skipped"),
+        ("orphan_derived_purged", hard_purge_orphan_soft_deleted, "hard_purge_orphan"),
+        ("dead_run_derived_purged", hard_purge_dead_run_derived, "hard_purge_dead_run"),
+    )
+    for key, fn, label in steps:
+        try:
+            stats[key] = fn(conn).get("total", 0)
+        except Exception as exc:
+            stats[key] = 0
+            stats["errors"].append(label + ": " + str(exc)[:120])
+    return stats
 def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None) -> dict:
     """Process one watched_folders row. Returns stats."""
     path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
@@ -933,6 +1662,34 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # turn order. Reading first guarantees a transient read failure cannot
         # delete the last good copy.
         for fp in current_files:
+            # Fix-AAD 2026-08-23 (Bug #12): TRAN THOI GIAN CHO CA RUN.
+            # Do live 01:16 ngay 23/08: watcher pid 51432 giu
+            # q_runlock_folder_watcher.lock 88 phut lien tuc. No KHONG treo -
+            # no dang vision-describe PNG qua :8088 (llama-server dot 99s
+            # CPU/25s, --parallel 1) voi ~165 s/anh; 53 anh brand_manual da vao
+            # DB trong khoang do. Nhung suot 88 phut ay MOI phase qtask cua
+            # qnight deu skip voi "job_running:folder_watcher(pid=51432)"
+            # (runlock_writer_running trong clm_qnight_common.py:239 coi pid con
+            # song = busy VINH VIEN, dung theo Fix-W). Ket qua: p1..p4 khong bao
+            # gio chay.
+            #
+            # KHONG duoc fix bang cach cho runlock_writer_running mot tran: lam
+            # vay la tai tao dung bug Fix-W da chua (bm25 chen ngang watcher ->
+            # "database is locked" + 36-74s/item vi tranh slot :8088 duy nhat).
+            # Ben giu lock qua lau moi la ben phai nha. Watcher chay lai sau 10
+            # phut nen no la ben nhuong - dung nguyen ly Fix-O.
+            #
+            # Tran mac dinh 1800s < chu ky 10 phut x 3, du de an het mot lo anh
+            # nho ma khong the giu lock qua nua gio. Dung GIUA cac file: lo 8
+            # da commit nen khong mat gi, va lan sau db_state se bo qua file da
+            # ingest -> tien do khong bao gio lui.
+            if _budget_exhausted():
+                stats["errors"].append(
+                    "run budget %ds het sau %ds - con %d file, tiep o cycle sau"
+                    % (int(RUN_MAX_SEC), int(time.time() - _RUN_T0),
+                       len(current_files) - list(current_files).index(fp)))
+                stats["budget_exhausted"] = True
+                break
             # Release the writer lock before the (possibly minute-long) vision
             # decode inside _read_file, so no other writer is starved meanwhile.
             _flush()
@@ -977,7 +1734,25 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # another actor kept feeding retrieval stale knowledge. Runs on every scan and
         # is idempotent, so "watcher saw new data" now also means "stale data is gone".
         if not dry_run:
-            stats["orphans_cleaned"] = reconcile_orphans(folder_db).get("total", 0)
+            # Fix-7 (2026-08-20): 4 ham purge tung nam INLINE ngay day. Hau qua do
+            # duoc 2026-08-20 22:xx: pid 107516 giu lock singleton tu 21:28 de ingest
+            # Z6 (8242 file, ~93h theo toc do do duoc 87 file/h). Moi run 10 phut sau
+            # do chi in {"skipped_overlap": true} -> KHONG mot purge nao chay trong 93
+            # gio, trong khi distill van nhai backlog rac va sinh ~65000 chunk/gio.
+            # Purge khong he phu thuoc vao ket qua scan cua folder nay, nen giu no o
+            # day la tu buoc "don rac" phai xep hang sau "quet xong thu muc". Da doi
+            # ra run_maintenance_purges(), goi trong main() TRUOC vong scan va khong
+            # dung chung lock voi scan. Giu goi o day nua de purge van chay ngay sau
+            # khi vua ingest, khong cho den lan sau.
+            #
+            # MERGE, khong dung stats.update(): purge tra ve "errors" rieng cua no,
+            # update() se de list rong cua purge de len loi scan da ghi truoc do va
+            # xoa mat chung. test_incomplete_inventory_never_deletes_existing_rows
+            # bat dung cai nay - loi "inventory incomplete" bien mat khoi ket qua,
+            # tuc la operator mat canh bao ma chinh test ay ton tai de bao ve.
+            _purge = run_maintenance_purges(folder_db)
+            stats["errors"].extend(_purge.pop("errors", []))
+            stats.update(_purge)
 
         if not dry_run:
             # Keep the scan and its timestamp on one connection. Updating through
@@ -1029,16 +1804,120 @@ def main() -> int:
     parser.add_argument("--zone", default="")
     args = parser.parse_args()
 
+    # Fix-7 (2026-08-20): purge phai chay duoc KHI scan dang bi chiem.
+    # Lock "folder_watcher" bao ve viec quet filesystem + ingest. Purge chi doc DB
+    # nen no co lock RIENG "folder_watcher_purge": mot ingest dai (Z6: ~93h) khong
+    # con chan duong don rac, va hai purge cung luc thi van khong the chong nhau.
+    # Do 2026-08-20: dung 0 purge trong 93h vi hai viec dung chung mot lock.
+    #
+    # Fix-7c (2026-08-21): PHAI NHA purge lock ngay sau khi purge xong.
+    # acquire_singleton_lock() chi unlink o atexit, tuc la lock song bang ca doi
+    # process. Nen run 23:28 lay purge lock, purge xong trong ~10 phut, roi ngoi
+    # scan tiep - va suot thoi gian scan do no VAN giu purge lock. Do that: 23:48
+    # va 23:58 deu in {"maintenance_purges": {"skipped_overlap": true}} du purge
+    # da xong tu lau. Voi mot ingest dai (Z6: ~93h) thi purge lai bi chan 93h -
+    # dung lai chinh cai bug Fix-7 sinh ra de diet, chi khac ten lock. Tach lock
+    # ma khong tach thoi diem nha thi khong tach duoc gi.
+    from clm_lib.runlock import (_lock_path, acquire_singleton_lock,
+                                 foreign_writer_running)
+
+    if not args.dry_run and not args.repair_missing_sources:
+        purge_stats = None
+        _plock = acquire_singleton_lock("folder_watcher_purge")
+        if _plock is not None:
+            purge_conn = sqlite3.connect(args.db, timeout=30)
+            purge_conn.row_factory = sqlite3.Row
+            purge_conn.execute("PRAGMA busy_timeout=30000")
+            purge_conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                purge_stats = run_maintenance_purges(purge_conn)
+                purge_conn.commit()
+            except Exception as _pm:
+                purge_stats = {"errors": ["maintenance_purges: " + str(_pm)[:160]]}
+            finally:
+                purge_conn.close()
+                # Nha ngay. atexit van con dang ky nhung unlink lan hai la no-op
+                # (OSError bi bo qua), nen nha som o day hoan toan an toan.
+                try:
+                    os.unlink(_plock)
+                except OSError:
+                    pass
+        else:
+            purge_stats = {"skipped_overlap": True}
+        print(json.dumps({"maintenance_purges": purge_stats}, ensure_ascii=False))
+
     if not args.dry_run:
-        # F022: overlap guard â€” one folder-watch run at a time.
-        from clm_lib.runlock import acquire_singleton_lock
+        # F022: overlap guard - one folder-watch run at a time.
         if acquire_singleton_lock("folder_watcher") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher"}))
             return 0
+        # Fix-O 2026-08-21: NHUONG cho qnight phase. Watcher la scheduled task
+        # RIENG (ClaudeMemLibrarianFolderWatch, moi 10 phut), khong phai mot phase
+        # trong seq p1..p5, nen truoc day no chen ngang bat ky phase nao: hai he
+        # khoa (JOB_FLAGS cua qnight vs runlock cua watcher) khong thay nhau. Do
+        # duoc o pass 20260821T00:34: p5_embed errors=15 'database is locked'.
+        # Anh: "chi can chay tuan tu" -> watcher la ben nhuong, vi no chay lai sau
+        # 10 phut la cung, con mot pass qnight dai toi 6 gio va neu bi hong thi
+        # mat ca luot. Nhuong bang cach THOAT SACH (ok:true) chu khong doi: giu
+        # lock roi ngoi cho se lam chinh cai viec no dang tranh.
+        #
+        # NHUNG nhuong phai co TRAN. Do duoc cung ngay: p1_metadata chay 1170s cho
+        # 1/51 cluster (~16h) va giu metadata.running suot. Nhuong vo dieu kien =
+        # ingest dung 16 gio, tuc la bo doi chu khong phai tuan tu. Sau
+        # CLM_WATCHER_YIELD_MAX_SEC (default 2h) thi watcher chay bat chap:
+        # busy_timeout=30000 + savepoint tung file lo phan an toan, va mot lo
+        # ingest tre con hon mot ngay khong ingest.
+        _busy = foreign_writer_running("folder_watcher")
+        if _busy is not None:
+            _ymax = float(os.environ.get("CLM_WATCHER_YIELD_MAX_SEC") or 7200)
+            _ystamp = os.path.join(os.path.dirname(_lock_path("folder_watcher")),
+                                   "folder_watcher_yield_since")
+            _since = None
+            try:
+                with open(_ystamp, encoding="utf-8") as _fh:
+                    _since = float(_fh.read().strip())
+            except (OSError, ValueError):
+                _since = None
+            _now = time.time()
+            if _since is None or _now - _since > 24 * 3600:
+                _since = _now
+                try:
+                    with open(_ystamp, "w", encoding="utf-8") as _fh:
+                        _fh.write("%d" % int(_since))
+                except OSError:
+                    pass
+            _yielded_for = _now - _since
+            if _yielded_for < _ymax:
+                print(json.dumps({"ok": True, "yielded": True, "blocked_by": _busy,
+                                  "runner": "folder_watcher",
+                                  "yielded_for_sec": int(_yielded_for),
+                                  "yield_max_sec": int(_ymax),
+                                  "info": "phase khac dang ghi librarian.db - nhuong "
+                                          "luot theo thiet ke tuan tu, chay lai o "
+                                          "cycle sau"},
+                                 ensure_ascii=False))
+                return 0
+            print(json.dumps({"ok": True, "yield_expired": True, "blocked_by": _busy,
+                              "runner": "folder_watcher",
+                              "yielded_for_sec": int(_yielded_for),
+                              "yield_max_sec": int(_ymax),
+                              "info": "da nhuong qua tran - chay bat chap de ingest "
+                                      "khong bi bo doi (busy_timeout lo an toan)"},
+                             ensure_ascii=False))
+        else:
+            # Het ke chan -> xoa moc nhuong, lan sau tinh lai tu dau.
+            try:
+                os.unlink(os.path.join(os.path.dirname(_lock_path("folder_watcher")),
+                                       "folder_watcher_yield_since"))
+            except OSError:
+                pass
 
     conn = sqlite3.connect(args.db, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
+    # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
+    # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
+    conn.execute("PRAGMA synchronous=NORMAL")
 
     if args.repair_missing_sources:
         try:
@@ -1055,12 +1934,33 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
 
-    ensure_schema(conn)
-    # FixQ-2607b: ensure_schema() ends on an uncommitted INSERT (schema_versions),
-    # so the main conn held the WAL single-writer lock across the whole folder loop,
-    # blocking every per-folder folder_db write for 30s -> "database is locked".
-    # Commit now to release the schema-owner write lock before the loop.
-    conn.commit()
+    # Fix-7b (2026-08-20): ensure_schema() phai chiu duoc mot writer khac dang giu
+    # WAL lock, khong duoc nem OperationalError ra ngoai main().
+    #
+    # Do that 23:38: purge (Fix-7) mo transaction dai ~640s CPU / WAL 305MB de don
+    # 191568 chunk backlog. WAL chi cho MOT writer, nen run tiep theo chet ngay tai
+    # ensure_schema() -> INSERT schema_versions -> "database is locked", va vi khong
+    # ai bat nen ca run do CRASH: khong scan, khong purge, log chi con Traceback.
+    # Truoc Fix-7 loi nay khong xay ra vi purge nam SAU ensure_schema; day la
+    # regression cua chinh Fix-7 nen Fix-7 phai chiu trach nhiem.
+    #
+    # Bat OperationalError va di tiep la DUNG, khong phai che loi: schema da ton tai
+    # tu lau (ensure_schema la idempotent), va ke dang giu lock chinh la purge cua
+    # ta - no khong doi schema. Neu that su chua co schema thi cac truy van sau se
+    # bao loi ro rang o dung cho, chu khong phai o day.
+    try:
+        ensure_schema(conn)
+        # FixQ-2607b: ensure_schema() ends on an uncommitted INSERT (schema_versions),
+        # so the main conn held the WAL single-writer lock across the whole folder loop,
+        # blocking every per-folder folder_db write for 30s -> "database is locked".
+        # Commit now to release the schema-owner write lock before the loop.
+        conn.commit()
+    except sqlite3.OperationalError as _es:
+        try:
+            conn.rollback()
+        except sqlite3.OperationalError:
+            pass
+        print(json.dumps({"ensure_schema": "skip", "error": str(_es)[:120]}))
 
     # 2026-08-18 (Anh): regenerate ToolA's canonical tool-surface doc BEFORE the
     # scan so the watcher picks up the current runtime tool count in the same
@@ -1082,13 +1982,25 @@ def main() -> int:
     total_ttl = 0
     main_db_path = Path(args.db)
     for row in rows:
+        # Fix-AAD 2026-08-23 (Bug #12): het budget thi dung GIUA cac folder, khong
+        # bo do giua mot folder (ingest_file da commit theo lo 8 nen khong mat gi).
+        if _budget_exhausted():
+            results.append({"path": row[0], "zone": row[1], "inserted": 0,
+                            "deleted": 0, "ttl_purged": 0,
+                            "errors": ["run budget %ds het - hoan sang cycle sau"
+                                       % int(RUN_MAX_SEC)]})
+            continue
         r = watch_folder(conn, row, args.dry_run, main_db_path=main_db_path)
         results.append(r)
         total_inserted += r["inserted"]
         total_deleted += r["deleted"]
         total_ttl += r["ttl_purged"]
 
-    auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
+    if not _budget_exhausted():
+        auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
+    else:
+        auto_zone_stats = {"enabled": None, "zones": 0, "paths": 0, "details": [],
+                           "warning": "bo qua auto-zone: run budget da het"}
     for r in auto_zone_stats.get("details", []):
         if isinstance(r, dict):
             total_inserted += int(r.get("inserted") or 0)
@@ -1111,6 +2023,9 @@ def main() -> int:
         "total_inserted": total_inserted,
         "total_deleted": total_deleted,
         "total_ttl_purged": total_ttl,
+        "run_budget_sec": int(RUN_MAX_SEC),
+        "run_elapsed_sec": int(time.time() - _RUN_T0),
+        "budget_exhausted": bool(_budget_exhausted()),
         "auto_zones": auto_zone_stats,
         "details": results,
     }, indent=2))

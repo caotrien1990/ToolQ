@@ -69,6 +69,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from clm_qnight_common import LEDGER, HOME, qpause_requested
+# Fix-I 2026-08-20: A3 sweep can hoi 'chu so huu flag con song khong', khong chi mtime.
+# Fix-U 2026-08-21: JOB_FLAGS de sweep dung CHUNG danh sach, khong hard-code lai.
+from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc_alive
+from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS
 sys.path.insert(0, str(HOME / "bin"))
 from clm_lib.runlock import acquire_singleton_lock
 from state_io import atomic_write_json, new_run_id, read_json, state_envelope
@@ -244,11 +248,24 @@ def _normalize_phase_result(result):
     return payload
 
 
+_CAP_GRACE_SEC = 300
+
+
 def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec=14400):
     """Watch progress while output is drained into bounded tails."""
     prog_file = os.path.join(ledger_dir, "%s_progress.json" % job_key)
+    # Fix-AAB 2026-08-23: truyen budget xuong CHINH PHASE (QNIGHT_PHASE_MAX_SEC,
+    # doc boi QNightJob.cap_reached()). Truoc day watchdog chi biet mot cach dung
+    # phase: _kill_process_tree() = SIGKILL, nen `finally: job.cleanup()` va
+    # write_final() khong chay va MOI cluster da xong deu mat (p1_metadata
+    # 2026-08-22: cat luc 3000s, retry#1 lam lai tu 54 cluster, 3 x 3000s roi
+    # bao fail). Phase tu dung som hon watchdog _CAP_GRACE_SEC de kip ghi final
+    # + don flag; hardcap cua watchdog giu nguyen lam net an toan cuoi cho
+    # truong hop phase treo trong C-code (llama call) va khong kiem cap duoc.
+    _env = dict(os.environ)
+    _env["QNIGHT_PHASE_MAX_SEC"] = str(max(60, int(hard_cap_sec) - _CAP_GRACE_SEC))
     try:
-        proc, out_tail, err_tail, threads = _spawn_bounded(run_cmd)
+        proc, out_tail, err_tail, threads = _spawn_bounded(run_cmd, env=_env)
     except OSError as exc:
         return "err: popen_fail %s" % str(exc)[:160]
     last_ts = 0
@@ -283,16 +300,54 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
 
 MAX_HARDCAP_RETRY = 2
 
-def _run_phase_with_retry(run_cmd, job_key, name, state_cb):
-    """Retry chi khi hardcap (progress van dieu ra, het thoi gian) — KHONG retry stale_kill.
+# Fix-1 2026-08-20: stale_sec 1800s la QUA NGAN cho p1_metadata. Mot cluster
+# metadata = 100 diem x (~10s enrich + backoff 503 den 12s) co the vuot 30 phut
+# ma khong sang cluster moi -> watchdog stale_kill mot phase DANG CHAY TOT (do
+# dem 2026-08-19: log den 05:19:06 nhung last_progress_ts=04:48:53), va
+# _run_phase_with_retry KHONG retry stale_kill nen ca phase chet oan. Ket hop
+# voi heartbeat() giua cluster (Fix-A), moc nay chi con la net an toan cuoi.
+_PHASE_STALE_SEC = {
+    "p1_metadata": 5400,
+    "p2_dedup": 3600,
+    "p3_rerank": 3600,
+    "p4_purge": 3600,
+}
+_DEFAULT_STALE_SEC = 1800
+# Fix-K 2026-08-20: nguong coi qsleep_progress.json la orphan khi ban ghi KHONG co pid
+# (ban ghi cu, truoc Fix-K). 5400s = bang p1_metadata, moc dai nhat trong he - de khong
+# bao gio reset oan mot buoc qsleep dang chay cham. Ban ghi CO pid thi khong dung nguong
+# nay: hoi tasklist truc tiep, chinh xac hon nhieu.
+_QSLEEP_PROGRESS_STALE_SEC = 5400
+
+
+def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, budget_left_cb=None):
+    """Retry chi khi hardcap (progress van dieu ra, het thoi gian) - KHONG retry stale_kill.
     Idempotent: clm_qtask_metadata.py:72-73 filter review_queue status=applied -> retry skip clusters da xu ly.
-    Tra ve (result_cuoi, so_retry, danh_sach_attempts) de audit."""
-    attempts = [_run_with_watchdog(run_cmd, job_key, str(LEDGER))]
+    Tra ve (result_cuoi, so_retry, danh_sach_attempts) de audit.
+
+    Fix-ZZ 2026-08-22: hard_cap_sec gio la THAM SO (mac dinh giu 14400s cho moi caller
+    cu), va truoc moi retry phai hoi budget_left_cb: retry chi co nghia khi con du gio
+    de no chay het. Truoc day 3 luot x 4h = 12h co the vuot pass budget 6h, lam resident
+    cat ca cay va maintenance/p5_embed mat trang."""
+    stale_sec = _PHASE_STALE_SEC.get(name, _DEFAULT_STALE_SEC)
+    attempts = [_run_with_watchdog(run_cmd, job_key, str(LEDGER), stale_sec=stale_sec,
+                                   hard_cap_sec=hard_cap_sec)]
     retries = 0
     while "watchdog hardcap" in attempts[-1] and retries < MAX_HARDCAP_RETRY:
+        _cap = hard_cap_sec
+        if budget_left_cb is not None:
+            try:
+                _left = float(budget_left_cb())
+            except Exception:
+                _left = 0.0
+            if _left < 600:
+                attempts.append("err: watchdog hardcap_budget_exhausted (left=%.0fs)" % _left)
+                break
+            _cap = int(min(hard_cap_sec, _left))
         retries += 1
         state_cb({"retry": "%s#%d" % (name, retries), "current": name})
-        attempts.append(_run_with_watchdog(run_cmd, job_key, str(LEDGER)))
+        attempts.append(_run_with_watchdog(run_cmd, job_key, str(LEDGER), stale_sec=stale_sec,
+                                           hard_cap_sec=_cap))
     return attempts[-1], retries, attempts
 
 def _cleanup_kick_timeout(qroot, raw_ids, reason):
@@ -568,14 +623,50 @@ def _maintenance(db):
     JUNK = _re.compile(r"toolu_|task-id|task-notification|tool-use-id|output-file|^b[0-9a-z]{7,}$|^\\[a\\]$", _re.I)
     cleaned = 0
     cleaned_pids = []
-    con = _sq.connect(db, timeout=30)
-    con.execute("PRAGMA busy_timeout=30000")
+    # Fix-ZV 2026-08-22: ba loi chong nhau lam qnight chet o 'maintenance' voi
+    # sqlite3.OperationalError: database is locked, lap lai moi pass (21:45:24 la
+    # lan do duoc). Ca ba deu o day, khong phai tranh chap ngau nhien:
+    #  (1) BEGIN mac dinh la DEFERRED. SELECT o duoi lay SHARED, roi UPDATE moi
+    #      nang len RESERVED. SQLite KHONG goi busy handler cho cu NANG lock
+    #      (SQLITE_BUSY_SNAPSHOT) -- cho chi dan toi deadlock -- nen no tra BUSY
+    #      NGAY. Vi vay timeout=30 va PRAGMA busy_timeout=30000 deu VO HIEU dung
+    #      tai dong UPDATE. Sua: BEGIN IMMEDIATE, lay write lock ngay tu dau --
+    #      luc do busy handler MOI thuc su cho duoc.
+    #  (2) do duoc 275074 hang khop dieu kien junk-tag. Gop het vao MOT
+    #      transaction giu write lock rat lau; WAL chi cho-mot-writer nen no chan
+    #      ca distill -- chinh cai ta vua chua o Fix-ZT. Sua: commit theo lo.
+    #  (3) FTS reindex dung IN (%s) voi mot placeholder cho moi pid. 275074 >
+    #      32766 = gioi han SQLITE_MAX_VARIABLE_NUMBER -> 'too many SQL variables'.
+    #      Loi nay chua bao gio no vi (1) chet truoc. Sua: chunk placeholder.
+    _BATCH = int(os.environ.get("CLM_MAINT_BATCH") or 2000)
+    _CHUNK = 900
+    fts = 0
+    con = _sq.connect(db, timeout=60)
+    con.execute("PRAGMA busy_timeout=60000")
+
+    def _reindex(pids):
+        """Xoa + chen lai rag_chunks_fts cho cac point_id nay, chunk de khong vuot
+        SQLITE_MAX_VARIABLE_NUMBER (32766)."""
+        for i in range(0, len(pids), _CHUNK):
+            part = pids[i:i + _CHUNK]
+            ph = ",".join("?" * len(part))
+            reidx = [r[0] for r in con.execute(
+                "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
+                part).fetchall()]
+            for rcid in reidx:
+                con.execute("DELETE FROM rag_chunks_fts WHERE rowid=?", (rcid,))
+            con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                        "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                        "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks "
+                        "WHERE point_id IN (%s) AND deleted_at IS NULL" % ph, part)
+
     try:
-        con.execute("BEGIN")
+        # Doc TRUOC, ngoai transaction: read-only nen khong giu lock nao.
         rows = con.execute("SELECT id, tags FROM distilled_points WHERE COALESCE(deleted_at,'')='' "
                            "AND tags IS NOT NULL AND (tags LIKE '%toolu_%' OR tags LIKE '%task-id%' "
                            "OR tags LIKE '%task-notification%' OR tags LIKE '%tool-use-id%' "
                            "OR tags LIKE '%output-file%' OR tags LIKE '%[a]%')").fetchall()
+        pending = []
         for pid, tg in rows:
             try:
                 tags = json.loads(tg or "[]")
@@ -583,62 +674,106 @@ def _maintenance(db):
                 continue
             clean = [t for t in tags if not JUNK.search(str(t))]
             if clean != tags:
-                cj = json.dumps(clean, ensure_ascii=False)
-                con.execute("UPDATE distilled_points SET tags=? WHERE id=?", (cj, pid))
-                con.execute("UPDATE rag_chunks SET tags_json=? WHERE point_id=? AND deleted_at IS NULL", (cj, pid))
-                cleaned += 1
-                cleaned_pids.append(pid)
-        # FTS5 maintenance (2026-07-12 durable fix): INCREMENTAL prune instead of a
-        # full DELETE-all + reinsert-38k every pass. Removes rows whose rag_chunk is
-        # gone/soft-deleted (the stale that leaks nothing at query time but bloats the
-        # index), re-indexes rows whose tags were just cleaned, and adds missing
-        # active rows. CLM_FTS_FORCE_FULL=1 falls back to the old full rebuild.
-        if os.environ.get("CLM_FTS_FORCE_FULL") == "1":
-            con.execute("DELETE FROM rag_chunks_fts")
-            con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
-                        "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                        "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks WHERE deleted_at IS NULL")
-        else:
-            con.execute("DELETE FROM rag_chunks_fts WHERE rowid IN ("
-                        "SELECT f.rowid FROM rag_chunks_fts f "
-                        "LEFT JOIN rag_chunks r ON r.id=f.rowid "
-                        "WHERE r.id IS NULL OR r.deleted_at IS NOT NULL)")
-            if cleaned_pids:
-                ph = ",".join("?" * len(cleaned_pids))
-                reidx = [r[0] for r in con.execute(
-                    "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
-                    cleaned_pids).fetchall()]
-                for rcid in reidx:
-                    con.execute("DELETE FROM rag_chunks_fts WHERE rowid=?", (rcid,))
+                pending.append((pid, json.dumps(clean, ensure_ascii=False)))
+
+        for i in range(0, len(pending), _BATCH):
+            batch = pending[i:i + _BATCH]
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                for pid, cj in batch:
+                    con.execute("UPDATE distilled_points SET tags=? WHERE id=?", (cj, pid))
+                    con.execute("UPDATE rag_chunks SET tags_json=? WHERE point_id=? AND deleted_at IS NULL", (cj, pid))
+                _reindex([p for p, _ in batch])
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+            cleaned += len(batch)
+            cleaned_pids.extend(p for p, _ in batch)
+
+        # FTS prune / backfill: transaction rieng, khong dinh vao vong tren.
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            if os.environ.get("CLM_FTS_FORCE_FULL") == "1":
+                con.execute("DELETE FROM rag_chunks_fts")
                 con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
                             "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" % ph,
-                            cleaned_pids)
-            con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
-                        "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                        "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks r "
-                        "WHERE r.deleted_at IS NULL AND r.id NOT IN (SELECT rowid FROM rag_chunks_fts)")
-        con.commit()
+                            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks WHERE deleted_at IS NULL")
+            else:
+                con.execute("DELETE FROM rag_chunks_fts WHERE rowid IN ("
+                            "SELECT f.rowid FROM rag_chunks_fts f "
+                            "LEFT JOIN rag_chunks r ON r.id=f.rowid "
+                            "WHERE r.id IS NULL OR r.deleted_at IS NOT NULL)")
+                con.execute("INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                            "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks r "
+                            "WHERE r.deleted_at IS NULL AND r.id NOT IN (SELECT rowid FROM rag_chunks_fts)")
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
         fts = con.execute("SELECT COUNT(*) FROM rag_chunks_fts").fetchone()[0]
-    except Exception:
-        con.rollback()
-        raise
     finally:
         con.close()
     return {"ok": True, "tags_cleaned": cleaned, "fts_rows": fts}
 
 
-def _embed_pending(db):
-    """Embed pending semantic vectors and return drain-aware, fail-loud telemetry."""
+def _embed_pending(db, budget_sec=None):
+    """Embed pending semantic vectors and return drain-aware, fail-loud telemetry.
+
+    Fix-N 2026-08-21: p5_embed bao 'embed timeout' o MOI pass ke tu khi co telemetry,
+    va do KHONG phai loi ngau nhien. Do duoc: 200 chunk / 290s = 1.45 s/chunk, nen
+    --limit 10000 can ~4 gio trong khi subprocess timeout la 3600s -> bi kill 100%.
+    Nang timeout them nua khong sua duoc gi: pass qnight chi dai 21600s va p5 la phase
+    CUOI, sau qsleep - nen p5 lay bao nhieu thoi gian la phan CON LAI, khong phai mot
+    hang so. Vi vay:
+      - ngan sach thoi gian la tham so (budget_sec), khong phai --limit cung;
+      - script tu dung khi het ngan sach (--max-seconds) VA IN JSON, thay vi bi kill
+        giua duong khong bao gi;
+      - subprocess timeout = budget + 300s, chi con la luoi an toan cho treo that.
+    """
     bin_dir = HOME / "bin"
     embed_script = bin_dir / "clm_semantic_embed.py"
     if not embed_script.exists():
         return {"ok": False, "error": "clm_semantic_embed.py not found", "pending_total": 0}
     try:
+        budget = float(budget_sec) if budget_sec else 3600.0
+    except (TypeError, ValueError):
+        budget = 3600.0
+    # Duoi 300s thi khong du chay mot lo commit (200 chunk ~290s) -> bo qua han,
+    # bao ro thay vi chay mot phat vo nghia roi bi cat.
+    if budget < 300:
+        return {"ok": True, "skipped": "no_time_budget", "budget_sec": round(budget, 1),
+                "errors": 0, "pending_total": -1, "remaining": -1,
+                "incomplete": True, "drained": False}
+    try:
         semantic_py = _semantic_python()
         out = subprocess.run(
-            [semantic_py, str(embed_script), "--db", db, "--index", "--apply", "--limit", "5000"],
-            capture_output=True, text=True, timeout=1800,
+            [semantic_py, str(embed_script), "--db", db, "--index", "--apply",
+             # Fix-N2 2026-08-21: tran nay phai KHONG BAO GIO chan truoc budget, neu
+             # khong thi --max-seconds thanh vo nghia. Do duoc pass 20260821T00:34:
+             # budget_sec=12420 nhung chi lam 10000 chunk roi dung - vi dung tran
+             # "--limit 10000", con budget van con du. Throughput thuc ~1.1 s/chunk
+             # (vector bucket 22h/23h/00h: 3369+4104+2512), nen mot budget 21000s co
+             # the lam ~19000 chunk. Lay budget/0.5 lam tran: gap doi nang luc thuc,
+             # du de budget luon la thu chan truoc, nhung van la tran that neu embed
+             # bat ngo nhanh len (tranh keo ca 420k row pending vao RAM mot lan).
+             "--limit", str(max(2000, int(budget / 0.5))),
+             "--max-seconds", str(int(budget)),
+             # Fix-L 2026-08-20: --force vi day CHINH LA p5_embed trong chuoi seq -
+             # phase cuoi, moi phase truoc da xong, khong ai chay cung. Guard trong
+             # clm_semantic_embed.py chi de chan NGUOI GOI TAY song song.
+             "--force"],
+            capture_output=True, text=True,
+            # Luoi an toan: script tu dung o budget, nen den duoc moc nay tuc la no
+            # treo that (model khong tra loi, DB khoa cung), khong phai "cham".
+            timeout=budget + 300,
+            # Fix-M: CLM_EMBED_TIMEOUT_SEC 8 -> 16 CHI cho tien trinh con nay.
+            # KHONG sua default 8.0 trong clm_semantic_embed.py: mocs do dung chung
+            # voi duong /query (deadline 12s) - nang len se pha /query. Comment goc
+            # tai cho ay da chi ro 'offline batch can raise this via env'. Batch
+            # embed tranh CPU voi Qwen 35B --cpu-moe nen 8s lam timeout ~5.7% chunk.
+            env={**os.environ, 'CLM_EMBED_TIMEOUT_SEC': '16'},
             creationflags=_hidden_process_flags(),
         )
         stats = _parse_json(out.stdout or "")
@@ -654,11 +789,15 @@ def _embed_pending(db):
             stats["error"] = "embed_invalid_errors_count"
         stats["ok"] = out.returncode == 0 and errors == 0  # type: ignore[assignment]
         stats["returncode"] = out.returncode  # type: ignore[assignment]
+        stats["budget_sec"] = round(budget, 1)  # type: ignore[assignment]
         if not stats["ok"]:
             stats["error"] = stats.get("error") or (out.stderr or "embed_failed")[-500:]
         return stats
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "embed timeout 1800s", "pending_total": -1}
+        # Voi Fix-N day KHONG con la duong binh thuong: script da co --max-seconds de
+        # tu dung. Den day tuc la no khong phan hoi ca sau budget+300s.
+        return {"ok": False, "error": "embed hung past budget %ds+300s" % int(budget),
+                "pending_total": -1}
     except Exception as exc:
         return {"ok": False, "error": "embed err: %s" % str(exc)[:160], "pending_total": -1}
 
@@ -891,6 +1030,9 @@ def _eligible_qsleep_rows(
     con = _sq.connect(db_path, timeout=30)
     con.row_factory = _sq.Row
     con.execute("PRAGMA busy_timeout=30000")
+    # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
+    # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
+    con.execute("PRAGMA synchronous=NORMAL")
     try:
         names = _table_names(con)
         raw_cols = _table_columns(con, "raw_turns")
@@ -1370,8 +1512,6 @@ def main():
         ("p3_rerank", [PY, str(BIN / "clm_qtask_rerank.py"), "--limit-queries", "50"]),
         ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
                       ("report" if args.no_auto_apply else "delete")]),
-        ("p5_embed", [_semantic_python(), str(HOME / "bin" / "clm_semantic_embed.py"),
-                      "--index", "--apply", "--limit", "20000"]),
     ]
     # ensure safe GPU mode (mid) truoc chuoi: full nghet VRAM voi GPG -> model wedge/timeout
     # F023/F042 fix (2026-07-11): was fail-open (bare except: pass) — when
@@ -1422,18 +1562,44 @@ def main():
     done = [str(item) for item in previous.get("done", [])] if resumable else []
     results = dict(previous.get("results") or {}) if resumable else {}
     failed_phases: list[str] = []
+    # Fix-AAC 2026-08-23: phase con backlog (permanent slice) khong con lam dung
+    # pass; ghi lai o day de bao cao that thay vi im lang. Xem dong ~1767.
+    partial_phases: list[dict] = []
     _state({"running": True, "current": "start", "done": done, "results": results,
             "started": previous.get("started") or started, "resumed": bool(done),
             "updated": time.time()})
-    # A3: don *.running orphan tu cycle truoc (mtime > 30p = process chet, try/finally khong bat duoc SIGKILL)
-    for _f in ["metadata.running", "dedup.running", "rerank.running", "purge.running"]:
+    # A3: don *.running orphan tu cycle truoc (SIGKILL bo qua try/finally).
+    # Fix-I 2026-08-20: moc 'mtime > 1800s' MOT MINH la sai. p1_metadata chay
+    # 5400s (xem _PHASE_STALE_SEC) va heartbeat() chi cham progress json, KHONG
+    # cham *.running -> flag cua mot job dang chay tot van gia hon 1800s va bi
+    # sweep nay xoa. Mat flag = dedup/rerank/purge thay ranh, vao cung librarian.db
+    # -> 'metadata FAILED cluster=...: database is locked'. Nay flag mang {pid} nen
+    # hoi thang: pid con song thi GIU, chet moi don. Flag cu (chi timestamp) van
+    # theo mtime de tuong thich nguoc.
+    # Fix-U 2026-08-21: lay LUON tu JOB_FLAGS thay vi hard-code. Danh sach cung
+    # thieu ca 'embed.running' (sot tu Fix-L) va 'bm25.running': hai flag do
+    # khong bao gio duoc sweep, nen mot embed/bm25 bi SIGKILL de lai orphan
+    # vinh vien -> other_job_running() van biet no chet (nho pid) nhung file
+    # rac khong ai don. Doc key tu JOB_FLAGS = khong bao gio drift lan nua.
+    for _f in list(_QC_JOB_FLAGS.values()):
         _p = os.path.join(str(LEDGER), _f)
         try:
-            if os.path.exists(_p) and (time.time() - os.path.getmtime(_p)) > 1800:
+            if not os.path.exists(_p):
+                continue
+            _pid = _qc_flag_pid(_p)
+            if _pid is not None:
+                if not _qc_proc_alive(_pid):
+                    os.unlink(_p)
+                continue
+            if (time.time() - os.path.getmtime(_p)) > 1800:
                 os.unlink(_p)
         except Exception:
             pass
-    # A3b: don orphan leases trong cluster_leases (age > 600s TTL = process chet, release khong chay)
+    # A3b: don orphan leases trong cluster_leases.
+    # Fix-J 2026-08-20: moc cung 600s la sai. TTL nam TRONG file .lease (nay
+    # LEASE_TTL_SEC=1800) va heartbeat() gia han leased_at moi nhip, nen mot
+    # cluster dang chay 2100s van hop le. Doc TTL that trong file; chi coi la
+    # orphan khi leased_at + ttl da qua (cong bien 120s cho nhip heartbeat).
     _leases_dir = os.path.join(str(LEDGER), "cluster_leases")
     if os.path.isdir(_leases_dir):
         for _lf in os.listdir(_leases_dir):
@@ -1441,10 +1607,61 @@ def main():
                 continue
             _lp = os.path.join(_leases_dir, _lf)
             try:
+                _ttl = 0.0
+                _at = 0.0
+                try:
+                    _d = json.loads(open(_lp, encoding="utf-8").read())
+                    _ttl = float(_d.get("ttl") or 0.0)
+                    _at = float(_d.get("leased_at") or 0.0)
+                except Exception:
+                    _ttl = 0.0
+                if _ttl > 0.0 and _at > 0.0:
+                    if time.time() - _at > (_ttl + 120):
+                        os.unlink(_lp)
+                    continue
+                # file hong / thieu field -> quay ve moc mtime cu
                 if time.time() - os.path.getmtime(_lp) > 600:
                     os.unlink(_lp)
             except Exception:
                 pass
+
+    # A3c: don qsleep_progress.json treo running:true cua mot run da chet.
+    # Fix-K 2026-08-20: 'running' trong file nay do loop_orchestrator._update_meta suy
+    # ra tu meta['status'], nen mot run bi kill giua buoc (vd qdre1_running) khong bao
+    # gio duoc ghi lai False. Su co that: run qs-20260820-074458-b51e chet luc
+    # 00:47:24Z, qwake da chuyen run dir sang runs/_failed/, nhung den 12:12 progress
+    # van bao running:true - 11.5 gio DUONG TINH GIA cho UI va cho bat ky ai doc
+    # /api/... de quyet dinh 'qsleep co dang chay khong'. Nay progress mang pid nen hoi
+    # thang: pid chet -> danh dau stale_reset. Ban ghi CU (khong co pid) thi dua vao
+    # tuoi updated_at: qua _QSLEEP_PROGRESS_STALE_SEC ma khong co qsleep.lock -> orphan.
+    _qp = os.path.join(str(LEDGER), 'qsleep_progress.json')
+    try:
+        if os.path.exists(_qp):
+            _d = json.loads(open(_qp, encoding='utf-8').read())
+            if _d.get('running'):
+                _pid = _d.get('pid')
+                _dead = False
+                if _pid is not None:
+                    _dead = not _qc_proc_alive(_pid)
+                elif not os.path.exists(os.path.join(str(LEDGER), 'qsleep.lock')):
+                    _ua = _d.get('updated_at')
+                    try:
+                        _t = datetime.fromisoformat(str(_ua).replace('Z', '+00:00'))
+                        _age = (datetime.now(timezone.utc) - _t).total_seconds()
+                    except Exception:
+                        _age = 0.0
+                    _dead = _age > _QSLEEP_PROGRESS_STALE_SEC
+                if _dead:
+                    _d['running'] = False
+                    _d['stale_reset'] = True
+                    _d['stale_reset_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    _d['stale_reset_by'] = 'a3c_sweep'
+                    _tp = _qp + '.tmp'
+                    with open(_tp, 'w', encoding='utf-8') as _fh:
+                        json.dump(_d, _fh, ensure_ascii=False)
+                    os.replace(_tp, _qp)
+    except Exception:
+        pass
     for name, cmd in seq:
         if name in done:
             continue
@@ -1468,16 +1685,38 @@ def main():
         elif name == "maintenance":
             results[name] = _maintenance(str(HOME / "librarian.db"))
         elif name == "p5_embed":
-            results[name] = _embed_pending(str(HOME / "librarian.db"))
+            # Fix-N 2026-08-21: p5 la phase CUOI, nen thoi luong cua no la phan con
+            # lai cua pass, khong phai mot hang so. Resident kick runner voi
+            # timeout=21600s (clm_qnight_resident.py: _run_capture_tree(..., 21600)):
+            # neu p5 chay qua moc do thi ca cay tien trinh bi cat va p5 mat trang.
+            # Tru 600s de con cho lo commit cuoi + ghi state kip.
+            _pass_cap = float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or 21600)
+            _left = _pass_cap - (time.time() - started) - 600
+            results[name] = _embed_pending(str(HOME / "librarian.db"), budget_sec=_left)
         else:
             run_cmd = list(cmd)  # type: ignore[arg-type]
             if args.release_after and name == "p4_purge" and args.skip_qsleep:
                 run_cmd.append("--release-after")
             job_key = name.split("_")[1] if "_" in name else name
+            # Fix-ZZ 2026-08-22: hardcap 14400s la HANG SO, con pass budget chi 21600s
+            # (resident: _run_capture_tree(..., timeout=21600)). p1_metadata do thuc te
+            # ~11.4s/diem x --limit 5000 => ~15.8h, nen no LUON dung hardcap, roi
+            # MAX_HARDCAP_RETRY=2 cho chay lai 2 lan nua: 3 x 4h = 12h > 6h. Bang
+            # chung da fire that: qnight_state.json co
+            #   p1_metadata_retry {"count": 1, attempts:["err: watchdog hardcap_14400s", ...]}
+            # Hau qua: het gio truoc khi tra ve, resident cat ca cay
+            # (RESULT=kick_timeout rc=timeout elapsed=21601.8s) -> maintenance/p5 mat trang.
+            # Sua theo dung khuon Fix-N (dong 1655-1662): thoi luong mot phase la
+            # PHAN CON LAI cua pass chia cho so phase con lai, khong phai hang so.
+            _pass_cap = float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or 21600)
+            _left = _pass_cap - (time.time() - started) - 600
+            _remaining_phases = max(1, len([n for n, _ in seq if n not in done]))
+            _phase_cap = int(max(600.0, _left / _remaining_phases))
             result, retries, attempts = _run_phase_with_retry(
                 run_cmd, job_key, name,
                 lambda st: _state({"running": True, "current": name, "retry": st.get("retry"),
-                                   "done": done, "results": results, "started": started, "updated": time.time()})
+                                   "done": done, "results": results, "started": started, "updated": time.time()}),
+                hard_cap_sec=_phase_cap, budget_left_cb=lambda: _pass_cap - (time.time() - started) - 600
             )
             results[name] = _normalize_phase_result(result)
             if retries:
@@ -1491,6 +1730,16 @@ def main():
             print(json.dumps({"ok": True, "paused": True, "done": done,
                               "stopped_before": name}, ensure_ascii=False))
             return
+        # Fix-AAB 2026-08-23: phase tu dung vi het budget la BINH THUONG, khong
+        # phai loi va khong phai QPause: no giu duoc phan da lam va di tiep phase
+        # sau (dung y do Fix-ZZ: maintenance/p5_embed phai co gio). _phase_failed
+        # tra False vi ok=True + khong co "error", nen chi can log cho thay ro.
+        if phase_result.get("stopped_by_cap"):
+            print(json.dumps({"phase_capped": name,
+                              "cap_sec": phase_result.get("cap_sec"),
+                              "clusters": phase_result.get("clusters"),
+                              "clusters_left": phase_result.get("clusters_left")},
+                             ensure_ascii=False), flush=True)
         if _phase_failed(phase_result):
             # Continue independent phases, but preserve the failure and make the
             # final process/state fail instead of reporting a false completion.
@@ -1519,23 +1768,25 @@ def main():
                         "started": started, "updated": time.time()})
                 raise RuntimeError(results[name + "_apply"])
         if phase_result.get("incomplete"):
-            if name == "p5_embed":
-                # 2026-08-13 fix: p5_embed drains incrementally, so a residual backlog is the
-                # NORMAL steady state (191 items were persistently un-embeddable). Treating it
-                # as a pass-stopping "incomplete" aborted every pass BEFORE maintenance+qsleep
-                # ran — the root cause of qsleep going dark (qnight never "finished" because
-                # embed never fully drains). Record partial progress and fall through so the
-                # downstream maintenance/qsleep still run; embed catches up over passes.
-                _state({"running": True, "current": name + ":partial", "done": done,
-                        "results": results, "started": started, "updated": time.time()})
-            else:
-                _state({"running": False, "partial": True, "incomplete": True,
-                        "stopped_before": name, "done": done, "results": results,
-                        "started": started, "updated": time.time()})
-                print(json.dumps({"ok": True, "partial": True, "incomplete": True,
-                                  "done": done, "stopped_before": name,
-                                  "remaining": phase_result.get("remaining")}, ensure_ascii=False))
-                return
+            # Fix-AAC 2026-08-23 (Bug #11): TRUOC day moi phase != p5_embed ma bao
+            # incomplete=True se `return` -> ca pass dung tai do. Nhung `incomplete`
+            # KHONG phai loi: clm_qtask_metadata.py:419 dat res["incomplete"] =
+            # bool(remaining) va remaining = 455,152 diem (do live 2026-08-22, 62.7
+            # s/diem = 330 ngay) -> p1_metadata VINH VIEN incomplete. dedup:311 va
+            # purge:143 cung khuon (`not drained`). Bang chung trong
+            # ledger/qnight_resident.log: 2 pass gan nhat deu RESULT=ok nhung
+            # stopped_before=p1_metadata, done=[] -> maintenance/qsleep/p5_embed
+            # CHUA BAO GIO chay. Nghich ly: p1 fail thi pass di tiep (continue o
+            # nhanh failed_phases), p1 THANH CONG thi pass dung.
+            # p5_embed da co mien tru nay tu 2026-08-13 voi dung ly do; Fix-AAC chi
+            # mo rong cho moi phase: backlog con lai la steady state, khong phai loi.
+            # Van bao cao that: ghi vao partial_phases de pass cuoi in ra day du.
+            partial_phases.append({"phase": name,
+                                   "remaining": phase_result.get("remaining"),
+                                   "stopped_by_cap": bool(phase_result.get("stopped_by_cap"))})
+            _state({"running": True, "current": name + ":partial", "done": done,
+                    "partial_phases": partial_phases,
+                    "results": results, "started": started, "updated": time.time()})
         done.append(name)
         _state({"running": True, "current": name + ":done", "done": done, "results": results,
                 "started": started, "updated": time.time()})
@@ -1552,15 +1803,19 @@ def main():
     if failed_phases:
         failed_at = failed_phases[-1]
         _state({"running": False, "failed": True, "failed_at": failed_at,
-                "failed_phases": failed_phases, "done": done, "results": results,
+                "failed_phases": failed_phases, "partial_phases": partial_phases,
+                "done": done, "results": results,
                 "started": started, "updated": time.time()})
         print(json.dumps({"ok": False, "failed_at": failed_at,
-                          "failed_phases": failed_phases, "done": done,
+                          "failed_phases": failed_phases,
+                          "partial_phases": partial_phases, "done": done,
                           "results": results}, ensure_ascii=False))
         return 1
     _state({"running": False, "finished": True, "done": done, "results": results,
+            "partial_phases": partial_phases,
             "started": started, "updated": time.time()})
-    print(json.dumps({"ok": True, "done": done, "results": results}, ensure_ascii=False))
+    print(json.dumps({"ok": True, "done": done, "partial_phases": partial_phases,
+                      "results": results}, ensure_ascii=False))
     return 0
 
 

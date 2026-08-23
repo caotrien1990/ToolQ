@@ -157,28 +157,159 @@ def commit_warehouse_scan(plan, result):
 
 
 RUNNING_STALE_SEC = 1800  # C4: a .running flag older than this = crashed-job orphan
+# Fix-J 2026-08-20: TTL cua lease theo cluster. 600s cu ngan hon MOT cluster
+# metadata that (do 2026-08-20: meta-b1803 giu lease > 800s van chua xong) nen
+# lease het han giua luc chay -> A3b sweep xoa file .lease va acquire() cua run
+# khac cuop duoc cung cluster. heartbeat() gia han moi nhip, nen 1800s la tran
+# cho truong hop tien trinh chet han (khong con ai heartbeat).
+LEASE_TTL_SEC = 1800
+# Fix-L 2026-08-20: 'embed' PHAI co trong JOB_FLAGS. Thiet ke la TUAN TU (seq trong
+# clm_qnight_runner.main: p1_metadata -> ... -> maintenance -> qsleep -> p5_embed),
+# nhung bin/clm_semantic_embed.py khong he co guard nao: goi tay la chay song song
+# ngay. Su co 2026-08-20: hai pass embed (11:25 --limit 20000 va 12:35 --limit 12000)
+# chay CUNG LUC voi job metadata pid 112632 => 3 writer tren librarian.db, 64/1133
+# chunk 'embed_text timed out' (8089 do truc tiep chi 4-26ms - khong phai server yeu,
+# ma la tranh CPU voi Qwen 35B --cpu-moe) va 1 'database is locked'. Co flag o day thi
+# other_job_running() thay duoc embed, va embed thay duoc cac phase khac.
+# Fix-U 2026-08-21: 'bm25' PHAI co trong JOB_FLAGS - dung ly do nhu 'embed' o
+# Fix-L. clm_assist_rerank.py (POST /ops_bm25) la writer thu 5 tren librarian.db
+# va la job DUY NHAT khong goi other_job_running(). Khong co key nay thi ca hai
+# chieu deu mu: bm25 khong thay metadata/dedup/embed, va cac phase kia khong thay
+# bm25 (mode_manager.job_running() co kiem bm25.running, nhung other_job_running
+# thi khong). runlock._QNIGHT_JOB_FLAGS cung phai co, neu khong watcher van chen.
+JOB_FLAGS = {"metadata": "metadata.running", "dedup": "dedup.running",
+             "rerank": "rerank.running", "purge": "purge.running",
+             "embed": "embed.running", "bm25": "bm25.running"}
 
 
-def other_job_running(self_job, ledger=LEDGER):
-    flags = {"metadata": "metadata.running", "dedup": "dedup.running",
-             "rerank": "rerank.running", "purge": "purge.running"}
-    now = time.time()
-    for j, f in flags.items():
-        if j == self_job:
+def _flag_pid(fp):
+    """PID chu so huu mot file *.running. Flag moi la JSON {"pid":...}; flag cu chi
+    chua timestamp -> tra None (khong biet chu so huu, phai dua vao mtime)."""
+    try:
+        raw = Path(fp).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if raw.startswith("{"):
+        try:
+            v = json.loads(raw).get("pid")
+            return int(v) if v is not None else None
+        except Exception:
+            return None
+    return None
+
+
+def _proc_alive(pid):
+    """tasklist exact-CSV match, cung khuon voi clm_qnight_resident._pid_alive.
+    Khong xac dinh duoc -> True: tha cho cho hon la cuop flag cua tien trinh song."""
+    try:
+        pid = int(pid)
+    except Exception:
+        return True
+    if pid <= 0:
+        return True
+    try:
+        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                                            if os.name == "nt" else 0))
+        # exact CSV field: `str(pid) in stdout` cung khop SUPERSTRING (123 trong 1234)
+        return ('"%d"' % pid) in (out.stdout or "")
+    except Exception:
+        return True
+
+# Fix-W 2026-08-21: he khoa THU HAI. folder_watcher/vector/distill/capture khong
+# dung *.running ma dung ToolQ/locks/q_runlock_<name>.lock (bin/clm_lib/runlock.py).
+_RUNLOCK_DIR = HOME / "locks"
+_RUNLOCK_WRITERS = ("folder_watcher", "vector", "distill", "capture")
+
+
+def _runlock_pid(name, lock_dir=None):
+    """PID trong q_runlock_<name>.lock (khuon "<pid>|<epoch>" cua runlock.py).
+    None = file khong co / khong doc duoc / khong parse duoc."""
+    fp = Path(lock_dir or _RUNLOCK_DIR) / ("q_runlock_%s.lock" % name)
+    try:
+        raw = fp.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    try:
+        return int(raw.split("|", 1)[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def runlock_writer_running(self_job, lock_dir=None):
+    """Writer nao cua he khoa runlock dang ghi librarian.db, hoac None.
+
+    Fix-W 2026-08-21: cay cau giua HAI he khoa truoc day chi co MOT chieu.
+    `clm_lib.runlock.foreign_writer_running()` quet CA runlock CA _QNIGHT_JOB_FLAGS
+    (nen clm_folder_watcher tu nhuong cho qnight), nhung `other_job_running()` —
+    thu ma MOI phase qnight va bm25 goi — chi doc JOB_FLAGS + qsleep.lock, MU
+    hoan toan voi ToolQ/locks/. Bang chung 2026-08-21 15:19: folder_watcher pid
+    39264 giu q_runlock_folder_watcher.lock tu 14:58, vua ghi librarian.db vua bom
+    prompt 1164-token vao :8088; bm25 khong thay nen van start, roi (a) doi het
+    connect(timeout=30) va chet "database is locked", (b) tut tu 2-5s/item xuong
+    36-74s/item vi tranh slot duy nhat (--parallel 1).
+
+    KHONG import clm_lib.runlock: runlock nam ngoai sys.path cua qsleep/bin va co
+    chu thich ro la nó tranh import clm_qnight_common de khong tao cycle. Muoi dong
+    duoi day soi guong runlock.foreign_writer_running(); nguon su that ve giao thuc
+    lock van la runlock.py.
+
+    Cung khuon voi foreign_writer_running: pid CON SONG = busy, KHONG xet mtime.
+    Lock cua folder_watcher khong duoc refresh (mtime 14:58 luc 15:35 van la
+    tien trinh dang chay), nen mtime-stale se tha sai.
+    """
+    me = os.getpid()
+    for name in _RUNLOCK_WRITERS:
+        if name == self_job:
             continue
+        pid = _runlock_pid(name, lock_dir)
+        if pid is None or pid == me:
+            continue
+        if _proc_alive(pid):
+            return "%s(pid=%s)" % (name, pid)
+    return None
+
+
+def other_job_running(self_job, ledger=LEDGER, lock_dir=None):
+    """Job nao dang giu ledger, hoac None.
+
+    Fix-I 2026-08-20: truoc day ham nay BO QUA chinh job cua minh
+    (`if j == self_job: continue`) nen HAI lan metadata chay song song duoc: job
+    resident bat dau 11:18:59 (75 cluster) va mot lan goi tay 11:25:35 (1 cluster)
+    cung ghi metadata.log, cung ghi metadata_progress.json va cung enrich vao
+    librarian.db. Log 11:25-11:43 co hai day dp xen ke (1877xx va 1802xx) la bang
+    chung. Nay flag cua CHINH job cung bi kiem tra: cung job + pid khac + pid con
+    song = busy.
+
+    Doi thu hai: orphan khong con phai cho het RUNNING_STALE_SEC. Flag co pid ma
+    pid da chet duoc bo qua NGAY, nen mot job bi SIGKILL khong con chan 30 phut.
+
+    Fix-W 2026-08-21: quet THEM he khoa runlock (xem runlock_writer_running)."""
+    now = time.time()
+    me = os.getpid()
+    for j, f in JOB_FLAGS.items():
         fp = Path(ledger) / f
         if not fp.exists():
             continue
-        # C4 fix (2026-07-12 stress-test): a .running flag left by a crashed job
-        # (SIGKILL skips cleanup) would block every other job forever. Treat a flag
-        # older than RUNNING_STALE_SEC as an orphan and ignore it — the runner's A3
-        # sweep unlinks it on next start.
+        pid = _flag_pid(fp)
+        if pid == me:
+            continue  # flag cua chinh tien trinh nay
         try:
-            if now - fp.stat().st_mtime > RUNNING_STALE_SEC:
-                continue
+            age = now - fp.stat().st_mtime
         except OSError:
             continue
-        return j
+        if pid is not None:
+            if not _proc_alive(pid):
+                continue  # chu so huu chet -> orphan, bo qua ngay
+        elif age > RUNNING_STALE_SEC:
+            # C4 fix (2026-07-12): flag cu khong co pid -> chi con moc tuoi. Runner
+            # A3 sweep se unlink no o lan start sau.
+            continue
+        return j if j != self_job else "%s(pid=%s)" % (j, pid)
+    foreign = runlock_writer_running(self_job, lock_dir)
+    if foreign is not None:
+        return foreign
     if (Path(ledger) / "qsleep.lock").exists():
         return "qsleep"
     return None
@@ -264,6 +395,27 @@ def _rotate_log(path, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUPS):
                 pass
 
 
+class QNightYielded(Exception):
+    """run_clusters da nhuong luot cho mot job khac - KHONG phai loi.
+
+    Fix-Y 2026-08-21. Nem ra khi claim flag that bai vi mot pid con SONG dang
+    giu, hoac khi claim xong nhung other_job_running() lai thay doi thu (cua so
+    dua giua guard #1 cua main() va luc tao QNightJob rat rong: co ca _model_ready
+    qua HTTP lan build_clusters quet DB o giua).
+
+    Caller phai bat rieng exception nay va in JSON `skipped` binh thuong, khong
+    duoc gop vao nhanh loi chung (vi du RERANK_FAILED) - nhuong luot la hanh vi
+    DUNG cua che do tuan tu, khong phai su co.
+
+    `.racer` la mo ta chu so huu that (dang "<job>(pid=<n>)") de bao cao.
+    """
+
+    def __init__(self, racer):
+        super().__init__("job_running:%s" % racer)
+        self.racer = racer
+        self.error_name = "JOB_YIELDED"
+
+
 class QNightJob:
     """Per-cluster loop scaffold for one P-job.
 
@@ -284,11 +436,22 @@ class QNightJob:
         "failed_cluster", "paused", "lease_busy",
     )
 
-    def __init__(self, job, db=DEFAULT_DB, ledger=LEDGER, queue=QUEUE):
+    def __init__(self, job, db=DEFAULT_DB, ledger=LEDGER, queue=QUEUE,
+                 lock_dir=None):
         self.job = job
         self.db = db
         self.ledger = Path(ledger)
         self.queue = Path(queue)
+        # Fix-Y2 2026-08-21: he khoa runlock (ToolQ/locks/q_runlock_<name>.lock) la
+        # he THU HAI, doc lap voi ledger. Truoc day run_clusters khong truyen
+        # lock_dir nen luon quet HOME that -> mot QNightJob voi ledger tam van
+        # nhuong cho runlock cua HOME khac. Mac dinh: suy ra tu ledger
+        # (<home>/qsleep/ledger -> <home>/locks) de lock_dir va ledger luon cung
+        # mot goc HOME; truyen tuong minh de ghi de.
+        if lock_dir is not None:
+            self.lock_dir = Path(lock_dir)
+        else:
+            self.lock_dir = self.ledger.parent.parent / "locks"
         self.flag = self.ledger / ("%s.running" % job)
         self.progress = self.ledger / ("%s_progress.json" % job)
         self.logf = self.ledger / ("%s.log" % job)
@@ -298,6 +461,24 @@ class QNightJob:
         self.ledger.mkdir(parents=True, exist_ok=True)
         self.queue.mkdir(parents=True, exist_ok=True)
         self.lease = LeaseManager(str(self.ledger)) if LeaseManager else None
+        # Fix-J 2026-08-20: lease dang giu, de heartbeat() gia han.
+        self._lease_key = None
+        self._lease_rid = None
+        # Fix-Y 2026-08-21: True khi run_clusters da NHUONG luot (khong claim duoc
+        # flag, hoac claim-then-verify thay doi thu). cleanup(release_after=True)
+        # doc co nay de KHONG kill_llama() cua job dang thuc su chay.
+        self._yielded = False
+        # Fix-AAB 2026-08-23: budget thoi gian cua phase, runner truyen xuong
+        # bang env (cung khuon BM25_MAX_SEC cua Fix-AAA). 0 / khong set = khong
+        # gioi han, nen goi tay `python clm_qtask_metadata.py` khong doi hanh vi.
+        # Xem cap_reached() de biet tai sao can cai nay.
+        try:
+            self._max_sec = int(float(os.environ.get("QNIGHT_PHASE_MAX_SEC") or 0))
+        except (TypeError, ValueError):
+            self._max_sec = 0
+        if self._max_sec < 0:
+            self._max_sec = 0
+        self._cap_started = None
         self._reset_stale_terminal_state()
 
     def _reset_stale_terminal_state(self):
@@ -348,6 +529,69 @@ class QNightJob:
             tmp = self.progress.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.progress)
+            self._last_progress = dict(d)
+        except Exception:
+            pass
+
+    def cap_reached(self):
+        """Phase da het budget thoi gian chua? (Fix-AAB 2026-08-23)
+
+        Truoc day mot phase KHONG co budget rieng. Runner
+        (_run_with_watchdog, hard_cap_sec) chi biet mot cach dung no:
+        _kill_process_tree() = SIGKILL. Hau qua do thuc te 2026-08-22:
+        p1_metadata chay 22:57:58, bi cat dung 23:47:59 (3000s cua Fix-ZZ),
+        `finally: job.cleanup()` va write_final() KHONG chay, nen tat ca
+        cluster da xong deu mat; retry#1 bat dau lai tu 54 cluster; 3 luot x
+        3000s = 9000s chi de bao "err: watchdog hardcap_3000s".
+
+        Cap nay cho phase tu dung SACH truoc khi watchdog ra tay:
+        run_clusters() kiem o BIEN cluster, va process_fn nen kiem sau moi
+        DIEM (mot cluster metadata ~19 phut nen bien cluster mot minh la qua
+        tho). Doc tu env QNIGHT_PHASE_MAX_SEC do runner truyen xuong; 0 hoac
+        khong set = khong gioi han, nen goi tay khong doi hanh vi.
+        """
+        if not self._max_sec:
+            return False
+        _t0 = getattr(self, "_cap_started", None)
+        if not _t0:
+            return False
+        return (time.time() - _t0) > self._max_sec
+
+    def heartbeat(self, **extra):
+        """Nhip tim GIUA cluster (Fix-A 2026-08-20).
+
+        Truoc: set_progress() chi goi o BIEN cluster (run_clusters i += 1). Mot
+        cluster metadata ~55 diem x ~10s + backoff 503 => vuot 1800s, watchdog
+        _run_with_watchdog() doc updated_at cua progress json thay 'im lang' va
+        stale_kill P1 dang chay TOT (do dem 2026-08-19: log den 05:19:06 nhung
+        last_progress_ts=04:48:53). _run_phase_with_retry KHONG retry stale_kill
+        nen ca phase chet oan. Nay job goi heartbeat() sau moi DIEM trong cluster:
+        chi cap nhat updated_at + cac field phu, giu nguyen done/total/pct de UI
+        khong nhay so. Best-effort, moi loi bi nuot."""
+        try:
+            base = dict(getattr(self, "_last_progress", None) or {})
+            if not base:
+                base = {"running": True, "job": self.job}
+            base.update(extra)
+            base["running"] = True
+            base["job"] = self.job
+            base["updated_at"] = time.time()
+            tmp = self.progress.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(base, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.progress)
+            self._last_progress = base
+        except Exception:
+            pass
+        # Fix-J 2026-08-20: gia han LEASE cung nhip. TTL 600s ngan hon mot cluster
+        # metadata thuc te (meta-b1803 giu lease tu 11:27:58, sau 800s van chua
+        # xong) nen lease het han GIUA luc dang chay: A3b sweep xoa file .lease, va
+        # acquire() cua run khac thay 'qua han' nen cuop duoc cung cluster. Chi
+        # cham leased_at, khong doi chu; mat quyen thi im lang bo qua.
+        try:
+            key = getattr(self, "_lease_key", None)
+            if self.lease is not None and key and hasattr(self.lease, "renew"):
+                self.lease.renew(key, getattr(self, "_lease_rid", None),
+                                 ttl=LEASE_TTL_SEC)
         except Exception:
             pass
 
@@ -360,17 +604,82 @@ class QNightJob:
 
     def run_clusters(self, cluster_ids, process_fn, track_processed=True):
         """Loop clusters: skip processed, QPause-aware, lease per cluster (job-prefixed key)."""
-        self.flag.write_text(str(time.time()), encoding="utf-8")
+        # Fix-I 2026-08-20: flag mang PID de biet CHU SO HUU. Truoc day chi ghi
+        # timestamp nen khong the phan biet 'job dang chay' voi 'orphan cua job da
+        # chet', va bat ky ai cung unlink duoc flag cua nguoi khac.
+        #
+        # Fix-Y 2026-08-21: claim phai ATOMIC va phai VERIFY LAI sau khi claim.
+        # Hai loi doc lap o cho nay:
+        #  (1) `flag.write_text(...)` la ghi de vo dieu kien - hai tien trinh cung
+        #      qua duoc guard #1 thi CA HAI deu claim thanh cong va cung chay, dung
+        #      khuon metadata-x2 cua Fix-I. O_CREAT|O_EXCL bien claim thanh mot
+        #      phep thu that: chi mot ben thang.
+        #  (2) main() cua metadata/dedup/rerank/purge goi other_job_running() RAT
+        #      SOM, roi con lam _model_ready (HTTP 1-3s) va build_clusters (quet DB,
+        #      co the hang chuc giay) truoc khi tao QNightJob. Cua so dua o day con
+        #      rong hon cua so bm25 trong Fix-X. Hoi-truoc-claim-sau khong dong
+        #      duoc; phai claim roi HOI LAI, thay doi thu thi nhuong.
+        # Nhuong -> raise QNightYielded. Moi main() da co `finally: job.cleanup()`
+        # nen flag duoc don dung duong cu (cleanup chi cham flag CUA MINH), va
+        # _yielded chan release_after giet model cua job dang chay (su co 11:43:24).
+        _payload = json.dumps({"pid": os.getpid(), "job": self.job,
+                               "started": time.time()})
+
+        def _claim():
+            try:
+                fd = os.open(str(self.flag), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                return False
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(_payload)
+            return True
+
+        if not _claim():
+            _owner = _flag_pid(self.flag) if self.flag.exists() else None
+            if (_owner is not None and _owner != os.getpid()
+                    and _proc_alive(_owner)):
+                self._yielded = True
+                self.log("%s yield at claim: flag thuoc pid=%s dang song"
+                         % (self.job, _owner))
+                raise QNightYielded("%s(pid=%s)" % (self.job, _owner))
+            # orphan (pid chet) hoac flag cua chinh minh -> thu hoi roi claim lai
+            try:
+                self.flag.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if not _claim():
+                self._yielded = True
+                self.log("%s yield at claim: khong claim duoc flag" % self.job)
+                raise QNightYielded("claim_flag_failed")
+        # Fix-Y2 2026-08-21: PHAI truyen ca lock_dir. Truoc day chi truyen `ledger=`
+        # nen mot QNightJob dung ledger tam (test, hoac CLAUDE_MEM_HOME khac) van
+        # quet ToolQ/locks/ THAT -> cach ly NUA VOI: 3 test regression do va bat ky
+        # lan chay nao voi HOME rieng deu nhuong cho runlock cua HOME khac.
+        # lock_dir phai di THEO ledger, cung mot goc HOME (xem self.lock_dir).
+        _racer = other_job_running(self.job, ledger=self.flag.parent,
+                                   lock_dir=self.lock_dir)
+        if _racer:
+            self._yielded = True
+            self.log("%s yield after claim: %s" % (self.job, _racer))
+            raise QNightYielded(_racer)
         started = time.time()
+        # Fix-AAB 2026-08-23: moc thoi gian cua cap. Dat o day (khong phai
+        # __init__) vi build_clusters() cua caller co the mat hang chuc giay
+        # truoc khi QNightJob duoc tao/chay; cap dem tu luc THAT SU vao vong lap.
+        self._cap_started = started
         done = processed_set(self.job, self.processed_path) if track_processed else set()
         conn = sqlite3.connect(self.db, timeout=30)
         conn.row_factory = sqlite3.Row
         # Match store.connect() pragmas so QNight writers share the API policy.
         conn.execute("PRAGMA busy_timeout=30000")
+        # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
+        # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         total = len(cluster_ids)
         already_done = sum(1 for cid in cluster_ids if str(cid) in done)
-        i = paused = lease_busy = 0
+        i = paused = lease_busy = cap_hit = 0
+        failed_clusters = []  # Fix-B3 2026-08-20: cluster loi model, ghi nhan roi di tiep
         completed_count = already_done
         initial_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         self.set_progress({"running": True, "job": self.job, "done": completed_count,
@@ -389,9 +698,28 @@ class QNightJob:
                     paused = 1
                     self.log("QPause -> stop after %d" % i)
                     break
+                # Fix-AAB 2026-08-23: TIME CAP noi bo, kiem o dau moi cluster.
+                # Truoc day phase KHONG co budget rieng: no chay den khi
+                # _run_with_watchdog cua runner SIGKILL o hard_cap_sec, nen
+                # write_final() va job.cleanup() KHONG BAO GIO chay -> ket qua
+                # partial cua ca slice bi mat va runner chi nhan
+                # "err: watchdog hardcap_Ns". Do that 2026-08-22: p1_metadata
+                # 22:57:58 -> bi cat 23:47:59 dung 3000s cua Fix-ZZ, retry#1
+                # bat dau lai tu 54 cluster; 3 lan x 3000s = 9000s chi de cuoi
+                # cung bao fail. Cap nay cho phase tu dung SACH: break ->
+                # write_final -> cleanup, giu duoc so cluster da xong.
+                # cap_hit tach RIENG khoi paused: xem ghi chu o result{} duoi.
+                if self.cap_reached():
+                    cap_hit = 1
+                    self.log("%s time cap %ds -> stop sach sau %d cluster"
+                             % (self.job, self._max_sec, i))
+                    break
                 lease_key = "%s__%s" % (self.job, cid)
                 rid = "%s-%d" % (self.job, int(time.time() * 1000))
-                if self.lease and not self.lease.acquire(lease_key, rid, ttl=600):
+                # Fix-J 2026-08-20: nho lai key+rid de heartbeat() gia han duoc lease.
+                self._lease_key = lease_key
+                self._lease_rid = rid
+                if self.lease and not self.lease.acquire(lease_key, rid, ttl=LEASE_TTL_SEC):
                     lease_busy += 1
                     self.log("lease busy %s" % cid)
                     continue
@@ -402,10 +730,30 @@ class QNightJob:
                     stats = stats or {}
                     if cands:
                         self.final_items.extend(cands)
+                    # Fix-B 2026-08-20: process_fn khong con raise khi ca cluster loi
+                    # model; no tra ve stats['cluster_failed']. Ghi nhan roi DI TIEP
+                    # (truoc: raise -> thoat ca job vi 1 cluster). Cluster loi KHONG
+                    # duoc mark_processed nen lan sau se thu lai.
+                    _cf = stats.get("cluster_failed")
                     if stats.get("paused"):
                         paused = 1
                         cluster_paused = True
                         self.log("QPause -> incomplete cluster %s" % cid)
+                    # Fix-AAB 2026-08-23: process_fn cung phai duoc dung giua
+                    # cluster. Check o dau cluster (dong 682) mot minh la KHONG
+                    # DU: mot cluster metadata = 100 diem x ~11.4s ~ 19 phut, nen
+                    # phase co the vuot cap den 19 phut roi moi thay -> watchdog
+                    # SIGKILL truoc. process_fn goi job.cap_reached() sau moi
+                    # diem va tra ve stats['stopped_by_cap'] (dung khuon
+                    # stats['paused'] cua QPause). Cluster do KHONG mark_processed
+                    # nen lan sau lam lai tu dau - dung y do idempotent cua Fix-B.
+                    elif stats.get("stopped_by_cap"):
+                        cap_hit = 1
+                        cluster_paused = True
+                        self.log("time cap -> incomplete cluster %s" % cid)
+                    elif _cf:
+                        lease_outcome = "failed"
+                        failed_clusters.append({"cluster": str(cid), "error": str(_cf)[:300]})
                     elif track_processed:
                         mark_processed(self.job, cid, stats, self.processed_path)
                 except Exception:
@@ -445,7 +793,10 @@ class QNightJob:
         finally:
             conn.close()
         final_path = self.write_final()
-        incomplete = bool(paused or lease_busy)
+        # Fix-B3 2026-08-20: cluster loi model khong con raise giua vong lap; no
+        # duoc gom vao failed_clusters. Phase phai BAO ok=False + error_name de
+        # runner/UI thay, nhung van chay het cac cluster con lai truoc khi bao.
+        incomplete = bool(paused or cap_hit or lease_busy or failed_clusters)
         completed_count = already_done + i
         final_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         finished = not incomplete and completed_count >= total
@@ -453,26 +804,68 @@ class QNightJob:
                            "done": completed_count, "total": total,
                            "pct": final_pct, "skipped_processed": already_done,
                            "paused": bool(paused), "lease_busy": lease_busy,
+                           "stopped_by_cap": bool(cap_hit),
+                           "failed_clusters": len(failed_clusters),
                            "final": str(final_path), "candidates": len(self.final_items),
                            "started_at": started, "updated_at": time.time(),
                            "finished": finished})
-        self.log("%s DONE: clusters=%d candidates=%d paused=%d lease_busy=%d final=%s (%.1fs)"
-                 % (self.job, i, len(self.final_items), paused, lease_busy,
-                    final_path.name, time.time() - started))
-        result = {"ok": lease_busy == 0, "job": self.job, "clusters": i,
+        self.log("%s DONE: clusters=%d candidates=%d paused=%d cap=%d lease_busy=%d failed=%d final=%s (%.1fs)"
+                 % (self.job, i, len(self.final_items), paused, cap_hit, lease_busy,
+                    len(failed_clusters), final_path.name, time.time() - started))
+        result = {"ok": lease_busy == 0 and not failed_clusters, "job": self.job,
+                  "clusters": i,
                   "completed": completed_count, "skipped_processed": already_done,
                   "candidates": len(self.final_items), "paused": bool(paused),
                   "lease_busy": lease_busy, "incomplete": incomplete,
                   "finished": finished, "final": str(final_path)}
+        # Fix-AAB 2026-08-23: cap noi bo KHONG duoc bao "paused". Runner
+        # (clm_qnight_runner.py:1711) thay paused=True la `return` -> dung CA
+        # pass, maintenance va p5_embed mat trang, dung cai Fix-ZZ muon tranh.
+        # Het gio la "con viec, di tiep phase sau", nen: ok van True (khong co
+        # cluster loi), incomplete=True de _state ghi status=partial, va
+        # stopped_by_cap de log/UI phan biet voi QPause that.
+        if cap_hit:
+            result["stopped_by_cap"] = True
+            result["cap_sec"] = self._max_sec
+            result["clusters_left"] = max(0, total - completed_count)
+        if failed_clusters:
+            result["failed_clusters"] = failed_clusters[:20]
+            result["error_name"] = "CLUSTER_FAILURES"
+            result["error"] = ("%d/%d cluster loi: %s"
+                               % (len(failed_clusters), total,
+                                  failed_clusters[0].get("error", "")[:200]))
         if lease_busy:
-            result["error_name"] = "LEASE_BUSY"
+            result["error_name"] = result.get("error_name") or "LEASE_BUSY"
         return result
 
     def cleanup(self, release_after=False):
+        # Fix-I 2026-08-20: CHI don flag / tha model NEU minh la CHU cua flag.
+        # Su co 11:18-11:43 hom nay: job metadata cua resident (pid 112632, 75
+        # cluster) dang chay thi mot lan metadata thu hai duoc goi tay luc 11:25.
+        # other_job_running() bo qua chinh job cua minh nen khong ai chan. Lan thu
+        # hai xong luc 11:43:08 -> cleanup() unlink metadata.running CUA JOB VAN
+        # DANG CHAY, roi release_after goi kill_llama() giet luon con llama ma job
+        # kia dang dung (log: 'released model (by-port kill_llama)' 11:43:24).
+        # Ket qua: he thong khong con *.running nao trong khi metadata van chay =>
+        # dedup/rerank/purge deu thay ranh, vao cung librarian.db => cac dong
+        # 'metadata FAILED cluster=...: database is locked' (09:39:53, 11:09:54,
+        # 18:55:50, 19:08:15). Flag khong phai cua minh thi khong duoc cham.
+        owner = _flag_pid(self.flag) if self.flag.exists() else None
+        if owner is not None and owner != os.getpid() and _proc_alive(owner):
+            self.log("cleanup skip: %s.running thuoc pid=%s dang song"
+                     % (self.job, owner))
+            return
         try:
             self.flag.unlink(missing_ok=True)
         except Exception:
             pass
+        # Fix-Y 2026-08-21: neu run_clusters da NHUONG luot (khong claim duoc, hoac
+        # claim-then-verify thay doi thu), thi minh chua he chay - va doi thu DANG
+        # chay tren cung con llama. release_after o day se giet model duoi chan no,
+        # dung khuon su co 11:43:24 trong Fix-I. Nhuong thi khong tha model.
+        if release_after and getattr(self, "_yielded", False):
+            self.log("release skip: da nhuong luot, khong tha model cua job khac")
+            return
         if release_after:
             # C3 fix (2026-07-12 stress-test): kill ONLY the Qwen llama-server by
             # port via mode_manager.kill_llama(), never a broad
