@@ -194,12 +194,17 @@ def test_partial_edit_replaces_all_chunks_with_exact_content(tmp_path: Path, wat
 
     assert result["errors"] == []
     new_ids = {row["id"] for row in rows}
-    assert result["inserted"] == len(rows)
+    # Fix-1 (2026-08-20) made this incremental: a one-line edit re-inserts ONLY
+    # the chunk whose content changed, instead of re-inserting all of them (the
+    # old contract, `inserted == len(rows)`, forced QNight to re-distill the whole
+    # file). The exactness guarantee is unchanged and asserted below.
+    assert result["inserted"] == 1
+    assert len(old_ids - new_ids) == 1
+    assert len(old_ids & new_ids) == len(rows) - 1
     assert "".join(row["user_prompt"] for row in rows) == changed
-    # Unchanged chunks may be revived by content_hash; the edited chunk must be
-    # replaced and no stale chunk may remain in the reconstructed content.
+    assert "row 00600: modified" in "".join(row["user_prompt"] for row in rows)
+    assert "row 00600: original" not in "".join(row["user_prompt"] for row in rows)
     assert new_ids - old_ids
-    assert old_ids - new_ids
 
 
 def test_identical_recreation_revives_rows_and_zone_index(tmp_path: Path, watcher_db):
@@ -253,9 +258,16 @@ def test_changed_file_soft_deletes_downstream_indexes(tmp_path: Path, watcher_db
 
     assert result["errors"] == []
     assert old_id not in {row["id"] for row in live_rows(conn, path)}
-    assert conn.execute(
-        "SELECT deleted_at FROM raw_turns WHERE id=?", (old_id,)
-    ).fetchone()[0] is not None
+    # Fix-1/Fix-2 (2026-08-20): the retired chunk is soft-deleted with reason
+    # "chunk changed", and hard_purge_dead() purges that reason in the SAME scan -
+    # the replacement is already ingested, so the tombstone has nothing left to
+    # protect. So the raw_turn may be either soft-deleted OR fully purged; what
+    # must hold either way is that NOTHING downstream is still live, and that a
+    # purged parent takes its derived rows with it (no un-revivable orphans).
+    rt = conn.execute("SELECT deleted_at FROM raw_turns WHERE id=?", (old_id,)).fetchone()
+    purged = rt is None
+    if not purged:
+        assert rt[0] is not None
     for table, row_id in (
         ("distilled_points", 100),
         ("rag_chunks", 200),
@@ -263,9 +275,13 @@ def test_changed_file_soft_deletes_downstream_indexes(tmp_path: Path, watcher_db
         ("vector_chunks_v2", 400),
         ("vector_chunks_semantic", 500),
     ):
-        assert conn.execute(
+        row = conn.execute(
             f"SELECT deleted_at FROM {table} WHERE id=?", (row_id,)
-        ).fetchone()[0] is not None, table
+        ).fetchone()
+        if purged:
+            assert row is None, table
+        else:
+            assert row is not None and row[0] is not None, table
     assert conn.execute("SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid=200").fetchone()[0] == 0
 
 
@@ -350,14 +366,20 @@ def test_mid_replacement_failure_keeps_old_rows_and_rolls_back_outer_transaction
     before = [(row["id"], row["user_prompt"]) for row in live_rows(conn, path)]
     path.write_text("new content", encoding="utf-8")
 
-    original_ingest = watcher.ingest_file
+    # Fix-1 (2026-08-20) made replace_file_atomic incremental: it no longer
+    # wipes-then-calls-ingest_file, so patching ingest_file injected nothing and
+    # this test passed vacuously. Inject on the LIVE path instead, and keep the
+    # original intent that the name states - fail AFTER the delete has happened,
+    # so the savepoint has real mutations to roll back.
+    original_retire = watcher.soft_delete_subtree
 
     def fail_after_delete(*args, **kwargs):
+        original_retire(*args, **kwargs)
         raise RuntimeError("injected replacement failure")
 
-    monkeypatch.setattr(watcher, "ingest_file", fail_after_delete)
+    monkeypatch.setattr(watcher, "soft_delete_subtree", fail_after_delete)
     result = watch(watcher, conn, db_path, root)
-    monkeypatch.setattr(watcher, "ingest_file", original_ingest)
+    monkeypatch.setattr(watcher, "soft_delete_subtree", original_retire)
 
     assert result["errors"] == ["injected replacement failure"]
     assert [(row["id"], row["user_prompt"]) for row in live_rows(conn, path)] == before
@@ -424,7 +446,9 @@ def test_incomplete_inventory_never_deletes_existing_rows(
     watch(watcher, conn, db_path, root)
     original_id = live_rows(conn, path)[0]["id"]
 
-    def incomplete_walk(_root, recursive=True, scan_errors=None):
+    # Fix-AAE them kwarg filtered_out; stub phai nhan de mot TypeError khong
+    # bi bien thanh "scan error" gia va lam test do vi ly do sai.
+    def incomplete_walk(_root, recursive=True, scan_errors=None, filtered_out=None):
         assert scan_errors is not None
         scan_errors.append("injected stat error; inventory incomplete")
         return iter(())
