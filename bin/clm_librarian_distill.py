@@ -414,16 +414,63 @@ def load_raw_turns(conn: sqlite3.Connection, limit: int, include_distilled: bool
             + dp_live
             + ")))"
         )
-    zone_priority = "CASE WHEN rt.zone = 'Z4' THEN 0 ELSE 1 END, " if has_zone else ""
-    sql = f"""
-        SELECT rt.id, rt.writer, rt.session_id, COALESCE(rt.project, ''), rt.source_path,
-               rt.source_line_start, rt.source_line_end, COALESCE(rt.assistant_timestamp, ''),
-               rt.user_prompt, rt.assistant_response, {source_type_col}
-        FROM raw_turns rt
-        WHERE {where}
-        ORDER BY {zone_priority}rt.id ASC
-        LIMIT ?
-    """
+    # Fix-AAL 2026-08-24 (Bug 3): CONG BANG THEO ZONE, khong con doi FIFO toan cuc.
+    #
+    # Ban cu: ORDER BY {zone_priority}rt.id ASC. Vi Z4 duoc uu tien roi tat ca zone
+    # con lai xep chung theo rt.id, mot zone co nhieu row cu se an het slot. Do duoc
+    # ngay 2026-08-24 tren librarian.db: hang doi thuc 46291 row (Z1=74, Z2=540,
+    # Z5=17281, Z6=28396) nhung LIMIT 500 lay ra 500/500 la Z5. Z6 (project
+    # dreye_redesign, 1191 file) co 28396 row captured va DUNG 0 row distilled -
+    # bi chan vinh vien phia sau 17281 row Z5, khong phai cham ma la khong bao gio.
+    #
+    # ROW_NUMBER() PARTITION BY zone cho moi zone mot hang doi rieng roi tron theo
+    # bac: hang 1 cua moi zone, roi hang 2 cua moi zone... Zone it row van xong som
+    # (Z1 74 row lay het trong lot dau), zone nhieu row khong chan zone khac. Cung
+    # hinh dang da dung o handle_graph3d.
+    #
+    # GIU NGUYEN uu tien Z4 (_zprio): Z4 la zone chi thi truc tiep cua Anh nen phai
+    # het Z4 truoc, khong tron. Chi cong bang trong pham vi cac zone con lai.
+    #
+    # Do duoc: LIMIT 500 -> Z1=74, Z2=142, Z5=142, Z6=142. Cham hon 2.6x
+    # (0.219s -> 0.563s) do TEMP B-TREE, khong dang ke so voi thoi gian distill
+    # tung row. SQLite 3.53.1, window function can >= 3.25.
+    #
+    # has_zone=False (schema cu khong co cot zone): quay ve ORDER BY rt.id ASC y
+    # nhu truoc, khong dung window function.
+    if has_zone:
+        sql = f"""
+            SELECT id, writer, session_id, project, source_path, source_line_start,
+                   source_line_end, assistant_timestamp, user_prompt,
+                   assistant_response, source_type
+            FROM (
+                SELECT rt.id AS id, rt.writer AS writer, rt.session_id AS session_id,
+                       COALESCE(rt.project, '') AS project, rt.source_path AS source_path,
+                       rt.source_line_start AS source_line_start,
+                       rt.source_line_end AS source_line_end,
+                       COALESCE(rt.assistant_timestamp, '') AS assistant_timestamp,
+                       rt.user_prompt AS user_prompt,
+                       rt.assistant_response AS assistant_response,
+                       {source_type_col} AS source_type,
+                       CASE WHEN rt.zone = 'Z4' THEN 0 ELSE 1 END AS _zprio,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY COALESCE(rt.zone, '') ORDER BY rt.id ASC
+                       ) AS _zrank
+                FROM raw_turns rt
+                WHERE {where}
+            )
+            ORDER BY _zprio, _zrank, id ASC
+            LIMIT ?
+        """
+    else:
+        sql = f"""
+            SELECT rt.id, rt.writer, rt.session_id, COALESCE(rt.project, ''), rt.source_path,
+                   rt.source_line_start, rt.source_line_end, COALESCE(rt.assistant_timestamp, ''),
+                   rt.user_prompt, rt.assistant_response, {source_type_col}
+            FROM raw_turns rt
+            WHERE {where}
+            ORDER BY rt.id ASC
+            LIMIT ?
+        """
     rows = conn.execute(sql, (*writers, limit)).fetchall()
     return [RawTurn(*row) for row in rows]
 
