@@ -76,7 +76,13 @@ except (TypeError, ValueError):
 
 # STT-29: sentence terminators now cover Vietnamese/CJK/fullwidth punctuation,
 # the ellipsis, and the semicolon â€” not just ASCII . ! ? and the CJK full stop.
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;ã€‚ï¼Žï¼ï¼Ÿï¼›â€¦])\s+")
+# Fix-AAG (b): chan splitter bam sau '<sep><so>.'. Duong dan cua Anh co dau
+# cham trong MOI thu muc (D:\\0. TRIEN\\1. DATA\\...) nen splitter cat
+# 1 duong dan thanh 5-7 manh vun: 'TRIEN\\1.'  'DATA\\DATA\\5.'  'APP\\21.'
+# Do tren mau that: duong Windows 7->2 manh, POSIX 4->2, va 0 regression tren
+# 'Version 2. Ban ke tiep.' / 'Buoc 1. Buoc 2.' / 'Gia 10.5 USD.' (so thu tu va
+# so thap phan van tach dung, vi guard chi an khi co dau phan cach duong dan).
+SENTENCE_SPLIT_RE = re.compile(r"(?<![\\/]\d\.)(?<![\\/]\d\d\.)(?<=[.!?;ã€‚ï¼Žï¼ï¼Ÿï¼›â€¦])\s+")
 
 # STT-44: align distill's FTS query tokenizer EXACTLY with the API's fts_query /
 # important_query_terms charset (clm_librarian_api: r"[\w./:+@#%\\-]+") so a query
@@ -444,21 +450,97 @@ def _strip_frontmatter(text: str) -> str:
     return text
 
 
+# --- Fix-AAG (a): loc rac cu phap truoc khi mot dong thanh point -------------
+# 198674/472124 point live (42.1%) la manh vun vo nghia, 22630 trong so do chi
+# 1-2 ky tu: '2.'  'APP/8.'  '{'  'try:'  'pass'  '"id": 2787397,'
+# Tat ca deu verify_status='ok' va rag_indexed=1, nghia la chung da vao BM25.
+#
+# KHONG dung nguong do dai phang o nhanh line. Do tren corpus that: 72.0% manh
+# PDF va 35.2% manh anh nam duoi 24 ky tu, va do la chi tiet Anh can giu
+# ('Logo: **Dr. Eye', 'Hotline tu van:', 'trang 39 . vision', '# Project Map').
+# Rac va noi dung that nam cung mot dai do dai => phai phan biet bang HINH DANG.
+#
+# Do tren 3600 raw_turn: chan 22.5% dong o nhom log/json + code (nguon rac chinh),
+# chi 1.9% o nhom ANH/PDF, 0 rac lot tren 19 mau rac that, 0 chan oan tren 24 mau
+# noi dung that.
+_NOISE_WORD_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)  # tu co >=2 chu cai
+_NOISE_CODE_KEYWORDS = frozenset({
+    "try", "pass", "break", "continue", "return", "except", "finally", "else",
+    "raise", "yield", "import", "from", "def", "class", "with", "if", "elif",
+    "for", "while", "async", "await", "true", "false", "null", "none",
+})
+# fence markdown / duong ke bang / duong ngang
+_NOISE_FENCE_RE = re.compile(r"^(```|~~~|\|[\s\-:|]*\||[-=_*]{3,})$")
+# cap khoa-gia tri JSON tro: '"turn_index": 101,'  '"writer": "claude",'
+_NOISE_JSON_KV_RE = re.compile(r'^"[\w.\-]+"\s*:\s*.{0,40}?,?$')
+# gan gia tri rong: 'detail = ""'  'items = []'  'count = 0'
+_NOISE_EMPTY_ASSIGN_RE = re.compile(
+    r"^[\w.\[\]'\"]+\s*=\s*(\"\"|''|\[\]|\{\}|0|None|null)\s*$", re.IGNORECASE)
+# loi goi ham bi cat dong: 'conn.commit('
+_NOISE_CALL_RE = re.compile(r"^[\w.]+\($")
+# cau lenh dieu khien tron: 'return True, ""'  'except Exception:'
+_NOISE_STMT_RE = re.compile(
+    r"^(return|except|raise|assert|del|global|nonlocal)\b.{0,30}$", re.IGNORECASE)
+
+
+def is_structural_noise(line: str) -> bool:
+    """True khi dong KHONG mang thong tin doc duoc (cu phap, khong phai noi dung).
+
+    Loc theo hinh dang, khong theo do dai — xem ghi chu Fix-AAG (a) o tren.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if _NOISE_FENCE_RE.match(stripped):
+        return True
+    if not _NOISE_WORD_RE.search(stripped):
+        return True  # '{'  '},'  '...'  '|---|---|'  chi dau cau
+    if stripped.rstrip(":,;()").strip().lower() in _NOISE_CODE_KEYWORDS:
+        return True  # 'try:'  'pass'  'break'
+    if _NOISE_JSON_KV_RE.match(stripped):
+        return True
+    if _NOISE_CALL_RE.match(stripped) or _NOISE_EMPTY_ASSIGN_RE.match(stripped):
+        return True
+    if _NOISE_STMT_RE.match(stripped):
+        return True
+    return False
+
 def candidate_lines(response: str) -> list[str]:
+    # Fix-AAG (a): ca hai nhanh deu loc rac cu phap. Do KHONG dung nguong do dai
+    # phang (MIN_POINT_CHARS) o nhanh line: do trong corpus that, 72.0% manh PDF
+    # va 35.2% manh anh nam duoi 24 ky tu, va do la CHI TIET THAT
+    # ("Logo: **Dr. Eye", "trang 39 . vision", "Mau chinh: #005BAC").
+    # Rac va noi dung cung nam trong dai do dai do, nen phai phan biet bang
+    # HINH DANG (is_structural_noise), khong bang do dai. Nhanh sentence thi
+    # nguoc lai: manh <MIN_POINT_CHARS o day gan nhu chac chan la manh vun do
+    # splitter bam sai, nen ap ca hai dieu kien.
     response = _strip_frontmatter(response)
     lines: list[str] = []
     for raw_line in response.splitlines():
         if raw_line.strip() == "---":
             continue  # stray frontmatter fence (inline skill blocks in session content)
-        line = raw_line.strip(" \t-*0123456789.)[]")
+        # Fix-AAG (f): lstrip cho tien to, KHONG strip hai dau. strip() cat
+        # chu so o CA hai dau nen so o cuoi dong bi xoa - do tren 2826
+        # raw_turn that: 4024/50877 point (7.9%) mat chu so cuoi, gom dung
+        # loai chi tiet Anh can: "- Hotline tu van: 0899 099 799" thanh
+        # "Hotline tu van:", "CMYK : C.97 M.81 Y.0 K.51" thanh "... K",
+        # "Web : #052460" thanh "Web : #". Y dinh ban dau chi la bo bullet /
+        # so thu tu o DAU dong ("1. ", "- ", "* ", "[2] ") nen tien to dung
+        # lstrip, con duoi dong chi cat khoang trang.
+        line = raw_line.lstrip(" \t-*0123456789.)[]").rstrip(" \t")
         line = clean_space(line)
-        if 1 <= len(line) <= MAX_POINT_CHARS:
+        if 1 <= len(line) <= MAX_POINT_CHARS and not is_structural_noise(line):
             lines.append(line)
     if lines:
         return lines
 
     sentences = SENTENCE_SPLIT_RE.split(clean_space(response))
-    return [sentence for sentence in sentences if 1 <= len(sentence) <= MAX_POINT_CHARS]
+    return [
+        sentence
+        for sentence in sentences
+        if MIN_POINT_CHARS <= len(sentence) <= MAX_POINT_CHARS
+        and not is_structural_noise(sentence)
+    ]
 
 
 def score_line(line: str) -> int:
@@ -485,17 +567,26 @@ def score_line(line: str) -> int:
 def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
     combined = f"{turn.user_prompt}\n{turn.assistant_response}"
     subject = detect_subject(combined)
-    subtopic = compact(turn.user_prompt, 120)
     tags = extract_tags(combined, subject)
     # File/vision-route turns keep their content in user_prompt (assistant_response
     # is empty for a watched-folder ingest). Distilling from an empty response fell
     # through to a single truncated fallback point, so PDF-page / vision detail was
     # lost. Detect file-route and distill from user_prompt with the higher cap.
     is_file = (turn.source_type or "").strip().lower() == "file"
+    # Fix-AAG (d): subtopic = compact(user_prompt, 120) dung cho chat-turn (do la
+    # cau hoi cua nguoi dung), nhung voi file-route user_prompt LA NOI DUNG FILE
+    # nen subtopic thanh 120 ky tu dau cua JSON tho, vi du:
+    #   {"queue_version": "candidate-queue.1", "generated_at": "2026-07-01T...
+    # 16529 point live mac loi nay. subtopic la 1 trong 4 cot cua rag_chunks_fts
+    # nen rac do di truc tiep vao BM25. File-route dung ten file: ngan, on dinh,
+    # va la thu nguoi dung that su tim theo. Khong co source_path thi giu hanh vi cu.
     if is_file:
+        subtopic = os.path.basename((turn.source_path or "").rstrip("/\\")) or compact(
+            turn.user_prompt, 120)
         body = turn.user_prompt
         max_points_per_turn = max(max_points_per_turn, FILE_MAX_POINTS_PER_TURN)
     else:
+        subtopic = compact(turn.user_prompt, 120)
         body = turn.assistant_response
     lines = candidate_lines(body)
     ranked = sorted(enumerate(lines), key=lambda item: (score_line(item[1]), -item[0]), reverse=True)
@@ -524,19 +615,24 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
         if len(points) >= max_points_per_turn:
             break
 
+    # Fix-AAG (c): body rong -> KHONG tao point rong. Truoc day nhanh nay dat
+    # point = compact("") = "" va van danh dau rag_indexed, sinh 343 point rong
+    # da vao ca rag_chunks lan rag_chunks_fts. Mot point khong co noi dung thi
+    # khong tra loi duoc truy van nao; bo qua turn nay.
     if not points:
         line = compact(body or turn.assistant_response or turn.user_prompt, MAX_POINT_CHARS)
-        points.append(
-            Point(
-                subject=subject,
-                subtopic=subtopic,
-                point=line,
-                confidence=0.5,
-                evidence_snippet=compact(line, 260),
-                tags=tags,
-                token_estimate=estimate_tokens(line) + estimate_tokens(subtopic),
+        if line.strip():
+            points.append(
+                Point(
+                    subject=subject,
+                    subtopic=subtopic,
+                    point=line,
+                    confidence=0.5,
+                    evidence_snippet=compact(line, 260),
+                    tags=tags,
+                    token_estimate=estimate_tokens(line) + estimate_tokens(subtopic),
+                )
             )
-        )
     return points
 
 
@@ -990,14 +1086,25 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     if not args.search and not args.dry_run:
-        # F022: overlap guard â€” a slow distill run must not stack a second one.
-        from clm_lib.runlock import acquire_singleton_lock
+        # F022: overlap guard - a slow distill run must not stack a second one.
+        from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
         if acquire_singleton_lock("distill") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "distill"}))
+            return 0
+        # Fix-R 2026-08-21 (Anh: chi chay tuan tu, 1 step moi luc): khoa self-name
+        # khong thay he khoa qnight JOB_FLAGS -> distill cat ngang phase va gay
+        # "database is locked". foreign_writer_running() quet ca hai he.
+        _busy = foreign_writer_running("distill")
+        if _busy is not None:
+            print(json.dumps({"ok": True, "skipped_overlap": True,
+                              "runner": "distill", "busy": _busy}))
             return 0
     conn = sqlite3.connect(str(args.db), timeout=30)
     # F021/F026: standardized writer settings
     conn.execute("PRAGMA busy_timeout=30000")
+    # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
+    # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     init_db(conn)
     try:

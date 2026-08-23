@@ -135,6 +135,41 @@ DEAD_RUN_DIRS = {
     "_failed", "_failed_runs", "_rejected", "_trash", "_scratch",
 }
 
+# Fix-AAH 2026-08-23: hai cay runtime cua qsleep. KHONG dua vao DEAD_RUN_DIRS
+# du no tien hon: DEAD_RUN_DIRS con la nguon su that cua
+# hard_purge_dead_run_derived(), nen them ten vao do se dong thoi bat purge
+# xoa 24695 row hien co - mot hanh dong xoa chua duoc phep. Tap nay CHI chan
+# ingress moi.
+#
+# Khop theo DUONG DAN (qsleep\\runs, qsleep\\queue) chu khong theo ten tran
+# 'runs'/'queue': ten do qua chung. Do 2026-08-23 tren cay ToolQ: dung 2 thu
+# muc khop va ca hai deu nam duoi qsleep, nen hom nay hai cach cho cung ket
+# qua - nhung khop theo duong dan van dung khi mai nay co ai them mot thu muc
+# 'runs' o cho khac.
+_QSLEEP_RUNTIME_SEGMENTS = (
+    os.path.join("qsleep", "runs"),
+    os.path.join("qsleep", "queue"),
+)
+
+
+def _skip_qsleep_runtime_enabled() -> bool:
+    """CLM_SKIP_QSLEEP_RUNTIME feature flag (lazy env, default ON)."""
+    return os.environ.get("CLM_SKIP_QSLEEP_RUNTIME", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _is_qsleep_runtime(dirpath: str) -> bool:
+    """True khi dirpath nam trong qsleep\\runs hoac qsleep\\queue.
+
+    So sanh tren ban da chuan hoa dau phan cach + lower, nen dung ca khi
+    duong dan den tu config dung '/'.
+    """
+    norm = str(dirpath).replace("/", os.sep).replace(chr(92), os.sep).lower()
+    return any(
+        (seg.lower() + os.sep) in (norm + os.sep)
+        for seg in _QSLEEP_RUNTIME_SEGMENTS
+    )
+
 
 def _dead_run_dirs_enabled() -> bool:
     """CLM_SKIP_DEAD_RUN_DIRS feature flag (lazy env, default ON)."""
@@ -249,6 +284,7 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             filtered_out.add(str(p))
 
     _skip_dead = _dead_run_dirs_enabled()
+    _skip_qsleep_runtime = _skip_qsleep_runtime_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
         # Fix-4: prune in place so os.walk never descends into a dead-run tree at
@@ -258,6 +294,27 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
             d for d in dirnames
             if d not in _blocked and d.lower() not in _blocked and not d.startswith(".")
         ]
+        # Fix-AAH: hai cay runtime cua qsleep (runs\\, queue\\) la SAN PHAM cua
+        # toolQ, khong phai tri thuc dau vao: job flag, lease, progress json,
+        # candidate queue. Do duoc 2026-08-23: 19355 file allowlist tren dia da
+        # sinh 24695 raw_turns va 13163 distilled_points - toan bo la log cua
+        # chinh minh, doc lai khong tra loi duoc cau hoi nao cua Anh.
+        #
+        # CO Y KHONG prune thu muc (khac Fix-4 voi DEAD_RUN_DIRS): prune se lam
+        # 24695 row DANG SONG roi khoi current_files, va removal-detect trong
+        # watch_folder() cung apply_ttl() deu lay current_files lam bang chung
+        # "file con tren dia" -> chung se bi soft-delete voi nhan sai "source
+        # file removed", tuc la mot lan xoa du lieu khong ai yeu cau. Duong dung
+        # la filtered_out - dung ngu nghia Fix-AAE da dat ra: "con tren dia
+        # nhung bi policy loai". Row cu giu nguyen, chi chan file MOI vao.
+        # Chi phi enumerate do duoc: 0.18 s cho 19355 file (0.74 s neu con stat).
+        #
+        # Tat bang CLM_SKIP_QSLEEP_RUNTIME=0.
+        if _skip_qsleep_runtime and _is_qsleep_runtime(dirpath):
+            for fn in filenames:
+                if os.path.splitext(fn)[1].lower() in TEXT_EXT_ALLOWLIST:
+                    _filtered(Path(dirpath) / fn)
+            continue
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
             if ext not in TEXT_EXT_ALLOWLIST:
