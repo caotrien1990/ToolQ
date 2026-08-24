@@ -19,9 +19,38 @@ set "QWEN_EXPECTED=Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 
 call :probe_model
 if not errorlevel 1 (
-    echo [Qwen] Expected model is already healthy on :8088
-    exit /b 0
+    REM Fix-ZI 2026-08-21 (Anh: CPU <=20%%, VRAM 2-4GB): truoc day chi can /v1/models
+    REM tra dung id la "already healthy" roi exit 0 - nghia la mot Qwen phong TRUC TIEP
+    REM (khong qua start_llama_hidden.ps1) doc la khoe manh MAI MAI, va tran Fix-T
+    REM (--threads 4) / Fix-V (--parallel 1) / Fix-ZG (--no-mmproj-offload) khong bao
+    REM gio duoc ap. So sanh pid dang nghe voi pid trong launch stamp moi tra loi duoc.
+    REM   0 = CAPPED -> skip that;   1 = UNCAPPED -> phong lai qua launcher co tran
+    REM   3 = BUSY (dang co client) -> DE YEN, tuyet doi khong reload giua run
+    REM   4 = FOREIGN (khong phai llama-server.exe) -> tu choi cham vao
+    REM `exit /b` dat NGOAI block ngoac (goto): trong block long cmd.exe lam mat ma
+    REM tra ve cho OS - da do duoc rc=0 trong khi ERRORLEVEL noi bo la 2 (Fix-ZH2).
+    call :probe_capped
+    set "_CAP=!ERRORLEVEL!"
+    if "!_CAP!"=="0" goto :zi_capped
+    if "!_CAP!"=="3" goto :zi_busy
+    if "!_CAP!"=="4" goto :zi_foreign
+    echo [Qwen] :8088 healthy nhung KHONG co tran - phong lai qua launcher co tran
 )
+goto :zi_launch
+
+:zi_capped
+echo [Qwen] Expected model is already healthy AND capped on :8088
+exit /b 0
+
+:zi_busy
+echo [Qwen] :8088 KHONG co tran nhung dang BUSY - de yen, se ap tran lan sau
+exit /b 0
+
+:zi_foreign
+echo [Qwen] :8088 do tien trinh LA giu - tu choi cham vao
+exit /b 2
+
+:zi_launch
 
 if not exist "%QWEN_MODEL%" (
     echo [Qwen] ERROR: Model not found: %QWEN_MODEL%
@@ -42,6 +71,16 @@ REM start_llama.bat killed foreign holders, but the supervisor/Q_S run THIS
 REM script, so that guard never executed and the conflict kept recurring.
 netstat -ano | findstr ":8088 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
+    REM Fix-F 2026-08-20: KHONG kill neu chu so huu :8088 la llama-server dang NAP.
+    REM :probe_model that bai la binh thuong khi model chua nap xong (/v1/models tra
+    REM 503) - truoc day khoi nay coi do la 'foreign/zombie holder' va taskkill /F
+    REM chinh con llama cua minh, moi 15 phut mot lan, nen model 21.7 GB khong bao
+    REM gio nap xong. Chi reclaim khi that su la squatter la hoac zombie da chet han.
+    call :holder_is_loading_llama
+    if not errorlevel 1 (
+        echo [Qwen] :8088 dang co llama-server NAP MODEL - KHONG kill, thoat de no nap xong
+        exit /b 0
+    )
     echo [Qwen] :8088 occupied but NOT a healthy Qwen endpoint - reclaiming foreign/zombie holder
     for /f "tokens=5" %%p in ('netstat -ano ^| findstr ":8088 " ^| findstr "LISTENING"') do taskkill /F /PID %%p >nul 2>&1
     ping -n 3 127.0.0.1 >nul
@@ -68,15 +107,26 @@ if errorlevel 1 (
 
 echo [Qwen] Launch command sent; waiting for identity readiness...
 set "_UP="
-for /L %%i in (1,1,24) do (
+REM Fix-F 2026-08-20: 24 x 6s = 120s la QUA NGAN cho model MXFP4 21.7 GB nap bang
+REM --cpu-moe (do thuc te 2026-08-20: WorkingSet moi 0.21 GB sau 120s). Het 120s
+REM script tra exit 1, supervisor ghi FAILED, sweep 15 phut sau lai dispatch ->
+REM :probe_model that bai -> taskkill /F con dang nap -> relaunch -> lap vo tan.
+REM Nay: cho toi 36 x 10s = 360s; va neu no VAN dang nap thi coi la THANH CONG
+REM (exit 0) - viec cua launcher la khoi dong, khong phai doi nap xong.
+for /L %%i in (1,1,36) do (
     if not defined _UP (
-        ping -n 6 127.0.0.1 >nul
+        ping -n 11 127.0.0.1 >nul
         call :probe_model
         if !ERRORLEVEL! EQU 0 set "_UP=1"
     )
 )
 if not defined _UP (
-    echo [Qwen] ERROR: Expected model did not become ready on :8088 within 120s
+    call :holder_is_loading_llama
+    if not errorlevel 1 (
+        echo [Qwen] Model VAN dang nap sau 360s - de yen, KHONG bao loi
+        exit /b 0
+    )
+    echo [Qwen] ERROR: Expected model did not become ready on :8088 within 360s
     exit /b 1
 )
 
@@ -85,4 +135,22 @@ exit /b 0
 
 :probe_model
 powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop';try{$r=Invoke-RestMethod -Uri 'http://127.0.0.1:8088/v1/models' -TimeoutSec 5;$match=$false;foreach($m in @($r.data)){if(([string]$m.id) -eq '%QWEN_EXPECTED%'){$match=$true}};if($match){exit 0};exit 2}catch{exit 1}" >nul 2>&1
+exit /b %ERRORLEVEL%
+
+REM Fix-F 2026-08-20: phan biet 'squatter la' voi 'llama CUA MINH dang nap'.
+REM exit 0 = chu so huu :8088 la llama-server VA /health tra 503 (dang nap model).
+REM exit 2 = khong phai, hoac khong xac dinh duoc -> caller duoc phep reclaim port.
+:holder_is_loading_llama
+powershell.exe -NoProfile -Command "$ErrorActionPreference='SilentlyContinue';$c=@(Get-NetTCPConnection -LocalPort 8088 -State Listen -EA SilentlyContinue)[0];if(-not $c){exit 2};$p=Get-Process -Id $c.OwningProcess -EA SilentlyContinue;if(-not $p){exit 2};if($p.ProcessName -notlike '*llama*'){exit 2};try{$r=Invoke-WebRequest -Uri 'http://127.0.0.1:8088/health' -TimeoutSec 4 -UseBasicParsing;exit 2}catch{$resp=$_.Exception.Response;if($null -ne $resp){$code=0;try{$code=[int]$resp.StatusCode}catch{};if($code -eq 503){exit 0}};exit 2}" >nul 2>&1
+exit /b %ERRORLEVEL%
+
+REM Fix-ZI 2026-08-21: cau hoi ma :probe_model KHONG tra loi duoc - "cai dang nghe
+REM :8088 co bi ap tran CPU/VRAM hay khong". Voi Qwen dieu nay dat hon bge nhieu:
+REM mot :8088 uncapped chay 28 thread va co --mmproj-offload la vua pha tran CPU 20%%
+REM VUA an ~1.13 GB VRAM cua tran 4 GB. -Enforce an toan: chi giet khi image DUNG la
+REM llama-server.exe (khac -> 4 FOREIGN) va KHONG con client ESTABLISHED (con -> 3
+REM BUSY, de yen). Nhanh 3 rat quan trong o day: reload Qwen MXFP4 21.7 GB mat ~13.5
+REM phut, khong bao gio duoc lam giua luc folder_watcher dang goi vision.
+:probe_capped
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0check_llama_capped.ps1" -Port 8088 -Enforce >nul 2>&1
 exit /b %ERRORLEVEL%
