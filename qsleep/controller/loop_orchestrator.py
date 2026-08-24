@@ -71,9 +71,8 @@ def _yield_to_interactive(run_dir, phase):
 
 
 def _hidden_process_flags():
-    """Prevent console flashes from background LLM/CLI child processes on Windows."""
-    return (getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-            getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0
+    """Hide Windows children without DETACHED_PROCESS, which breaks PIPE handles."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def _display_now() -> datetime:

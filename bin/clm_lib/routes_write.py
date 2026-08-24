@@ -1343,7 +1343,7 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
             cmd.append("--release-after")
         _sp.Popen(cmd, cwd=str(HOME / "qsleep" / "bin"), env=_env,
                   stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                  creationflags=(getattr(_sp, "CREATE_NO_WINDOW", 0) | getattr(_sp, "DETACHED_PROCESS", 0)))
+                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "bm25", "started": True, "limit": limit,
                 "release_after": bool(isinstance(body, dict) and body.get("release_after")),
                 "note": "chay nen; xem panel Model activity"}
@@ -1432,7 +1432,7 @@ def handle_qjobs_run(body):
         if isinstance(body, dict) and body.get("release_after"):
             cmd += ["--release-after"]
         _sp.Popen(cmd, cwd=str(binp), env=_env, stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                  creationflags=(getattr(_sp, "CREATE_NO_WINDOW", 0) | getattr(_sp, "DETACHED_PROCESS", 0)))
+                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "qjobs_run", "job": job, "started": True}
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
@@ -1449,7 +1449,7 @@ def handle_qjobs_run_qnight(body):
             cmd.append("--skip-qsleep")
         _be, _env, _need_llama = _qnight_spawn_env()
         _sp.Popen(cmd, cwd=str(binp), env=_env, stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                  creationflags=(getattr(_sp, "CREATE_NO_WINDOW", 0) | getattr(_sp, "DETACHED_PROCESS", 0)))
+                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "qnight", "started": True, "qnight_pause_cleared": resumed}
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}

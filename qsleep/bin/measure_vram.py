@@ -53,8 +53,7 @@ def start_server(ctx: int, ngl: int, port: int = 8088) -> subprocess.Popen:
     proc = subprocess.Popen(
         [START_SCRIPT], env=env, shell=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                       getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     return proc
 

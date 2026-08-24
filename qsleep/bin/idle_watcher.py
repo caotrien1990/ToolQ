@@ -137,8 +137,7 @@ def _launch_qnight():
             pass
         subprocess.Popen([sys.executable, str(runner)], cwd=str(runner.parent), env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                                        getattr(subprocess, "DETACHED_PROCESS", 0)))
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
         pass
 

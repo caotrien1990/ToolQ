@@ -470,8 +470,7 @@ def run_gemma(paths: Paths, prompt: str, run_dir: Path, batch_index: int) -> tup
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
-        creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                       getattr(subprocess, "DETACHED_PROCESS", 0)),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     raw_out, _ = proc.communicate(timeout=paths.timeout_sec)
     elapsed = round(time.time() - started, 3)
@@ -562,7 +561,7 @@ def sanitize_model_candidates(
     rejected: list[dict[str, Any]] = []
     for item in items:
         try:
-            raw_turn_id = int(item.get("raw_turn_id"))
+            raw_turn_id = int(item["raw_turn_id"])
             confidence = float(item.get("confidence", 0))
         except Exception:
             rejected.append({"item": item, "reason": "bad_raw_turn_id_or_confidence"})

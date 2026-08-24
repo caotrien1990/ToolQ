@@ -23,8 +23,7 @@ def load_module(name: str, path: Path):
 
 
 def expected_flags() -> int:
-    return (getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-            getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def test_qnight_runner_hidden_flags():

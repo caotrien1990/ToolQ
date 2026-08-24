@@ -328,8 +328,7 @@ def _run_post_dedup():
                         "--no-llm", "--limit", "3000"],
                        cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                                      getattr(subprocess, "DETACHED_PROCESS", 0)) if os.name == "nt" else 0)
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
         import urllib.request
         b = json.dumps({"candidate_type": "dedup_merge", "limit": 5000}).encode()
         urllib.request.urlopen(urllib.request.Request(

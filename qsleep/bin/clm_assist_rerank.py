@@ -231,8 +231,8 @@ def main():
                    "started_at": started, "updated_at": started})
         for r in rows:
             # Fix-AAA 2026-08-22: bm25 la job DUY NHAT khong co pause check va
-            # khong co time cap. No spawn DETACHED tu /ops_bm25 (routes_write.py
-            # :1319 Popen DETACHED_PROCESS) nen KHONG di qua _run_with_watchdog
+            # khong co time cap. No spawn nen truc tiep tu /ops_bm25
+            # (routes_write.py), khong di qua _run_with_watchdog cua qnight
             # cua qnight -> khong ai cat no. Backlog thuc te: 471336 diem
             # assist_score IS NULL, do duoc 48.7s/diem (bm25.log 15:19:53->15:25:21
             # = 6 diem/292s) => --limit 5000 la 67 GIO chay lien tuc, va POST

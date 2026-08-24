@@ -416,8 +416,7 @@ def start_llama_mode(mode: str) -> None:
         env[k] = v
     subprocess.Popen(["cmd", "/c", str(START_BAT)], cwd=str(START_BAT.parent), env=env,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) |
-                                    getattr(subprocess, "DETACHED_PROCESS", 0)))
+                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 FULL_MIN_FREE_MB = 15000
