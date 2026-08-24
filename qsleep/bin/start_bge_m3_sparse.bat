@@ -26,6 +26,15 @@ if not exist "%SRV%"  ( echo [bge-m3-sparse][ERROR] missing %SRV%  & exit /b 2 )
 if not exist "%PYEXE%" ( echo [bge-m3-sparse][ERROR] missing venv interpreter %PYEXE% & exit /b 2 )
 
 set "HF_HUB_DISABLE_SYMLINKS_WARNING=1"
+REM Fix-ZM 2026-08-22 (tran CPU <=20% cua Anh): pid 20044 dang chay hien 28 thread
+REM "wait:Unknown" = pool OpenMP mac dinh theo so logical CPU (28), khong he bi chan.
+REM bge_m3_sparse_server.py khong goi torch.set_num_threads bat cu dau, nen day la
+REM cho duy nhat ap duoc tran. Do duoc tren cung may: khong env -> used=20
+REM os_threads=51; OMP_NUM_THREADS=4 -> used=4 os_threads=15. Lay 4 cho khop voi
+REM :8089 (--threads 4) va :8093, tuc 4/28 = 14.3% < 20%.
+set "OMP_NUM_THREADS=4"
+set "MKL_NUM_THREADS=4"
+set "TOKENIZERS_PARALLELISM=false"
 start "" /b "%PYEXE%" -u "%SRV%" --port %PORT% > "%Q_HOME%\logs\bge_m3_sparse.log" 2>&1
 
 REM Health gate: wait up to 60s for FlagEmbedding to load ~2.3GB BGE-M3 onto CUDA.

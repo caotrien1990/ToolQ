@@ -8,7 +8,7 @@ has none of the LTNAI cloud reliability problems -- the whole point of the pivot
 
 Run:  py -3.12 bge_reranker_server.py [--port 8093]
 """
-import argparse, json, os, threading, time
+import argparse, json, os, queue, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import torch
@@ -32,13 +32,37 @@ _device = "cpu"
 _MAX_INFLIGHT = int(os.environ.get("BGE_RERANK_MAX_INFLIGHT", "24"))
 _ADMIT_TIMEOUT = float(os.environ.get("BGE_RERANK_ADMIT_TIMEOUT", "8"))
 _SOCKET_TIMEOUT = float(os.environ.get("BGE_RERANK_SOCKET_TIMEOUT", "30"))
+# Fix-ZP: tran cho _run_on_worker doi worker. Phai LON HON thoi gian mot batch
+# inference dai nhat, va nho hon _SOCKET_TIMEOUT*... khong can - client se tu
+# timeout truoc. Mac dinh 120s cho 1 batch 64 doc tren CPU.
+_WORKER_TIMEOUT = float(os.environ.get("BGE_RERANK_WORKER_TIMEOUT", "120"))
 _admit = threading.BoundedSemaphore(_MAX_INFLIGHT)
 
 
 def load_model():
     global _tok, _model, _device
-    _device = "cuda" if torch.cuda.is_available() else "cpu"
-    torch.set_num_threads(max(1, os.cpu_count() or 4))
+    # Fix-ZM 2026-08-22 (tran cua Anh: CPU <=20%, VRAM 2-4GB).
+    # (1) device: GIU CPU ngay ca khi co CUDA. `torch.cuda.is_available()` tren may
+    #     nay tra True, nen dong cu se tu dong .half().to("cuda") va an them VRAM -
+    #     dung luc :8088 qwen + :8089 embed + :8094 sparse da chiem ~6.2/16.3 GB.
+    #     Comment trong start_bge_reranker.bat da ghi ro y dinh "reranker chay CPU de
+    #     GIU VRAM dedicated cho Adobe/media", nhung code lai khong ep - chi tinh co
+    #     la log hien device=cpu. Ep bang env CLM_RERANK_DEVICE, default cpu.
+    # (2) threads: dong cu `set_num_threads(os.cpu_count())` = 28 luong tren may 28
+    #     logical CPU = 100% CPU moi lan rerank, pha thang tran 20%. Da do: 28 thread
+    #     "wait:Unknown" trong pid 8248 dung la pool OpenMP nay. 20% cua 28 = 5.6 ->
+    #     lay 4 cho khop voi llama (:8089 dung --threads 4, do duoc "n_threads = 4 / 28").
+    #     set_num_interop_threads phai goi TRUOC moi op song song, va se nem neu goi
+    #     lan hai -> boc try/except de khong lam chet load_model.
+    _device = os.environ.get("CLM_RERANK_DEVICE", "cpu").strip().lower()
+    if _device == "cuda" and not torch.cuda.is_available():
+        _device = "cpu"
+    _nthr = max(1, int(os.environ.get("CLM_RERANK_THREADS", "4")))
+    torch.set_num_threads(_nthr)
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
     t = time.time()
     _tok = AutoTokenizer.from_pretrained(MODEL_ID)
     _model = AutoModelForSequenceClassification.from_pretrained(MODEL_ID)
@@ -75,12 +99,58 @@ def _score_pairs(query, documents, batch_size=None):
 
 
 def rerank(query, documents, top_n=None):
-    with _lock:
-        scores = _score_pairs(query, documents)
+    scores = _run_on_worker(query, documents)
     ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
     if top_n is not None:
         ranked = ranked[:top_n]
     return [{"index": i, "relevance_score": float(s)} for i, s in ranked]
+
+
+# Fix-ZP 2026-08-22: RO RI THREAD - do duoc, khong phai suy dien.
+# Trieu chung: pid 33540 tang DUNG +3 thread moi request /v1/rerank, tuyet doi
+# tuyen tinh (56 -> 86 -> 116 -> 146 -> 176 sau 40 request) va KHONG bao gio thu
+# hoi, ke ca sau 40s nghi. Do la nguon cua 2296 thread thay luc dau phien.
+# Tach duong: 10 x GET /health -> +0 thread (HTTP handler SACH), 10 x POST
+# /v1/rerank -> +30. Vay ro ri o INFERENCE, khong o HTTP.
+# Chung minh doc lap (torchthr.py, cung interpreter py-3.12): tao 10 thread, moi
+# thread goi torch mot lan roi CHET -> 14 -> 44 thread, +3 moi thread da chet.
+# Tuc torch dung pool intra-op RIENG cho tung thread goi lan dau va khong thu hoi
+# khi thread do ket thuc. ThreadingHTTPServer sinh 1 thread MOI cho MOI request,
+# nen so thread tang vinh vien - khong phai loi logic cua file nay.
+# Cach chua: don TOAN BO inference vao MOT worker thread duy nhat, nen torch chi
+# dung mot pool. Khong doi ngu nghia: rerank() truoc day da chay tuan tu duoi
+# _lock roi, va mandate cua Anh la "chi chay tuan tu tung step 1 luc".
+# _admit/503 backpressure o do_POST giu nguyen, nen qua tai van bi chan som.
+_jobs = queue.Queue()
+
+
+def _worker_loop():
+    while True:
+        job = _jobs.get()
+        if job is None:
+            return
+        query, documents, box, done = job
+        try:
+            box.append(("ok", _score_pairs(query, documents)))
+        except BaseException as exc:      # tra loi ve dung request, worker khong chet
+            box.append(("err", exc))
+        finally:
+            done.set()
+
+
+_worker = threading.Thread(target=_worker_loop, name="rerank-worker", daemon=True)
+_worker.start()
+
+
+def _run_on_worker(query, documents):
+    box, done = [], threading.Event()
+    _jobs.put((query, documents, box, done))
+    if not done.wait(timeout=_WORKER_TIMEOUT):
+        raise TimeoutError("rerank worker qua %ds" % _WORKER_TIMEOUT)
+    kind, val = box[0]
+    if kind == "err":
+        raise val
+    return val
 
 
 class Handler(BaseHTTPRequestHandler):
