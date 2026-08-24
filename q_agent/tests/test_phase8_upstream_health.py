@@ -315,14 +315,15 @@ class TestSupervisorThreeStateLogic(unittest.TestCase):
     def test_supervisor_script_exists_and_logs_degraded_without_restart(self):
         text = self.SUPERVISOR_PATH.read_text(encoding="utf-8")
         # No restart allowed for DEGRADED: the "upstream_ok -eq $false" branch must
-        # log via Write-Sup and must NOT invoke schtasks /run or start_* bat.
+        # log through the transition-only sink and must NOT invoke schtasks /run
+        # or a start_* batch file.
         degraded_marker = "upstream_ok -eq $false"
         self.assertIn(degraded_marker, text)
-        # Find the elseif block and confirm it only calls Write-Sup.
+        # Find the branch and confirm it uses the anti-spam transition logger.
         idx = text.index(degraded_marker)
         # Slice the next few hundred chars after the marker must not contain restart.
         body = text[idx: idx + 800]
-        self.assertIn("Write-Sup", body)
+        self.assertIn("Write-TransitionOnly", body)
         self.assertNotIn("schtasks /run", body)
         self.assertNotIn("start_bge_m3", body)
 
