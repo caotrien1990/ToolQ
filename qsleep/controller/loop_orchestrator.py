@@ -750,8 +750,16 @@ def _update_meta(run_dir: Path, **kwargs) -> dict:
         import os as _os
         _led = run_dir.resolve().parent.parent / 'ledger'
         _st = meta.get('status')
+        # Fix-K 2026-08-20: progress PHAI mang PID. 'running' o day chi suy ra tu
+        # status, nen khi tien trinh bi kill giua mot buoc (vd qdre1_running) khong
+        # ai ghi lai va qsleep_progress.json treo running:true VINH VIEN. Su co that:
+        # run qs-20260820-074458-b51e chet giua qdre1 luc 00:47:24Z, qwake.gc_stale_runs
+        # da chuyen run dir sang runs/_failed/ nhung progress van bao dang chay - 11.5
+        # gio sau UI Model-activity va moi consumer cua /api/... van thay qsleep BUSY.
+        # Co pid thi A3c sweep trong clm_qnight_runner hoi duoc 'chu con song khong'.
         _prog = {'running': _st not in ('audit_clean', 'stopped', 'shutdown', None),
                  'job': 'qsleep', 'step': _st, 'cluster': meta.get('cluster_id'),
+                 'pid': os.getpid(),
                  'loop': meta.get('loop_count'), 'updated_at': meta['updated_at']}
         _tmp = _led / 'qsleep_progress.json.tmp'
         _tmp.write_text(json.dumps(_prog, ensure_ascii=False), encoding='utf-8')
