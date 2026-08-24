@@ -5,9 +5,13 @@
 # services that previously had NO supervisor and stayed down after any mid-session
 # crash until the next logon:
 #     :8082 librarian API      :8089 BGE-M3 embed      :8093 BGE reranker
-#     :8094 BGE-M3 sparse encoder (Phase A restore - CLM_SPARSE still default OFF,
-#           no production retrieval wiring yet; supervised so the service is alive
-#           when Phase B flips the flag).
+#     :8094 BGE-M3 sparse encoder - DANG CHAY THAT tren duong retrieval production.
+#           (Sua 2026-08-21: comment cu ghi "CLM_SPARSE still default OFF, no
+#           production retrieval wiring yet" - sai ca hai nua. routes_read.py:356 va
+#           :510 deu la os.environ.get("CLM_SPARSE", "1") == "1" nen mac dinh BAT; va
+#           mot /query that tra retrieval_trace.channels["raw.sparse"] = 200 candidate
+#           trong 183.4 ms. Comment cu tung dan den ket luan "co the ha :8094 de lay
+#           lai 1371.5 MB VRAM" - dieu do se cat mat mot kenh retrieval dang phuc vu.)
 #
 # Design: probe each; relaunch a DOWN service through its own idempotent launcher.
 # These services are meant to run continuously - qpause / qsleep only pause the distill
@@ -57,6 +61,7 @@ function Test-Up([int]$Port) {
 function Get-GwHealth([int]$Port) {
   $result = [ordered]@{
     local_up              = $false
+    loading               = $false  # Fix-F 2026-08-20: 503 'Loading model'
     upstream_ok           = $null   # $true / $false / $null(unknown-at-startup)
     upstream_stale        = $false
     upstream_error_class  = $null
@@ -81,7 +86,34 @@ function Get-GwHealth([int]$Port) {
         }
       } catch { $result.error = "payload_parse_failed" }
     }
-  } catch { $result.error = "$($_.Exception.GetType().Name)" }
+  } catch {
+    $result.error = "$($_.Exception.GetType().Name)"
+    # Fix-F 2026-08-20: phan biet DANG NAP voi CHET. llama-server tra HTTP 503
+    # body {"error":{"message":"Loading model",...}} trong toan bo qua trinh nap.
+    # Coi do la DOWN chinh la nguyen nhan vong lap kill-restart :8088.
+    try {
+      $resp = $_.Exception.Response
+      if ($null -ne $resp) {
+        $code = 0
+        try { $code = [int]$resp.StatusCode } catch { }
+        $raw = ""
+        try {
+          $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+          $raw = $sr.ReadToEnd()
+          $sr.Close()
+        } catch { }
+        if ($code -eq 503) {
+          # 503 tu llama-server/q_agent chi xay ra khi chua san sang phuc vu.
+          # Doc duoc body thi khang dinh bang 'Loading model'; doc khong duoc
+          # (stream da bi tieu thu) thi van coi la loading - da co LoadingGraceSec
+          # chan nen khong the vien co 'dang nap' mai mai.
+          $result.loading = $true
+          if ($raw -match 'Loading model') { $result.error = "loading_model_503" }
+          else { $result.error = "http_503_not_ready" }
+        }
+      }
+    } catch { }
+  }
   return $result
 }
 
@@ -102,7 +134,7 @@ if (-not (Test-Up 8093)) {
 }
 if (-not (Test-Up 8094)) {
   Write-Sup "DOWN :8094 bge-m3-sparse -> start_bge_m3_sparse.bat"
-  try { & (Join-Path $MemHome "qsleep\bin\start_bge_m3_sparse.bat") | Out-Null }
+  try { & (Join-Path $MemHome "qsleep/bin/start_bge_m3_sparse.bat") | Out-Null }
   catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
 }
 
@@ -123,7 +155,12 @@ $PortOwners = @{
 # Restart-storm guard: at most one restart attempt per port per window. A model
 # that is legitimately loading must not be killed by a second attempt.
 $RestartStateDir = Join-Path $MemHome "logs"
-$RestartBackoffSec = 300
+# Fix-F 2026-08-20: 300s la VO NGHIA vi sweep chay moi 900s (ToolQ_QnightResident
+# rep=PT15M) -> stamp luon qua han, backoff chua bao gio can. Nay 2400s > 2 sweep.
+$RestartBackoffSec = 2400
+# Thoi gian toi da chap nhan mot model o trang thai 'Loading model' truoc khi coi
+# la treo. 21.7 GB MXFP4 tren --cpu-moe nap ~10-25 phut; 3600s la tran an toan.
+$LoadingGraceSec = 3600
 
 function Test-RestartAllowed([int]$Port) {
   $stamp = Join-Path $RestartStateDir ("supervisor_restart_{0}.stamp" -f $Port)
@@ -140,9 +177,121 @@ function Test-RestartAllowed([int]$Port) {
   return $true
 }
 
+# Fix-ZK2 2026-08-22: khoi nay TUNG dat o dong 141 - TRUOC `function
+# Test-RestartAllowed` (dong 213). PowerShell phan giai lenh luc CHAY theo thu tu
+# tren-xuong cua script, nen loi goi Test-RestartAllowed nem
+# CommandNotFoundException. Hau qua KHONG phai la crash, va do moi la cho nguy
+# hiem: da do bang order4.ps1 voi ErrorActionPreference='Continue' (dung nhu dong
+# 30) thi loi trong DIEU KIEN cua `if` lam CA CAU LENH `if` bi bo - khong nhanh
+# nao chay - roi script CHAY TIEP lenh ke sau. Tuc la cong backoff bien mat lang
+# le va launcher duoc phong MOI VONG SWEEP. Do chinh la vet trong
+# logs/service_supervisor.log: 08:14:45 va 08:29:45 deu 'ap tran lai' ma khong he
+# co dong 'con trong backoff' nao o giua, va supervisor_restart_8089.stamp mai
+# 08:29 moi xuat hien. Tu 08:44 tro di log moi bat dau xen ke
+# 'con trong backoff' - dau hieu backoff that su hoat dong.
+# Phai nam SAU ca Test-Up (52), Write-Sup (36) va Test-RestartAllowed.
+# Fix-ZK 2026-08-21 (Anh: CPU <=20%, VRAM 2-4GB la TRAN).
+# Cac khoi tren chi phan ung khi cong DOWN. Mot service UP nhung KHONG CO TRAN thi
+# khong ai cham vao - va do chinh la trang thai that cua :8089: scheduled task
+# \ToolQ-BGE-M3-Embedding goi llama-server.exe THANG (-ngl 99, khong --threads,
+# khong --parallel) moi lan boot, nen tran Fix-T/Fix-V khong bao gio duoc ap.
+# Doi action cua task do can quyen elevated (Set-ScheduledTask tra "Access is
+# denied" tu session thuong), nen sweep 15 phut nay la duong dong lo HIEN CO.
+#
+# An toan: check_llama_capped.ps1 -Enforce chi giet khi image DUNG la
+# llama-server.exe (khac -> 4 FOREIGN, khong cham) VA khong con client ESTABLISHED
+# (con -> 3 BUSY, de yen). Cong RANH moi restart, nen khong cat ngang mot run.
+# Backoff dung chung Test-RestartAllowed (2400s) de khong lap vo tan neu launcher
+# that bai. 8088 KHONG nam trong danh sach: Qwen MXFP4 21.7 GB nap ~13.5 phut, va
+# khoi gateway 3-trang-thai o duoi da so huu quyet dinh restart cua no roi.
+# CHI 8089. Da thu 8094 va BO: check_llama_capped.ps1 doi chieu pid dang nghe voi
+# llama_launch_<port>.json - stamp ma CHI start_llama_hidden.ps1 ghi. :8094 la
+# bge_m3_sparse_server.py chay duoi python3.12.exe (do luong live: pid 20044,
+# image python3.12.exe) nen KHONG BAO GIO co stamp -> vinh vien rc=1 UNCAPPED, va
+# start_bge_m3_sparse.bat khi duoc goi chi tra "already serving ... exit 0". Ket qua
+# la mot vong vo ich moi 40 phut, ghi log "ap tran lai" trong khi khong he ap duoc
+# gi - dung loai log doi lua nguoi doc. :8093 (bge reranker torch, CPU-only co y)
+# cung cung ly do. Muon ap tran cho hai cong python thi phai la co che khac
+# (affinity / torch thread env), khong phai launch stamp cua llama.
+#
+# Fix-ZM/ZN 2026-08-22: "co che khac" do GIO DA CO, va no nam o LUC KHOI DONG chu
+# khong phai o sweep, nen $CapPorts van dung la chi 8089:
+#   :8093 bge_reranker_server.py  -> CLM_RERANK_DEVICE=cpu + CLM_RERANK_THREADS=4
+#                                    (torch.set_num_threads) trong start_bge_reranker.bat
+#   :8094 bge_m3_sparse_server.py -> CLM_SPARSE_DEVICE=cpu (BGEM3FlagModel devices=)
+#                                    + OMP/MKL_NUM_THREADS=4 trong start_bge_m3_sparse.bat
+# Do luong sau khi ap: :8093 14.3% CPU, :8094 13.8% CPU (3.9/28 core) duoi tai
+# sparse that, va VRAM ToolQ 4256.8 -> 2865.3 MiB (rieng :8094 1391.5 -> 0) theo
+# perf counter "GPU Process Memory(pid_*)\Dedicated Usage", vi nvidia-smi tra
+# [N/A] cho used_memory tren Windows WDDM. Env cap chi an khi tien trinh duoc
+# khoi dong LAI qua .bat - sweep khong the ap nong vao mot pid dang chay.
+#
+# Luu y ve :8088 (do 2026-08-22): pid do boot-task khoi dong nen KHONG co stamp,
+# va check_llama_capped.ps1 8088 bao "UNCAPPED (stamp pid=0)" - day la BAO DONG
+# GIA: log cua chinh llama cho pid do ghi "n_threads = 4 (n_threads_batch = 4) / 28"
+# va "n_slots = 1", tuc tran CPU DANG duoc ap that. Thieu stamp la khoang trong
+# BAO CAO, khong phai vi pham tran - va cung la ly do nua de khong dua 8088 vao
+# $CapPorts: enforce se giet mot tien trinh dang dung tran de nap lai 13.5 phut.
+$CapPorts = @{ 8089 = "qsleep/bin/start_bge_m3.bat" }
+$CapChecker = Join-Path $MemHome "qsleep/bin/check_llama_capped.ps1"
+if (Test-Path -LiteralPath $CapChecker) {
+  foreach ($capPort in $CapPorts.Keys) {
+    if (-not (Test-Up $capPort)) { continue }
+    $rc = 99
+    try {
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $CapChecker -Port $capPort *> $null
+      $rc = $LASTEXITCODE
+    } catch { Write-Sup "cap-check $capPort FAILED: $($_.Exception.Message)"; continue }
+    if ($rc -eq 0) { continue }
+    if ($rc -ne 1) {
+      Write-Sup "UNCAPPED :$capPort nhung chua the xu ly (check rc=${rc}: 2=DOWN 3=BUSY 4=FOREIGN)"
+      continue
+    }
+    if (-not (Test-RestartAllowed $capPort)) {
+      Write-Sup "UNCAPPED :$capPort - con trong backoff, bo qua vong nay"
+      continue
+    }
+    Write-Sup "UNCAPPED :$capPort -> ap tran lai qua $($CapPorts[$capPort])"
+    try { & (Join-Path $MemHome $CapPorts[$capPort]) | Out-Null }
+    catch { Write-Sup "recap $capPort FAILED: $($_.Exception.Message)" }
+  }
+}
+
 foreach ($gwPort in 8088, 8090) {
   $gw = Get-GwHealth $gwPort
   $spec = $PortOwners[$gwPort]
+  # Fix-F 2026-08-20: DANG NAP != DOWN. llama-server :8088 tra 503
+  # {"message":"Loading model"} trong suot luc nap. Truoc day Get-GwHealth coi
+  # moi non-2xx la local_up=$false -> sweep 15 phut nay dispatch start_qwen.bat ->
+  # start_qwen probe_model that bai (con dang nap) -> taskkill /F cai PID dang nap
+  # -> relaunch -> lap vo tan. Do dem 2026-08-20: PID 209800(10:29) -> 117708(10:44)
+  # -> 270640(10:59), WorkingSet chi 0.21 GB, khong bao gio nap xong. Model MXFP4
+  # 21.7 GB tren --cpu-moe can nhieu hon 900s. Nay: dang nap thi CHI log va di.
+  if ($gw.loading) {
+    $lstamp = Join-Path $RestartStateDir ("supervisor_loading_{0}.stamp" -f $gwPort)
+    $lage = -1
+    try {
+      if (Test-Path -LiteralPath $lstamp) {
+        $lage = [int]((Get-Date) - (Get-Item -LiteralPath $lstamp).LastWriteTime).TotalSeconds
+      } else {
+        New-Item -ItemType Directory -Force $RestartStateDir | Out-Null
+        Set-Content -LiteralPath $lstamp -Value (Get-Date -Format "s") -Encoding utf8
+        $lage = 0
+      }
+    } catch { }
+    if ($lage -ge 0 -and $lage -lt $LoadingGraceSec) {
+      Write-Sup ("LOADING :{0} model dang nap {1}s (grace {2}s) -> KHONG restart" -f $gwPort, $lage, $LoadingGraceSec)
+      continue
+    }
+    Write-Sup ("LOADING :{0} qua grace {1}s -> coi nhu treo, cho phep restart" -f $gwPort, $LoadingGraceSec)
+    try { Remove-Item -LiteralPath $lstamp -Force -ErrorAction SilentlyContinue } catch { }
+  } elseif ($gw.local_up) {
+    # Nap xong -> xoa dau moc de lan nap sau lai co grace day du.
+    try {
+      $lstamp = Join-Path $RestartStateDir ("supervisor_loading_{0}.stamp" -f $gwPort)
+      if (Test-Path -LiteralPath $lstamp) { Remove-Item -LiteralPath $lstamp -Force -ErrorAction SilentlyContinue }
+    } catch { }
+  }
   if (-not $gw.local_up) {
     if ($spec.owner -ne 'supervisor') {
       Write-Sup ("DOWN :{0} q_agent gateway local ({1} owns restart)" -f $gwPort, $spec.owner)
