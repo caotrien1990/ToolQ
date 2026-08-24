@@ -17,7 +17,14 @@ Safety: never switch while a QSleep/BM25 job holds a lease/lock; atomic state
 write with fallback=low; verified taskkill.
 """
 from __future__ import annotations
-import json, os, subprocess, time, urllib.request
+
+import json
+import os
+import shlex
+import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
@@ -26,7 +33,7 @@ START_BAT = HOME / "qsleep" / "bin" / "start_llama.bat"
 LEDGER = HOME / "qsleep" / "ledger"
 PORT = 8088
 MODES = {"low": {"CPU_MOE": "1"}}
-
+EXPECTED_MODEL_ID = Path(os.environ.get("TOOLQ_QWEN_MODEL_ID") or os.environ.get("QWEN_MODEL_ID") or "Qwen3.6-35B-A3B-MXFP4_MOE.gguf").name
 
 def read_mode() -> dict:
     try:
@@ -71,44 +78,128 @@ def _proc_name(pid: int | None) -> str:
         return ""
 
 
-def llama_alive() -> bool:
-    """True only when :8088 is served by an actual llama-server process.
-
-    Cloud-only (2026-07-24): the Q Agent gateway now owns :8088 and answers /v1/models
-    itself, so the old HTTP-only probe reported "llama alive" while no Qwen existed at
-    all. Two callers depend on this being honest: set_mode() short-circuits on it, and
-    kill_llama() uses the same port to pick its target.
-    """
-    pid = _llama_pid_on_port(PORT)
-    if pid is None or "llama-server" not in _proc_name(pid).lower():
-        return False
+def _process_identity(pid: int) -> dict | None:
+    """Return a stable owner snapshot or None when PID generation cannot be proved."""
+    owner = _proc_name(pid)
+    if not owner:
+        return None
+    script = (
+        "$ErrorActionPreference='Stop';"
+        f"$p=Get-Process -Id {pid} -ErrorAction Stop;"
+        f"$w=Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\" -ErrorAction Stop;"
+        "$o=[ordered]@{started_at=$p.StartTime.ToUniversalTime().ToString('o');"
+        "command_line=[string]$w.CommandLine};$o|ConvertTo-Json -Compress"
+    )
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models", timeout=3)
-        return True
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                             capture_output=True, text=True, timeout=10,
+                             creationflags=_no_window_flags())
+        data = json.loads((out.stdout or "").strip())
+        started_at = str(data.get("started_at") or "").strip()
+        command_line = str(data.get("command_line") or "").strip()
+        if out.returncode != 0 or not started_at or not command_line:
+            return None
+        return {"pid": int(pid), "name": owner, "started_at": started_at,
+                "command_line": command_line}
     except Exception:
-        return False
+        return None
 
 
-def _llama_running_low() -> bool:
-    """True when the llama-server on PORT was launched with --cpu-moe.
+def _command_model_id(command_line: str) -> str:
+    try:
+        tokens = shlex.split(command_line, posix=False)
+    except ValueError:
+        return ""
+    for index, token in enumerate(tokens[:-1]):
+        if token.lower() in ("-m", "--model"):
+            value = tokens[index + 1].strip('\"')
+            return value.replace("\\", "/").rsplit("/", 1)[-1]
+    return ""
 
-    Bug A fix (2026-08-13): set_mode('low') used to short-circuit on llama_alive()
-    alone, so an instance started WITHOUT --cpu-moe (a leftover full-VRAM launch)
-    reported "unchanged" and kept burning VRAM. Verify the actual launch flag.
-    """
+
+def _model_ids(payload: object) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    found: list[str] = []
+    for key in ("data", "models"):
+        rows = payload.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            value = row.get("id") or row.get("name") or row.get("model")
+            if value and str(value) not in found:
+                found.append(str(value))
+    return found
+
+
+def llama_status(timeout: float = 3.0) -> dict:
+    """Classify :8088 without collapsing Loading or ambiguous ownership into down."""
     pid = _llama_pid_on_port(PORT)
+    base = {"state": "down", "pid": pid, "process_name": "", "started_at": "",
+            "generation": "", "expected_model": EXPECTED_MODEL_ID,
+            "model_ids": [], "http_status": None, "reason": "NO_LISTENER"}
     if pid is None:
-        return False
+        return base
+    ident = _process_identity(pid)
+    if ident is None:
+        return {**base, "state": "unknown", "reason": "OWNER_UNREADABLE"}
+    owner = str(ident.get("name") or "")
+    started_at = str(ident.get("started_at") or "")
+    command_line = str(ident.get("command_line") or "")
+    generation = f"{pid}:{started_at}" if started_at else ""
+    base.update(process_name=owner, started_at=started_at, generation=generation,
+                command_line=command_line)
+    if "llama-server" not in owner.lower():
+        return {**base, "state": "foreign", "reason": "FOREIGN_PROCESS"}
+    command_model = _command_model_id(command_line)
+    base["command_model"] = command_model
+    if not command_model:
+        return {**base, "state": "unknown", "reason": "MODEL_ID_UNREADABLE"}
+    if command_model.casefold() != EXPECTED_MODEL_ID.casefold():
+        return {**base, "state": "foreign", "reason": "MODEL_COMMAND_MISMATCH"}
+
+    url = f"http://127.0.0.1:{PORT}/v1/models"
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "(Get-CimInstance Win32_Process -Filter 'ProcessId={}').CommandLine".format(pid)],
-            capture_output=True, text=True, timeout=10,
-            creationflags=_no_window_flags())
-        cmd = (out.stdout or "") + (out.stderr or "")
-        return "--cpu-moe" in cmd
-    except Exception:
-        return False
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            http_status = int(getattr(resp, "status", 200) or 200)
+            raw = resp.read()
+        body = raw.decode("utf-8", "replace")
+        payload = json.loads(body)
+        ids = _model_ids(payload)
+        base.update(http_status=http_status, model_ids=ids, body_preview=body[:500])
+        if not (200 <= http_status < 300):
+            return {**base, "state": "down", "reason": f"HTTP_{http_status}"}
+        if EXPECTED_MODEL_ID not in ids:
+            return {**base, "state": "foreign", "reason": "MODEL_MISMATCH"}
+        return {**base, "state": "ready", "reason": "READY"}
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        code = int(getattr(exc, "code", 0) or 0)
+        base.update(http_status=code, body_preview=body[:500])
+        if code == 503 and "loading model" in " ".join(body.lower().split()):
+            return {**base, "state": "loading", "reason": "LOADING_MODEL"}
+        return {**base, "state": "down",
+                "reason": "HTTP_503_NON_LOADING" if code == 503 else f"HTTP_{code or 'ERROR'}"}
+    except Exception as exc:
+        return {**base, "state": "down", "reason": type(exc).__name__,
+                "error": str(exc)[:160]}
+
+
+def llama_alive() -> bool:
+    """Backward-compatible boolean: only an exact, ready model is alive."""
+    return llama_status().get("state") == "ready"
+
+
+def _llama_running_low(status: dict | None = None) -> bool:
+    """True only when the verified :8088 generation has --cpu-moe."""
+    status = status or llama_status()
+    command_line = str(status.get("command_line") or "")
+    return status.get("state") == "ready" and "--cpu-moe" in command_line
 
 
 def _llama_pid_on_port(port: int = PORT) -> int | None:
@@ -152,26 +243,74 @@ def _llama_proc_alive(pid: int | None = None) -> bool:
     return "llama-server.exe" in (out.stdout or "")
 
 
-def kill_llama(timeout: float = 8.0) -> bool:
-    # Kill by PID on the Qwen port only; never touch bge-m3 (8089).
-    pid = _llama_pid_on_port(PORT)
-    if pid is None:
-        # Nothing listening on 8088 -> nothing to kill. Do NOT broad-kill by image name.
-        return True
-    owner = _proc_name(pid).lower()
-    if owner and "llama-server" not in owner:
-        # Cloud-only guard: :8088 now belongs to the Q Agent gateway (pythonw), which
-        # also serves :8090 and :8092. Killing it would take the entire cloud path down
-        # in order to "restart" a local model that is not even running.
-        return True
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10,
-                   creationflags=_no_window_flags())
+def kill_llama_checked(timeout: float = 8.0, *, expected_pid: int | None = None,
+                       expected_generation: str | None = None) -> dict:
+    """Stop only the verified Qwen generation; ambiguous ownership fails closed."""
+    observed = llama_status()
+    state = str(observed.get("state") or "unknown")
+    pid = observed.get("pid")
+    generation = str(observed.get("generation") or "")
+    if pid is None and state == "down":
+        return {"ok": True, "result": "not_running", "stopped": False, "service": observed}
+    if state == "loading":
+        return {"ok": False, "error_name": "MODEL_LOADING",
+                "error": "refusing to stop a model that is still loading", "service": observed}
+    if state == "foreign":
+        return {"ok": False, "error_name": "PORT_FOREIGN_OWNER",
+                "error": "refusing to stop a foreign :8088 owner/model", "service": observed}
+    if state == "unknown" or not generation:
+        return {"ok": False, "error_name": "OWNER_UNKNOWN",
+                "error": "refusing to stop :8088 because process ownership/generation is unknown",
+                "service": observed}
+    if not isinstance(pid, int):
+        return {"ok": False, "error_name": "OWNER_UNKNOWN",
+                "error": "the verified :8088 owner did not expose an integer PID",
+                "service": observed}
+    if expected_pid is not None and pid != int(expected_pid):
+        return {"ok": False, "error_name": "PROCESS_PID_CHANGED",
+                "error": "the :8088 owner PID changed before stop", "service": observed}
+    if expected_generation is not None and generation != str(expected_generation):
+        return {"ok": False, "error_name": "PROCESS_GENERATION_CHANGED",
+                "error": "the :8088 process generation changed before stop", "service": observed}
+
+    # TOCTOU gate: obtain a fresh PID/start-time/model snapshot immediately before taskkill.
+    current = llama_status()
+    if current.get("state") == "loading":
+        return {"ok": False, "error_name": "MODEL_LOADING",
+                "error": "model entered loading state before stop", "service": current}
+    if (current.get("pid") != pid or str(current.get("generation") or "") != generation):
+        return {"ok": False, "error_name": "PROCESS_GENERATION_CHANGED",
+                "error": "the :8088 process generation changed during stop validation",
+                "service": current}
+    owner = str(current.get("process_name") or "").lower()
+    if current.get("state") in ("foreign", "unknown") or "llama-server" not in owner:
+        return {"ok": False, "error_name": "OWNER_UNKNOWN",
+                "error": "the final :8088 owner check did not prove llama-server",
+                "service": current}
+    try:
+        completed = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                                   capture_output=True, timeout=10,
+                                   creationflags=_no_window_flags())
+    except Exception as exc:
+        return {"ok": False, "error_name": "TASKKILL_FAILED",
+                "error": str(exc)[:160], "service": current}
     t0 = time.time()
     while time.time() - t0 < timeout:
-        if not _llama_proc_alive(pid):
-            return True
+        if not _llama_proc_alive(int(pid)):
+            return {"ok": True, "result": "stopped", "stopped": True,
+                    "pid": int(pid), "generation": generation}
         time.sleep(1)
-    return not _llama_proc_alive(pid)
+    stopped = not _llama_proc_alive(int(pid))
+    return {"ok": stopped, "result": "stopped" if stopped else "error",
+            "stopped": stopped, "pid": int(pid), "generation": generation,
+            "returncode": getattr(completed, "returncode", None),
+            "error_name": "" if stopped else "KILL_TIMEOUT",
+            "error": "" if stopped else "llama-server.exe did not exit before timeout"}
+
+
+def kill_llama(timeout: float = 8.0) -> bool:
+    """Compatibility wrapper; safe refusal is False, never a fail-open taskkill."""
+    return bool(kill_llama_checked(timeout=timeout).get("ok"))
 
 
 def job_running() -> bool:
@@ -295,11 +434,8 @@ def set_mode(mode: str, source: str = "manual", wait_health: float = 60.0) -> di
                 "error": "ToolQ is locked to low mode; mid/full are disabled"}
     if job_running():
         return {"ok": False, "error_name": "JOB_RUNNING", "error": "QSleep/BM25 dang chay; khong doi mode"}
-    # Q3-2: on a cloud-only install there is no local Qwen to run. The old path called
-    # kill_llama(), launched start_llama.bat against a port the q_agent gateway already
-    # owns, waited out wait_health, and returned ok=true/healthy=false - the UI showed a
-    # successful mode change for a model that must not exist. Low mode is a cloud
-    # resource policy here, so record it and report the gateway health honestly.
+
+    # A cloud-only install has no local Qwen lifecycle to mutate.
     if _cloud_only():
         write_mode("low", source)
         healthy = False
@@ -313,22 +449,51 @@ def set_mode(mode: str, source: str = "manual", wait_health: float = 60.0) -> di
                 "error_name": "" if healthy else "GATEWAY_UNHEALTHY",
                 "error": "" if healthy else "q_agent generation gateway :8090 is not healthy",
                 "note": "cloud-only: no local model is started for low mode"}
-    if read_mode().get("mode") == "low" and llama_alive():
-        if _llama_running_low():
-            return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
-                    "healthy": True, "unchanged": True}
-        # Bug A (2026-08-13): llama alive but NOT running with --cpu-moe (a leftover
-        # full-VRAM instance). Fall through to kill + restart so low mode is applied.
-    if not kill_llama():
-        return {"ok": False, "error_name": "KILL_FAILED", "error": "llama-server.exe khong tat duoc (zombie)"}
+
+    status = llama_status()
+    state = str(status.get("state") or "unknown")
+    if state == "loading":
+        return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
+                "healthy": False, "state": "loading", "loading": True,
+                "unchanged": True, "service": status,
+                "note": "model is already loading; no kill or relaunch"}
+    if state in ("foreign", "unknown"):
+        error_name = "PORT_FOREIGN_OWNER" if state == "foreign" else "OWNER_UNKNOWN"
+        return {"ok": False, "result": "error", "error_name": error_name,
+                "error": "refusing mode change because :8088 ownership is not safely verified",
+                "state": state, "service": status}
+    if state == "ready" and read_mode().get("mode") == "low" and _llama_running_low(status):
+        return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
+                "healthy": True, "state": "ready", "unchanged": True, "service": status}
+
+    if status.get("pid") is not None:
+        stopped = kill_llama_checked(expected_pid=int(status["pid"]),
+                                     expected_generation=str(status.get("generation") or ""))
+        if not stopped.get("ok"):
+            return {"ok": False, "result": "error",
+                    "error_name": stopped.get("error_name") or "KILL_FAILED",
+                    "error": stopped.get("error") or "llama-server.exe could not be stopped safely",
+                    "state": state, "service": status, "kill": stopped}
+
     write_mode("low", source)
     start_llama_mode("low")
-    t0 = time.time()
-    while time.time() - t0 < wait_health:
-        if llama_alive():
-            return {"ok": True, "result": "set_mode", "mode": "low", "source": source, "healthy": True}
+    deadline = time.time() + max(0.0, wait_health)
+    last = {"state": "down", "reason": "STARTED_HEALTH_PENDING"}
+    while time.time() < deadline:
+        last = llama_status()
+        current = str(last.get("state") or "unknown")
+        if current == "ready":
+            return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
+                    "healthy": True, "state": "ready", "service": last}
+        if current in ("foreign", "unknown"):
+            return {"ok": False, "result": "error",
+                    "error_name": "PORT_FOREIGN_OWNER" if current == "foreign" else "OWNER_UNKNOWN",
+                    "error": "ownership changed while waiting for the local model",
+                    "state": current, "service": last}
         time.sleep(2)
-    return {"ok": True, "result": "set_mode", "mode": "low", "source": source, "healthy": False,
+    return {"ok": True, "result": "set_mode", "mode": "low", "source": source,
+            "healthy": False, "state": str(last.get("state") or "down"),
+            "loading": last.get("state") == "loading", "service": last,
             "note": "started; health pending"}
 
 

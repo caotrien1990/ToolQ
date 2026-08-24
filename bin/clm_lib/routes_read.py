@@ -2621,8 +2621,11 @@ def handle_ops_mode_status(body: dict[str, Any]) -> dict[str, Any]:
     try:
         ensure_bin_path()
         import mode_manager as _mm
+        service = _mm.llama_status()
         return {"ok": True, "result": "mode_status", "state": _mm.read_mode(),
-                "llama_alive": _mm.llama_alive(), "job_running": _mm.job_running()}
+                "llama": service, "llama_state": service.get("state"),
+                "llama_alive": service.get("state") == "ready",
+                "job_running": _mm.job_running()}
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
@@ -2812,7 +2815,10 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     try:
         ensure_bin_path()
         import mode_manager as _mm
-        out["llama_alive"] = _mm.llama_alive()
+        _service = _mm.llama_status()
+        out["llama"] = _service
+        out["llama_state"] = _service.get("state")
+        out["llama_alive"] = _service.get("state") == "ready"
         out["mode"] = _mm.read_mode().get("mode")
         out["job_running"] = _mm.job_running()
     except Exception:
@@ -2836,7 +2842,10 @@ def handle_qjobs_status(body):
     try:
         ensure_bin_path()
         import mode_manager as _mm
-        out["llama_alive"] = _mm.llama_alive()
+        _service = _mm.llama_status()
+        out["llama"] = _service
+        out["llama_state"] = _service.get("state")
+        out["llama_alive"] = _service.get("state") == "ready"
         out["mode"] = _mm.read_mode().get("mode")
         out["job_running"] = _mm.job_running()
     except Exception:

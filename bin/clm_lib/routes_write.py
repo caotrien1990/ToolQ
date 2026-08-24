@@ -1294,6 +1294,30 @@ def handle_ops_set_mode(body: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
+def _local_model_required_error(mm) -> dict | None:
+    """Return a structured readiness error; Loading is never collapsed into down."""
+    service = mm.llama_status()
+    state = str(service.get("state") or "unknown")
+    if state == "ready":
+        return None
+    names = {
+        "loading": "MODEL_LOADING",
+        "foreign": "PORT_FOREIGN_OWNER",
+        "unknown": "OWNER_UNKNOWN",
+        "down": "NO_MODEL",
+    }
+    messages = {
+        "loading": "local model is still loading; retry after readiness",
+        "foreign": ":8088 is owned by another process/model",
+        "unknown": ":8088 ownership could not be verified",
+        "down": "local model is not running; choose GPU mode first or use api/cli",
+    }
+    return {"ok": False, "result": "error", "error_name": names.get(state, "MODEL_UNAVAILABLE"),
+            "error": messages.get(state, "local model is unavailable"),
+            "llama_state": state, "loading": state == "loading",
+            "retryable": state == "loading", "service": service}
+
+
 def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     """Run BM25-assist scorer (standalone, ngoai QSleep) detached; set bm25.running flag (watcher skip)."""
@@ -1302,9 +1326,10 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
         ensure_bin_path()
         import mode_manager as _mm
         _be, _env, _need_llama = _qnight_spawn_env()
-        if _need_llama and not _mm.llama_alive():
-            return {"ok": False, "result": "error", "error_name": "NO_MODEL",
-                    "error": "llama chua chay; chon GPU mode truoc (hoac chuyen QNight backend sang api/cli)"}
+        if _need_llama:
+            _gate = _local_model_required_error(_mm)
+            if _gate is not None:
+                return _gate
         limit = 200
         if isinstance(body, dict):
             try:
@@ -1333,7 +1358,8 @@ def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
         ensure_bin_path()
         import mode_manager as _mm
         ledger = HOME / "qsleep" / "ledger"
-        killed = _mm.kill_llama()
+        kill_result = _mm.kill_llama_checked()
+        killed = bool(kill_result.get("stopped"))
         rolled = []
         leases = ledger / "cluster_leases"
         if leases.is_dir():
@@ -1350,10 +1376,14 @@ def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 pass
         paused = _write_qnight_pause("ops_qpause")
-        return {"ok": True, "result": "qpause", "model_killed": bool(killed), "rolled_back": rolled,
-                "qnight_paused": paused,
-                "note": "QNight resident da pause (khong tu relaunch model); resume: POST /qjobs/resume "
-                        "hoac Run QSleep/QNight lai (auto xoa pause) roi chon GPU mode (lam tiep cum dang do)"}
+        result = {"ok": bool(kill_result.get("ok")), "result": "qpause",
+                  "model_killed": killed, "kill": kill_result, "rolled_back": rolled,
+                  "qnight_paused": paused, "pause_applied": True,
+                  "note": "QNight resident paused; resume with POST /qjobs/resume or run QSleep/QNight"}
+        if not kill_result.get("ok"):
+            result["error_name"] = kill_result.get("error_name") or "LLAMA_STOP_REFUSED"
+            result["warning"] = kill_result.get("error") or "model was not stopped"
+        return result
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
@@ -1389,8 +1419,10 @@ def handle_qjobs_run(body):
             return {"ok": False, "result": "error", "error_name": "QNIGHT_RUNNING",
                     "error": f"QNight pass dang chay ({_qn_current or 'p-job'}) — doi xong roi chay lai (tranh DB lock contention)"}
         _be, _env, _need_llama = _qnight_spawn_env()
-        if needs_model and _need_llama and not _mm.llama_alive():
-            return {"ok": False, "result": "error", "error_name": "NO_MODEL", "error": "chon GPU mode truoc (hoac QNight backend api/cli)"}
+        if needs_model and _need_llama:
+            _gate = _local_model_required_error(_mm)
+            if _gate is not None:
+                return _gate
         binp = HOME / "qsleep" / "bin"
         cmd = [_sys.executable, str(binp / scripts[job])]
         if job == "purge":
@@ -1908,10 +1940,17 @@ def handle_qagent_mode(body):
     mode = (body.get("mode") or "").strip().lower()
     if mode == "cloud":
         try:
-            import mode_manager as _mm  # sanctioned llama stop truoc khi chiem 8088
-            _mm.kill_llama()
-        except Exception:
-            pass
+            ensure_bin_path()
+            import mode_manager as _mm
+            stopped = _mm.kill_llama_checked()
+        except Exception as exc:
+            return {"ok": False, "result": "error", "error_name": type(exc).__name__,
+                    "error": str(exc)[:160]}
+        if not stopped.get("ok"):
+            return {"ok": False, "result": "error",
+                    "error_name": stopped.get("error_name") or "LLAMA_STOP_REFUSED",
+                    "error": stopped.get("error") or "local model could not be stopped safely",
+                    "llama": stopped, "ca_next_action": "inspect_8088_owner_before_cloud_switch"}
         out = _qagent_forward("POST", "/api/v2/gateway/start", {}, timeout=120)
         if out.get("ok"):
             out["hint"] = "Cloud ON: moi call site :8088 gio di qua gateway len LTNAI."
