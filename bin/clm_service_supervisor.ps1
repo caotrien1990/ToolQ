@@ -37,8 +37,9 @@ function Write-Sup([string]$m) {
   try { Add-Content -LiteralPath $Log -Value ("[{0}] {1}" -f (Get-Date -Format "s"), $m) -Encoding utf8 } catch { }
 }
 
-# PID currently listening on a port, or "none". Used to prove a restart really
-# replaced the process instead of reporting success on the same dead PID.
+$ExpectedQwenModel = "Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
+
+# PID currently listening on a port, or "none".
 function Get-PortOwnerPid([int]$Port) {
   try {
     $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
@@ -46,6 +47,48 @@ function Get-PortOwnerPid([int]$Port) {
     if ($c) { return [string]$c.OwningProcess }
   } catch { }
   return "none"
+}
+
+# Stable owner identity used by loading/recovery TOCTOU checks.
+function Get-PortOwnerIdentity([int]$Port) {
+  $pidText = Get-PortOwnerPid $Port
+  $result = [ordered]@{
+    known = $false; pid = $null; process_name = ""; process_start_utc = ""
+    command_line = ""; model = ""; generation = ""; reason = "NO_LISTENER"
+  }
+  if ($pidText -eq "none") { return [pscustomobject]$result }
+  $pidValue = 0
+  if (-not [int]::TryParse($pidText, [ref]$pidValue)) {
+    $result.reason = "PID_INVALID"; return [pscustomobject]$result
+  }
+  $result.pid = $pidValue
+  try {
+    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $pidValue) -ErrorAction Stop
+    if (-not $proc) { $result.reason = "OWNER_UNREADABLE"; return [pscustomobject]$result }
+    $started = $proc.CreationDate
+    if ($started -isnot [datetime]) {
+      $started = [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$started)
+    }
+    $startedUtc = ([datetime]$started).ToUniversalTime().ToString("o")
+    $result.known = $true
+    $result.process_name = [string]$proc.Name
+    $result.process_start_utc = $startedUtc
+    $result.command_line = [string]$proc.CommandLine
+    $result.generation = ("{0}:{1}" -f $pidValue, $startedUtc)
+    $result.reason = "OWNER_IDENTIFIED"
+    if ($result.command_line -and $result.command_line.IndexOf($ExpectedQwenModel, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      $result.model = $ExpectedQwenModel
+    }
+  } catch {
+    $result.reason = "OWNER_UNREADABLE"
+  }
+  return [pscustomobject]$result
+}
+
+function Test-QwenOwnerCompatible($Identity) {
+  if ($null -eq $Identity -or -not $Identity.known) { return $false }
+  if ([string]$Identity.process_name -ine "llama-server.exe") { return $false }
+  return ([string]$Identity.model -ieq $ExpectedQwenModel)
 }
 
 # LOCAL liveness only: process serves HTTP 2xx. Returned as bool for restart gates.
@@ -56,65 +99,79 @@ function Test-Up([int]$Port) {
   } catch { return $false }
 }
 
-# FULL q_agent gateway payload parse: returns a structured object so callers can
-# distinguish LOCAL down (restart) from UPSTREAM down (log a warning, no restart).
-function Get-GwHealth([int]$Port) {
-  $result = [ordered]@{
-    local_up              = $false
-    loading               = $false  # Fix-F 2026-08-20: 503 'Loading model'
-    upstream_ok           = $null   # $true / $false / $null(unknown-at-startup)
-    upstream_stale        = $false
-    upstream_error_class  = $null
-    degraded              = $false
-    error                 = $null
-  }
+# Capture HTTP status and a bounded body even for non-2xx responses.
+function Invoke-SupervisorHttp([int]$Port, [string]$Path = "/health") {
+  $result = [ordered]@{ status = $null; content = ""; error = $null }
   try {
-    $r = Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/health" -f $Port) -TimeoutSec 4 -UseBasicParsing
-    if ($r.StatusCode -ge 200 -and $r.StatusCode -lt 300) {
-      $result.local_up = $true
-      try {
-        $body = $r.Content | ConvertFrom-Json
-        if ($body.PSObject.Properties.Name -contains 'upstream_ok') {
-          if ($null -ne $body.upstream_ok) { $result.upstream_ok = [bool]$body.upstream_ok }
-        }
-        $result.upstream_stale = [bool]$body.upstream_stale
-        $result.degraded       = [bool]$body.degraded
-        if ($body.upstream_error_class) { $result.upstream_error_class = "$($body.upstream_error_class)" }
-        if ($body.upstream_last_error) {
-          $e = "$($body.upstream_last_error)"
-          $result.error = $e.Substring(0, [Math]::Min(120, $e.Length))
-        }
-      } catch { $result.error = "payload_parse_failed" }
-    }
+    $r = Invoke-WebRequest -Uri ("http://127.0.0.1:{0}{1}" -f $Port, $Path) -TimeoutSec 4 -UseBasicParsing
+    $result.status = [int]$r.StatusCode
+    $result.content = [string]$r.Content
   } catch {
     $result.error = "$($_.Exception.GetType().Name)"
-    # Fix-F 2026-08-20: phan biet DANG NAP voi CHET. llama-server tra HTTP 503
-    # body {"error":{"message":"Loading model",...}} trong toan bo qua trinh nap.
-    # Coi do la DOWN chinh la nguyen nhan vong lap kill-restart :8088.
-    try {
-      $resp = $_.Exception.Response
-      if ($null -ne $resp) {
-        $code = 0
-        try { $code = [int]$resp.StatusCode } catch { }
-        $raw = ""
+    $resp = $_.Exception.Response
+    if ($null -ne $resp) {
+      try { $result.status = [int]$resp.StatusCode } catch { }
+      try {
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+          $result.content = [string]$_.ErrorDetails.Message
+        }
+      } catch { }
+      if (-not $result.content) {
         try {
           $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-          $raw = $sr.ReadToEnd()
+          $result.content = $sr.ReadToEnd()
           $sr.Close()
         } catch { }
-        if ($code -eq 503) {
-          # 503 tu llama-server/q_agent chi xay ra khi chua san sang phuc vu.
-          # Doc duoc body thi khang dinh bang 'Loading model'; doc khong duoc
-          # (stream da bi tieu thu) thi van coi la loading - da co LoadingGraceSec
-          # chan nen khong the vien co 'dang nap' mai mai.
-          $result.loading = $true
-          if ($raw -match 'Loading model') { $result.error = "loading_model_503" }
-          else { $result.error = "http_503_not_ready" }
-        }
       }
-    } catch { }
+    }
   }
-  return $result
+  if ($result.content.Length -gt 4096) { $result.content = $result.content.Substring(0, 4096) }
+  return [pscustomobject]$result
+}
+
+# Structured gateway state. A 503 is Loading only when its body proves it.
+function Get-GwHealth([int]$Port) {
+  $result = [ordered]@{
+    local_up = $false; loading = $false; state = "down"; status = $null
+    body_preview = ""; upstream_ok = $null; upstream_stale = $false
+    upstream_error_class = $null; degraded = $false; error = $null
+    reason = "CONNECTION_ERROR"
+  }
+  $probe = Invoke-SupervisorHttp $Port "/health"
+  $result.status = $probe.status
+  $raw = [string]$probe.content
+  $preview = (($raw -replace '\s+', ' ').Trim())
+  if ($preview.Length -gt 240) { $preview = $preview.Substring(0, 240) }
+  $result.body_preview = $preview
+  if ($null -eq $probe.status) {
+    $result.error = $probe.error
+    return [pscustomobject]$result
+  }
+  if ($probe.status -ge 200 -and $probe.status -lt 300) {
+    $result.local_up = $true; $result.state = "ready"; $result.reason = "READY"
+    try {
+      $body = $raw | ConvertFrom-Json
+      if ($body.PSObject.Properties.Name -contains 'upstream_ok') {
+        if ($null -ne $body.upstream_ok) { $result.upstream_ok = [bool]$body.upstream_ok }
+      }
+      $result.upstream_stale = [bool]$body.upstream_stale
+      $result.degraded = [bool]$body.degraded
+      if ($body.upstream_error_class) { $result.upstream_error_class = "$($body.upstream_error_class)" }
+      if ($body.upstream_last_error) {
+        $e = "$($body.upstream_last_error)"
+        $result.error = $e.Substring(0, [Math]::Min(120, $e.Length))
+      }
+    } catch { $result.error = "payload_parse_failed" }
+    return [pscustomobject]$result
+  }
+  if ($probe.status -eq 503 -and $raw -match '(?i)Loading model') {
+    $result.loading = $true; $result.state = "loading"
+    $result.reason = "LOADING_MODEL"; $result.error = "loading_model_503"
+  } else {
+    $result.state = "down"; $result.reason = ("HTTP_{0}" -f $probe.status)
+    $result.error = if ($preview) { $preview } else { $result.reason }
+  }
+  return [pscustomobject]$result
 }
 
 if (-not (Test-Up 8082)) {
@@ -152,15 +209,92 @@ $PortOwners = @{
   8088 = @{ owner = 'supervisor';      launcher = 'qsleep\bin\start_qwen.bat' }
   8090 = @{ owner = 'QAgentWatchdog';  launcher = $null }
 }
-# Restart-storm guard: at most one restart attempt per port per window. A model
-# that is legitimately loading must not be killed by a second attempt.
+# Persistent state is keyed by port but records PID/start/model generation.
 $RestartStateDir = Join-Path $MemHome "logs"
-# Fix-F 2026-08-20: 300s la VO NGHIA vi sweep chay moi 900s (ToolQ_QnightResident
-# rep=PT15M) -> stamp luon qua han, backoff chua bao gio can. Nay 2400s > 2 sweep.
 $RestartBackoffSec = 2400
-# Thoi gian toi da chap nhan mot model o trang thai 'Loading model' truoc khi coi
-# la treo. 21.7 GB MXFP4 tren --cpu-moe nap ~10-25 phut; 3600s la tran an toan.
 $LoadingGraceSec = 3600
+
+function Get-SupervisorStatePath([int]$Port) {
+  return (Join-Path $RestartStateDir ("supervisor_state_{0}.json" -f $Port))
+}
+
+function New-SupervisorState([int]$Port) {
+  return [pscustomobject][ordered]@{
+    schema = 1; port = $Port; state = "unknown"; generation = ""; pid = $null
+    process_start_utc = ""; model = ""; first_seen_utc = ""; last_seen_utc = ""
+    recovery_attempted = $false; recovery_attempted_utc = ""; cooldown_until_utc = ""
+    pending = $false; pid_before = $null; generation_before = ""
+    last_logged_key = ""; updated_utc = ""
+  }
+}
+
+function Get-SupervisorState([int]$Port) {
+  $path = Get-SupervisorStatePath $Port
+  if (-not (Test-Path -LiteralPath $path)) { return (New-SupervisorState $Port) }
+  try {
+    $state = Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json
+    if ($null -eq $state -or [int]$state.schema -ne 1 -or [int]$state.port -ne $Port) {
+      throw "invalid supervisor state schema"
+    }
+    return $state
+  } catch {
+    $state = New-SupervisorState $Port
+    $state.state = "unknown"
+    $state.last_logged_key = "state_corrupt"
+    Write-Sup ("STATE :{0} unreadable -> fail closed ({1})" -f $Port, $_.Exception.Message)
+    return $state
+  }
+}
+
+function Save-SupervisorState([int]$Port, $State) {
+  try {
+    New-Item -ItemType Directory -Force $RestartStateDir | Out-Null
+    $State.updated_utc = (Get-Date).ToUniversalTime().ToString("o")
+    $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Get-SupervisorStatePath $Port) -Encoding utf8
+    return $true
+  } catch {
+    Write-Sup ("STATE :{0} write FAILED: {1}" -f $Port, $_.Exception.Message)
+    return $false
+  }
+}
+
+function Write-TransitionOnly([int]$Port, $State, [string]$Key, [string]$Message) {
+  if ([string]$State.last_logged_key -ne $Key) {
+    Write-Sup $Message
+    $State.last_logged_key = $Key
+  }
+}
+
+function Reset-LoadingGeneration([int]$Port, $Identity, [datetime]$NowUtc) {
+  $state = New-SupervisorState $Port
+  $state.state = "loading"
+  $state.generation = [string]$Identity.generation
+  $state.pid = $Identity.pid
+  $state.process_start_utc = [string]$Identity.process_start_utc
+  $state.model = [string]$Identity.model
+  $state.first_seen_utc = $NowUtc.ToString("o")
+  $state.last_seen_utc = $NowUtc.ToString("o")
+  return $state
+}
+
+function Get-LoadingRecoveryDecision($State, $Identity, [datetime]$NowUtc) {
+  if (-not (Test-QwenOwnerCompatible $Identity)) { return "owner_refused" }
+  if ([string]$State.generation -ne [string]$Identity.generation) { return "new_generation" }
+  if ([bool]$State.recovery_attempted) { return "exhausted" }
+  if ($State.cooldown_until_utc) {
+    try { if ($NowUtc -lt [datetime]::Parse([string]$State.cooldown_until_utc).ToUniversalTime()) { return "cooldown" } } catch { return "state_invalid" }
+  }
+  try { $age = ($NowUtc - [datetime]::Parse([string]$State.first_seen_utc).ToUniversalTime()).TotalSeconds }
+  catch { return "state_invalid" }
+  if ($age -lt $LoadingGraceSec) { return "wait" }
+  return "recover"
+}
+
+function Test-SameGeneration($Expected, $Current) {
+  if ($null -eq $Expected -or $null -eq $Current) { return $false }
+  if (-not (Test-QwenOwnerCompatible $Current)) { return $false }
+  return ([int]$Expected.pid -eq [int]$Current.pid -and [string]$Expected.generation -ceq [string]$Current.generation)
+}
 
 function Test-RestartAllowed([int]$Port) {
   $stamp = Join-Path $RestartStateDir ("supervisor_restart_{0}.stamp" -f $Port)
@@ -258,83 +392,169 @@ if (Test-Path -LiteralPath $CapChecker) {
 }
 
 foreach ($gwPort in 8088, 8090) {
+  $nowUtc = (Get-Date).ToUniversalTime()
   $gw = Get-GwHealth $gwPort
   $spec = $PortOwners[$gwPort]
-  # Fix-F 2026-08-20: DANG NAP != DOWN. llama-server :8088 tra 503
-  # {"message":"Loading model"} trong suot luc nap. Truoc day Get-GwHealth coi
-  # moi non-2xx la local_up=$false -> sweep 15 phut nay dispatch start_qwen.bat ->
-  # start_qwen probe_model that bai (con dang nap) -> taskkill /F cai PID dang nap
-  # -> relaunch -> lap vo tan. Do dem 2026-08-20: PID 209800(10:29) -> 117708(10:44)
-  # -> 270640(10:59), WorkingSet chi 0.21 GB, khong bao gio nap xong. Model MXFP4
-  # 21.7 GB tren --cpu-moe can nhieu hon 900s. Nay: dang nap thi CHI log va di.
+  $state = Get-SupervisorState $gwPort
+  $loadingRecovery = $false
+  $expectedIdentity = $null
+
   if ($gw.loading) {
-    $lstamp = Join-Path $RestartStateDir ("supervisor_loading_{0}.stamp" -f $gwPort)
-    $lage = -1
-    try {
-      if (Test-Path -LiteralPath $lstamp) {
-        $lage = [int]((Get-Date) - (Get-Item -LiteralPath $lstamp).LastWriteTime).TotalSeconds
-      } else {
-        New-Item -ItemType Directory -Force $RestartStateDir | Out-Null
-        Set-Content -LiteralPath $lstamp -Value (Get-Date -Format "s") -Encoding utf8
-        $lage = 0
-      }
-    } catch { }
-    if ($lage -ge 0 -and $lage -lt $LoadingGraceSec) {
-      Write-Sup ("LOADING :{0} model dang nap {1}s (grace {2}s) -> KHONG restart" -f $gwPort, $lage, $LoadingGraceSec)
+    if ($gwPort -ne 8088) {
+      $state.state = "unknown"
+      Write-TransitionOnly $gwPort $state ("loading_unowned|{0}" -f $gwPort) ("LOADING :{0} body confirmed but no identity policy -> fail closed" -f $gwPort)
+      [void](Save-SupervisorState $gwPort $state)
       continue
     }
-    Write-Sup ("LOADING :{0} qua grace {1}s -> coi nhu treo, cho phep restart" -f $gwPort, $LoadingGraceSec)
-    try { Remove-Item -LiteralPath $lstamp -Force -ErrorAction SilentlyContinue } catch { }
+    $identity = Get-PortOwnerIdentity $gwPort
+    if (-not (Test-QwenOwnerCompatible $identity)) {
+      $state.state = "unknown"
+      Write-TransitionOnly $gwPort $state ("loading_owner_refused|{0}|{1}" -f $identity.pid, $identity.reason) ("LOADING :{0} owner REFUSED pid={1} name={2} reason={3}" -f $gwPort, $identity.pid, $identity.process_name, $identity.reason)
+      [void](Save-SupervisorState $gwPort $state)
+      continue
+    }
+    if ([string]$state.generation -ne [string]$identity.generation) {
+      $state = Reset-LoadingGeneration $gwPort $identity $nowUtc
+    } else {
+      $state.state = "loading"; $state.last_seen_utc = $nowUtc.ToString("o")
+      $state.pid = $identity.pid; $state.process_start_utc = $identity.process_start_utc
+      $state.model = $identity.model
+    }
+    $decision = Get-LoadingRecoveryDecision $state $identity $nowUtc
+    $ageSec = 0
+    try { $ageSec = [int](($nowUtc - [datetime]::Parse([string]$state.first_seen_utc).ToUniversalTime()).TotalSeconds) } catch { }
+    if ($decision -eq "wait") {
+      Write-TransitionOnly $gwPort $state ("loading|{0}" -f $state.generation) ("LOADING :{0} pid={1} generation={2} age={3}s grace={4}s -> no restart" -f $gwPort, $identity.pid, $identity.generation, $ageSec, $LoadingGraceSec)
+      [void](Save-SupervisorState $gwPort $state)
+      continue
+    }
+    if ($decision -eq "exhausted") {
+      Write-TransitionOnly $gwPort $state ("loading_exhausted|{0}" -f $state.generation) ("LOADING :{0} recovery already attempted for generation={1} -> no loop" -f $gwPort, $state.generation)
+      [void](Save-SupervisorState $gwPort $state)
+      continue
+    }
+    if ($decision -eq "cooldown") {
+      Write-TransitionOnly $gwPort $state ("loading_cooldown|{0}" -f $state.generation) ("LOADING :{0} generation={1} recovery cooldown until {2}" -f $gwPort, $state.generation, $state.cooldown_until_utc)
+      [void](Save-SupervisorState $gwPort $state)
+      continue
+    }
+    if ($decision -ne "recover") {
+      Write-TransitionOnly $gwPort $state ("loading_refused|{0}|{1}" -f $state.generation, $decision) ("LOADING :{0} recovery REFUSED decision={1} generation={2}" -f $gwPort, $decision, $state.generation)
+      [void](Save-SupervisorState $gwPort $state)
+      continue
+    }
+    $revalidated = Get-PortOwnerIdentity $gwPort
+    if (-not (Test-SameGeneration $identity $revalidated)) {
+      Write-TransitionOnly $gwPort $state ("loading_generation_changed|{0}|{1}" -f $identity.generation, $revalidated.generation) ("LOADING :{0} PID/generation changed before recovery -> refused" -f $gwPort)
+      [void](Save-SupervisorState $gwPort $state)
+      continue
+    }
+    $state.recovery_attempted = $true
+    $state.recovery_attempted_utc = $nowUtc.ToString("o")
+    $state.cooldown_until_utc = $nowUtc.AddSeconds($RestartBackoffSec).ToString("o")
+    $state.pending = $true
+    $state.pid_before = $revalidated.pid
+    $state.generation_before = $revalidated.generation
+    $state.state = "recovering"
+    Write-TransitionOnly $gwPort $state ("loading_recover|{0}" -f $state.generation) ("LOADING :{0} grace expired -> one recovery for pid={1} generation={2}" -f $gwPort, $revalidated.pid, $revalidated.generation)
+    if (-not (Save-SupervisorState $gwPort $state)) { continue }
+    $loadingRecovery = $true
+    $expectedIdentity = $revalidated
   } elseif ($gw.local_up) {
-    # Nap xong -> xoa dau moc de lan nap sau lai co grace day du.
-    try {
-      $lstamp = Join-Path $RestartStateDir ("supervisor_loading_{0}.stamp" -f $gwPort)
-      if (Test-Path -LiteralPath $lstamp) { Remove-Item -LiteralPath $lstamp -Force -ErrorAction SilentlyContinue }
-    } catch { }
+    $readyIdentity = if ($gwPort -eq 8088) { Get-PortOwnerIdentity $gwPort } else { $null }
+    $readyGeneration = if ($readyIdentity -and $readyIdentity.known) { [string]$readyIdentity.generation } else { "http-ready" }
+    $wasPending = [bool]$state.pending
+    $state.state = if ($gw.upstream_ok -eq $false) { "degraded" } else { "ready" }
+    $state.last_seen_utc = $nowUtc.ToString("o")
+    if ($readyIdentity -and $readyIdentity.known) {
+      $state.generation = $readyIdentity.generation; $state.pid = $readyIdentity.pid
+      $state.process_start_utc = $readyIdentity.process_start_utc; $state.model = $readyIdentity.model
+    }
+    $state.pending = $false
+    if ($gw.upstream_ok -eq $false) {
+      $errSnippet = if ($gw.error) { $gw.error } else { '?' }
+      $errClass = if ($gw.upstream_error_class) { $gw.upstream_error_class } else { 'unknown' }
+      Write-TransitionOnly $gwPort $state ("degraded|{0}|{1}" -f $readyGeneration, $errClass) ("DEGRADED :{0} upstream=LTNAI_DOWN class={1} err={2} (local alive)" -f $gwPort, $errClass, $errSnippet)
+    } elseif ($wasPending) {
+      Write-TransitionOnly $gwPort $state ("recovered|{0}" -f $readyGeneration) ("RECOVERED :{0} pid_after={1} generation={2}" -f $gwPort, (Get-PortOwnerPid $gwPort), $readyGeneration)
+    } else {
+      Write-TransitionOnly $gwPort $state ("ready|{0}" -f $readyGeneration) ("READY :{0} generation={1}" -f $gwPort, $readyGeneration)
+    }
+    [void](Save-SupervisorState $gwPort $state)
+    continue
   }
+
   if (-not $gw.local_up) {
     if ($spec.owner -ne 'supervisor') {
-      Write-Sup ("DOWN :{0} q_agent gateway local ({1} owns restart)" -f $gwPort, $spec.owner)
+      $state.state = "down"
+      Write-TransitionOnly $gwPort $state ("down_unowned|{0}" -f $gw.reason) ("DOWN :{0} local reason={1}; {2} owns recovery" -f $gwPort, $gw.reason, $spec.owner)
+      [void](Save-SupervisorState $gwPort $state)
       continue
     }
+
     $pidBefore = Get-PortOwnerPid $gwPort
-    if (-not (Test-RestartAllowed $gwPort)) {
-      Write-Sup ("DOWN :{0} restart SUPPRESSED by {1}s backoff pid_before={2}" -f $gwPort, $RestartBackoffSec, $pidBefore)
-      continue
+    if (-not $loadingRecovery) {
+      $ownerBefore = Get-PortOwnerIdentity $gwPort
+      if ($pidBefore -ne "none" -and -not (Test-QwenOwnerCompatible $ownerBefore)) {
+        $state.state = if ($ownerBefore.known) { "foreign" } else { "unknown" }
+        Write-TransitionOnly $gwPort $state ("owner_refused|{0}|{1}" -f $ownerBefore.pid, $ownerBefore.reason) ("DOWN :{0} owner REFUSED pid={1} name={2} reason={3}" -f $gwPort, $ownerBefore.pid, $ownerBefore.process_name, $ownerBefore.reason)
+        [void](Save-SupervisorState $gwPort $state)
+        continue
+      }
+      if ($pidBefore -ne "none") {
+        if ([string]$state.generation -ne [string]$ownerBefore.generation) {
+          $state = New-SupervisorState $gwPort
+          $state.generation = $ownerBefore.generation; $state.pid = $ownerBefore.pid
+          $state.process_start_utc = $ownerBefore.process_start_utc; $state.model = $ownerBefore.model
+        } elseif ([bool]$state.recovery_attempted) {
+          Write-TransitionOnly $gwPort $state ("down_exhausted|{0}" -f $state.generation) ("DOWN :{0} recovery already attempted for generation={1} -> no loop" -f $gwPort, $state.generation)
+          [void](Save-SupervisorState $gwPort $state)
+          continue
+        }
+        $expectedIdentity = $ownerBefore
+        $state.recovery_attempted = $true
+        $state.recovery_attempted_utc = $nowUtc.ToString("o")
+        $state.cooldown_until_utc = $nowUtc.AddSeconds($RestartBackoffSec).ToString("o")
+      } elseif (-not (Test-RestartAllowed $gwPort)) {
+        Write-TransitionOnly $gwPort $state ("down_backoff|none") ("DOWN :{0} restart suppressed by {1}s backoff" -f $gwPort, $RestartBackoffSec)
+        [void](Save-SupervisorState $gwPort $state)
+        continue
+      }
+      $state.state = "recovering"; $state.pending = $true
+      $state.pid_before = if ($pidBefore -eq "none") { $null } else { [int]$pidBefore }
+      $state.generation_before = if ($expectedIdentity) { $expectedIdentity.generation } else { "" }
+      Write-TransitionOnly $gwPort $state ("down_recover|{0}" -f $state.generation_before) ("DOWN :{0} -> recovery pid_before={1} generation={2}" -f $gwPort, $pidBefore, $state.generation_before)
+      if (-not (Save-SupervisorState $gwPort $state)) { continue }
     }
+
     $launcher = Join-Path $MemHome $spec.launcher
-    Write-Sup ("DOWN :{0} q_agent gateway local -> {1} (supervisor owns restart) pid_before={2}" -f $gwPort, $spec.launcher, $pidBefore)
     if (-not (Test-Path -LiteralPath $launcher)) {
-      Write-Sup ("restart {0} FAILED: launcher missing {1}" -f $gwPort, $launcher)
+      Write-TransitionOnly $gwPort $state ("launcher_missing|{0}" -f $spec.launcher) ("restart {0} FAILED: launcher missing {1}" -f $gwPort, $launcher)
+      [void](Save-SupervisorState $gwPort $state)
       continue
     }
-    # start_qwen.bat already waits up to 120 s for identity readiness. Calling it
-    # inline would block this supervisor for minutes on every sweep (it is run on
-    # a schedule), so dispatch it detached and record the launch; the NEXT sweep
-    # observes the outcome and the backoff stamp prevents a restart storm.
-    try {
-      $spawn = Start-Process -FilePath "cmd.exe" `
-                             -ArgumentList @("/c", "`"$launcher`"") `
-                             -WindowStyle Hidden -PassThru
-      Write-Sup ("restart {0} dispatched launcher_pid={1} pid_before={2} (readiness verified next sweep)" -f `
-                 $gwPort, $spawn.Id, $pidBefore)
-      Set-Content -LiteralPath (Join-Path $RestartStateDir ("supervisor_restart_{0}.pending" -f $gwPort)) `
-                  -Value $pidBefore -Encoding utf8
-    } catch {
-      Write-Sup ("restart {0} FAILED: {1}" -f $gwPort, $_.Exception.Message)
+    if ($expectedIdentity) {
+      $immediate = Get-PortOwnerIdentity $gwPort
+      if (-not (Test-SameGeneration $expectedIdentity $immediate)) {
+        Write-TransitionOnly $gwPort $state ("generation_changed_before_dispatch|{0}|{1}" -f $expectedIdentity.generation, $immediate.generation) ("restart {0} REFUSED: PID/generation changed before dispatch" -f $gwPort)
+        $state.pending = $false
+        [void](Save-SupervisorState $gwPort $state)
+        continue
+      }
     }
-  } elseif ($gw.upstream_ok -eq $false) {
-    $errSnippet = if ($gw.error) { $gw.error } else { '?' }
-    $errClass   = if ($gw.upstream_error_class) { $gw.upstream_error_class } else { 'unknown' }
-    Write-Sup ("DEGRADED :{0} upstream=LTNAI_DOWN class={1} err={2} (no restart - local process alive)" -f $gwPort, $errClass, $errSnippet)
-  } else {
-    # Close the loop on a restart this supervisor dispatched earlier: without
-    # this the log would only ever show the attempt, never the recovery.
-    $pending = Join-Path $RestartStateDir ("supervisor_restart_{0}.pending" -f $gwPort)
-    if (Test-Path -LiteralPath $pending) {
-      Write-Sup ("restart {0} result success=true pid_after={1} (recovery confirmed)" -f `
-                 $gwPort, (Get-PortOwnerPid $gwPort))
-      Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+    try {
+      $quote = [char]34
+      if ($expectedIdentity) {
+        $launchCommand = $quote + $launcher + $quote + " --recover-pid " + $expectedIdentity.pid + " --recover-generation " + $quote + $expectedIdentity.generation + $quote + " --expected-model " + $quote + $ExpectedQwenModel + $quote
+      } else {
+        $launchCommand = $quote + $launcher + $quote
+      }
+      $spawn = Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", $launchCommand) -WindowStyle Hidden -PassThru
+      Write-TransitionOnly $gwPort $state ("dispatched|{0}" -f $state.generation_before) ("restart {0} dispatched launcher_pid={1} pid_before={2} generation={3}" -f $gwPort, $spawn.Id, $pidBefore, $state.generation_before)
+      [void](Save-SupervisorState $gwPort $state)
+    } catch {
+      Write-TransitionOnly $gwPort $state ("dispatch_failed|{0}" -f $state.generation_before) ("restart {0} FAILED: {1}" -f $gwPort, $_.Exception.Message)
+      [void](Save-SupervisorState $gwPort $state)
     }
   }
 }
