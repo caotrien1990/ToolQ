@@ -638,3 +638,119 @@ def test_main_p5_embed_carries_semantic_python_in_command0():
                      if "_embed_pending(" in line), None)
     assert dispatch is not None
     assert "PY" not in dispatch
+
+
+def test_loading_model_waits_without_relaunch(monkeypatch):
+    """A real 503 Loading transition must never call /ops_set_mode."""
+    monkeypatch.setattr(
+        runner, "_read_pipeline_config", lambda target: {"backend": "local"}
+    )
+    monkeypatch.setattr(
+        runner, "_configured_local_model", lambda target: "expected.gguf"
+    )
+    states = iter([
+        ("loading", "http_503_loading_model"),
+        ("ready", "model=expected.gguf"),
+    ])
+    monkeypatch.setattr(
+        runner, "_probe_local_model_state", lambda expected: next(states)
+    )
+    monkeypatch.setattr(runner, "qpause_requested", lambda: False)
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    calls = []
+
+    def ops_call(path, body, timeout):
+        calls.append(path)
+        assert path == "/ops_mode_status"
+        return {"state": {"mode": "low"}, "llama_alive": False}
+
+    result = runner._ensure_local_model_mode(
+        ops_call, "low", "qnight", loading_grace_sec=60, poll_sec=0
+    )
+
+    assert result["ok"] is True
+    assert result["state"] == "ready"
+    assert "/ops_set_mode" not in calls
+
+
+def test_non_loading_503_is_not_classified_as_loading(monkeypatch):
+    """Only a 503 body that explicitly says Loading model gets loading grace."""
+    class NonLoading503(Exception):
+        code = 503
+
+        @staticmethod
+        def read():
+            return b'{"error":"backend unavailable"}'
+
+    def fail_urlopen(*args, **kwargs):
+        raise NonLoading503()
+
+    monkeypatch.setattr(runner.urllib.request, "urlopen", fail_urlopen)
+
+    state, detail = runner._probe_local_model_state("expected.gguf")
+
+    assert state == "down"
+    assert "http_503" in detail
+
+
+def test_ready_requires_the_configured_model_identity(monkeypatch):
+    """HTTP 200 is ready only when /v1/models serves the configured model."""
+    class ModelResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        @staticmethod
+        def read():
+            return json.dumps({
+                "object": "list",
+                "data": [{"id": "expected.gguf", "object": "model"}],
+            }).encode("utf-8")
+
+    monkeypatch.setattr(
+        runner.urllib.request, "urlopen", lambda *args, **kwargs: ModelResponse()
+    )
+
+    assert runner._probe_local_model_state("expected.gguf")[0] == "ready"
+    assert runner._probe_local_model_state("foreign.gguf")[0] == "foreign"
+
+
+def test_split_backends_only_ensure_the_local_pipeline(monkeypatch):
+    """QNight API plus QSleep local must re-ensure only the QSleep route."""
+    monkeypatch.setattr(
+        runner,
+        "_read_pipeline_config",
+        lambda target: {"backend": "api" if target == "qnight" else "local"},
+    )
+    monkeypatch.setattr(
+        runner, "_configured_local_model", lambda target: "expected.gguf"
+    )
+    monkeypatch.setattr(
+        runner,
+        "_probe_local_model_state",
+        lambda expected: ("ready", "model=expected.gguf"),
+    )
+    calls = []
+
+    def ops_call(path, body, timeout):
+        calls.append(path)
+        return {"state": {"mode": "low"}, "llama_alive": True}
+
+    qnight = runner._ensure_local_model_mode(ops_call, "low", "qnight")
+    qsleep = runner._ensure_local_model_mode(ops_call, "low", "qsleep")
+
+    assert qnight["state"] == "not_required"
+    assert qsleep["ok"] is True
+    assert calls == ["/ops_mode_status"]
+
+    source = inspect.getsource(runner.main)
+    qsleep_block = source[
+        source.index('if name == "qsleep"'):
+        source.index('elif name == "maintenance"')
+    ]
+    assert '_ensure_local_model_mode(\n                _ops_call, args.gpu_mode, "qsleep"' in qsleep_block
+    assert '_read_pipeline_config("qnight")' not in qsleep_block

@@ -868,13 +868,16 @@ def _resolve_local_model_provenance() -> dict:
     canonical = json.dumps(fingerprint_data, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     fingerprint = dict(fingerprint_data)
     fingerprint["sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    _LOCAL_MODEL_PROVENANCE = {
+    provenance = {
         "model": served,
         "provider_id": "local-llamacpp",
         "endpoint": endpoint,
         "model_fingerprint": fingerprint,
     }
-    return dict(_LOCAL_MODEL_PROVENANCE)
+    # A transient 503 must not poison provenance for the rest of this process.
+    if served != "unresolved-local":
+        _LOCAL_MODEL_PROVENANCE = dict(provenance)
+    return provenance
 
 
 
@@ -938,6 +941,174 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
             payload["migrated_from"] = sorted(set(migrated_from))
         atomic_write_json(target_path, payload)
     return cfg
+
+
+def _configured_local_model(target: str) -> str:
+    """Return the persisted model identity without probing the live endpoint."""
+    target = "qsleep" if target == "qsleep" else "qnight"
+    data = _json_dict(_pipeline_config_path(target))
+    model = str(
+        data.get("model") or data.get("model_id") or data.get("cc_model") or ""
+    ).strip()
+    fingerprint = data.get("model_fingerprint")
+    if not model and isinstance(fingerprint, dict):
+        model = str(fingerprint.get("served_model") or "").strip()
+    if not model and target == "qsleep":
+        fallback = _json_dict(_pipeline_config_path("qnight"))
+        model = str(
+            fallback.get("model") or fallback.get("model_id")
+            or fallback.get("cc_model") or ""
+        ).strip()
+        fingerprint = fallback.get("model_fingerprint")
+        if not model and isinstance(fingerprint, dict):
+            model = str(fingerprint.get("served_model") or "").strip()
+    return model
+
+
+def _probe_local_model_state(
+    expected_model: str = "", timeout: float = 3.0
+) -> tuple[str, str]:
+    """Classify :8088 without treating a real 503 Loading response as dead."""
+    url = "http://127.0.0.1:8088/v1/models"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            status = int(getattr(response, "status", 200) or 200)
+            raw_body = response.read()
+    except Exception as exc:
+        status = int(getattr(exc, "code", 0) or 0)
+        raw_body = b""
+        read_body = getattr(exc, "read", None)
+        if callable(read_body):
+            try:
+                candidate_body = read_body()
+                if isinstance(candidate_body, bytes):
+                    raw_body = candidate_body
+                elif isinstance(candidate_body, str):
+                    raw_body = candidate_body.encode("utf-8")
+            except Exception:
+                pass
+        body = raw_body.decode("utf-8", errors="replace")
+        if status == 503 and "loading model" in body.lower():
+            return "loading", "http_503_loading_model"
+        suffix = f"http_{status}" if status else type(exc).__name__
+        return "down", f"{suffix}: {body[:120]}".rstrip(": ")
+
+    if status != 200:
+        return "down", f"http_{status}"
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        return "down", f"invalid_models_json: {type(exc).__name__}"
+
+    entries = payload.get("data") or payload.get("models") or []
+    served_raw: list[str] = []
+    for item in entries if isinstance(entries, list) else []:
+        if isinstance(item, str):
+            value = item.strip()
+        elif isinstance(item, dict):
+            raw_meta = item.get("meta")
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            value = str(
+                item.get("id") or item.get("model") or item.get("name")
+                or meta.get("model") or ""
+            ).strip()
+        else:
+            value = ""
+        if value:
+            served_raw.append(value)
+    if not served_raw:
+        return "down", "models_empty"
+
+    served_ids = {value for value in served_raw}
+    served_ids.update(Path(value).name for value in served_raw)
+    expected_model = str(expected_model or "").strip()
+    if expected_model:
+        expected_ids = {expected_model, Path(expected_model).name}
+        if served_ids.isdisjoint(expected_ids):
+            return "foreign", (
+                f"expected={expected_model} served={','.join(served_raw)}"
+            )
+    return "ready", f"model={served_raw[0]}"
+
+
+def _ensure_local_model_mode(
+    ops_call,
+    target_mode: str,
+    pipeline_target: str,
+    *,
+    loading_grace_sec: float | None = None,
+    poll_sec: float = 5.0,
+) -> dict:
+    """Ensure a local pipeline is ready without restarting a model that is loading."""
+    config = _read_pipeline_config(pipeline_target)
+    if config.get("backend", "local") != "local":
+        return {"ok": True, "state": "not_required", "pipeline": pipeline_target}
+
+    expected_model = _configured_local_model(pipeline_target)
+    if loading_grace_sec is None:
+        loading_grace_sec = float(
+            os.environ.get("QNIGHT_MODEL_LOADING_GRACE_SEC") or 360
+        )
+    loading_deadline = None
+    set_requested = False
+    last_error = "mode_check_not_run"
+
+    for delay in (0.0, 5.0, 15.0):
+        if delay:
+            time.sleep(delay)
+        try:
+            mode_status = ops_call("/ops_mode_status", {}, 10) or {}
+            got_mode = (mode_status.get("state") or {}).get("mode")
+            model_state, detail = _probe_local_model_state(expected_model)
+
+            while model_state == "loading":
+                if qpause_requested():
+                    return {
+                        "ok": False,
+                        "paused": True,
+                        "state": "loading",
+                        "detail": detail,
+                    }
+                if loading_deadline is None:
+                    loading_deadline = (
+                        time.monotonic() + max(0.0, float(loading_grace_sec))
+                    )
+                remaining = loading_deadline - time.monotonic()
+                if remaining <= 0:
+                    return {
+                        "ok": False,
+                        "state": "loading",
+                        "detail": f"model_loading_timeout: {detail}",
+                    }
+                time.sleep(min(max(0.1, poll_sec), remaining))
+                model_state, detail = _probe_local_model_state(expected_model)
+                if model_state != "loading":
+                    mode_status = ops_call("/ops_mode_status", {}, 10) or {}
+                    got_mode = (mode_status.get("state") or {}).get("mode")
+
+            if model_state == "ready" and got_mode == target_mode:
+                global _LOCAL_MODEL_PROVENANCE
+                _LOCAL_MODEL_PROVENANCE = None
+                return {
+                    "ok": True,
+                    "state": "ready",
+                    "detail": detail,
+                    "mode": got_mode,
+                }
+            if model_state == "foreign":
+                return {"ok": False, "state": model_state, "detail": detail}
+
+            last_error = (
+                f"mode_not_confirmed: want={target_mode} got={got_mode} "
+                f"model_state={model_state} detail={detail}"
+            )
+            if not set_requested:
+                ops_call("/ops_set_mode", {"mode": target_mode}, 120)
+                set_requested = True
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+
+    return {"ok": False, "state": "down", "detail": last_error}
 
 
 def _resolve_distill_env(base_env=None):
@@ -1522,33 +1693,32 @@ def main():
         return json.loads(_ka_post("http://127.0.0.1:8082" + path,
                                   json.dumps(body).encode(), timeout).decode())
 
-    _mode_ok, _mode_err = False, None
-    # T14 fix (2026-08-13): the mode FLAG alone is not enough - a manual QWake kills
-    # llama but leaves mode_state="low", so qnight used to proceed with NO model on
-    # :8088. When the QNight distill backend is local, also require llama_alive and
-    # force a launch (/ops_set_mode launches when llama is down) until :8088 serves.
-    _need_model = _read_pipeline_config("qnight").get("backend", "local") == "local"
-    for _delay in (0, 5, 15):
-        if _delay:
-            time.sleep(_delay)
-        try:
-            _ms = _ops_call("/ops_mode_status", {}, 10)
-            _alive = bool(_ms.get("llama_alive"))
-            if (_ms.get("state") or {}).get("mode") == args.gpu_mode and (not _need_model or _alive):
-                _mode_ok = True
-                break
-            _ops_call("/ops_set_mode", {"mode": args.gpu_mode}, 120)
-            _ms = _ops_call("/ops_mode_status", {}, 10)
-            _got = (_ms.get("state") or {}).get("mode")
-            _alive = bool(_ms.get("llama_alive"))
-            if _got == args.gpu_mode and (not _need_model or _alive):
-                _mode_ok = True
-                break
-            _mode_err = f"mode_not_confirmed: want={args.gpu_mode} got={_got} alive={_alive}"
-        except Exception as _exc:
-            _mode_err = f"{type(_exc).__name__}: {_exc}"
+    _mode_result = _ensure_local_model_mode(
+        _ops_call, args.gpu_mode, "qnight"
+    )
+    if _mode_result.get("paused"):
+        _state({
+            "running": False,
+            "paused": True,
+            "done": [],
+            "stopped_before": "gpu_mode",
+            "started": time.time(),
+            "updated": time.time(),
+        })
+        print(json.dumps({
+            "ok": True,
+            "paused": True,
+            "done": [],
+            "stopped_before": "gpu_mode",
+        }))
+        return
+    _mode_ok = bool(_mode_result.get("ok"))
+    _mode_err = str(_mode_result.get("detail") or _mode_result.get("state"))
     if not _mode_ok:
-        sys.stderr.write(f"[qnight] GPU mode switch FAILED ({_mode_err}); target={args.gpu_mode}\n")
+        sys.stderr.write(
+            f"[qnight] GPU mode switch FAILED ({_mode_err}); "
+            f"target={args.gpu_mode}\n"
+        )
         if args.gpu_mode != "mid":
             _state({"running": False, "error": f"gpu_mode_switch_failed: {_mode_err}",
                     "target_mode": args.gpu_mode, "updated": time.time()})
@@ -1674,14 +1844,25 @@ def main():
         if name == "qsleep":
             os.environ["QSLEEP_MAX_AUDIT_FAILS"] = str(args.qsleep_max_audit_fails)
             os.environ["QSLEEP_HERMES_TIMEOUT_SEC"] = str(args.qsleep_hermes_timeout_sec)
-            # T14 fix (2026-08-13): QWake can kill llama mid-pass; the qsleep phase
-            # (distill + audit) needs :8088 on a local backend. Re-ensure the model
-            # here so a mid-run kill does not silently starve the phase.
-            if _read_pipeline_config("qnight").get("backend", "local") == "local":
-                _alive = bool((_ops_call("/ops_mode_status", {}, 10) or {}).get("llama_alive"))
-                if not _alive:
-                    _ops_call("/ops_set_mode", {"mode": args.gpu_mode}, 120)
-            results[name] = run_qsleep_loop(args.qsleep_max)
+            # QSleep can route independently from QNight. A local audit route must
+            # be ready, while a remote route must never wake or relaunch :8088.
+            _qsleep_mode = _ensure_local_model_mode(
+                _ops_call, args.gpu_mode, "qsleep"
+            )
+            if _qsleep_mode.get("paused"):
+                results[name] = {
+                    "ok": True,
+                    "paused": True,
+                    "detail": _qsleep_mode.get("detail"),
+                }
+            elif not _qsleep_mode.get("ok"):
+                results[name] = {
+                    "ok": False,
+                    "error": "gpu_mode_switch_failed",
+                    "detail": _qsleep_mode.get("detail"),
+                }
+            else:
+                results[name] = run_qsleep_loop(args.qsleep_max)
         elif name == "maintenance":
             results[name] = _maintenance(str(HOME / "librarian.db"))
         elif name == "p5_embed":
