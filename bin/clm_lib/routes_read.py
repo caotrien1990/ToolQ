@@ -2095,6 +2095,66 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
 
 
+def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
+    """Retrieval + context build cho Ask streaming (local SSE).
+
+    Tách phần pre-search + dùng context ra khỏi buớc ẳgoọi model, để Handler có thể mở SSE
+    tới :8088 với idle-watchdog. Trả về: {ok, result, sys_prompt, user_prompt, sources,...}.
+    """
+    _bind_api_globals()
+    question = clean_space(body.get("question") or body.get("query") or body.get("q") or "")
+    if not question:
+        return {"ok": False, "result": "error", "error_name": "MissingField", "error": "question required"}
+    top_k = clamp_int(body.get("top_k"), 8, 1, 16)
+    pre_body: dict[str, Any] = {"query": question, "agent_id": body.get("agent_id") or "ask", "top_k": top_k}
+    if body.get("zone"):
+        pre_body["zone"] = body["zone"]
+    pre = handle_pre_search(pre_body)
+    if not isinstance(pre, dict) or not pre.get("ok"):
+        pre = pre if isinstance(pre, dict) else {}
+        return {"ok": False, "result": "error",
+                "error_name": pre.get("error_name") or "PRE_SEARCH_ERROR",
+                "error": pre.get("reason") or pre.get("error") or "pre_search failed",
+                "question": question}
+    hits = pre.get("hits") or []
+    if not hits:
+        return {"ok": True, "result": "no_context", "question": question, "sources": [],
+                "note": "Không tìm thấy context liên quan trong memory - thử câu hỏi khác hoặc bỏ filter zone."}
+
+    def _one(s: Any, n: int) -> str:
+        return " ".join(str(s or "").split())[:n]
+
+    sources: list[dict[str, Any]] = []
+    ctx_lines: list[str] = []
+    for i, h in enumerate(hits, 1):
+        sc = h.get("snippet_clean") or {}
+        point = sc.get("point") or h.get("point") or ""
+        text = sc.get("evidence") or h.get("snippet") or h.get("evidence") or point
+        src_ref = clean_space(h.get("source_ref") or h.get("source_friendly") or "")
+        s_path = h.get("source_path")
+        s_line = h.get("source_line_start")
+        if (s_path is None or s_line is None) and src_ref:
+            _p, _sep, _ln = src_ref.rpartition(":")
+            if _sep and _ln.isdigit():
+                s_path = s_path if s_path is not None else _p
+                s_line = s_line if s_line is not None else int(_ln)
+        ctx_lines.append(f"[{i}] {_one(point, 160)} - {_one(text, 620)}")
+        sources.append({"n": i, "raw_turn_id": h.get("raw_turn_id"),
+                        "chunk_id": h.get("chunk_id") or h.get("id"), "zone": h.get("zone"),
+                        "score": h.get("score"), "source_ref": src_ref,
+                        "source_path": s_path, "source_line_start": s_line,
+                        "writer": h.get("writer"), "snippet": _one(text, 220)})
+    sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
+                  "được cung cấx - không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
+                  "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
+                  "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
+    user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
+    return {"ok": True, "result": "prepared", "question": question, "sources": sources,
+            "sys_prompt": sys_prompt, "user_prompt": user_prompt,
+            "model_target": clean_space(body.get("model_target") or "qnight").lower(),
+            "graph_status": (pre or {}).get("graph_status")}
+
+
 def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     """Second-brain RAG answer (phase 2, 2026-07-11).
 
@@ -2205,111 +2265,125 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     slot_backend = clean_space(_slot.get("backend") or "").lower()
     slot_model = clean_space(_slot.get("model") or "")
     backend = clean_space(body.get("backend") or "auto").lower()
-    if backend == "auto":
-        backend = slot_backend
     if backend == "commandcode":
         backend = "cli"
-    if backend not in ("local", "api", "cli"):
-        # FixQ-2611 (ISSUE-13): "council" used to pass this gate and then hit an
-        # unconditional BACKEND_NOT_IMPLEMENTED a few lines below, which made the
-        # council response parser downstream permanently unreachable. There is no
-        # council adapter, so reject it here with every other unsupported value
-        # instead of advertising a backend that cannot work.
+    if backend not in ("auto", "local", "api", "cli"):
         return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
                 "error": "backend must be auto, local, api, or cli",
                 "model_target": model_target}
-    if backend in ("api", "cli") and not slot_model:
-        return {"ok": False, "result": "error", "error_name": "ASK_MODEL_NOT_CONFIGURED",
-                "error": f"{model_target} has no configured model",
-                "model_target": model_target, "backend": backend}
+    _ask_model_id = clean_space(body.get("model_id") or body.get("ask_model") or "")
+    # Doc model-id da luu tu ledger ask_pref.json (UI/CA nap truoc, tu luu lan cuoi).
+    _pref_api = ""; _pref_cli = ""
     try:
-        _cloud_only = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+        _pf = json.loads((HOME / "qsleep" / "ledger" / "ask_pref.json").read_text(encoding="utf-8"))
+        if isinstance(_pf, dict):
+            _pref_api = clean_space(_pf.get("api_model") or "")
+            _pref_cli = clean_space(_pf.get("cli_model") or "")
     except Exception:
-        _cloud_only = False
-    if _cloud_only and backend == "local":
-        return {"ok": False, "result": "error", "error_name": "MODE_CLOUD_ONLY",
-                "error": ("backend=local is unavailable: this ToolQ build is cloud-only and "
-                          "there is no local Qwen. Use backend=api (or cli).")}
-    if backend == "commandcode":
-        backend = "cli"  # legacy alias -> route through the gen gateway
-    headers = {"Content-Type": "application/json"}
-    api_model = ""  # legacy downstream fallback; gateway/qwen set resp["model"]
-    # I3 (2026-08-14, Anh): bound synthesis length -> bound latency. NotebookLM-style
-    # answers ngắn gọn; 1024 mặc định (cũ 1600). Chỉnh qua CLM_ASK_MAX_TOKENS.
-    _ask_max_tokens = clamp_int(os.environ.get("CLM_ASK_MAX_TOKENS"), 1024, 128, 4096)
+        pass
+    # backend cu the (khong auto) can co model khi api/cli.
     if backend in ("api", "cli"):
-        # Route inference through the explicitly selected QNight/QSleep slot.
-        url = "http://127.0.0.1:8090/v1/chat/completions"
-        headers["X-QGen-Backend"] = backend
-        headers["X-QGen-Target"] = model_target
-        headers["X-QGen-Model"] = slot_model
-        payload = {"model": "q",
-                   "messages": [{"role": "system", "content": sys_prompt},
-                                {"role": "user", "content": user_prompt}],
-                   "temperature": 0.3, "max_tokens": _ask_max_tokens}
-        req_timeout = 300
-    else:
-        url = "http://127.0.0.1:8088/v1/chat/completions"
-        _user_content: Any = user_prompt
-        if image_urls:
-            _parts: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
-            for _k, _u in enumerate(image_urls, 1):
-                _parts.append({"type": "text", "text": f"[ảnh {_k}]"})
-                _parts.append({"type": "image_url", "image_url": {"url": _u}})
-            _user_content = _parts
-        payload = {"model": "qwen-local",
-                   "messages": [{"role": "system", "content": sys_prompt},
-                                {"role": "user", "content": _user_content}],
-                   "temperature": 0.3, "max_tokens": _ask_max_tokens,
-                   "chat_template_kwargs": {"enable_thinking": False}}
-        # Vision decode is far slower than text; give it headroom per image.
-        req_timeout = 180 + 120 * len(image_urls)
+        _eff = _ask_model_id or (_pref_api if backend == "api" else _pref_cli) or slot_model
+        if not _eff:
+            return {"ok": False, "result": "error", "error_name": "ASK_MODEL_NOT_CONFIGURED",
+                    "error": "%s chua co model (nap o tab Nha cung cap Cloud hoac gui model_id)" % backend,
+                    "model_target": model_target, "backend": backend}
+    _ask_max_tokens = clamp_int(os.environ.get("CLM_ASK_MAX_TOKENS"), 1024, 128, 4096)
     import urllib.request as _ur
-    req = _ur.Request(url, data=json.dumps(payload).encode("utf-8"),
-                      headers=headers, method="POST")
-    _hints = {"api": "cloud endpoint lỗi — check CLM_ASK_API_* env",
-              "local": "Qwen :8088 chưa chạy hoặc đang bận — bật GPU mode mid/full hoặc chạy start_qwen.bat rồi thử lại."}
-    try:
-        resp = json.loads(_ur.urlopen(req, timeout=req_timeout).read().decode("utf-8"))
-    except Exception as exc:
-        return {"ok": False, "result": "error",
-                "error_name": {"api": "ASK_API_ERROR"}.get(backend, "QWEN_UNAVAILABLE"),
-                "error": f"{type(exc).__name__}: {exc}",
-                "hint": _hints.get(backend, _hints["local"]),
-                "sources": sources, "question": question, "backend": backend,
-                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-    _msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
-    answer = (_msg.get("content") or "").strip()
-    if not answer:
-        # thinking model fallback: budget exhausted inside the think block —
-        # surface the reasoning tail rather than a silent empty answer.
-        _rc = (_msg.get("reasoning_content") or "").strip()
-        if _rc:
-            answer = "(model chưa chốt câu trả lời cuối — phần suy luận):\n" + _rc[-1200:]
-    model_used = resp.get("model") or ("qwen-local" if backend == "local" else api_model)
-    usage = resp.get("usage")
-    log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
-               "retrieval": "librarian/pre_search", "backend": backend,
-               "model_target": model_target, "model": model_used,
-               "answer_chars": len(answer)})
-    if not answer.strip():
-        # FixQ-2610 (ISSUE-08): an empty answer is a failure, not a success.
-        # Returning ok=true here made callers cache blank responses and stopped
-        # every retry/fallback and monitoring path from ever firing.
-        return {"ok": False, "result": "error", "error_name": "ASK_EMPTY_ANSWER",
-                "error": ("backend returned an empty answer (no content and no "
-                          "reasoning_content); treat this as a failed generation"),
-                "sources": sources, "question": question,
-                "retrieval": "librarian/pre_search", "backend": backend,
-                "model_target": model_target, "model": model_used, "usage": usage,
-                "graph_status": (pre or {}).get("graph_status"),
-                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-    return {"ok": True, "result": "answer", "answer": answer.strip(),
-            "sources": sources, "question": question,
-            "retrieval": "librarian/pre_search", "backend": backend,
-            "model_target": model_target, "configured_model": slot_model or model_used,
-            "model": model_used, "usage": usage,
-            "graph_status": (pre or {}).get("graph_status"),
+
+    def _ask_once(_be, _model_id):
+        _headers = {"Content-Type": "application/json"}
+        if _be in ("api", "cli"):
+            _url = "http://127.0.0.1:8090/v1/chat/completions"
+            _headers["X-QGen-Backend"] = _be
+            _headers["X-QGen-Target"] = model_target
+            if _model_id:
+                _headers["X-QGen-Model"] = _model_id
+            _payload = {"model": "q",
+                        "messages": [{"role": "system", "content": sys_prompt},
+                                     {"role": "user", "content": user_prompt}],
+                        "temperature": 0.3, "max_tokens": _ask_max_tokens}
+            _timeout = 300
+        else:
+            _url = "http://127.0.0.1:8088/v1/chat/completions"
+            _uc = user_prompt
+            if image_urls:
+                _parts = [{"type": "text", "text": user_prompt}]
+                for _k, _u in enumerate(image_urls, 1):
+                    _parts.append({"type": "text", "text": "[anh %d]" % _k})
+                    _parts.append({"type": "image_url", "image_url": {"url": _u}})
+                _uc = _parts
+            _payload = {"model": "qwen-local",
+                        "messages": [{"role": "system", "content": sys_prompt},
+                                     {"role": "user", "content": _uc}],
+                        "temperature": 0.3, "max_tokens": _ask_max_tokens,
+                        "chat_template_kwargs": {"enable_thinking": False}}
+            _timeout = 180 + 120 * len(image_urls)
+        _req = _ur.Request(_url, data=json.dumps(_payload).encode("utf-8"), headers=_headers, method="POST")
+        try:
+            _resp = json.loads(_ur.urlopen(_req, timeout=_timeout).read().decode("utf-8"))
+        except Exception as _exc:
+            _en = {"api": "ASK_API_ERROR", "cli": "ASK_CLI_ERROR"}.get(_be, "QWEN_UNAVAILABLE")
+            return False, "", "", _en, "%s: %s" % (type(_exc).__name__, _exc), None
+        _m = ((_resp.get("choices") or [{}])[0]).get("message") or {}
+        _ans = (_m.get("content") or "").strip()
+        if not _ans:
+            _rc = (_m.get("reasoning_content") or "").strip()
+            if _rc:
+                _ans = "(model chua chot cau tra loi cuoi - phan suy luan):" + chr(10) + _rc[-1200:]
+        _mu = _resp.get("model") or ("qwen-local" if _be == "local" else "")
+        if not _ans.strip():
+            return False, "", _mu, "ASK_EMPTY_ANSWER", "backend tra loi rong", _resp.get("usage")
+        return True, _ans.strip(), _mu, None, None, _resp.get("usage")
+
+    # Fix-ZB 2026-08-21: slot (qnight/qsleep_backend.json) VAN la chu so huu
+    # backend+model. Ban chuoi-fallback truoc do chi doc ask_pref.json, nen mot
+    # slot da chon backend=api + model=laguna-s-2.1 lai gui request KHONG co
+    # X-QGen-Model -> gateway 8090 khong biet nap model nao. Nay slot_backend
+    # duoc thu DAU chuoi va slot_model la fallback cuoi cho moi chang api/cli.
+    if backend == "auto":
+        _mids = {"api": _pref_api or _ask_model_id or slot_model,
+                 "cli": _pref_cli or _ask_model_id or slot_model,
+                 "local": ""}
+        _order = ["api", "cli", "local"]
+        if slot_backend in _order:
+            _order.remove(slot_backend)
+            _order.insert(0, slot_backend)
+        _chain = [(_b, _mids[_b]) for _b in _order]
+    else:
+        _chain = [(backend, _ask_model_id
+                   or (_pref_api if backend == "api" else
+                       (_pref_cli if backend == "cli" else ""))
+                   or (slot_model if backend in ("api", "cli") else ""))]
+    _last = None; _tried = []
+    for _be, _mid in _chain:
+        try:
+            _co2 = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+        except Exception:
+            _co2 = False
+        if _be == "local" and _co2:
+            continue
+        _ok, answer, model_used, _en, _er, usage = _ask_once(_be, _mid)
+        _tried.append(_be)
+        if _ok:
+            log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
+                       "retrieval": "librarian/pre_search", "backend": _be,
+                       "model_target": model_target, "model": model_used,
+                       "answer_chars": len(answer), "auto_chain": _tried})
+            return {"ok": True, "result": "answer", "answer": answer,
+                    "sources": sources, "question": question,
+                    "retrieval": "librarian/pre_search", "backend": _be,
+                    "model_target": model_target, "model": model_used, "usage": usage,
+                    "auto_chain": _tried,
+                    "graph_status": (pre or {}).get("graph_status"),
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        _last = {"error_name": _en, "error": _er, "backend": _be}
+    return {"ok": False, "result": "error",
+            "error_name": (_last or {}).get("error_name") or "ASK_ALL_BACKENDS_FAILED",
+            "error": (_last or {}).get("error") or "tat ca backend deu loi",
+            "hint": "auto da thu: " + ", ".join(_tried),
+            "sources": sources, "question": question, "backend": (_last or {}).get("backend"),
+            "model_target": model_target, "auto_chain": _tried,
             "elapsed_ms": int((time.perf_counter() - start) * 1000)}
 
 
@@ -2424,9 +2498,32 @@ def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
             zone_expr = raw_zone_expr + " AS zone"
             subzone_expr = "NULL AS subzone"
 
+        # Fix-P 2026-08-21: source_path/source_type/source_line_* la thu duy nhat
+        # cho biet mot lot du lieu den TU DAU. Khong co chung thi bang "Gan day"
+        # chi con tieu de + zone, khong theo doi duoc gi.
+        #
+        # NHUNG phai theo cot THAT, giong cach zone_expr da lam o tren: schema
+        # rag/raw da tien hoa nhieu lan va mot DB cu (hoac DB tong hop trong test)
+        # co the khong co may cot nay. Select thang se lam ca /browse do bang
+        # "no such column: source_path" - do dung la loi ban dau cua Fix-P, bat
+        # duoc khi so voi baseline git HEAD.
+        dist_cols = {str(r[1]) for r in conn.execute(
+            "PRAGMA table_info(distilled_points)").fetchall()}
+        _src_cols = ("source_path", "source_type", "source_line_start",
+                     "source_line_end")
+        _raw_src_expr = "".join(
+            ("%s, " % c) if c in raw_cols else ("NULL AS %s, " % c)
+            for c in _src_cols
+        )
+        _dist_src_expr = "".join(
+            ("rt.%s AS %s, " % (c, c)) if c in raw_cols else ("NULL AS %s, " % c)
+            for c in _src_cols
+        ) + ("dp.created_at, " if "created_at" in dist_cols else "NULL AS created_at, ")
+
         raw_inner = (
             "SELECT id, writer, session_id, project, turn_index, "
-            "substr(user_prompt,1,80) AS up, "
+            + _raw_src_expr
+            + "substr(user_prompt,1,80) AS up, "
             "substr(assistant_response,1,80) AS ar, status, created_at, "
             + zone_expr + ", " + subzone_expr
             + " FROM raw_turns WHERE COALESCE(deleted_at, '') = ''"
@@ -2447,8 +2544,15 @@ def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
         else:
             dist_zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'Z3') AS zone"
         dist_inner = (
-            "SELECT dp.id, dp.subject, substr(dp.point,1,60) AS point, "
-            "dp.confidence, dp.verify_status, dp.rag_indexed, " + dist_zone_expr
+            # Fix-P 2026-08-21: tab "Gan day" khong hien duoc DUONG DAN nguon vi
+            # /browse chua bao gio select source_path - trong khi DB co du
+            # 63871/63871 raw_turns co source_path. Bo sung day du context de UI
+            # render dang human-read: path + type + dong + project + raw_turn_id.
+            "SELECT dp.id, dp.raw_turn_id, dp.subject, substr(dp.point,1,60) AS point, "
+            "dp.confidence, dp.verify_status, dp.rag_indexed, "
+            + _dist_src_expr
+            + "rt.project AS project, rt.writer AS writer, "
+            "rt.session_id AS session_id, " + dist_zone_expr
             + " FROM distilled_points dp LEFT JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
             "WHERE COALESCE(dp.deleted_at, '') = '' "
             "AND COALESCE(rt.deleted_at, '') = ''"

@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""GPU mode manager for the local Qwen llama-server (low/mid/full).
+"""GPU mode manager for the local Qwen llama-server (low only - xem Fix-ZR ben duoi).
 
 Shared by /ops_set_mode (UI) and idle_watcher.py. One llama-server, one VRAM
 footprint. Modes map to start_llama.bat env knobs (P4a):
   low  -> CPU_MOE=1        (--cpu-moe, all experts CPU; minimal VRAM, coexist w/ other GPU apps)
-  mid  -> N_CPU_MOE=40     (--n-cpu-moe 40; mid VRAM)
-  full -> N_CPU_MOE=10     (--n-cpu-moe 10; Qwen3.6-35B ~16GB ~ GPU 16GB so partial offload, NOT full ngl99)
+Fix-ZR 2026-08-22: docstring nay TRUOC DAY con ghi hai mode khong con ton tai:
+  mid  -> N_CPU_MOE=40  va  full -> N_CPU_MOE=10
+Ca hai da bi BO CO CHU Y, khong phai thieu sot: MODES chi con {"low": ...},
+set_mode() tra MODE_LOCKED_LOW_ONLY cho moi mode != "low", va UI cung hien
+"Mid/Full da khoa; ToolQ chi cho phep Low". Docstring la ben sai, nen sua
+docstring - KHONG them mid/full tro lai: full (-Ngl 40 / n-cpu-moe 10) ngon
+~15.94 GB VRAM, tuc pha thang tran VRAM 2-4 GB cua ToolQ.
+Muon mo lai mid/full thi phai nang tran truoc, va phai sua o 3 cho: MODES,
+set_mode(), va nhanh N_CPU_MOE trong start_llama.bat (dong 54).
 Safety: never switch while a QSleep/BM25 job holds a lease/lock; atomic state
 write with fallback=low; verified taskkill.
 """
@@ -205,8 +212,27 @@ def job_running() -> bool:
                 continue  # corrupt/unreadable -> treat as stale, do not block
             if (now - leased_at) < ttl:
                 return True
-    if (LEDGER / "bm25.running").exists():
-        return True
+    # Fix-ZS 2026-08-22 (root cause, khong chi don rac): truoc day dong nay chi la
+    #     if (LEDGER / "bm25.running").exists(): return True
+    # tuc mot pid CHET van chan mai mai. Do that: bm25.running giu pid 6304 da chet,
+    # va job_running() tra True lien tuc -> set_mode() tra JOB_RUNNING, qnight khong
+    # the resume, ca hai deadlock. qsleep.lock ngay tren da co self-heal theo pid tu
+    # a4-followup; bm25.running bi bo sot. Ap cung mot khuon: pid con song thi chan,
+    # pid chet thi thu hoi (unlink) de pipeline tu hoi phuc.
+    # KHONG dung mtime/TTL: mot lan quet bm25 that co the chay rat lau, nen tuoi file
+    # khong noi len dieu gi - chi PID moi la chu so huu dang tin cay.
+    bm25 = LEDGER / "bm25.running"
+    if bm25.exists():
+        try:
+            _bpid = int(json.loads(bm25.read_text(encoding="utf-8")).get("pid") or 0)
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+            _bpid = 0
+        if _bpid > 0 and _proc_name(_bpid):
+            return True
+        try:
+            bm25.unlink(missing_ok=True)
+        except OSError:
+            pass
     return False
 
 

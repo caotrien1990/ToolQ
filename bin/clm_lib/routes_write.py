@@ -2094,4 +2094,36 @@ def handle_qnight_backend(body):
             "cc_model": model if backend == "cli" else None,
             "api_base_url": provider_cfg.get("base_url", ""),
             "api_key_configured": bool((provider_cfg.get("secret") or {}).get("configured")),
-            "gen_gateway_8090_up": gw_ok, "options": ["local", "api", "cli"]}
+             "gen_gateway_8090_up": gw_ok, "options": ["local", "api", "cli"]}
+
+
+def handle_ask_pref(body):
+    """Get/set model-id da luu cho Ask/query (api_model, cli_model, last_backend).
+    UI nap model -> POST vao day -> ghi ledger; CA/query doc chung file nay."""
+    _bind_api_globals()
+    import json as _j
+    led = HOME / "qsleep" / "ledger"
+    pf = led / "ask_pref.json"
+    cur = {"api_model": "", "cli_model": "", "last_backend": "auto"}
+    try:
+        _d = _j.loads(pf.read_text(encoding="utf-8"))
+        if isinstance(_d, dict):
+            cur.update({k: _d.get(k, cur[k]) for k in cur})
+    except Exception:
+        pass
+    if isinstance(body, dict) and any(k in body for k in ("api_model", "cli_model", "last_backend")):
+        if "api_model" in body:
+            cur["api_model"] = str(body.get("api_model") or "").strip()
+        if "cli_model" in body:
+            cur["cli_model"] = str(body.get("cli_model") or "").strip()
+        if body.get("last_backend") in ("auto", "local", "api", "cli"):
+            cur["last_backend"] = body["last_backend"]
+        try:
+            led.mkdir(parents=True, exist_ok=True)
+            tmp = pf.with_suffix(".json.tmp")
+            tmp.write_text(_j.dumps(cur, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(pf)
+        except Exception as exc:
+            return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+        return {"ok": True, "result": "ask_pref_saved", **cur}
+    return {"ok": True, "result": "ask_pref", **cur}
