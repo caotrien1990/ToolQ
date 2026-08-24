@@ -84,7 +84,7 @@ def vram_free_mb() -> int:
     except Exception:
         return 0
 
-WATCHDOG_ENABLE = os.environ.get("QWATCHDOG", "1").strip().lower() not in ("0", "off", "false")
+WATCHDOG_ENABLE = os.environ.get("QWATCHDOG", "").strip().lower() in ("1", "on", "true")
 WATCHDOG_EVERY = 10            # probe every N poll cycles (~5 min at POLL=30s)
 WATCHDOG_PROBE_TIMEOUT = 25    # seconds allowed for a max_tokens=1 completion
 WATCHDOG_FAILS_TO_RESTART = 2  # consecutive confirmed hangs before kill+restart
@@ -186,7 +186,7 @@ def loop(max_cycles=None):
             # a1 watchdog: only reached when NO active lease (a4) so a genuinely
             # busy server is never mistaken for a hung one. Catches the 18h
             # inference hang (/v1/models 200 but completions deadlock) and auto
-            # kills + restarts. Set env QWATCHDOG=0 to disable.
+            # kills + restarts only after explicit QWATCHDOG=1 opt-in.
             if WATCHDOG_ENABLE and not _cloud and n % WATCHDOG_EVERY == 0:
                 if _llama_inference_hung():
                     wd_fail += 1

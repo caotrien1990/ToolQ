@@ -21,6 +21,7 @@ LEDGER_DIR = os.environ.get(
 PID_FILE = os.path.join(LEDGER_DIR, "llama.pid")
 LOCK_FILE = os.path.join(LEDGER_DIR, "qsleep.lock")
 STALE_SECONDS = 300  # 5 min
+PROCESS_GUARD_ENABLE = os.environ.get("QPROCESS_GUARD", "").strip().lower() in ("1", "on", "true")
 
 
 def is_process_running(pid: int) -> bool:
@@ -69,6 +70,9 @@ def is_qsleep_running() -> bool:
 
 
 def guard():
+    if not PROCESS_GUARD_ENABLE:
+        print("[process_guard] disabled; set QPROCESS_GUARD=1 to opt in")
+        return "disabled"
     action = None
 
     # ----- case 1: llama running but qsleep not -----

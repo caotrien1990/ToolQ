@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Wedge-watchdog: khi co job chay + llama nghet (completion timeout 2 lan) -> downshift mid (kill+restart),
-bypass job_running guard (vi job dang ket tren model nghet). Bat ca GPG giat VRAM SAU khi load.
+"""Legacy wedge watchdog (OPT-IN via QWEDGE_WATCHDOG=1).
+When enabled, two failed completion probes may recover the verified Qwen owner in low mode.
 Run: python clm_wedge_watchdog.py [--once]
 """
 import json, os, sys, time, urllib.request
@@ -14,6 +14,11 @@ URL = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8088/v1/chat/completi
 LOG = HOME / "qsleep" / "ledger" / "wedge_watchdog.log"
 POLL = 60
 PING_TIMEOUT = 25
+
+
+def _watchdog_enabled() -> bool:
+    """Legacy kill/reroute path is inert unless an operator explicitly opts in."""
+    return os.environ.get("QWEDGE_WATCHDOG", "").strip().lower() in ("1", "on", "true")
 
 
 def _log(msg):
@@ -37,6 +42,8 @@ def ping():
 
 
 def cycle():
+    if not _watchdog_enabled():
+        return "disabled"
     if not mm.llama_alive() or not mm.job_running():
         return "idle"
     if ping():
@@ -44,21 +51,32 @@ def cycle():
     if ping():
         return "ok"
     cur = (mm.read_mode() or {}).get("mode")
-    _log("WEDGE detected (mode=%s) -> downshift mid" % cur)
+    target = "low"
+    _log("WEDGE detected (mode=%s) -> recover %s" % (cur, target))
     try:
-        mm.kill_llama()
-        mm.write_mode("mid", "wedge_watchdog")
-        mm.start_llama_mode("mid")
-        _log("downshifted to mid (restart)")
+        stopped = mm.kill_llama_checked()
+        if not stopped.get("ok"):
+            _log("recovery refused: %s" % str(stopped.get("error_name") or "unknown"))
+            return "refused"
+        mm.write_mode(target, "wedge_watchdog")
+        mm.start_llama_mode(target)
+        _log("recovered in %s mode (restart)" % target)
     except Exception as e:
-        _log("downshift err: %s" % str(e)[:80])
-    return "downshifted"
+        _log("recovery err: %s" % str(e)[:80])
+        return "error"
+    return "recovered"
 
 
 def main():
+    if not _watchdog_enabled():
+        if "--once" in sys.argv:
+            print(json.dumps({"cycle": "disabled", "enabled": False}))
+        else:
+            _log("wedge-watchdog disabled; set QWEDGE_WATCHDOG=1 to opt in")
+        return 0
     if "--once" in sys.argv:
         print(json.dumps({"cycle": cycle(), "llama": mm.llama_alive(), "job": mm.job_running()}))
-        return
+        return 0
     _log("wedge-watchdog start (poll %ss)" % POLL)
     while True:
         try:

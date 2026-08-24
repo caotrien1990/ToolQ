@@ -9,6 +9,8 @@ $ErrorActionPreference = "Stop"
 
 $MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $env:CLAUDE_MEM_HOME = $MemHome
+# Kill/restart probing is opt-in; the scheduled task must default fail-closed.
+if (-not $env:QWATCHDOG) { $env:QWATCHDOG = "0" }
 $Script = Join-Path $MemHome "qsleep\bin\idle_watcher.py"
 
 # Base CPython that the venv stub merely wraps; fall back to PATH python if absent.
