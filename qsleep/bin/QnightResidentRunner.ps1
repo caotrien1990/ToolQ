@@ -28,11 +28,11 @@ Start-Process -FilePath $Py -ArgumentList @('"' + $Script + '"') `
   -WorkingDirectory (Split-Path -Parent $Script) `
   -WindowStyle Hidden
 
-# Keep the three services that have no supervisor of their own alive: :8082 API,
-# :8089 embed, :8093 reranker. Same 15-minute piggyback rationale as the gateway
-# watchdog below; the script no-ops in well under a second when all three are healthy.
+# Run supervisor out-of-process so a slow recovery cannot pin the 15-minute task instance.
+$Supervisor = Join-Path $MemHome "bin\clm_service_supervisor.ps1"
 try {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $MemHome "bin\clm_service_supervisor.ps1") | Out-Null
+    $supervisorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $Supervisor))
+    Start-Process -FilePath "powershell.exe" -ArgumentList $supervisorArgs -WindowStyle Hidden | Out-Null
 } catch {
     # A supervisor failure must never stop the QNight resident from launching.
 }

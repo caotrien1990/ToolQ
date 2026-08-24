@@ -174,9 +174,15 @@ function Get-GwHealth([int]$Port) {
   return [pscustomobject]$result
 }
 
+# The legacy high-IL task stops :8088/:8090 as collateral; API recovery must stay isolated.
 if (-not (Test-Up 8082)) {
-  Write-Sup "DOWN :8082 librarian-api -> schtasks /run ClaudeMemLibrarianApiHighIL"
-  try { schtasks /run /tn "ClaudeMemLibrarianApiHighIL" | Out-Null }
+  $apiRunner = Join-Path $MemHome "bin\clm_librarian_api_runner.ps1"
+  Write-Sup "DOWN :8082 librarian-api -> clm_librarian_api_runner.ps1"
+  try {
+    if (-not (Test-Path -LiteralPath $apiRunner)) { throw "missing launcher: $apiRunner" }
+    $apiArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $apiRunner))
+    Start-Process -FilePath "powershell.exe" -ArgumentList $apiArgs -WindowStyle Hidden | Out-Null
+  }
   catch { Write-Sup "restart 8082 FAILED: $($_.Exception.Message)" }
 }
 if (-not (Test-Up 8089)) {

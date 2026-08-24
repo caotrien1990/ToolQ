@@ -6,7 +6,7 @@ import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "bin" / "clm_service_supervisor.ps1"
-
+RESIDENT_RUNNER = ROOT / "qsleep" / "bin" / "QnightResidentRunner.ps1"
 
 def _run_contract(tmp_path: pathlib.Path) -> dict:
     ps_path = tmp_path / "supervisor_contract.ps1"
@@ -126,3 +126,16 @@ def test_supervisor_source_has_no_port_only_loading_or_pending_stamp():
     assert "--recover-pid" in source
     assert "--recover-generation" in source
     assert "Test-SameGeneration $expectedIdentity $immediate" in source
+    # API-only recovery must never invoke the legacy task that stops healthy Qwen/q_agent.
+    assert "ClaudeMemLibrarianApiHighIL" not in source
+    assert "clm_librarian_api_runner.ps1" in source
+    assert '-WindowStyle Hidden' in source
+
+
+def test_resident_runner_does_not_block_on_supervisor():
+    source = RESIDENT_RUNNER.read_text(encoding="utf-8")
+    # A synchronous supervisor can pin the scheduled task forever during cold recovery.
+    assert '& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $MemHome "bin\\clm_service_supervisor.ps1")' not in source
+    assert 'Start-Process -FilePath "powershell.exe"' in source
+    assert "$supervisorArgs" in source
+    assert "-WindowStyle Hidden" in source
