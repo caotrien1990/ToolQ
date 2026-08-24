@@ -776,6 +776,7 @@ from clm_lib.routes_write import (
     handle_qagent_probe,
     handle_qagent_mode,
     handle_qnight_backend,
+    handle_ask_pref,
 )
 from clm_lib.routes_write import (
     handle_filter_delete,
@@ -2225,945 +2226,10 @@ def candidate_queue_preview_help_contract() -> dict[str, Any]:
 
 
 
-_UI_ASSET_ROOT = Path(__file__).resolve().parent / "toolq_ui"
+# _UI_ASSET_ROOT đã gỡ (thư mục bin/toolq_ui không còn dứng sau khi gỡ UI workbench cũ).
 
 
-_BROWSE_HTML = '''<!doctype html>
-<html lang="vi">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>ToolQ Memory</title>
-<!-- Offline-safe system fonts; external font loads are intentionally omitted. -->
-<link rel="stylesheet" href="/assets/toolq-ui/tokens.css">
-<link rel="stylesheet" href="/assets/toolq-ui/workbench.css">
-<script src="/assets/toolq-ui/workbench.js" defer></script>
-</head>
-<body data-workspace="memory">
-<a class="skip-link" href="#workspace-main">Đi tới khu vực làm việc</a>
-<header class="app-topbar">
-<a class="brand" href="/" aria-label="ToolQ - Không gian trí nhớ">
-<span class="brand__mark" aria-hidden="true">Q</span>
-<span class="brand__copy"><h1>ToolQ</h1><span class="brand__subtitle">Không gian trí nhớ</span></span>
-</a>
-<div class="counts" id="counts" role="status" aria-live="polite"><div class="skeleton"></div></div>
-<div class="topbar-actions">
-<span class="badge badge-warn" id="modebadge">Chế độ: ?</span>
-<span class="run-dot" id="runDot" title="" role="status" aria-live="polite"><span class="pulse" aria-hidden="true"></span><span id="runDotLabel">đang chạy</span></span>
-<details class="system-menu" id="systemMenu">
-<summary class="system-trigger"><span class="health-indicator" id="systemHealthIndicator" data-state="unknown" aria-hidden="true"></span><span class="system-trigger__label" id="systemSummaryState">Đang kiểm tra hệ thống</span><span class="visually-hidden">Mở trạng thái hệ thống</span></summary>
-<div class="system-popover">
-<p class="system-popover__title">Trạng thái dịch vụ</p>
-<div class="server-status" role="status" aria-live="polite">
-<span class="srv unknown" id="srv-8088"><span class="srv-name">Qwen 8088</span><span class="srv-dot" aria-hidden="true">â—</span></span>
-<span class="srv unknown" id="srv-8089"><span class="srv-name">BGE-M3 8089</span><span class="srv-dot" aria-hidden="true">â—</span></span>
-<span class="srv unknown" id="srv-8082"><span class="srv-name">Q API 8082</span><span class="srv-dot" aria-hidden="true">â—</span></span>
-<span class="srv unknown" id="srv-8090"><span class="srv-name">Gen API/CLI 8090</span><span class="srv-dot" aria-hidden="true">â—</span></span>
-<span class="srv unknown" id="srv-8093"><span class="srv-name">Reranker 8093</span><span class="srv-dot" aria-hidden="true">*</span></span>
-<span class="srv-progress" id="srv-distill"><span class="srv-name">Distill kho</span><span class="srv-meter" aria-hidden="true"><span class="srv-meter__fill" id="srvDistillFill"></span></span><b class="srv-pct" id="srvDistillPct">—</b></span>
-<span class="last-update" id="srv-update" aria-hidden="true">Chưa cập nhật</span>
-</div>
-</div>
-</details>
-<button class="btn" id="globalRefresh" onclick="loadBrowse();loadMode()">Làm mới</button>
-</div>
-</header>
-<nav class="workspace-nav" aria-label="Khu vực làm việc">
-<p class="workspace-nav__label">Không gian</p>
-<button type="button" class="workspace-nav__item" data-workspace-target="memory" aria-current="page"><span>Bộ nhớ</span><span class="workspace-nav__meta">Alt 1</span></button>
-<button type="button" class="workspace-nav__item" data-workspace-target="explore"><span>Khám phá</span><span class="workspace-nav__meta">Alt 2</span></button>
-<button type="button" class="workspace-nav__item" data-workspace-target="ingest"><span>Nhập liệu</span><span class="workspace-nav__meta">Alt 3</span></button>
-<button type="button" class="workspace-nav__item" data-workspace-target="operations"><span>Vận hành</span><span class="workspace-nav__meta">Alt 4</span></button>
-<p class="workspace-nav__note">Dùng Alt + 1 đến 4 để chuyển nhanh giữa các khu vực.</p>
-</nav>
-<div class="panel-bar" id="panelBar" hidden aria-hidden="true"><button type="button" id="btnToggleSide">Ẩn cột</button><button type="button" id="btnCollapseAll">Thu gọn</button><button type="button" id="btnExpandAll">Mở rộng</button><button type="button" id="btnResetPanels">Đặt lại</button></div>
-<main class="layout" id="layoutRoot" tabindex="-1">
-<section class="workspace-intro" id="workspace-main" tabindex="-1" aria-labelledby="workspaceTitle"><h2 id="workspaceTitle">Bộ nhớ</h2><p id="workspaceDescription">Hỏi, tìm và rà soát tri thức đã lưu.</p></section>
-<div class="main-col">
-<section class="card" data-panel="ask" id="panel-ask"><h2>H&#7887;i &#273;&#225;p &mdash; Th&#7911; th&#432;</h2>
-<div class="status-grid"><div class="status-item"><span>Truy xu&#7845;t</span><b>Th&#7911; th&#432; / pre_search</b></div><div class="status-item"><span>Model tr&#7843; l&#7901;i</span><b id="askRouteSummary">&#272;ang t&#7843;i c&#7845;u h&#236;nh...</b></div></div>
-<div class="form-row"><textarea id="askQ" placeholder="V&#237; d&#7909;: Council routing ho&#7841;t &#273;&#7897;ng th&#7871; n&#224;o?"></textarea></div>
-<div class="form-row">
-<select id="askZone"><option value="">T&#7845;t c&#7843; v&#249;ng</option></select>
-<input id="askK" type="number" value="6" min="1" max="10" title="S&#7889; ngu&#7891;n ng&#7919; c&#7843;nh">
-<select id="askTarget" title="Ch&#7885;n model slot &#273;&#7897;c l&#7853;p cho ph&#7847;n tr&#7843; l&#7901;i" onchange="loadAskRoute()">
-<option value="qnight" selected>Model QNight</option>
-<option value="qsleep">Model QSleep</option>
-</select>
-<select id="askBackend" title="Auto d&#249;ng &#273;&#250;ng backend &#273;&#227; c&#7845;u h&#236;nh trong slot" onchange="loadAskRoute()">
-<option value="auto" selected>Auto (theo slot)</option>
-<option value="api">API</option>
-<option value="cli">CommandCode</option>
-<option value="local">Local Qwen</option>
-</select>
-<button class="btn btn-primary" onclick="doAsk()" id="askBtn">Ask</button>
-</div>
-<div id="askOut">
-<div id="askAnswer"></div>
-<div id="askSources"></div>
-</div>
-<div id="askStatus" class="muted"></div>
-</section>
-<section class="card" data-panel="recall" id="panel-recall"><h2>Recall / inspect</h2>
-<div class="form-row"><input id="q" placeholder="Từ khoá"><select id="fZone"><option value="">Tất cả vùng</option></select><input id="fSubzone" placeholder="Vùng con"></div>
-<div class="btn-group"><button class="btn" onclick="doPre()">pre_search</button><button class="btn btn-primary" onclick="doQ()">query</button><button class="btn" onclick="doCluster()">cluster</button></div>
-<div id="outFmt"></div>
-<details><summary class="muted">Dữ liệu JSON</summary><pre id="out"></pre></details></section>
-<section class="card" data-panel="graph3d" id="panel-graph3d"><h2>Data Graph 3D (interactive)</h2>
-<div class="form-row">
-<input id="g3q" placeholder="Từ khoá, có thể để trống">
-<select id="g3zone"><option value="">all zones</option></select>
-<input id="g3limit" type="number" value="60" min="5" max="3000" title="Giới hạn lượt nguồn">
-</div>
-<div class="btn-group">
-<button class="btn btn-primary" onclick="g3Render()">Render 3D</button>
-<button class="btn" onclick="g3Render(true)">2D (zoom to read)</button>
-<label><input type="checkbox" id="g3cluster" checked> Nhóm theo vùng</label>
-<label><input type="checkbox" id="g3live" onchange="g3Live()"> Cập nhật mỗi 5 giây</label>
-<button class="btn" onclick="g3Clear()">Xoá biểu đồ</button>
-</div>
-<div class="graph-legend"><span><span class="dot dot--source"></span>Lượt nguồn</span><span><span class="dot dot--memory"></span>Tri thức chắt lọc</span><span><span class="dot dot--rag"></span>Mảnh RAG</span></div>
-<div id="g3wrap" role="region" aria-label="Khung biểu đồ quan hệ dữ liệu">
-<p id="g3instructions" class="graph-instructions">Bàn phím: dùng phím mũi tên để duyệt nút, Home/End đến đầu/cuối, Enter hoặc Space để đưa nút vào tâm.</p>
-<div id="g3d" role="application" tabindex="0" aria-roledescription="biểu đồ quan hệ" aria-label="Bản đồ quan hệ dữ liệu tương tác" aria-describedby="g3instructions g3stats g3detail" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End Enter Space"></div>
-</div>
-<div id="g3detail" role="status" aria-live="polite"></div>
-<div id="g3stats" class="graph-stats"></div>
-</section>
-<section class="card" data-panel="dist" id="panel-dist"><h2>Recent distilled_points <select id="distZone" onchange="loadBrowse()"><option value="">Tất cả vùng</option></select></h2>
-<div id="dist"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div></section>
-<section class="card" data-panel="raws" id="panel-raws"><h2>Recent raw_turns</h2>
-<div id="raws"><div class="skeleton"></div><div class="skeleton"></div></div></section>
-<section class="card" data-panel="filter" id="panel-filter"><h2>Filter delete / hard purge</h2>
-<div class="form-row"><input id="fpQuery" placeholder="Điều kiện tìm"><input id="fpRaw" placeholder="Raw IDs"><input id="fpChunk" placeholder="Chunk IDs"></div>
-<div class="form-row"><input id="fpEvent" placeholder="Event ID"></div>
-<div class="btn-group"><button class="btn" onclick="filterPreview()">preview</button><button class="btn btn-warn" onclick="filterDelete()">soft delete</button><button class="btn" onclick="filterUndo()">undo</button><button class="btn btn-danger" onclick="filterPurgeEvent()">purge event</button><button class="btn btn-danger" onclick="filterPurgeAll()">purge ALL</button></div>
-<pre id="fpOut"></pre></section>
-<section class="card" data-panel="activity" id="panel-activity"><h2>Model activity (live 2.5s)</h2>
-<div class="metric-grid" id="actGrid"></div>
-<div id="actstatus" class="muted actline">loading...</div>
-<details class="actlog-wrap" open><summary class="muted">Nhật ký hoạt động (theo phase)</summary><div id="actlog" class="livelog"></div></details></section>
-</div>
-<div class="col-resizer" id="colResizer" title="Drag to resize right column width"></div>
-<div class="side-col">
-<section class="card" data-panel="gpu" id="panel-gpu"><h2>Low mode + BGE-M3 control</h2>
-<div class="status-item"><span>GPU policy</span><b>LOW only · Mid/Full locked</b></div>
-<div class="btn-group"><button class="btn btn-safe" onclick="setMode('low')">Ensure Low</button><button class="btn btn-safe" onclick="ops('qsleep')">QSleep</button><button class="btn" onclick="runBM25()">Run BM25</button><button class="btn btn-danger" onclick="qpause()">QPause</button><button class="btn btn-safe" onclick="ops('qwake')">QWake</button></div>
-<div id="modeout" class="muted"></div></section>
-<section class="card" data-panel="cloudprovider" id="panel-cloudprovider"><h2>Nhà cung cấp Cloud (LTNAI)</h2>
-<div id="qaSummary" class="status-grid"><div class="status-item muted">Chưa tải trạng thái.</div></div>
-<div class="btn-group"><button class="btn" onclick="qaLoad()">Trạng thái</button><button class="btn" onclick="qaModels()">Lấy danh sách model</button><button class="btn" onclick="qaProbe()">Probe</button></div>
-<div class="form-row"><label for="qaBase">Base URL</label><input id="qaBase" placeholder="https://host/v1" autocomplete="off"></div>
-<div class="form-row"><label for="qaKey">API key (write-only — bỏ trống = giữ key cũ)</label><input id="qaKey" type="password" placeholder="sk-..." autocomplete="new-password"></div>
-<div class="form-row"><label for="qaModel">Model</label><select id="qaModel"></select></div>
-<div class="btn-group"><button class="btn btn-primary" onclick="qaSave()">Lưu (probe hết mới lưu)</button><button class="btn btn-safe" onclick="qaMode('cloud')">Bật Cloud (:8088)</button><button class="btn btn-danger" onclick="qaMode('local')">Về Local</button></div>
-<pre id="qaOut"></pre></section>
-<section class="card" data-panel="diagnostics" id="panel-diagnostics"><h2>Maintenance diagnostics</h2>
-<div class="btn-group"><button class="btn btn-primary" onclick="loadDiagnostics()">Run read-only checks</button><button class="btn" onclick="loadAcceptedReview()">Accepted review</button></div>
-<div id="diagSummary" class="status-grid"><div class="status-item muted">Chưa chạy kiểm tra.</div></div>
-<pre id="diagOut"></pre></section>
-<section class="card" data-panel="qnight" id="panel-qnight"><h2>Q-night jobs</h2>
-<div class="subgroup qnight-config"><h3 class="subgroup__title">QNIGHT · P1–P5</h3>
-<div class="btn-group qnight-backend-switch" role="group" aria-label="Chọn backend QNight"><button class="btn" type="button" onclick="pipeBackend('qnight','local')" id="qnightBeLocal">Local (Qwen)</button><button class="btn" type="button" onclick="pipeBackend('qnight','api')" id="qnightBeApi">API</button><button class="btn" type="button" onclick="pipeBackend('qnight','cli')" id="qnightBeCli">CommandCode</button><button class="btn btn-secondary" type="button" onclick="pipeBackendLoad('qnight')">Làm mới</button></div>
-<div class="qnight-fields"><label class="field" for="qnightModelId"><span class="field__label">Model ID QNight</span><input id="qnightModelId" placeholder="provider/model-id" autocomplete="off"><span class="field__feedback">P1–P5 dùng model này.</span></label><label class="field" id="qnightApiKeyRow" for="qnightApiKey"><span class="field__label">API key</span><input id="qnightApiKey" type="password" placeholder="sk-..." autocomplete="new-password"><span class="field__feedback">Chỉ dùng cho API; bỏ trống giữ key cũ.</span></label></div>
-<div id="qnightBeStat" class="status-grid qnight-status"><div class="status-item muted">Chưa tải QNight.</div></div></div>
-<div class="subgroup qnight-config"><h3 class="subgroup__title">QSLEEP · phase cuối trong QNight</h3>
-<div class="btn-group qnight-backend-switch" role="group" aria-label="Chọn backend QSleep"><button class="btn" type="button" onclick="pipeBackend('qsleep','local')" id="qsleepBeLocal">Local (Qwen)</button><button class="btn" type="button" onclick="pipeBackend('qsleep','api')" id="qsleepBeApi">API</button><button class="btn" type="button" onclick="pipeBackend('qsleep','cli')" id="qsleepBeCli">CommandCode</button><button class="btn btn-secondary" type="button" onclick="pipeBackendLoad('qsleep')">Làm mới</button></div>
-<div class="qnight-fields"><label class="field" for="qsleepModelId"><span class="field__label">Model ID QSleep</span><input id="qsleepModelId" placeholder="provider/model-id" autocomplete="off"><span class="field__feedback">QRemer/QDreamer dùng riêng model này.</span></label><label class="field" id="qsleepApiKeyRow" for="qsleepApiKey"><span class="field__label">API key</span><input id="qsleepApiKey" type="password" placeholder="sk-..." autocomplete="new-password"><span class="field__feedback">Chỉ dùng cho API; bỏ trống giữ key cũ.</span></label></div>
-<div id="qsleepBeStat" class="status-grid qnight-status"><div class="status-item muted">Chưa tải QSleep.</div></div></div>
-<div class="subgroup"><h3 class="subgroup__title">Tác vụ theo pha</h3>
-<div class="btn-group"><button class="btn" onclick="qrun('metadata')">P1 Metadata</button><button class="btn" onclick="qrun('dedup')">P2 Khử trùng</button><button class="btn" onclick="qrun('rerank')">P3 Xếp hạng</button><button class="btn" onclick="qrun('purge')">P4 Dọn dữ liệu</button><button class="btn btn-primary" onclick="qrunNight()">Chạy QNight</button></div></div>
-<div class="subgroup"><h3 class="subgroup__title">Điều khiển</h3>
-<div class="btn-group"><button class="btn btn-danger" onclick="qpause2()">Tạm dừng</button><button class="btn btn-safe" onclick="qresume2()">Tiếp tục</button><button class="btn" onclick="loadQjobs()">Làm mới</button></div></div>
-<div class="subgroup"><h3 class="subgroup__title">Trạng thái tác vụ</h3>
-<div id="qjstat" class="status-grid"></div></div>
-<!-- Legacy duplicate graph removed; the Explore workspace owns both 2D and 3D views. -->
-</section>
-<section class="card" data-panel="addmem" id="panel-addmem"><h2>Add memory (manual)</h2>
-<div class="form-row"><input id="msub" placeholder="Chủ đề"></div>
-<div class="form-row"><textarea id="mbody" placeholder="Nội dung ghi nhớ"></textarea></div>
-<div class="btn-group"><button class="btn btn-primary" onclick="addMem()">Add memory</button></div>
-<div id="maddr" class="muted"></div></section>
-<section class="card" data-panel="ingest" id="panel-ingest"><h2>Ingest path</h2>
-<div class="form-row"><select id="igType" onchange="igToggle()"><option value="manual_text">Nhập văn bản</option><option value="file">Tệp</option><option value="folder">Thư mục</option></select><select id="igZone" required><option value="">Select zone...</option></select><input id="igSubzone" placeholder="Vùng con"></div>
-<div id="igFileWrap"><div class="form-row"><input id="igPath" placeholder="Đường dẫn"><input id="igMaxMb" type="number" value="50" title="Giới hạn MB"></div></div>
-<div class="form-row"><textarea id="igContent" placeholder="Dán nội dung cần nhập"></textarea></div>
-<div class="btn-group"><button class="btn btn-primary" onclick="doIngest()">Ingest</button></div>
-<div id="igResult" class="muted"></div></section>
-<section class="card" data-panel="igstatus" id="panel-igstatus"><h2>Ingest status</h2>
-<div class="form-row"><input id="igJob" placeholder="Job ID"><button class="btn" onclick="checkIngestStatus()">Kiểm tra</button></div>
-<pre id="igStatusOut"></pre></section>
-<section class="card" data-panel="zones" id="panel-zones"><h2>Zones (manage)</h2>
-<table id="zoneTable"><thead><tr><th>Zone</th><th>Description</th><th>Subzones</th><th>Auto</th><th>Rank</th><th>Actions</th></tr></thead><tbody></tbody></table>
-<div id="zoneResult" class="muted"></div></section>
-<section class="card" data-panel="createzone" id="panel-createzone"><h2>Create zone + Watch folder</h2>
-<div class="form-row"><input id="zName" placeholder="Z4"><input id="zDesc" placeholder="Mục đích của vùng"></div>
-<div class="form-row"><input id="zSub" placeholder="docs, notes, code"><input id="zRank" type="number" value="9" min="1" max="99"><label><input id="zAuto" type="checkbox" checked> Tự động cập nhật</label></div>
-<div class="btn-group"><button class="btn btn-primary" onclick="createZone()">Create Zone</button></div>
-<div id="createResult" class="muted"></div>
-<hr>
-<div class="form-row"><select id="wZone"></select></div>
-<div class="form-row"><input id="wPath" placeholder="Đường dẫn thư mục"></div>
-<div class="form-row"><input id="wSub" placeholder="Ví dụ: archive"><label><input id="wRec" type="checkbox" checked> Bao gồm thư mục con</label><input id="wTtl" type="number" placeholder="TTL giờ"></div>
-<div class="btn-group"><button class="btn" onclick="watchFolder()">Attach Watcher</button></div>
-<div id="watchResult" class="muted"></div></section>
-<section class="card" data-panel="watched" id="panel-watched"><h2>Watched folders</h2>
-<table id="watchTable"><thead><tr><th>Zone</th><th>Subzone</th><th>Path</th><th>Rec</th><th>TTL</th></tr></thead><tbody></tbody></table></section>
-</div>
-</main>
-<!-- Legacy Mermaid dependency removed; graph libraries load only when requested. -->
-<script>
-const USE_SNIPPET_CLEAN=true;
-/* Visualization tokens are resolved lazily by the shared 2D/3D graph. */
-
-async function requestJson(path,options){
- try{
-  const response=await fetch(path,options||{});
-  const text=await response.text();
-  let data;
-  try{data=JSON.parse(text);}
-  catch(e){return {ok:false,http_status:response.status,error:'non-json HTTP '+response.status+': '+text.slice(0,200),error_name:'NON_JSON_RESPONSE'};}
-  if(!data||typeof data!=='object')data={ok:false,error:'invalid JSON response',error_name:'INVALID_RESPONSE'};
-  if(!response.ok||data.ok!==true){
-   data.ok=false;
-   data.http_status=response.status;
-   if(!data.error)data.error=data.reason||data.error_name||(response.ok?'application error (ok:false)':('HTTP '+response.status));
-  }
-  return data;
- }catch(e){
-  return {ok:false,http_status:0,error:'network error: '+String((e&&e.message)||e),error_name:(e&&e.name)||'NETWORK_ERROR'};
- }
-}
-async function post(path,body){return requestJson(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});}
-async function getJson(path){return requestJson(path,{method:'GET',cache:'no-cache'});}
-function errorText(d,fallback){const e=d&&(d.error||d.reason||d.error_name);if(e&&typeof e==='object')return String(e.message||e.code||d.error_name||fallback||'unknown error');return String(e||fallback||'unknown error')}
-function esc(x){return (x==null?"":String(x)).replace(/[&<>"'\\/]/g,function(c){if(c==="&")return "&amp;";if(c==="<")return "&lt;";if(c===">")return "&gt;";if(c==='"')return "&quot;";if(c==="'")return "&#39;";if(c==="/")return "&#47;";return c})}
-function tbl(rows,cols){if(!rows||!rows.length)return '<span class="muted">Chưa có dữ liệu</span>';const MAX={point:90,up:70,ar:70,air:70,subject:36,session_id:28,status:18,evidence:90,context:80,snippet:90,path:48,description:40,writer:14,zone:8,confidence:6,rag_indexed:4,id:8,turn_index:5};let h='<table><thead><tr>'+cols.map(function(c){return '<th scope="col">'+c+'</th>'}).join('')+'</tr></thead><tbody>';for(const r of rows){h+='<tr>'+cols.map(function(c){let raw=String(r[c]==null?'':r[c]);var bs=String.fromCharCode(92);raw=raw.split(String.fromCharCode(10)).join(' ').split(String.fromCharCode(13)).join(' ').split(String.fromCharCode(9)).join(' ');raw=raw.split(bs+'n').join(' ').split(bs+'r').join(' ').split(bs+'t').join(' ');while(raw.indexOf('  ')>=0)raw=raw.split('  ').join(' ');raw=raw.trim();const full=esc(raw);const lim=MAX[c]||48;const shown=raw.length>lim?esc(raw.slice(0,lim))+'…':full;return '<td title="'+full+'">'+shown+'</td>'}).join('')+'</tr>'}return h+'</tbody></table>'}
-function recallOut(d){if(!USE_SNIPPET_CLEAN||!d||!Array.isArray(d.hits)||!d.hits.some(h=>h&&h.snippet_clean))return JSON.stringify(d,null,2);const c=JSON.parse(JSON.stringify(d));c.hits=c.hits.map(function(h){if(!h.snippet_clean)return h;h.point=h.snippet_clean.point;h.evidence=h.snippet_clean.evidence;h.context=h.snippet_clean.context;h.snippet=h.snippet_clean.evidence;return h});return JSON.stringify(c,null,2)}
-/* 2026-07-11: human-readable recall rendering (Anh: ket qua tra ra chua human read) */
-function chip(k,v){return '<span class="badge hit-chip">'+esc(k)+': '+esc(v)+'</span>'}
-function cleanText(s){s=String(s==null?'':s);s=s.replace(/<\\/?(?:observed_from_primary_session|what_happened|occurred_at|working_directory|parameters|fact|tool_call|tool_result)[^>]*>/gi,' ');s=s.replace(/\\s+/g,' ').trim();return s}
-function pickHitBody(h){const sc=h.snippet_clean||{};const cands=[h.primary_text,sc.point,h.point,sc.evidence,h.evidence,h.snippet,sc.context];for(let i=0;i<cands.length;i++){const t=cleanText(cands[i]||'');if(t&&t.length>8)return t}return cleanText(h.subject||'')||'(no text)'}
-function renderHit(h,i){const sc=h.snippet_clean||{};const title=cleanText(h.subject||sc.context||h.project||h.source_friendly||'result')||'result';const body=pickHitBody(h);const friendly=h.source_friendly||'';const context=cleanText(sc.context||h.context||'');let meta='';
- if(h.zone)meta+=chip('zone',h.zone);if(h.subzone)meta+=chip('sub',h.subzone);
- if(h.score!=null)meta+=chip('score',typeof h.score==='number'?h.score.toFixed(3):h.score);
- if(h.rerank_score!=null)meta+=chip('rerank',typeof h.rerank_score==='number'?h.rerank_score.toFixed(3):h.rerank_score);
- if(h.source)meta+=chip('src',h.source);if(friendly)meta+=chip('from',friendly);
- if(h.writer)meta+=chip('writer',h.writer);if(h.raw_turn_id!=null)meta+=chip('raw',h.raw_turn_id);
- if(h.chunk_id!=null)meta+=chip('chunk',h.chunk_id);if(h.point_id!=null)meta+=chip('point',h.point_id);
- const extra=(context&&context!==title&&context!==body)?'<div class="muted hit-context">'+esc(String(context).slice(0,240))+'</div>':'';
- return '<div class="hit-card">'
-  +'<div class="hit-title"><span class="n">#'+(i+1)+'</span> <span>'+esc(String(title).slice(0,160))+'</span>'
-  +(friendly?' <span class="hit-src" title="'+esc(friendly)+'">'+esc(String(friendly).slice(0,80))+'</span>':'')
-  +'</div>'
-  +'<div class="hit-body">'+esc(String(body).slice(0,700))+'</div>'
-  +extra
-  +(meta?'<div class="hit-meta">'+meta+'</div>':'')+'</div>'}
-function renderGraphHits(gh){if(!gh||!gh.length)return '';const rows=gh.map(function(g){return {name:g.name||g.qualified_name||'',kind:g.kind||'',file:(g.file_path||'')+(g.start_line?':'+g.start_line:''),term:g.term||''}});return '<div class="result-group"><b>Kết quả code graph ('+gh.length+')</b>'+tbl(rows,['name','kind','file','term'])+'</div>'}
-function showRecall(d,label){const box=document.getElementById('outFmt');document.getElementById('out').textContent=recallOut(d);
- if(!d||d.ok===false){box.innerHTML='<span class="qw">FAIL: '+esc((d&&(d.error||d.reason))||'unknown')+'</span>';return}
- const hits=d.hits||[];let head='<b>'+esc(label||'result')+'</b>: '+hits.length+' hits';
- if(d.elapsed_ms!=null)head+=' · '+d.elapsed_ms+'ms';
- if(d.graph_status)head+=' · graph: <span class="badge">'+esc(d.graph_status)+'</span>'+(d.graph_degraded_reason?' <span class="muted">('+esc(d.graph_degraded_reason)+')</span>':'');
- let html='<div>'+head+'</div>';
- if(!hits.length)html+='<div class="muted result-group">Không tìm thấy kết quả. Hãy đổi từ khoá hoặc bỏ bộ lọc vùng.</div>';
- html+=hits.map(renderHit).join('');html+=renderGraphHits(d.graph_hits);box.innerHTML=html}
-function _tile(label,o){o=o||{};const st=o.state||'idle';
- let h='<div class="metric-tile'+(o.hero?' metric-tile--hero':'')+'" data-state="'+st+'"'+(o.title?(' title="'+esc(o.title)+'"'):'')+'>';
- h+='<div class="metric-tile__head"><span class="metric-tile__label">'+esc(label)+'</span>';
- if(o.chip)h+='<span class="chip chip--'+(o.chipTone||'idle')+'">'+esc(o.chip)+'</span>';
- h+='</div>';
- if(o.value!=null)h+='<div class="metric-tile__value">'+o.value+'</div>';
-        if(o.pct!=null){const p=Math.max(0,Math.min(100,o.pct));h+='<div class="meter'+(st==='run'?' meter--live':'')+'"><span class="meter__fill" style="--pct:'+p+'%"></span></div>';}
- if(o.sub)h+='<div class="metric-tile__sub">'+o.sub+'</div>';
- return h+'</div>';}
-function _distillHero(dist){
- const scope=window._distillScope||'';
- if(!dist)return _tile('Distill toàn kho',{hero:true,chip:'n/a',sub:'<span class="muted">chưa đo được</span>'});
- const zones=dist.by_zone?Object.keys(dist.by_zone).sort():[];
- let cur={pct:dist.pct,distilled:dist.distilled,total:dist.total_raw},label='Distill toàn kho';
- if(scope&&dist.by_zone&&dist.by_zone[scope]){const z=dist.by_zone[scope];cur={pct:z.pct,distilled:z.distilled,total:z.total};label='Distill · '+scope;}
- let opts='<option value=""'+(scope===''?' selected':'')+'>Toàn bộ</option>';
- opts+=zones.map(function(z){return '<option value="'+esc(z)+'"'+(scope===z?' selected':'')+'>'+esc(z)+' ('+dist.by_zone[z].pct+'%)</option>'}).join('');
- const selHtml='<select class="tile-select" onchange="setDistillScope(this.value)" aria-label="Phạm vi distill">'+opts+'</select>';
- return _tile(label,{hero:true,state:'ok',pct:cur.pct,value:'<span class="hero-row"><b class="metric-big">'+esc(cur.pct)+'%</b>'+selHtml+'</span>',sub:esc(cur.distilled+' / '+cur.total+' lượt nguồn đã chắt lọc')});
-}
-function setDistillScope(v){window._distillScope=v;loadProgress();}
-function _setHtml(el,html){if(el&&el.__h!==html){el.__h=html;el.innerHTML=html;}}
-function _setTxt(el,txt){if(el&&el.__t!==txt){el.__t=txt;el.textContent=txt;}}
-async function loadProgress(){
- const d=await post('/ops_progress',{});
- const status=document.getElementById('actstatus');
- const grid=document.getElementById('actGrid');
- const runDot=document.getElementById('runDot');
- if(!d.ok){
-  status.textContent='STALE - progress error: '+(d.error||'unknown');
-  status.className='qw';
-  if(grid)grid.innerHTML='';
-  runDot.style.display='none';
-  document.getElementById('actlog').textContent='status unavailable; last values are stale';
-  return;
- }
- status.className='muted actline';
- const tiles=[];
- const dist=d.distill||null;
- tiles.push(_distillHero(dist));
- const hb=d.qgen||{};
- const hbUp=!!hb.gateway_alive;
- tiles.push(_tile('Heartbeat API/CLI',{state:hbUp?'run':'down',chip:hbUp?'ALIVE':'OFF',chipTone:hbUp?'ok':'down',
-  value:'<span class="hb"><span class="hb-dot'+(hbUp?' hb-dot--on':'')+'" aria-hidden="true"></span>'+esc((hb.backend||'local').toUpperCase())+(hb.gateway_model?' · '+esc(hb.gateway_model):'')+'</span>',
-  sub:esc('Ask: '+(hb.backend||'local')+(hb.model?' ('+hb.model+')':'')+' · QNight: '+(hb.qnight_backend||'local'))}));
- tiles.push(_tile('Lõi Qwen local',{state:d.llama_alive?'run':'idle',chip:d.llama_alive?'ON':'OFF',chipTone:d.llama_alive?'ok':'idle',value:esc('mode: '+(d.mode||'?')),sub:d.paused?'<span class="qw">QNight đang tạm dừng</span>':''}));
- const bm=d.bm25;
- if(bm)tiles.push(_tile('BM25',{state:bm.running?'run':'idle',chip:bm.running?'RUN':(bm.finished?'DONE':'—'),chipTone:bm.running?'run':(bm.finished?'ok':'idle'),pct:bm.total?Math.round(100*(bm.done||0)/bm.total):null,sub:esc((bm.done||0)+' / '+(bm.total||0)+' lượt')}));
- const qs=d.qsleep;
- if(qs)tiles.push(_tile('QSleep',{state:qs.running?'run':'idle',chip:qs.running?'RUN':(qs.step?'LAST':'—'),chipTone:qs.running?'run':'idle',value:esc(qs.step||'—'),sub:esc(String(qs.cluster||'').slice(0,26)+(qs.loop?' · loop '+qs.loop:''))}));
- const jobNames={metadata:'P1 Metadata',dedup:'P2 Khử trùng',rerank:'P3 Xếp hạng',purge:'P4 Dọn dữ liệu'};
- for(const j of ['metadata','dedup','rerank','purge']){
-  const p=d[j];if(!p)continue;
-  const pc=p.total?Math.round(100*(p.done||0)/p.total):(p.pct!=null?p.pct:null);
-  tiles.push(_tile(jobNames[j],{state:p.running?'run':'idle',chip:p.running?'RUN':(p.finished?'DONE':'—'),chipTone:p.running?'run':(p.finished?'ok':'idle'),pct:pc,sub:esc(p.running?('cl='+(p.last_cluster||'?')+' · '+(p.done||0)+'/'+(p.total||0)):(p.finished&&p.final?String(p.final).slice(-24):'chờ'))}));
- }
- const qn=d.qnight;
- if(qn)tiles.push(_tile('QNight',{state:(qn.current&&!qn.finished)?'run':'idle',chip:qn.finished?'DONE':(qn.current?'RUN':'—'),chipTone:qn.finished?'ok':(qn.current?'run':'idle'),value:esc(qn.current||(qn.finished?'hoàn tất':'—'))}));
- if(grid)_setHtml(grid,tiles.join(''));
- let s='llama:'+(d.llama_alive?'on':'off')+' mode:'+(d.mode||'?');
- if(bm&&bm.running){s+=' | BM25 '+bm.pct+'% ('+bm.done+'/'+bm.total+')';}
- else if(bm&&bm.finished){s+=' | BM25 done '+bm.done+'/'+bm.total;}
- if(qs&&qs.running){s+=' | QSleep '+(qs.step||'?')+' '+(qs.cluster||'')+' loop'+(qs.loop||'');}
- else if(qs&&qs.step){s+=' | QSleep(last):'+qs.step+' '+String(qs.cluster||'').slice(0,24);}
- for(const j of ['metadata','dedup','rerank','purge']){const p=d[j];if(!p)continue;if(p.running)s+=' | '+j.toUpperCase()+' cl='+(p.last_cluster||'?')+' '+(p.done||0)+'/'+(p.total||0)+' '+(p.pct||0)+'%';else if(p.finished&&p.final)s+=' | '+j+' done '+String(p.final).slice(-26);}
- if(d.qnight){const qn2=d.qnight;s+=' | QNIGHT:'+(qn2.current||(qn2.finished?'done':'-'));}
- if(d.paused)s+=' | PAUSED';
- _setTxt(status,(d.job_running?'[RUN] ':'[idle] ')+s);
- const running=[];
- if(d.qnight&&d.qnight.current&&!d.qnight.finished)running.push('QNight: '+d.qnight.current);
- if(d.qsleep&&d.qsleep.running)running.push('QSleep');
- for(const j of ['metadata','dedup','rerank','purge']){if(d[j]&&d[j].running)running.push(j);}
- if(d.bm25&&d.bm25.running)running.push('BM25');
- if(!running.length&&d.job_running)running.push('background job');
- if(running.length){runDot.style.display='inline-flex';runDot.title=running.join(' - ');document.getElementById('runDotLabel').textContent=running[0]+(running.length>1?(' +'+(running.length-1)):'');}
- else{runDot.style.display='none';}
- const srvG=document.getElementById('srv-8090');
- if(srvG){srvG.classList.remove('unknown','up','down');srvG.classList.add(hbUp?'up':'down');}
- const fill=document.getElementById('srvDistillFill');
- const pctEl=document.getElementById('srvDistillPct');
- if(fill)fill.style.width=(dist?Math.max(0,Math.min(100,dist.pct)):0)+'%';
- if(pctEl)pctEl.textContent=dist?(dist.pct+'% ('+dist.distilled+'/'+dist.total_raw+')'):'—';
- _setHtml(document.getElementById('actlog'),renderLiveLog(d));
-}
-async function loadMode(){const d=await post('/ops_mode_status',{});const badge=document.getElementById('modebadge');if(!d.ok){badge.textContent='mode: STALE';badge.title=d.error||'mode status failed';badge.className='badge badge-warn';return;}const st=d.state||{};badge.textContent='mode: '+(st.mode||'?')+' | llama:'+(d.llama_alive?'on':'off')+(d.job_running?' | JOB':'');badge.title='';}
-async function loadDiagnostics(){const box=document.getElementById('diagSummary');const out=document.getElementById('diagOut');box.innerHTML='<div class="status-item muted">Đang kiểm tra...</div>';const d=await post('/maintenance_diagnostics',{});out.textContent=JSON.stringify(d,null,2);const coverage=d.coverage||{};const orphans=d.orphans||{};const cards=[['Trạng thái',d.status||'?'],['Raw',((d.counts||{}).raw_turns||0)],['Unknown source',((d.contamination||{}).unknown_source||0)],['Orphan total',((d.contamination||{}).orphan_total||0)]];for(const key of Object.keys(orphans)){if(orphans[key])cards.push(['orphan '+key,orphans[key]])}for(const key of Object.keys(coverage)){const m=coverage[key]||{};cards.push([key,m.ratio==null?'n/a':Math.round(m.ratio*100)+'%'])}const fk=(d.foreign_key_violations||{}).count||0;if(fk)cards.push(['FK violations',fk]);let banner='';const why=(d.failures&&d.failures.length?d.failures.join(', '):'')||d.error||((d.schema_issues||[]).join(', '));if(!d.ok||d.status==='failed'){banner='<div class="status-item qw">FAILED: '+esc(why||'integrity failure')+'</div>'}else if(d.status==='degraded'){banner='<div class="status-item qw">DEGRADED: '+esc(why||'coverage below threshold')+'</div>'}box.innerHTML=banner+cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>'}).join('')}
-async function qaLoad(){const box=document.getElementById('qaSummary');const out=document.getElementById('qaOut');box.innerHTML='<div class="status-item muted">Đang tải...</div>';const d=await post('/qagent_status',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok){box.innerHTML='<div class="status-item qw">FAIL: '+esc(d.error||d.error_name||'không rõ')+(d.hint?' — '+esc(d.hint):'')+'</div>';return}const p=d.provider||{};const sec=p.secret||{};const gw=d.gateway||{};const cards=[['Provider',(p.configured?'Đã cấu hình':'chưa cấu hình')],['Model',p.model||'—'],['Key',sec.configured?('có '+(sec.fingerprint||'')):'chưa có'],['Circuit',(p.circuit||{}).state||'?'],['Gateway :8088',gw.running?('ON port '+gw.port):'off'],['Readiness',d.readiness||'?']];box.innerHTML=cards.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span> <b>'+esc(x[1])+'</b></div>';}).join('');const base=document.getElementById('qaBase');if(base&&p.base_url)base.value=p.base_url;await qaModels(p.model||'')}
-async function qaModels(preferred){const out=document.getElementById('qaOut');out.textContent='Đang lấy catalog...';const d=await post('/qagent_models',{});out.textContent=JSON.stringify(d,null,2);if(!d.ok)return;const sel=document.getElementById('qaModel');const cur=preferred||sel.value;sel.innerHTML='';(d.models||[]).forEach(function(m){const o=document.createElement('option');o.value=m;o.textContent=m;sel.appendChild(o)});if(cur&&Array.from(sel.options).some(function(o){return o.value===cur}))sel.value=cur}
-async function qaSave(){if(!ToolQWorkbench.methods.validateFields(['qaBase']))return;const base=document.getElementById('qaBase').value.trim();const key=document.getElementById('qaKey').value;const model=(document.getElementById('qaModel').value||'').trim();const out=document.getElementById('qaOut');out.textContent='Đang xác thực key + kiểm tra model + probe generation (§6.1)...';const d=await post('/qagent_save',{base_url:base,key:key,model:model});document.getElementById('qaKey').value='';out.textContent=JSON.stringify(d,null,2);await qaLoad()}
-async function qaProbe(){const out=document.getElementById('qaOut');out.textContent='Đang probe catalog + generation...';const d=await post('/qagent_probe',{});out.textContent=JSON.stringify(d,null,2);await qaLoad()}
-async function qaMode(m){if(m==='cloud'&&!confirm('Bật CLOUD: dừng Qwen local, gateway chiếm :8088 — mọi call site giữ nguyên URL. Tiếp tục?'))return;if(m==='local'&&!confirm('Về LOCAL: tắt gateway :8088; bật lại Qwen bằng GPU mode khi cần. Tiếp tục?'))return;const out=document.getElementById('qaOut');out.textContent='Đang chuyển chế độ...';const d=await post('/qagent_mode',{mode:m});out.textContent=JSON.stringify(d,null,2);await qaLoad()}
-async function loadAcceptedReview(){const out=document.getElementById('diagOut');const d=await post('/review_list',{accepted_only:true,limit:100});out.textContent=JSON.stringify(d,null,2);const shown=(d.items||[]).length,total=d.counts&&Number.isFinite(Number(d.counts.applied))?Number(d.counts.applied):shown;document.getElementById('diagSummary').innerHTML=d.ok?'<div class="status-item"><span>Accepted review</span> <b>'+esc(total)+'</b> <small>showing '+esc(shown)+'</small></div>':'<div class="status-item qw">FAIL: '+esc(d.error||'review unavailable')+'</div>'}
-async function setMode(m){if(m!=='low'){document.getElementById('modeout').textContent='Mid/Full đã khóa; ToolQ chỉ cho phép Low.';return}document.getElementById('modeout').textContent='Đang bảo đảm Low mode...';const d=await post('/ops_set_mode',{mode:'low'});document.getElementById('modeout').textContent=d.ok?('mode=low healthy='+d.healthy):('FAIL '+(d.error_name||'')+' '+(d.error||''));loadMode()}
-async function runBM25(){const rel=confirm('Khi BM25 hoàn tất, dừng các model? OK = dừng; Cancel = giữ chạy.');const b=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;const out=document.getElementById('modeout');if(b)b.disabled=true;out.textContent='Đang khởi động BM25...';const d=await post('/ops_bm25',{limit:200,release_after:rel});if(d.ok){out.textContent='BM25 đã bắt đầu. Theo dõi tại Hoạt động mô hình.';await loadMode()}else out.textContent='Không thể chạy BM25: '+(d.error_name||d.error||'không rõ lỗi');if(b)b.disabled=false}
-async function qpause(){if(!confirm('Tạm dừng Q, dừng model và hoàn tác cụm đang chạy?'))return;const b=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;const out=document.getElementById('modeout');if(b)b.disabled=true;out.textContent='Đang tạm dừng Q...';const d=await post('/ops_qpause',{});if(d.ok){out.textContent='Q đã tạm dừng.';await loadMode()}else out.textContent='Không thể tạm dừng: '+(d.error||d.error_name||'không rõ lỗi');if(b)b.disabled=false}
-async function ops(which){const names={qsleep:'Cho Q nghỉ',qwake:'Đánh thức Q'};if(!confirm((names[which]||which)+'?'))return;const b=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;const out=document.getElementById('modeout');if(b)b.disabled=true;out.textContent='Đang xử lý...';const d=await post('/ops_'+which,{});if(d.ok){out.textContent='Yêu cầu đã được tiếp nhận.';await loadMode()}else out.textContent='Không thể thực hiện: '+(d.error_name||d.error||'không rõ lỗi');if(b)b.disabled=false}
-async function loadBrowse(){
- const dz=document.getElementById('distZone');
- const zone=dz?dz.value:'';
- const d=await post('/browse',{limit:12,zone:zone});
- const counts=document.getElementById('counts');
- if(!d.ok){
-  counts.textContent='STALE: '+(d.error||'browse failed');
-  counts.className='counts qw';
-  document.getElementById('dist').innerHTML='<span class="qw">STALE: browse unavailable</span>';
-  document.getElementById('raws').innerHTML='<span class="qw">STALE: browse unavailable</span>';
-  return;
- }
- counts.className='counts';
- const c=d.counts||{};
- const countLabels={raw_turns:'lượt ghi',distilled_points:'tri thức',rag_chunks:'mảnh RAG',vector_chunks:'vector'};counts.innerHTML=Object.entries(c).map(function(kv){return esc(countLabels[kv[0]]||kv[0])+': <b>'+esc(kv[1])+'</b>';}).join(' ')+' | nguồn ghi: '+(d.writers||[]).map(function(w){return esc(w.writer)+'='+esc(w.n);}).join(', ');
- document.getElementById('dist').innerHTML=renderKnowledgeCards(d.recent_distilled||[]);
- document.getElementById('raws').innerHTML=renderRawCards(d.recent_raw_turns||[]);
-}
-function _zoneMeta(z){z=String(z||'?');var m={Z1:'var(--color-graph-zone-1)',Z2:'var(--color-graph-zone-2)',Z3:'var(--color-graph-zone-3)',Z4:'var(--color-graph-zone-4)',Z5:'var(--color-graph-zone-5)',Z6:'var(--color-graph-zone-6)'};return {label:z,color:m[z]||'var(--color-muted)'};}
-function _cleanBody(s){s=String(s==null?'':s);s=s.replace(/^---[\s\S]*?---\s*/,'');s=s.replace(/<\/?[a-z_][^>]*>/gi,' ');var bs=String.fromCharCode(92);s=s.split(bs+'n').join(' ').split(bs+'r').join(' ').split(bs+'t').join(' ');s=s.replace(/\s+/g,' ').trim();return s;}
-function _relTime(iso){if(!iso)return '';var t=Date.parse(iso);if(isNaN(t))return '';var s=Math.floor((Date.now()-t)/1000);if(s<0)s=0;if(s<60)return s+'s trước';var m=Math.floor(s/60);if(m<60)return m+' phút trước';var h=Math.floor(m/60);if(h<24)return h+' giờ trước';return Math.floor(h/24)+' ngày trước';}
-function _conf(c){var pct=Math.round((Number(c)||0)*100);return '<span class="conf" title="do tin cay '+pct+'%"><span class="conf-track"><span class="conf-fill" style="--pct:'+pct+'%"></span></span>'+pct+'%</span>';}
-function _note(msg){
-  /* Replaces _note(): alert blocks the UI thread, cannot be styled, and is not
-     announced predictably by screen readers. This writes into a polite live region
-     so the message is announced without stealing focus. */
-  var n=document.getElementById("uiNote");
-  if(!n){n=document.createElement("div");n.id="uiNote";n.className="ui-note";
-    n.setAttribute("role","status");n.setAttribute("aria-live","polite");
-    document.body.appendChild(n);}
-  n.textContent=String(msg||"");n.classList.add("ui-note--on");
-  clearTimeout(n._t);n._t=setTimeout(function(){n.classList.remove("ui-note--on");},4000);
-}
-function renderKnowledgeCards(rows){
- if(!rows||!rows.length)return '<div class="muted empty-hint">Chưa có tri thức.</div>';
- return '<div class="kcard-list">'+rows.map(function(r){
-  var zm=_zoneMeta(r.zone);var subj=_cleanBody(r.subject)||'(không tiêu đề)';var body=_cleanBody(r.point)||'(trống)';
-  var rag=Number(r.rag_indexed)?'<span class="ktag ktag-ok" title="đã lập chỉ mục RAG">RAG</span>':'<span class="ktag ktag-dim" title="chưa vào RAG">no RAG</span>';
-  return '<article class="kcard" title="#'+esc(r.id)+' · '+esc(r.verify_status||'')+'">'
-   +'<div class="kcard-head"><span class="zbadge" style="--zc:'+zm.color+'">'+esc(zm.label)+'</span>'
-   +'<span class="kcard-subj">'+esc(subj)+'</span>'
-   +'<span class="kcard-meta">'+_conf(r.confidence)+rag+'</span></div>'
-   +'<p class="kcard-body">'+esc(body)+'</p></article>';
- }).join('')+'</div>';
-}
-function renderRawCards(rows){
- if(!rows||!rows.length)return '<div class="muted empty-hint">Chưa có lượt ghi.</div>';
- return '<div class="kcard-list">'+rows.map(function(r){
-  var zm=_zoneMeta(r.zone);var body=_cleanBody(r.up)||_cleanBody(r.ar)||'(trống)';var st=String(r.status||'');
-  var tone=st==='captured'?'ok':(st==='distilled'?'run':'dim');
-  return '<article class="kcard" title="#'+esc(r.id)+' · session '+esc(r.session_id||'')+' · turn '+esc(r.turn_index)+'">'
-   +'<div class="kcard-head"><span class="zbadge" style="--zc:'+zm.color+'">'+esc(zm.label)+'</span>'
-   +'<span class="kcard-subj">'+esc(r.writer||'?')+' · '+esc(r.project||r.subzone||'—')+'</span>'
-   +'<span class="kcard-meta"><span class="krel">'+esc(_relTime(r.created_at))+'</span><span class="ktag ktag-'+tone+'">'+esc(st||'—')+'</span></span></div>'
-   +'<p class="kcard-body">'+esc(body)+'</p></article>';
- }).join('')+'</div>';
-}
-function setLogFilter(k){window._logFilter=k;if(typeof loadProgress==='function')loadProgress();}
-async function translateLog(){
- var box=document.getElementById('actlog-xlate');if(!box)return;
- var raw=Array.prototype.map.call(document.querySelectorAll('#actlog .log-txt'),function(e){return e.textContent;}).filter(function(s){return s&&s.trim();});
- if(!raw.length){box.innerHTML='<div class="muted">(chưa có log để dịch)</div>';return;}
- box.innerHTML='<div class="muted">Đang dịch '+raw.length+' dòng log (deepseek-v4-flash)...</div>';
- try{
-  var d=await post('/ops_log_translate',{lines:raw});
-  if(d&&d.ok)box.innerHTML='<div class="log-xlate-head">🔤 Bản dịch human · '+(d.n_lines||raw.length)+' dòng · '+esc(d.model||'')+'</div><pre class="log-xlate-body">'+esc(d.translation||'')+'</pre>';
-  else box.innerHTML='<div class="qw">Không dịch được: '+esc((d&&(d.error||d.error_name))||'?')+'</div>';
- }catch(e){box.innerHTML='<div class="qw">Lỗi dịch log: '+esc(e.message||e)+'</div>';}
-}
-function renderLiveLog(d){
- var cur=window._logFilter||'all';
- var src={p1:d.p1_log||[],p2:d.p2_log||[],p3:d.p3_log||[],p4:d.p4_log||[],p5:d.p5_log||[],qsleep:d.qsleep_log||[],qnight:d.qnight_log||[],bm25:d.bm25_log||[]};
- var order=['p1','p2','p3','p4','p5','qsleep','qnight','bm25'];
- var names={all:'Tất cả',p1:'P1 metadata',p2:'P2 dedup',p3:'P3 rerank',p4:'P4 purge',p5:'P5 embed',qsleep:'QSleep',qnight:'QNight',bm25:'BM25'};
- var q=String.fromCharCode(39);
- var chips=['all'].concat(order).map(function(k){
-  var cnt=k==='all'?order.reduce(function(a,x){return a+src[x].length;},0):src[k].length;
-  return '<button type="button" class="log-tab'+(cur===k?' active':'')+'" onclick="setLogFilter('+q+k+q+')">'+names[k]+(cnt?' <span class="log-cnt">'+cnt+'</span>':'')+'</button>';
- }).join('');
- var lines;
- if(cur==='all'){lines=[];order.forEach(function(k){src[k].forEach(function(l){lines.push([k,l]);});});}
- else lines=(src[cur]||[]).map(function(l){return [cur,l];});
- lines=lines.slice(-50).reverse();
- var body=lines.length?lines.map(function(x){return '<div class="log-line log-'+x[0]+'"><span class="log-src">'+x[0]+'</span><span class="log-txt">'+esc(x[1])+'</span></div>';}).join(''):'<div class="muted">(chưa có hoạt động)</div>';
- return '<div class="log-tabs">'+chips+'<button type="button" class="log-tab" onclick="translateLog()" title="Dịch log đang hiện sang tiếng Việt (deepseek-v4-flash)">🔤 Dịch log</button></div><div class="log-scroll">'+body+'</div><div id="actlog-xlate" class="log-xlate"></div>';
-}
-async function addMem(){if(!ToolQWorkbench.methods.validateFields(['mbody']))return;const sub=document.getElementById('msub').value;const body=document.getElementById('mbody').value;const out=document.getElementById('maddr');if(!body){out.textContent='Hãy nhập nội dung ghi nhớ.';document.getElementById('mbody').focus();return;}const trigger=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;if(trigger)trigger.disabled=true;out.textContent='Đang lưu ghi nhớ...';
- const d=await post('/capture',{writer:'A',session_id:'ui-manual-'+Date.now(),project:'ui-manual',turns:[{user_prompt:sub||'(manual note)',assistant_response:body,turn_index:0}]});
- out.textContent=d.ok?('Đã lưu bản ghi '+(d.inserted_ids||[])+'. Chạy QSleep/BM25 để lập chỉ mục.'):('Không thể lưu: '+(d.error_name||d.error||'không rõ lỗi'));if(trigger)trigger.disabled=false;if(d.ok){document.getElementById('mbody').value='';loadBrowse();}}
-function igToggle(){const t=document.getElementById('igType').value;const isPath=(t==='file'||t==='folder');document.getElementById('igFileWrap').style.display=isPath?'block':'none';document.getElementById('igContent').style.display=isPath?'none':'block';}
-async function doIngest(){if(!ToolQWorkbench.methods.validateFields(['igPath','igContent','igMaxMb']))return;const t=document.getElementById('igType').value;const z=document.getElementById('igZone').value;const out=document.getElementById('igResult');if(!z){out.textContent='Hãy chọn zone đích.';document.getElementById('igZone').focus();return;}const b={source_type:t,zone:z};const sz=document.getElementById('igSubzone').value.trim();if(sz)b.subzone=sz;if(t==='manual_text'){b.content=document.getElementById('igContent').value;if(!b.content){out.textContent='Hãy nhập nội dung cần lưu.';document.getElementById('igContent').focus();return;}}else{b.path=document.getElementById('igPath').value;if(!b.path){out.textContent='Hãy nhập đường dẫn nguồn.';document.getElementById('igPath').focus();return;}}const trigger=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;if(trigger)trigger.disabled=true;out.textContent='Đang tiếp nhận nguồn...';b.max_file_mb=Number(document.getElementById('igMaxMb').value)||5;const d=await post('/ingest_path',b);if(d.ok&&d.job_id)document.getElementById('igJob').value=d.job_id;out.textContent=d.ok?('Đã tiếp nhận · Job '+(d.job_id||'chưa có')+' · bản ghi '+(d.inserted||d.inserted_id||d.raw_turn_id||'chưa có')):('Không thể nhập: '+(d.error_name||d.error||'không rõ lỗi'));if(trigger)trigger.disabled=false;if(d.ok)loadBrowse();}
-
-async function checkIngestStatus(){if(!ToolQWorkbench.methods.validateFields(['igJob']))return;const job=document.getElementById('igJob').value.trim();const out=document.getElementById('igStatusOut');if(!job){out.textContent='Hãy nhập Job ID.';document.getElementById('igJob').focus();return;}out.textContent='Đang kiểm tra...';out.textContent=JSON.stringify(await post('/ingest_status',{job_id:job}),null,2)}
-function csvNums(v){return String(v||'').split(',').map(x=>x.trim()).filter(Boolean).map(Number).filter(x=>Number.isFinite(x)&&x>0)}
-function filterPayload(){const p={agent_id:'ui'};const q=document.getElementById('fpQuery').value.trim();const raw=csvNums(document.getElementById('fpRaw').value);const chunks=csvNums(document.getElementById('fpChunk').value);if(q)p.query=q;if(raw.length)p.raw_turn_ids=raw;if(chunks.length)p.chunk_ids=chunks;return p}
-function setFilterOut(d){const el=document.getElementById('fpOut');let head='';if(d&&d.ok!==undefined){head=(d.ok?'OK':'FAIL')+(d.result?' - '+d.result:'')+(d.affected!=null?' - affected='+d.affected:'')+(d.event_id?' - event='+d.event_id:'')+String.fromCharCode(10)+String.fromCharCode(10);}el.textContent=head+JSON.stringify(d,null,2);if(d&&d.event_id)document.getElementById('fpEvent').value=d.event_id}
-async function filterPreview(){setFilterOut(await post('/filter_preview',filterPayload()))}
-async function filterDelete(){const p=filterPayload();p.actor='ui';p.reason='ui soft delete';if(!p.query&&!p.raw_turn_ids&&!p.chunk_ids){document.getElementById('fpOut').textContent='Hãy nhập điều kiện, Raw ID hoặc Chunk ID.';document.getElementById('fpQuery').focus();return;}if(!confirm('Ẩn các kết quả khớp? Có thể hoàn tác bằng Event ID.'))return;setFilterOut(await post('/filter_delete',p));loadBrowse()}
-async function filterUndo(){const event_id=document.getElementById('fpEvent').value.trim();if(!event_id){document.getElementById('fpOut').textContent='Hãy nhập Event ID cần hoàn tác.';document.getElementById('fpEvent').focus();return;}setFilterOut(await post('/filter_undo',{event_id:event_id,actor:'ui'}));loadBrowse()}
-async function filterPurgeEvent(){const event_id=document.getElementById('fpEvent').value.trim();if(!event_id){document.getElementById('fpOut').textContent='Hãy nhập Event ID đã xoá mềm.';document.getElementById('fpEvent').focus();return;}if(prompt('Xoá vĩnh viễn sự kiện này. Nhập PURGE để xác nhận.')!=='PURGE')return;setFilterOut(await post('/filter_purge',{event_id:event_id,confirm:'PURGE',actor:'ui'}));loadBrowse()}
-async function filterPurgeAll(){if(prompt('HARD-DELETE ALL soft-deleted rows. Type PURGE_ALL to confirm')!=='PURGE_ALL')return;setFilterOut(await post('/filter_purge',{confirm:'PURGE_ALL',actor:'ui'}));loadBrowse()}
-async function doPre(){const q=document.getElementById('q').value.trim();if(!q){document.getElementById('outFmt').innerHTML='<span class="qw">Enter a query before searching.</span>';return}const fz=document.getElementById('fZone').value;const fs=document.getElementById('fSubzone').value;const p={query:q,agent_id:'ui',top_k:5};if(fz)p.zone=fz;if(fs)p.subzone=fs;document.getElementById('outFmt').innerHTML='<span class="muted">searching...</span>';try{showRecall(await post('/pre_search',p),'pre_search')}catch(e){document.getElementById('outFmt').innerHTML='<span class="qw">FAIL: '+esc(e.message||e)+'</span>'}}
-async function doQ(){const q=document.getElementById('q').value.trim();if(!q){document.getElementById('outFmt').innerHTML='<span class="qw">Enter a query before searching.</span>';return}const fz=document.getElementById('fZone').value;const fs=document.getElementById('fSubzone').value;const p={query:q,top_k:5};if(fz)p.zone=fz;if(fs)p.subzone=fs;document.getElementById('outFmt').innerHTML='<span class="muted">searching...</span>';try{showRecall(await post('/query',p),'query')}catch(e){document.getElementById('outFmt').innerHTML='<span class="qw">FAIL: '+esc(e.message||e)+'</span>'}}
-async function doCluster(){const box=document.getElementById('outFmt');box.innerHTML='<span class="muted">clustering...</span>';const d=await post('/machine_cluster_report',{query:document.getElementById('q').value,agent_id:'ui'});document.getElementById('out').textContent=JSON.stringify(d,null,2);
- if(!d.ok){box.innerHTML='<span class="qw">FAIL: '+esc(d.error||'')+'</span>';return}
- const o=d.objects||{};
- box.innerHTML='<div><b>cluster</b>: raw='+(o.raw_turns||[]).length+' · distilled='+(o.distilled_points||[]).length+' · rag='+(o.rag_chunks||[]).length+'</div>'
-  +'<div class="result-group"><b>Tri thức chắt lọc</b>'+tbl((o.distilled_points||[]).slice(0,15).map(function(x){return {id:x.id,subject:x.subject,point:String(x.point_excerpt||x.point||'').slice(0,160),zone:x.zone||x.subtopic||'-',raw:x.raw_turn_id}}),['id','subject','point','zone','raw'])+'</div>'
-  +'<div class="result-group"><b>Lượt ghi thô</b>'+tbl((o.raw_turns||[]).slice(0,10).map(function(x){return {id:x.id,writer:x.writer,session:x.session_id,zone:x.zone,status:x.status}}),['id','writer','session','zone','status'])+'</div>'}
-async function qrun(j){const b=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;const box=document.getElementById('qjstat');if(b)b.disabled=true;box.textContent='Đang khởi động '+j+'...';const d=await post('/qjobs/run',{job:j});if(d.ok)await loadQjobs();else box.textContent='Không thể chạy '+j+': '+(d.error||d.error_name||'không rõ lỗi');if(b)b.disabled=false}
-async function qnightAction(path,label){const b=document.activeElement&&document.activeElement.tagName==='BUTTON'?document.activeElement:null;const box=document.getElementById('qjstat');if(b)b.disabled=true;box.textContent=label+'...';try{const d=await post(path,{});if(d.ok){box.textContent=label+' thành công.';await loadQjobs()}else box.textContent=label+' thất bại: '+(d.error||d.error_name||'không rõ lỗi')}catch(e){box.textContent=label+' thất bại: '+(e.message||e)}finally{if(b)b.disabled=false}}
-async function qrunNight(){return qnightAction('/qjobs/run_qnight','Đang khởi động QNight')}
-async function qpause2(){return qnightAction('/qjobs/pause','Đang tạm dừng QNight')}
-async function qresume2(){return qnightAction('/qjobs/resume','Đang tiếp tục QNight')}
-
-async function pipeBackendLoad(target){const box=document.getElementById(target+'BeStat');const d=await post('/qnight_backend',{target:target});if(!d.ok){box.innerHTML='<div class="status-item status-item--error">FAIL: '+esc(d.error||d.error_name||'?')+'</div>';return}const be=d.backend,model=(d.model_id||d.cc_model||'').trim();for(const suffix of ['Local','Api','Cli']){const el=document.getElementById(target+'Be'+suffix);if(el){const active=(suffix==='Local'&&be==='local')||(suffix==='Api'&&be==='api')||(suffix==='Cli'&&be==='cli');el.classList.toggle('btn-primary',active);el.setAttribute('aria-pressed',active?'true':'false')}}const mi=document.getElementById(target+'ModelId');if(mi&&model)mi.value=model;box.innerHTML='<div class="status-item"><span>'+esc(target.toUpperCase())+'</span><b>'+esc(be+(model?' / '+model:''))+'</b></div><div class="status-item"><span>Gateway :8090</span><b>'+(d.gen_gateway_8090_up?'Sẵn sàng':'Ngoại tuyến')+'</b></div>'+(be==='api'?'<div class="status-item"><span>API key</span><b>'+(d.api_key_configured?'Đã lưu':'Chưa có')+'</b></div>':'')}
-async function pipeBackend(target,backend){const model=(document.getElementById(target+'ModelId').value||'').trim(),key=(document.getElementById(target+'ApiKey').value||'').trim();if(backend!=='local'&&!model){_note('Nhập Model ID '+target.toUpperCase()+' trước.');return}const p={target:target,backend:backend};if(backend!=='local')p.model_id=model;if(backend==='api'&&key)p.api_key=key;const d=await post('/qnight_backend',p);const box=document.getElementById(target+'BeStat');if(!d.ok){box.innerHTML='<div class="status-item status-item--error">Không thể chuyển: '+esc(errorText(d,'không rõ lỗi'))+'</div>';return}if(key)document.getElementById(target+'ApiKey').value='';await pipeBackendLoad(target)}
-async function qnBackendLoad(){await Promise.all([pipeBackendLoad('qnight'),pipeBackendLoad('qsleep')])}
-async function qnBackend(b){return pipeBackend('qnight',b)}
-async function loadQjobs(){
- const d=await post('/qjobs/status',{});
- const box=document.getElementById('qjstat');
- if(!d.ok){
-  box.innerHTML='<div class="status-item qw">STALE: '+esc(d.error||'job status failed')+'</div>';
-  return;
- }
- const q=d.qnight||{};
- const qstate=q.running?('RUNNING · '+(q.current||'start')):(q.status==='completed'||q.finished?'DONE':(q.status==='failed'||q.failed?'FAILED':'IDLE'));
- const items=[['QNIGHT',qstate],['backend',(document.querySelector('#qnBeApi[aria-pressed="true"]')?'api':document.querySelector('#qnBeCli[aria-pressed="true"]')?'cli':'local')],['pause',d.paused?'ON':'off'],['mode',d.mode||'?'],['llama',d.llama_alive?'on':'off']];
- for(const j of ['metadata','dedup','rerank','purge']){const p=d[j];if(p)items.push([j,p.running?(p.pct+'%'):(p.finished?'done':'idle')]);}
- _setHtml(box,items.map(function(x){return '<div class="status-item"><span>'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>';}).join(''));
-}
-loadBrowse();loadMode();loadProgress();loadQjobs();qaLoad();qnBackendLoad();loadAskRoute();setInterval(loadProgress,2500);setInterval(loadQjobs,4000);loadZones();setInterval(loadZones,30000);
-
-/* â”€â”€ Data Graph 3D card (2026-07-11) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-   Render-on-demand: nothing loads until Render is clicked (lazy CDN scripts,
-   lazy /graph3d fetch). live 5s = poll; only re-layouts when data changed. */
-let _g3=null,_g3timer=null,_g3max=0,_g3sig='',_g3nodes=[],_g3index=-1,_g3activate=null;
-const G3STYLE=getComputedStyle(document.documentElement);
-function _g3token(name){return G3STYLE.getPropertyValue(name).trim()}
-const G3KIND={raw:'Lượt nguồn',dp:'Tri thức chắt lọc',rc:'Mảnh RAG'};
-const G3FONT=_g3token('--font-ui')||'sans-serif';
-const G3LABEL=_g3token('--color-graph-label');
-const G3CANVAS=_g3token('--color-graph-canvas');
-const G3FOCUS=_g3token('--color-focus');
-const G3BASELABEL='Bản đồ quan hệ dữ liệu tương tác';
-const G3REDUCED=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-function _g3load(sources,globalName){const queue=(Array.isArray(sources)?sources:[sources]).slice();return new Promise(function(res,rej){
-function next(){const src=queue.shift();if(!src){rej(new Error('Không thể tải thư viện biểu đồ từ các CDN đã cấu hình.'));return}
-const s=document.createElement('script');s.src=src;s.async=true;
-s.onload=function(){if(window[globalName])res();else{s.remove();next()}};
-s.onerror=function(){s.remove();next()};document.head.appendChild(s)}
-next()})}
-const G3LIBS={
-flat:['https://cdn.jsdelivr.net/npm/force-graph@1.51.4/dist/force-graph.min.js','https://unpkg.com/force-graph@1.51.4/dist/force-graph.min.js'],
-space:['https://cdn.jsdelivr.net/npm/3d-force-graph@1.80.0/dist/3d-force-graph.min.js','https://unpkg.com/3d-force-graph@1.80.0/dist/3d-force-graph.min.js']
-};
-async function _g3lib(flat){if(flat){if(!window.ForceGraph)await _g3load(G3LIBS.flat,'ForceGraph')}else{if(!window.ForceGraph3D)await _g3load(G3LIBS.space,'ForceGraph3D')}}
-async function _g3fetch(){const p={agent_id:'ui',limit:Number(document.getElementById('g3limit').value)||60};const q=document.getElementById('g3q').value.trim();const z=document.getElementById('g3zone').value;if(q)p.query=q;if(z)p.zone=z;return await post('/graph3d',p)}
-const G3ZONECOLORS=['--color-graph-zone-1','--color-graph-zone-2','--color-graph-zone-3','--color-graph-zone-4','--color-graph-zone-5','--color-graph-zone-6'].map(_g3token);
-const G3COLOR={raw:_g3token('--color-graph-source'),dp:_g3token('--color-graph-memory'),rc:_g3token('--color-graph-rag')};
-let _g3ZoneColorMap={};  // P1 (2026-08-14): node tô màu THEO ZONE (chia vùng) — điền ở _g3build; loại raw/dp/rc phân biệt bằng kích thước (val) + tooltip.
-function _g3prep(d){
- /* second-brain graph chuẩn: cluster by zone (hub node như folder của Obsidian),
-    size theo degree, adjacency map để panel hiện "id - id links". */
- const nodes=d.nodes.map(function(n){return Object.assign({},n)});
- const links=d.links.map(function(l){return {source:l.source,target:l.target,kind:l.kind||'derive'}});
- const adj={};
- links.forEach(function(l){(adj[l.source]=adj[l.source]||[]).push(l.target);(adj[l.target]=adj[l.target]||[]).push(l.source)});
- nodes.forEach(function(n){n.deg=(adj[n.id]||[]).length;n.val=1+(n.val||1)+n.deg*0.8});
- // P1: bản đồ zone->màu (dùng cho mọi node, kể cả khi tắt cluster) để CHIA VÙNG bằng màu.
- const _zlist=[...new Set(nodes.filter(function(n){return n.zone}).map(function(n){return n.zone}))].sort();
- _g3ZoneColorMap={}; _zlist.forEach(function(z,i){_g3ZoneColorMap[z]=G3ZONECOLORS[i%G3ZONECOLORS.length]});
- if(document.getElementById('g3cluster').checked){
-   const zones=_zlist;
-   zones.forEach(function(z,i){
-     const zc=_g3ZoneColorMap[z];
-     nodes.push({id:'z_'+z,group:'zone',zone:z,label:'VÙNG '+z,meta:'Cụm vùng · '+z,
-                 detail:'Nút trung tâm của vùng '+z,val:14,color:zc});
-     nodes.forEach(function(n){if(n.zone===z&&n.group==='raw'){links.push({source:'z_'+z,target:n.id,kind:'hub'});(adj['z_'+z]=adj['z_'+z]||[]).push(n.id);(adj[n.id]=adj[n.id]||[]).push('z_'+z)}});
-   });
- }
- return {nodes:nodes,links:links,adj:adj};
-}
-function _g3nodeColor(n){
- if(n.__kbd)return G3LABEL;
- if(n.zone&&_g3ZoneColorMap[n.zone])return _g3ZoneColorMap[n.zone];  // P1: CHIA VÙNG bằng màu
- return n.color||G3COLOR[n.group]||_g3token('--color-muted');
-}
-function _g3tip(n){
- return '<div class="graph-tooltip__content">'
-  +'<div class="graph-tooltip__meta">● '+esc(G3KIND[n.group]||n.group)+(n.zone?(' · vùng '+esc(n.zone)):'')+' · '+esc(n.id)+'</div>'
-  +'<div class="graph-tooltip__title">'+esc(n.label||'')+'</div>'
-  +(n.detail&&n.detail!==n.label?('<div class="graph-tooltip__detail">'+esc(n.detail)+'</div>'):'')
-  +'</div>'}
-function _g3click(adj){return function(n){const dt=document.getElementById('g3detail');
- const peers=(adj[n.id]||[]);
- const pairs=peers.slice(0,24).map(function(p){return '<span class="badge graph-link-chip">'+esc(n.id)+' · '+esc(p)+'</span>'}).join('');
- dt.style.display='block';
- dt.innerHTML='<div class="graph-detail__meta">'+esc(n.meta||G3KIND[n.group]||'')+' · ID '+esc(n.id)+' · '+peers.length+' liên kết</div>'
-  +'<div class="graph-detail__title">'+esc(n.label||'')+'</div>'
-  +(n.detail&&n.detail!==n.label?('<div class="graph-detail__body">'+esc(n.detail)+'</div>'):'')
-  +(pairs?('<div class="graph-detail__links"><span class="muted">Liên kết ID</span><br>'+pairs+(peers.length>24?('<span class="muted"> +'+(peers.length-24)+' liên kết khác</span>'):'')+'</div>'):'')}}
-function _g3hover(el,idleCursor){return function(n){try{el.style.cursor=n?'pointer':idleCursor;el.classList.toggle('is-node-hovered',!!n)}catch(e){}}}
-function _g3center(n){
- if(!n||!_g3)return;
- const duration=G3REDUCED?0:350;
- try{
-  if(_g3.centerAt&&Number.isFinite(n.x)&&Number.isFinite(n.y)){
-   _g3.centerAt(n.x,n.y,duration);if(_g3.zoom)_g3.zoom(3,duration);
-  }else if(_g3.cameraPosition&&Number.isFinite(n.x)&&Number.isFinite(n.y)){
-   const z=Number.isFinite(n.z)?n.z:0;
-   _g3.cameraPosition({x:n.x+55,y:n.y+35,z:z+55},{x:n.x,y:n.y,z:z},duration);
-  }
- }catch(e){}
-}
-function _g3keyboard(el,nodes,activate){
- const previous=_g3index>=0&&_g3nodes[_g3index]?String(_g3nodes[_g3index].id):null;
- _g3nodes=nodes||[];_g3index=previous===null?-1:_g3nodes.findIndex(function(n){return String(n.id)===previous});_g3activate=activate;
- if(_g3index>=0)_g3nodes[_g3index].__kbd=true;
- el.classList.remove('is-node-hovered');
- el.setAttribute('aria-label',G3BASELABEL+'. '+(_g3nodes.length?_g3nodes.length+' nút. Dùng phím mũi tên để duyệt; Enter để đưa nút vào tâm.':'Không có nút.'));
- el.onkeydown=function(ev){
-  if(!_g3nodes.length)return;
-  const key=ev.key;
-  const forward=key==='ArrowRight'||key==='ArrowDown';
-  const backward=key==='ArrowLeft'||key==='ArrowUp';
-  const move=forward||backward||key==='Home'||key==='End';
-  const activateKey=key==='Enter'||key===' ';
-  if(!move&&!activateKey)return;
-  ev.preventDefault();
-  if(key==='Home')_g3index=0;
-  else if(key==='End')_g3index=_g3nodes.length-1;
-  else if(forward)_g3index=_g3index<0?0:(_g3index+1)%_g3nodes.length;
-  else if(backward)_g3index=_g3index<0?_g3nodes.length-1:(_g3index-1+_g3nodes.length)%_g3nodes.length;
-  else if(_g3index<0)_g3index=0;
-  const n=_g3nodes[_g3index];
-  _g3nodes.forEach(function(item){item.__kbd=false});n.__kbd=true;
-  if(_g3activate)_g3activate(n);
-  const kind=G3KIND[n.group]||n.zone||n.group||'Nút';
-  el.setAttribute('aria-label','Nút '+(_g3index+1)+' trên '+_g3nodes.length+': '+String(n.label||n.id).slice(0,120)+'. '+kind+'.');
-  try{if(_g3&&_g3.nodeColor)_g3.nodeColor(_g3nodeColor);if(_g3&&_g3.refresh)_g3.refresh()}catch(e){}
-  if(activateKey)_g3center(n);
- };
-}
-async function g3Render(flat){if(!ToolQWorkbench.methods.validateFields(['g3limit']))return;const stats=document.getElementById('g3stats');stats.textContent='Đang tải dữ liệu...';
- try{await _g3lib(!!flat)}catch(e){stats.textContent='Không tải được thư viện biểu đồ: '+e.message;return}
- const d=await _g3fetch();
- if(!d.ok){stats.textContent='Không thể tải dữ liệu: '+(d.error||'không rõ lỗi');return}
- _g3max=d.max_raw_id||0;_g3sig=d.nodes.length+':'+d.links.length;
- var _gwrap=document.getElementById('g3wrap');_gwrap.style.display='block';try{_gwrap.classList.remove('g3-ready')}catch(e){}
- const el=document.getElementById('g3d');el.innerHTML='';
- const g=_g3prep(d);
- const onclick=_g3click(g.adj);
- /* link theo QUAN HỆ: derived (raw→điểm→mảnh) sáng; cùng-phiên xanh dương;
-    cùng-chủ-đề xanh lá; hub zone rất mờ */
- const LK={derive:_g3token('--color-graph-link-derived'),session:_g3token('--color-graph-link-session'),subject:_g3token('--color-graph-link-subject'),hub:_g3token('--color-graph-link-hub')};
- const LW={derive:1.4,session:1.1,subject:1.6,hub:0.4};
- const linkColor=function(l){return LK[l.kind]||LK.derive};
- const linkWidth=function(l){return LW[l.kind]||1};
- if(flat){
-  /* 2D = chế độ "zoom vào đọc nội dung" kiểu Obsidian: label hiện dần theo scale */
-  _g3=ForceGraph()(el).graphData({nodes:g.nodes,links:g.links})
-   .nodeLabel(_g3tip).nodeVal(function(n){return n.val||1})
-   .linkColor(linkColor).linkWidth(linkWidth).cooldownTicks(G3REDUCED?1:100)
-   .nodeCanvasObject(function(n,ctx,scale){
-    const r=Math.sqrt(n.val||1)*2.4;const c=_g3nodeColor(n);
-    ctx.beginPath();ctx.arc(n.x,n.y,r,0,2*Math.PI);ctx.fillStyle=c;ctx.fill();
-    if(n.__kbd){ctx.beginPath();ctx.arc(n.x,n.y,r+4,0,2*Math.PI);ctx.strokeStyle=G3FOCUS;ctx.lineWidth=Math.max(1,2/scale);ctx.stroke()}
-    if(scale>1.6||n.group==='zone'){
-     const t=String(n.label||'').slice(0,n.group==='zone'?18:34);
-     ctx.font=(n.group==='zone'?600:400)+' '+Math.max(2.6,10/scale)+'px '+G3FONT;
-     ctx.textAlign='center';ctx.textBaseline='top';ctx.fillStyle=G3LABEL;ctx.fillText(t,n.x,n.y+r+1.5);}
-   })
-   .nodePointerAreaPaint(function(n,color,ctx){const r=Math.sqrt(n.val||1)*2.4+3;ctx.beginPath();ctx.arc(n.x,n.y,r,0,2*Math.PI);ctx.fillStyle=color;ctx.fill()})
-   .linkDirectionalParticles(function(l){return G3REDUCED||l.kind==='hub'?0:1}).linkDirectionalParticleSpeed(0.005).linkDirectionalParticleWidth(1.3)
-   .onNodeHover(_g3hover(el,'default'))
-   .onNodeClick(onclick).width(el.clientWidth).height(el.clientHeight||440);
- }else{
-  var gh=el.clientHeight||440;
-  _g3=ForceGraph3D()(el).graphData({nodes:g.nodes,links:g.links})
-   .backgroundColor(G3CANVAS)
-   .showNavInfo(false)
-   .nodeLabel(_g3tip).nodeColor(_g3nodeColor)
-   .nodeVal(function(n){return (n.group==='zone'?18:(n.val||1))}).nodeOpacity(0.95).nodeResolution(18)
-   .linkColor(linkColor).linkOpacity(0.62).linkWidth(function(l){return l.kind==='hub'?0.15:(l.kind==='subject'?1.25:(l.kind==='session'?0.9:0.7))})
-   .linkDirectionalParticles(function(l){return G3REDUCED||l.kind==='hub'?0:(l.kind==='derive'?2:(l.kind==='subject'?2:1))})
-   .linkDirectionalParticleSpeed(function(l){return l.kind==='derive'?0.009:0.0065})
-   .linkDirectionalParticleWidth(function(l){return l.kind==='subject'?2.1:1.55})
-   .linkDirectionalParticleColor(function(l){return LK[l.kind]||LK.derive})
-   .linkDirectionalArrowLength(function(l){return l.kind==='derive'?3.2:0})
-   .linkDirectionalArrowRelPos(0.92)
-   .linkDirectionalArrowColor(function(l){return LK.derive})
-   .cooldownTicks(G3REDUCED?1:100)
-   .d3VelocityDecay(0.32)
-   .onNodeHover(_g3hover(el,'grab'))
-   .onNodeClick(onclick).width(el.clientWidth).height(gh);
-  try{document.getElementById('g3wrap').classList.add('g3-ready')}catch(e){}
-  try{if(_g3.cameraPosition){var dist=Math.max(220,Math.min(520,40+Math.sqrt(g.nodes.length)*28));_g3.cameraPosition({x:dist*0.35,y:dist*0.22,z:dist},{x:0,y:0,z:0},G3REDUCED?0:1100)}}catch(e){}
- }
-_g3keyboard(el,g.nodes,onclick);
-if(flat&&_g3.zoomToFit){const graphInstance=_g3;setTimeout(function(){try{if(_g3===graphInstance)graphInstance.zoomToFit(G3REDUCED?0:400,48)}catch(e){}},G3REDUCED?0:700)}
- stats.textContent='Nút: '+d.nodes.length+' · Liên kết: '+d.links.length+' · nguồn/tri thức/RAG: '+d.counts.raw+'/'+d.counts.dp+'/'+d.counts.rc+' · '+(d.zone||'tất cả vùng')+(d.query?(' · từ khoá: '+d.query):'')+' · '+d.elapsed_ms+' ms'+(document.getElementById('g3cluster').checked?' · nhóm theo vùng':'');
-}
-async function _g3poll(){if(!_g3)return;try{const d=await _g3fetch();if(!d.ok)return;const sig=d.nodes.length+':'+d.links.length;
- if(d.max_raw_id!==_g3max||sig!==_g3sig){_g3max=d.max_raw_id;_g3sig=sig;const g=_g3prep(d);_g3.graphData({nodes:g.nodes,links:g.links});_g3keyboard(document.getElementById('g3d'),g.nodes,_g3click(g.adj));
-  document.getElementById('g3stats').textContent='Nút: '+d.nodes.length+' · Liên kết: '+d.links.length+' · trực tiếp '+new Date().toLocaleTimeString();}}catch(e){}}
-function g3Live(){if(_g3timer){clearInterval(_g3timer);_g3timer=null}if(document.getElementById('g3live').checked)_g3timer=setInterval(_g3poll,5000)}
-function g3Clear(){if(_g3timer){clearInterval(_g3timer);_g3timer=null;document.getElementById('g3live').checked=false}
- if(_g3){try{if(_g3._destructor)_g3._destructor()}catch(e){}_g3=null}
- _g3nodes=[];_g3index=-1;_g3activate=null;
- const gd=document.getElementById('g3d');gd.innerHTML='';gd.onkeydown=null;gd.classList.remove('is-node-hovered');gd.setAttribute('aria-label',G3BASELABEL);
- var _gw=document.getElementById('g3wrap');_gw.style.display='none';try{_gw.classList.remove('g3-ready')}catch(e){};document.getElementById('g3stats').textContent='';const dt=document.getElementById('g3detail');dt.style.display='none';dt.innerHTML=''}
-
-/* Ask is Librarian retrieval plus an explicit QNight/QSleep inference slot. */
-async function loadAskRoute(){
- const target=document.getElementById('askTarget').value;
- const be=document.getElementById('askBackend').value;
- const summary=document.getElementById('askRouteSummary');
- const d=await post('/qnight_backend',{target:target});
- if(!d.ok){summary.textContent='FAIL '+(d.error_name||d.error||'route');return}
- const configured=d.backend||'?';const model=d.model_id||d.cc_model||'?';
- summary.textContent=target.toUpperCase()+' / '+(be==='auto'?configured:be)+' / '+model;
-}
-async function doAsk(){if(!ToolQWorkbench.methods.validateFields(['askQ','askK']))return;const q=document.getElementById('askQ').value.trim();if(!q){const st=document.getElementById('askStatus');st.textContent='Hay nhap cau hoi.';document.getElementById('askQ').focus();return}
- const btn=document.getElementById('askBtn');const st=document.getElementById('askStatus');
- const target=document.getElementById('askTarget').value;const be=document.getElementById('askBackend').value;
- btn.disabled=true;btn.textContent='Thinking...';st.textContent='Thu thu dang pre_search; model tra loi: '+target.toUpperCase()+' / '+be;
- document.getElementById('askOut').style.display='none';
- try{
-  const p={question:q,agent_id:'ui',top_k:Number(document.getElementById('askK').value)||6,model_target:target,backend:be};
-  const z=document.getElementById('askZone').value;if(z)p.zone=z;
-  const d=await post('/ask',p);
-  if(!d.ok){st.innerHTML='<span class="qw">FAIL: '+esc(d.error_name||'')+' &mdash; '+esc(d.error||'')+'</span>'+(d.hint?('<br><span class="muted">'+esc(d.hint)+'</span>'):'');return}
-  if(d.result==='no_context'){st.textContent=d.note||'no context';return}
-  document.getElementById('askOut').style.display='block';
-  document.getElementById('askAnswer').textContent=d.answer;
-  const src=(d.sources||[]).map(function(s){return '<span class="badge source-chip" title="'+esc(s.snippet||'')+'">['+s.n+'] '+esc(String(s.snippet||'').slice(0,44))+'...'+(s.zone?(' / '+esc(s.zone)):'')+'</span>'}).join('');
-  document.getElementById('askSources').innerHTML=src?('<div class="muted source-label">Nguon ('+d.sources.length+')</div>'+src):'';
-  st.textContent='Thu thu/pre_search / '+String(d.model_target||target).toUpperCase()+' / '+(d.backend||be)+' / '+(d.model||'?')+' / '+d.elapsed_ms+'ms'+(d.usage&&d.usage.total_tokens?(' / '+d.usage.total_tokens+' tokens'):'');
- }catch(e){st.innerHTML='<span class="qw">Error: '+esc(e.message)+'</span>'}
- finally{btn.disabled=false;btn.textContent='Ask'}}
-
-/* Legacy Mermaid graph removed: g3Render provides both 2D and 3D modes. */
-;async function checkServers(){
- let payload={ok:false,services:{}};
- try{const r=await fetch('/service_health',{method:'GET',cache:'no-cache'});payload=await r.json()}catch(e){payload={ok:false,error:String((e&&e.message)||e||'unreachable'),services:{}}}
- const services=[['srv-8088','qwen','Qwen'],['srv-8089','bge','bge-m3'],['srv-8090','qgen','Gen API/CLI'],['srv-8082','api','Q API'],['srv-8093','reranker','Reranker']];
- for(const item of services){const el=document.getElementById(item[0]);if(!el)continue;const service=(payload.services||{})[item[1]]||{};const state=service.ok?'up':'down';const dot=el.querySelector('.srv-dot');if(dot)dot.textContent='*';el.className='srv '+state;el.title=item[2]+': '+state+(service.error?' ('+service.error+')':'')}
- document.getElementById('srv-update').textContent='Cập nhật lúc '+new Date().toLocaleTimeString();
-}
-async function loadZones(){
- try{
-  const r=await getJson('/ui/zones');
-  const tbody=document.querySelector('#zoneTable tbody');
-  if(!r.ok){
-   tbody.innerHTML='<tr><td colspan="6" class="qw">STALE: '+esc(r.error||'zone load failed')+'</td></tr>';
-  }else{
-   const zones=r.zones||[];
-   tbody.innerHTML=zones.map(function(z){
-    const subs=(z.subzones||[]).map(function(s){return '<span class="badge">'+esc(s)+'</span>';}).join(' ');
-    const auto=z.auto_update?'<span class="badge qs">ON</span>':'<span class="badge">off</span>';
-    const builtIn=['Z1','Z2','Z3','Z4'].indexOf(z.name)>=0;
-    return '<tr><td title="'+esc(z.name)+'"><b>'+esc(z.name)+'</b></td><td title="'+esc(z.description||'-')+'">'+esc(z.description||'-')+'</td><td title="'+esc((z.subzones||[]).join(', '))+'">'+subs+'</td><td>'+auto+'</td><td>'+esc(z.rank)+'</td><td><button class="btn btn-xs btn-warn" data-zone="'+esc(z.name)+'" onclick="clearZone(this.dataset.zone)">Clear</button>'+(builtIn?'':' <button class="btn btn-xs btn-danger" data-zone="'+esc(z.name)+'" onclick="delZone(this.dataset.zone)">Delete</button>')+'</td></tr>';
-   }).join('');
-   const allOpts='<option value="">all zones</option>'+zones.map(function(z){return '<option value="'+esc(z.name)+'">'+esc(z.name)+'</option>';}).join('');
-   const zoneOpts='<option value="">Select zone...</option>'+zones.map(function(z){return '<option value="'+esc(z.name)+'">'+esc(z.name)+'</option>';}).join('');
-   function refreshSelect(id,html){
-    const el=document.getElementById(id);if(!el)return;
-    const current=el.value;el.innerHTML=html;
-    if(Array.from(el.options).some(function(o){return o.value===current;}))el.value=current;
-   }
-   ['fZone','distZone','g3zone','askZone'].forEach(function(id){refreshSelect(id,allOpts);});
-   ['igZone','wZone'].forEach(function(id){refreshSelect(id,zoneOpts);});
-  }
- }catch(e){
-  document.querySelector('#zoneTable tbody').innerHTML='<tr><td colspan="6" class="qw">STALE: '+esc(e.message||e)+'</td></tr>';
- }
- try{
-  const w=await getJson('/ui/watched');
-  const tbody=document.querySelector('#watchTable tbody');
-  if(!w.ok){
-   tbody.innerHTML='<tr><td colspan="5" class="qw">STALE: '+esc(w.error||'watch load failed')+'</td></tr>';
-  }else{
-   tbody.innerHTML=(w.folders||[]).map(function(f){
-    return '<tr><td title="'+esc(f.zone)+'">'+esc(f.zone)+'</td><td title="'+esc(f.subzone||'-')+'">'+esc(f.subzone||'-')+'</td><td title="'+esc(f.path)+'">'+esc(f.path)+'</td><td>'+(f.recursive?'Y':'-')+'</td><td>'+esc(f.auto_delete_after_hours||'-')+'</td></tr>';
-   }).join('');
-  }
- }catch(e){
-  document.querySelector('#watchTable tbody').innerHTML='<tr><td colspan="5" class="qw">STALE: '+esc(e.message||e)+'</td></tr>';
- }
-}
-function showZoneResult(id,d){const el=document.getElementById(id);el.textContent=d.ok?('ok: '+JSON.stringify(d)):('FAIL: '+(d.error||JSON.stringify(d)));el.className=d.ok?'muted':'qw';}
-async function createZone(){if(!ToolQWorkbench.methods.validateFields(['zName','zRank']))return;const body={name:document.getElementById('zName').value.trim(),description:document.getElementById('zDesc').value.trim(),subzones:document.getElementById('zSub').value.split(',').map(function(s){return s.trim();}).filter(Boolean),rank:parseInt(document.getElementById('zRank').value||'9'),auto_update:document.getElementById('zAuto').checked};const d=await post('/zone/create',body);showZoneResult('createResult',d);if(d.ok){loadZones();loadBrowse();document.getElementById('zName').value='';document.getElementById('zDesc').value='';document.getElementById('zSub').value='';}}
-async function watchFolder(){if(!ToolQWorkbench.methods.validateFields(['wZone','wPath','wTtl']))return;const ttl=document.getElementById('wTtl').value.trim();const body={name:document.getElementById('wZone').value,path:document.getElementById('wPath').value.trim(),subzone:document.getElementById('wSub').value.trim()||null,recursive:document.getElementById('wRec').checked,auto_delete_after_hours:ttl?parseInt(ttl):null};const d=await post('/zone/watch',body);showZoneResult('watchResult',d);if(d.ok){loadZones();document.getElementById('wPath').value='';document.getElementById('wSub').value='';}}
-async function clearZone(name){if(!confirm('Clear all data in zone '+name+'? (soft-delete raw_turns + cascade)'))return;const d=await post('/clear_zone',{zone:name});showZoneResult('zoneResult',d);if(d.ok)loadBrowse();}
-async function delZone(name){
- if(!confirm('Delete zone '+name+'? Cancel keeps the zone.'))return;
- const purge=confirm('Also purge data in '+name+'? OK=purge data / Cancel=keep data.');
- const d=await post('/zone/delete',{name:name,purge_data:purge});
- showZoneResult('zoneResult',d);
- if(d.ok){loadZones();loadBrowse();}
-}
-// Keyboard: Enter submits primary action of the focused control
-document.getElementById('q').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doPre();}});
-document.getElementById('askQ').addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();doAsk();}});
-document.getElementById('fpQuery').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();filterPreview();}});
-
-/* === panel layout controller 2026-07-14 === */
-var Q_UI_PREF_KEY='toolq_ui_panel_prefs_v1';
-function qUiLoadPrefs(){try{return JSON.parse(localStorage.getItem(Q_UI_PREF_KEY)||'{}')||{}}catch(e){return {}}}
-function qUiSavePrefs(p){try{localStorage.setItem(Q_UI_PREF_KEY,JSON.stringify(p))}catch(e){}}
-function qUiEnhanceCards(){
-  var prefs=qUiLoadPrefs();
-  var cards=document.querySelectorAll('section.card[data-panel]');
-  cards.forEach(function(card){
-    if(card.dataset.enhanced==='1')return;
-    card.dataset.enhanced='1';
-    var pid=card.getAttribute('data-panel');
-    var h2=card.querySelector(':scope > h2');
-    if(!h2)return;
-    var head=document.createElement('div');
-    head.className='card-head';
-    var btn=document.createElement('button');
-    btn.type='button';
-    btn.className='card-toggle';
-    btn.setAttribute('aria-label','Toggle panel');
-    btn.title='Show/hide panel content';
-    card.insertBefore(head, h2);
-    head.appendChild(btn);
-    head.appendChild(h2);
-    var body=document.createElement('div');
-    body.className='card-body';
-    var node=head.nextSibling;
-    while(node){
-      var next=node.nextSibling;
-      body.appendChild(node);
-      node=next;
-    }
-    card.appendChild(body);
-    var grip=document.createElement('div');
-    grip.className='card-h-grip';
-    grip.title='Keo chinh chieu cao panel';
-    card.appendChild(grip);
-    var st=(prefs.panels&&prefs.panels[pid])||{};
-    function applyCollapsed(c){
-      if(c){card.classList.add('collapsed');btn.textContent='\u25B8';}
-      else{card.classList.remove('collapsed');btn.textContent='\u25BE';}
-    }
-    applyCollapsed(!!st.collapsed);
-    if(st.height&&st.height>80){
-      card.classList.add('has-height');
-      body.style.maxHeight=st.height+'px';
-    }
-    btn.addEventListener('click',function(e){
-      e.preventDefault();e.stopPropagation();
-      var now=!card.classList.contains('collapsed');
-      applyCollapsed(now);
-      var p=qUiLoadPrefs();p.panels=p.panels||{};p.panels[pid]=p.panels[pid]||{};p.panels[pid].collapsed=now;qUiSavePrefs(p);
-    });
-    head.addEventListener('dblclick',function(e){
-      if(e.target&&(e.target.tagName==='SELECT'||e.target.tagName==='BUTTON'||e.target.tagName==='INPUT'))return;
-      btn.click();
-    });
-    (function(){
-      var startY=0,startH=0,dragging=false;
-      function onMove(ev){
-        if(!dragging)return;
-        var y=(ev.touches&&ev.touches[0]?ev.touches[0].clientY:ev.clientY);
-        var nh=Math.max(80, Math.min(window.innerHeight*0.85, startH+(y-startY)));
-        card.classList.add('has-height');
-        body.style.maxHeight=nh+'px';
-      }
-      function onUp(ev){
-        if(!dragging)return;
-        dragging=false;
-        grip.classList.remove('dragging');
-        document.removeEventListener('mousemove',onMove);
-        document.removeEventListener('mouseup',onUp);
-        document.removeEventListener('touchmove',onMove);
-        document.removeEventListener('touchend',onUp);
-        var nh=parseInt(body.style.maxHeight,10);
-        if(nh){var p=qUiLoadPrefs();p.panels=p.panels||{};p.panels[pid]=p.panels[pid]||{};p.panels[pid].height=nh;qUiSavePrefs(p);}
-      }
-      function onDown(ev){
-        if(card.classList.contains('collapsed'))return;
-        dragging=true;grip.classList.add('dragging');
-        startY=(ev.touches&&ev.touches[0]?ev.touches[0].clientY:ev.clientY);
-        startH=body.getBoundingClientRect().height || body.scrollHeight || 160;
-        document.addEventListener('mousemove',onMove);
-        document.addEventListener('mouseup',onUp);
-        document.addEventListener('touchmove',onMove,{passive:false});
-        document.addEventListener('touchend',onUp);
-        ev.preventDefault();
-      }
-      grip.addEventListener('mousedown',onDown);
-      grip.addEventListener('touchstart',onDown,{passive:false});
-    })();
-  });
-  var root=document.getElementById('layoutRoot');
-  if(root){
-    if(prefs.sideW&&prefs.sideW>=220&&prefs.sideW<=720){root.style.setProperty('--side-w',prefs.sideW+'px');}
-    if(prefs.sideHidden){root.classList.add('side-hidden');var b=document.getElementById('btnToggleSide');if(b)b.textContent='Show side';}
-  }
-}
-function qUiWireChrome(){
-  var root=document.getElementById('layoutRoot');
-  var resizer=document.getElementById('colResizer');
-  var btnSide=document.getElementById('btnToggleSide');
-  var btnCol=document.getElementById('btnCollapseAll');
-  var btnExp=document.getElementById('btnExpandAll');
-  var btnRst=document.getElementById('btnResetPanels');
-  if(btnSide){btnSide.onclick=function(){
-    if(!root)return;
-    var hide=!root.classList.contains('side-hidden');
-    root.classList.toggle('side-hidden',hide);
-    btnSide.textContent=hide?'Show side':'Hide side';
-    var p=qUiLoadPrefs();p.sideHidden=hide;qUiSavePrefs(p);
-  };}
-  function setAll(collapsed){
-    var p=qUiLoadPrefs();p.panels=p.panels||{};
-    document.querySelectorAll('section.card[data-panel]').forEach(function(card){
-      var pid=card.getAttribute('data-panel');
-      var btn=card.querySelector('.card-toggle');
-      if(collapsed){card.classList.add('collapsed');if(btn)btn.textContent='\u25B8';}
-      else{card.classList.remove('collapsed');if(btn)btn.textContent='\u25BE';}
-      p.panels[pid]=p.panels[pid]||{};p.panels[pid].collapsed=!!collapsed;
-    });
-    qUiSavePrefs(p);
-  }
-  if(btnCol)btnCol.onclick=function(){setAll(true)};
-  if(btnExp)btnExp.onclick=function(){setAll(false)};
-  if(btnRst)btnRst.onclick=function(){
-    try{localStorage.removeItem(Q_UI_PREF_KEY);localStorage.setItem('toolq_ui_user_reset_v1','1')}catch(e){}
-    if(root){root.classList.remove('side-hidden');root.style.setProperty('--side-w','360px');}
-    document.querySelectorAll('section.card[data-panel]').forEach(function(card){
-      card.classList.remove('collapsed','has-height');
-      var body=card.querySelector('.card-body');if(body)body.style.maxHeight='';
-      var btn=card.querySelector('.card-toggle');if(btn)btn.textContent='\u25BE';
-    });
-    if(btnSide)btnSide.textContent='Hide side';
-  };
-  if(resizer&&root){
-    var dragging=false,startX=0,startW=0;
-    function onMove(ev){
-      if(!dragging)return;
-      var x=(ev.touches&&ev.touches[0]?ev.touches[0].clientX:ev.clientX);
-      var dx=startX-x;
-      var nw=Math.max(220,Math.min(720,startW+dx));
-      root.style.setProperty('--side-w',nw+'px');
-    }
-    function onUp(){
-      if(!dragging)return;dragging=false;resizer.classList.remove('dragging');
-      document.removeEventListener('mousemove',onMove);
-      document.removeEventListener('mouseup',onUp);
-      document.removeEventListener('touchmove',onMove);
-      document.removeEventListener('touchend',onUp);
-      var w=parseInt(getComputedStyle(root).getPropertyValue('--side-w'),10);
-      if(w){var p=qUiLoadPrefs();p.sideW=w;qUiSavePrefs(p);}
-    }
-    function onDown(ev){
-      if(root.classList.contains('side-hidden'))return;
-      if(window.innerWidth<=980)return;
-      dragging=true;resizer.classList.add('dragging');
-      startX=(ev.touches&&ev.touches[0]?ev.touches[0].clientX:ev.clientX);
-      startW=parseInt(getComputedStyle(root).getPropertyValue('--side-w'),10)||360;
-      document.addEventListener('mousemove',onMove);
-      document.addEventListener('mouseup',onUp);
-      document.addEventListener('touchmove',onMove,{passive:false});
-      document.addEventListener('touchend',onUp);
-      ev.preventDefault();
-    }
-    resizer.addEventListener('mousedown',onDown);
-    resizer.addEventListener('touchstart',onDown,{passive:false});
-  }
-}
-function qUiApplyDefaultCollapsed(prefs){
-  /* only seed when user has never set panel prefs */
-  if(prefs.panels && Object.keys(prefs.panels).length) return prefs;
-  var secondary=['graph3d','raws','filter','activity','gpu','qnight','addmem','ingest','igstatus','createzone','watched'];
-  prefs.panels=prefs.panels||{};
-  secondary.forEach(function(pid){prefs.panels[pid]=prefs.panels[pid]||{};prefs.panels[pid].collapsed=true;});
-  return prefs;
-}
-function qUiBootPanels(){
-  var prefs=qUiApplyDefaultCollapsed(qUiLoadPrefs());
-  /* seed local so first paint matches; user reset still clears */
-  if(!localStorage.getItem(Q_UI_PREF_KEY) && !localStorage.getItem('toolq_ui_user_reset_v1')){try{qUiSavePrefs(prefs)}catch(e){}}
-  qUiEnhanceCards();
-  qUiWireChrome();
-}
-
-
-
-qUiBootPanels();
-checkServers();setInterval(checkServers,10000);
-
-</script>
-</body>
-</html>'''
+# UI workbench cũ (_BROWSE_HTML + route /dashboard) đã gỡ bỏ 2026-08-19: UI duy nhất là UI/Qwen_html*.html serve qua _serve_ui_v7 tại /. 
 
 
 def _ensure_review_table(conn) -> None:
@@ -3445,8 +2511,8 @@ class Handler(BaseHTTPRequestHandler):
         }}
 
     def _serve_ui_v7(self) -> None:
-        """Serve newest Qwen_html_*.html (UI v7) — shared by /, /ui, /ui/v7."""
-        ui_v7_root = Path(__file__).resolve().parent.parent / "UI"
+        """Serve newest Qwen_html_*.html (UI v7) - shared by /, /ui, /ui/v7. Thu muc UI = toolQ_UI."""
+        ui_v7_root = Path(__file__).resolve().parent.parent / "toolQ_UI"
         try:
             ui_v7_files = sorted(
                 ui_v7_root.glob("Qwen_html_*.html"),
@@ -3470,25 +2536,11 @@ class Handler(BaseHTTPRequestHandler):
                 "error_name": "HOST_NOT_ALLOWED",
             })
             return
-        asset = {
-            "/assets/toolq-ui/tokens.css": ("tokens.css", "text/css; charset=utf-8"),
-            "/assets/toolq-ui/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
-            "/assets/toolq-ui/workbench.js": ("workbench.js", "application/javascript; charset=utf-8"),
-        }.get(path)
-        if asset:
-            file_name, content_type = asset
-            try:
-                raw = (_UI_ASSET_ROOT / file_name).read_bytes()
-            except FileNotFoundError:
-                self._send(404, {"ok": False, "error": "UI asset not found", "error_name": "UI_ASSET_NOT_FOUND"})
-                return
-            self._write_response(200, raw, content_type, {"Cache-Control": "no-cache"})
-            return
         if path in ("/", "/ui", "/ui/v7"):
             self._serve_ui_v7()
             return
-        if path == "/dashboard":
-            self._send_html(200, _BROWSE_HTML)
+        if path in ("/ask_pref", "/api/ask_pref"):
+            self._send(200, handle_ask_pref({}))
             return
         if path in ("/zones", "/ui/zones_page"):
             self._write_response(302, b"", "text/plain; charset=utf-8", {"Location": "/"})
@@ -3520,6 +2572,114 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"ok": False, "error": "not_found"})
 
+    def _ask_stream_local(self, body) -> None:
+        """Ask backend=local qua SSE: stream reasoning+content theo token,
+        idle-watchdog (huủy khi im lặng > CLM_ASK_LOCAL_IDLE_SEC giîy, mặc định 120).
+        urlopen(timeout=idle) đặt socket timeout cho MỔI lần read -> token mới reset đồng hồ."""
+        import json as _json
+        import os as _os
+        import socket as _sock
+        import time as _t
+        import urllib.request as _ur
+        from clm_lib.routes_read import ask_prepare
+        prep = ask_prepare(body)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def _emit(ev, data):
+            try:
+                self.wfile.write(("event: %s\ndata: %s\n\n" % (ev, _json.dumps(data, ensure_ascii=False))).encode("utf-8"))
+                self.wfile.flush()
+                return True
+            except Exception:
+                return False
+
+        if not prep.get("ok"):
+            _emit("error", {"error_name": prep.get("error_name"), "error": prep.get("error")})
+            _emit("done", {"ok": False})
+            return
+        if prep.get("result") == "no_context":
+            _emit("sources", {"sources": []})
+            _emit("done", {"ok": True, "result": "no_context", "note": prep.get("note")})
+            return
+        _emit("sources", {"sources": prep.get("sources") or []})
+        try:
+            idle_sec = int(_os.environ.get("CLM_ASK_LOCAL_IDLE_SEC") or 120)
+        except Exception:
+            idle_sec = 120
+        try:
+            # Thinking model an nhieu token vao reasoning -> noi budget de con cho tra loi.
+            max_tokens = int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)
+        except Exception:
+            max_tokens = 3072
+        payload = {"model": "qwen-local",
+                   "messages": [{"role": "system", "content": prep["sys_prompt"]},
+                             {"role": "user", "content": prep["user_prompt"]}],
+                   "temperature": 0.3, "max_tokens": max_tokens, "stream": True,
+                   "chat_template_kwargs": {"enable_thinking": True}}
+        req = _ur.Request("http://127.0.0.1:8088/v1/chat/completions",
+                           data=_json.dumps(payload).encode("utf-8"),
+                           headers={"Content-Type": "application/json"}, method="POST")
+        start = _t.perf_counter()
+        answer_chars = 0
+        reason_buf = []
+        try:
+            resp = _ur.urlopen(req, timeout=idle_sec)
+        except Exception as exc:
+            _emit("error", {"error_name": "QWEN_UNAVAILABLE",
+                            "error": "%s: %s" % (type(exc).__name__, exc),
+                            "hint": "Qwen :8088 chua chay hoac dang ban - bat GPU mode roi thu lai."})
+            _emit("done", {"ok": False})
+            return
+        try:
+            while True:
+                try:
+                    line = resp.readline()
+                except _sock.timeout:
+                    _emit("error", {"error_name": "ASK_LOCAL_IDLE_TIMEOUT",
+                                "error": "khong co token moi trong %ds - coi nhu treo, da huy." % idle_sec})
+                    break
+                if not line:
+                    break
+                s = line.decode("utf-8", "replace").strip()
+                if not s or not s.startswith("data:"):
+                    continue
+                data = s[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = _json.loads(data)
+                except Exception:
+                    continue
+                delta = ((obj.get("choices") or [{}])[0]).get("delta") or {}
+                rc = delta.get("reasoning_content")
+                ct = delta.get("content")
+                if rc:
+                    reason_buf.append(rc)
+                    if not _emit("reasoning", {"t": rc}):
+                        break
+                if ct:
+                    answer_chars += len(ct)
+                    if not _emit("answer", {"t": ct}):
+                        break
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if answer_chars == 0 and reason_buf:
+            _rc = "".join(reason_buf).strip()
+            if _rc:
+                _fb = "(model chua chot cau tra loi cuoi - phan suy luan):\n" + _rc[-1500:]
+                _emit("answer", {"t": _fb})
+                answer_chars = len(_fb)
+        _emit("done", {"ok": True, "result": "answer", "backend": "local",
+                       "model": "qwen-local", "answer_chars": answer_chars,
+                       "elapsed_ms": int((_t.perf_counter() - start) * 1000)})
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if not self._host_ok():
@@ -3546,6 +2706,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/graph3d", "/api/graph3d"):
                 self._send(200, handle_graph3d(body))
+                return
+            if path in ("/ask_stream", "/api/ask_stream"):
+                touch_interactive_gate("ask")
+                self._ask_stream_local(body)
                 return
             if path in ("/ask", "/api/ask"):
                 touch_interactive_gate("ask")
@@ -3586,6 +2750,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/qnight_backend", "/api/qnight_backend"):
                 self._send(200, handle_qnight_backend(body))
+                return
+            if path in ("/ask_pref", "/api/ask_pref"):
+                self._send(200, handle_ask_pref(body))
                 return
             if path in ("/review_ingest", "/api/review_ingest"):
                 self._send(200, handle_review_ingest(body))
