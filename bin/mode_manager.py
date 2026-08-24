@@ -313,7 +313,7 @@ def kill_llama(timeout: float = 8.0) -> bool:
     return bool(kill_llama_checked(timeout=timeout).get("ok"))
 
 
-def job_running() -> bool:
+def _job_running(*, cleanup_stale: bool) -> bool:
     """True if a QSleep/BM25 job holds the lock or an active lease (don't switch)."""
     qlock = LEDGER / "qsleep.lock"
     if qlock.exists():
@@ -329,10 +329,11 @@ def job_running() -> bool:
             _pid = 0
         if _pid > 0 and _proc_name(_pid):
             return True
-        try:
-            qlock.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if cleanup_stale:
+            try:
+                qlock.unlink(missing_ok=True)
+            except OSError:
+                pass
     leases = LEDGER / "cluster_leases"
     if leases.is_dir():
         now = time.time()
@@ -368,11 +369,22 @@ def job_running() -> bool:
             _bpid = 0
         if _bpid > 0 and _proc_name(_bpid):
             return True
-        try:
-            bm25.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if cleanup_stale:
+            try:
+                bm25.unlink(missing_ok=True)
+            except OSError:
+                pass
     return False
+
+
+def job_running_snapshot() -> bool:
+    """Pure read for status/reporting paths; never deletes ledger markers."""
+    return _job_running(cleanup_stale=False)
+
+
+def job_running() -> bool:
+    """Operational guard that also reclaims stale qsleep/BM25 PID markers."""
+    return _job_running(cleanup_stale=True)
 
 
 def start_llama_mode(mode: str) -> None:
@@ -502,6 +514,6 @@ if __name__ == "__main__":
     act = sys.argv[1] if len(sys.argv) > 1 else "status"
     if act == "status":
         print(json.dumps({"mode_state": read_mode(), "llama_alive": llama_alive(),
-                          "job_running": job_running()}, ensure_ascii=False))
+                          "job_running": job_running_snapshot()}, ensure_ascii=False))
     elif act == "set":
         print(json.dumps(set_mode(sys.argv[2], "cli"), ensure_ascii=False))

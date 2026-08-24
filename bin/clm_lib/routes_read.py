@@ -2625,7 +2625,7 @@ def handle_ops_mode_status(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "result": "mode_status", "state": _mm.read_mode(),
                 "llama": service, "llama_state": service.get("state"),
                 "llama_alive": service.get("state") == "ready",
-                "job_running": _mm.job_running()}
+                "job_running": _mm.job_running_snapshot()}
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
@@ -2820,7 +2820,7 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
         out["llama_state"] = _service.get("state")
         out["llama_alive"] = _service.get("state") == "ready"
         out["mode"] = _mm.read_mode().get("mode")
-        out["job_running"] = _mm.job_running()
+        out["job_running"] = _mm.job_running_snapshot()
     except Exception:
         pass
     out["qgen"] = _qgen_heartbeat(led)
@@ -2847,7 +2847,7 @@ def handle_qjobs_status(body):
         out["llama_state"] = _service.get("state")
         out["llama_alive"] = _service.get("state") == "ready"
         out["mode"] = _mm.read_mode().get("mode")
-        out["job_running"] = _mm.job_running()
+        out["job_running"] = _mm.job_running_snapshot()
     except Exception:
         pass
     return out
