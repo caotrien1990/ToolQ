@@ -2403,17 +2403,93 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _probe_local_service(port: int, path: str, timeout: float = 1.5) -> dict[str, Any]:
+        """Probe local HTTP without collapsing HTTP errors into transport errors.
+
+        A 503 is loading only when its bounded response body explicitly says
+        'Loading model'. This keeps overload/proxy 503 responses fail-closed.
+        """
         url = f"http://127.0.0.1:{port}{path}"
+        status: int | None = None
+        raw = ""
         try:
             with urlrequest.urlopen(url, timeout=timeout) as response:
                 raw = response.read(4096).decode("utf-8", errors="replace")
-                status = response.status
-            payload = json.loads(raw) if raw.strip() else {}
-            models = payload.get("data") if isinstance(payload, dict) else None
-            model = models[0].get("id", "") if isinstance(models, list) and models and isinstance(models[0], dict) else ""
-            return {"ok": 200 <= status < 300, "status": status, "model": model, "url": url}
+                status = int(response.status)
+        except urlerror.HTTPError as exc:
+            status = int(exc.code)
+            try:
+                raw = exc.read(4096).decode("utf-8", errors="replace")
+            except Exception:
+                raw = ""
+        except urlerror.URLError as exc:
+            return {
+                "ok": False,
+                "status": None,
+                "model": "",
+                "url": url,
+                "state": "down",
+                "loading": False,
+                "reason": "CONNECTION_ERROR",
+                "body_preview": "",
+                "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+            }
         except Exception as exc:
-            return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:120]}", "url": url}
+            return {
+                "ok": False,
+                "status": None,
+                "model": "",
+                "url": url,
+                "state": "unknown",
+                "loading": False,
+                "reason": "PROBE_ERROR",
+                "body_preview": "",
+                "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+            }
+
+        payload: dict[str, Any] = {}
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except json.JSONDecodeError:
+                if status is not None and 200 <= status < 300:
+                    preview = clean_space(raw)[:240]
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "model": "",
+                        "url": url,
+                        "state": "unknown",
+                        "loading": False,
+                        "reason": "INVALID_JSON",
+                        "body_preview": preview,
+                        "error": "HTTP success returned invalid JSON",
+                    }
+
+        models = payload.get("data")
+        model = models[0].get("id", "") if isinstance(models, list) and models and isinstance(models[0], dict) else ""
+        ok = status is not None and 200 <= status < 300
+        preview = clean_space(raw)[:240] if not ok else ""
+        loading = status == 503 and "loading model" in raw.casefold()
+        state = "loading" if loading else ("ready" if ok else "down")
+        reason = "LOADING_MODEL" if loading else ("READY" if ok else f"HTTP_{status}")
+        result: dict[str, Any] = {
+            "ok": ok,
+            "status": status,
+            "model": model,
+            "url": url,
+            "state": state,
+            "loading": loading,
+            "reason": reason,
+            "body_preview": preview,
+        }
+        if not ok:
+            detail: Any = payload.get("error")
+            if isinstance(detail, dict):
+                detail = detail.get("message") or detail.get("type")
+            result["error"] = clean_space(str(detail or preview or reason))[:120]
+        return result
 
     @staticmethod
     def _probe_gateway_health(port: int, timeout: float = 1.5) -> dict[str, Any]:
@@ -2471,6 +2547,48 @@ class Handler(BaseHTTPRequestHandler):
         # failed we do not even ask the gateway (it is down).
         qgen_gw = self._probe_gateway_health(8090)
         qwen_tile: dict[str, Any] = dict(qwen_local)
+        # For a local llama 503, HTTP text alone is not enough to trust ownership.
+        # Reuse the P1-A PID/start/model state machine; a foreign or unverifiable
+        # owner must never be presented as a harmless loading generation.
+        qwen_owner: dict[str, Any] = {}
+        try:
+            from mode_manager import llama_status as inspect_llama
+
+            qwen_owner = inspect_llama()
+        except Exception as exc:
+            qwen_tile["owner_probe_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+        owner_state = str(qwen_owner.get("state") or "")
+        local_state = str(qwen_local.get("state") or "")
+        if local_state == "loading":
+            if owner_state == "loading":
+                for key in (
+                    "pid",
+                    "generation",
+                    "process_name",
+                    "model_expected",
+                    "model_observed",
+                ):
+                    if qwen_owner.get(key) is not None:
+                        qwen_tile[key] = qwen_owner.get(key)
+                qwen_tile["reason"] = qwen_owner.get("reason") or "LOADING_MODEL"
+            else:
+                qwen_tile.update({
+                    "ok": False,
+                    "loading": False,
+                    "state": owner_state if owner_state in {"down", "foreign", "unknown"} else "unknown",
+                    "reason": qwen_owner.get("reason") or "LOADING_OWNER_UNVERIFIED",
+                    "error": qwen_owner.get("reason") or "loading owner could not be verified",
+                })
+        elif local_state == "ready" and owner_state == "ready":
+            for key in (
+                "pid",
+                "generation",
+                "process_name",
+                "model_expected",
+                "model_observed",
+            ):
+                if qwen_owner.get(key) is not None:
+                    qwen_tile[key] = qwen_owner.get(key)
         if qwen_local.get("ok"):
             # When the local port serves /v1/models (local Qwen OR cloud gateway),
             # only the cloud gateway also exposes /health with upstream_ok. Probe

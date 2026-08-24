@@ -1080,8 +1080,24 @@ TQ.api={
       const opt={method,headers:{'Content-Type':'application/json'},signal:ctl.signal};
       if(body!==undefined)opt.body=JSON.stringify(body);
       const r=await fetch(path,opt);
-      let j;try{j=await r.json()}catch(e){throw{error:'phản hồi không phải JSON (HTTP '+r.status+')',error_name:'BAD_RESPONSE'}}
-      if(!r.ok&&!j.ok)throw j;
+      const raw=await r.text();let j;let parseError=false;
+      try{j=raw.trim()?JSON.parse(raw):{}}
+      catch(e){parseError=true;j={ok:false,error:'phản hồi không phải JSON (HTTP '+r.status+')',error_name:'BAD_RESPONSE'}}
+      if(!j||typeof j!=='object'||Array.isArray(j))j={ok:r.ok,value:j};
+      j.http_status=r.status;
+      const preview=raw.replace(/\s+/g,' ').trim().slice(0,240);
+      const loading=r.status===503&&/loading model/i.test(raw);
+      if(!r.ok||parseError)j.body_preview=preview;
+      if(loading){
+        j.ok=false;j.state='loading';j.loading=true;j.reason='LOADING_MODEL';j.error_name='MODEL_LOADING';
+        if(!j.error||typeof j.error!=='string')j.error='Loading model';
+      }else if(!r.ok){
+        j.ok=false;j.state=j.state||'down';j.loading=false;j.reason=j.reason||('HTTP_'+r.status);
+        if(!j.error_name)j.error_name='HTTP_'+r.status;
+        if(j.error&&typeof j.error==='object')j.error=j.error.message||j.error.type||preview||('HTTP '+r.status);
+        if(!j.error)j.error=preview||('HTTP '+r.status);
+      }
+      if(parseError||!r.ok)throw j;
       return j;
     }catch(e){
       if(e&&e.name==='AbortError'){ if(extSignal&&extSignal.aborted)throw{error:'đã dừng',error_name:'ABORTED'}; throw{error:'hết thời gian chờ ('+(timeoutMs/1000)+'s)',error_name:'TIMEOUT'}; }
@@ -1093,7 +1109,9 @@ TQ.api={
   err(e){
     if(!e)return 'lỗi không xác định';
     if(typeof e==='string')return e;
+    if(e.error&&typeof e.error==='object'&&e.error.message)return (e.error_name?e.error_name+': ':'')+e.error.message;
     if(typeof e.error==='string'&&e.error)return (e.error_name?e.error_name+': ':'')+e.error;
+    if(typeof e.body_preview==='string'&&e.body_preview)return (e.error_name?e.error_name+': ':'')+e.body_preview;
     if(typeof e.message==='string'&&e.message)return e.message;
     try{return String(e)}catch(_){return 'lỗi không xác định'}
   }
@@ -2636,31 +2654,38 @@ async function refreshServices(silent){
     const r=await TQ.api.get('/service_health');
     TQ.svc=r;
     const sv=r.services||{};const keys=Object.keys(sv);
+    const isLoading=s=>!!(s&&(s.state==='loading'||s.loading===true));
     const ok=keys.filter(k=>sv[k]&&sv[k].ok).length;
-    const chipTxt=$('#svcTxt');if(chipTxt)chipTxt.textContent=ok+'/'+keys.length+' dịch vụ';
+    const loadingKeys=keys.filter(k=>isLoading(sv[k]));
+    const summary=ok+'/'+keys.length+' dịch vụ'+(loadingKeys.length?' · '+loadingKeys.length+' đang nạp':'');
+    const chipTxt=$('#svcTxt');if(chipTxt)chipTxt.textContent=summary;
     const chipDot=$('#svcChip .dot');if(chipDot)chipDot.className='dot '+(ok===keys.length?'ok':'wr');
-    const ovTxt=$('#ovSvcTxt');if(ovTxt)ovTxt.textContent=ok+'/'+keys.length+' dịch vụ';
+    const ovTxt=$('#ovSvcTxt');if(ovTxt)ovTxt.textContent=summary;
     const ovDot=$('#ovSvcChip .dot');if(ovDot)ovDot.className='dot '+(ok===keys.length?'ok':'wr');
-    const mc=$('#svcModelChip');if(mc)mc.textContent=ok+'/'+keys.length+' dịch vụ up';
+    const mc=$('#svcModelChip');if(mc)mc.textContent=summary;
     const al=$('#ovAlerts');
-    if(al){const downs=keys.filter(k=>!(sv[k]&&sv[k].ok));
-      al.innerHTML=downs.length?downs.map(k=>{const s=sv[k]||{};const isUp=(s.upstream_ok===false);
-        return '<div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><i class="dot wr"></i><h3>'+(isUp?'Upstream '+esc(k)+' lỗi':'Dịch vụ '+esc(k)+' đang lỗi')+'</h3><span class="tag amb" style="margin-left:auto">'+esc(String(s.error||'down').slice(0,48))+'</span></div>'}).join(''):'<div style="display:flex;align-items:center;gap:9px"><i class="dot ok"></i><h3>Tất cả dịch vụ ổn định</h3></div>';}
+    if(al){const abnormal=keys.filter(k=>!(sv[k]&&sv[k].ok));
+      al.innerHTML=abnormal.length?abnormal.map(k=>{const s=sv[k]||{};const loading=isLoading(s);const isUp=(s.upstream_ok===false);
+        const title=loading?'Model '+esc(k)+' đang nạp':(isUp?'Upstream '+esc(k)+' lỗi':'Dịch vụ '+esc(k)+' đang lỗi');
+        const detail=loading?('Loading model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')):String(s.error||s.reason||'down').slice(0,48);
+        return '<div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><i class="dot wr"></i><h3>'+title+'</h3><span class="tag amb" style="margin-left:auto">'+esc(detail)+'</span></div>'}).join(''):'<div style="display:flex;align-items:center;gap:9px"><i class="dot ok"></i><h3>Tất cả dịch vụ ổn định</h3></div>';}
     const rn=$('#ovRerankNote');const rr=sv.reranker;
-    if(rn){rn.textContent=rr&&rr.ok?'ổn định':'chậm/lỗi';rn.style.color=rr&&rr.ok?'var(--acc)':'var(--amb)'}
+    if(rn){rn.textContent=isLoading(rr)?'đang nạp':(rr&&rr.ok?'ổn định':'chậm/lỗi');rn.style.color=rr&&rr.ok?'var(--acc)':'var(--amb)'}
     const ml=$('#modelLoad');
-    if(ml){ml.innerHTML=keys.map(k=>{const s=sv[k]||{};
+    if(ml){ml.innerHTML=keys.map(k=>{const s=sv[k]||{};const loading=isLoading(s);
       const split=(k==='qwen'||k==='qgen')&&s.upstream_ok!==undefined&&s.upstream_ok!==null;
-      const status=split?(s.ok?'Local: chạy · Upstream: ổn':'Local: chạy · Upstream: lỗi'):(s.ok?'up':'down');
-      return '<div><div style="display:flex;justify-content:space-between;margin-bottom:5px"><span>'+esc(k)+'</span><span class="tag '+(s.ok?'blu':'red')+'">'+esc(status)+'</span></div><div class="bar"><div class="fill'+(s.ok?'':' amb')+'" style="width:'+(s.ok?'100':'8')+'%"></div></div></div>'}).join('')}
+      const status=loading?'Đang nạp model':(split?(s.ok?'Local: chạy · Upstream: ổn':'Local: chạy · Upstream: lỗi'):(s.ok?'up':'down'));
+      const tagClass=s.ok?'blu':(loading?'amb':'red');const width=s.ok?'100':(loading?'45':'8');
+      return '<div><div style="display:flex;justify-content:space-between;margin-bottom:5px"><span>'+esc(k)+'</span><span class="tag '+tagClass+'">'+esc(status)+'</span></div><div class="bar"><div class="fill'+(s.ok?'':' amb')+'" style="width:'+width+'%"></div></div></div>'}).join('')}
     // bảng chẩn đoán
     const tb=$('#diagSvc');
-    if(tb){tb.innerHTML=keys.map(k=>{const s=sv[k]||{};
-      const cell=s.ok?('<span>'+(s.model?esc(s.model):'up')+'</span>')
+    if(tb){tb.innerHTML=keys.map(k=>{const s=sv[k]||{};const loading=isLoading(s);
+      const cell=loading?('<span style="color:var(--amb)">Đang nạp model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')+'</span>')
+        :(s.ok?('<span>'+(s.model?esc(s.model):'up')+'</span>')
         :((s.upstream_ok===false)?'<span style="color:var(--amb)">Local: chạy · Upstream: lỗi'+(s.error?' — '+esc(String(s.error).slice(0,40)):'')+'</span>'
-        :(s.error?'<span style="color:var(--red)">'+esc(String(s.error).slice(0,60))+'</span>':'down'));
+        :(s.error?'<span style="color:var(--red)">'+esc(String(s.error).slice(0,60))+'</span>':'down')));
       return '<tr><td><i class="dot '+(s.ok?'ok':'wr')+'" style="display:inline-block;margin-right:8px"></i>'+esc(k)+'</td><td style="text-align:right">'+cell+'</td></tr>'}).join('')}
-    if(!silent)toast('Đã làm mới: '+ok+'/'+keys.length+' dịch vụ hoạt động',ok===keys.length?'ok':'wr');
+    if(!silent)toast('Đã làm mới: '+summary,ok===keys.length?'ok':'wr');
     return r;
   }catch(e){
     if(!silent)toast('Không kiểm tra được dịch vụ: '+TQ.api.err(e),'err');

@@ -26,10 +26,18 @@ def test_only_low_mode_is_registered():
 
 
 def test_ui_has_no_mid_or_full_controls():
-    source = (BIN / "clm_librarian_api.py").read_text(encoding="utf-8")
+    ui_root = ROOT / "toolQ_UI"
+    files = sorted(
+        ui_root.glob("Qwen_html_*.html"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    assert files, "live UI asset missing"
+    source = files[0].read_text(encoding="utf-8")
     assert "setMode('mid')" not in source
     assert "setMode('full')" not in source
-    assert "LOW only · Mid/Full locked" in source
+    assert 'data-mode="mid"' not in source
+    assert 'data-mode="full"' not in source
 
 
 def test_qagent_launcher_uses_known_pythonw():
