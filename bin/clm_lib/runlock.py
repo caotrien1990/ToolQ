@@ -20,6 +20,21 @@ import time
 
 STALE_AFTER_S = 30 * 60  # matches the qnight .running orphan TTL
 
+# Q-PERF 2026-08-25: grace them cho muc thu hoi hung-lock ben duoi, de runner
+# dung sat ngan ngach (folder_watcher RUN_MAX_SEC=1800s bang dung
+# STALE_AFTER_S) co thoi gian thoat sach sau khi het budget. Ghi de boi env
+# CLM_RECLAIM_GRACE_S khi can tinh theo runner.
+_RECLAIM_GRACE_S = 300
+_TASKKILL_EXE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                             "System32", "taskkill.exe")
+
+
+def _reclaim_grace_s() -> int:
+    try:
+        return max(0, int(os.environ.get("CLM_RECLAIM_GRACE_S", str(_RECLAIM_GRACE_S))))
+    except (TypeError, ValueError):
+        return _RECLAIM_GRACE_S
+
 # Anchored under the ToolQ root (bin/clm_lib/ -> ToolQ/locks/), NOT %TEMP%:
 # scheduled tasks run under different accounts/elevation whose TEMP dirs
 # differ, which would give each spawner its own invisible lockfile.
@@ -35,10 +50,85 @@ def _lock_path(name: str) -> str:
     return os.path.join(_LOCK_DIR, f"q_runlock_{name}.lock")
 
 
-def _audit(name: str, action: str) -> None:
-    """One line per lock decision — evidence trail for overlap debugging."""
+AUDIT_MAX_BYTES = 4 * 1024 * 1024   # Fix-Z2: 0 = tat rotation
+AUDIT_BACKUPS = 2                   # 4 MB x 3 = toi da ~12 MB
+
+
+def _rotate_audit(path: str) -> bool:
+    """Xoay runlock_audit.log khi vuot AUDIT_MAX_BYTES.
+
+    Best-effort, co lock cheo tien trinh (<path>.rotate.lock) giong
+    _rotate_log() cua clm_qnight_common va _rotate_manifest() cua
+    lease_manager: 4 runner co the goi _audit() dong thoi.
+    """
+    if AUDIT_MAX_BYTES < 1 or AUDIT_BACKUPS < 1:
+        return False
     try:
-        with open(os.path.join(_LOCK_DIR, "runlock_audit.log"), "a", encoding="utf-8") as fh:
+        if not os.path.exists(path) or os.path.getsize(path) < AUDIT_MAX_BYTES:
+            return False
+    except OSError:
+        return False
+    lock_path = path + ".rotate.lock"
+    lock_fd = None
+    try:
+        try:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            # lock cu hon 60s = chu so huu chet giua duong -> thu hoi
+            try:
+                if time.time() - os.path.getmtime(lock_path) <= 60:
+                    return False
+                os.unlink(lock_path)
+                lock_fd = os.open(lock_path,
+                                  os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except (FileExistsError, OSError):
+                return False
+        # kiem tra lai SAU khi co lock: tien trinh khac co the vua xoay xong
+        try:
+            if (not os.path.exists(path)
+                    or os.path.getsize(path) < AUDIT_MAX_BYTES):
+                return False
+        except OSError:
+            return False
+        try:
+            os.unlink(f"{path}.{AUDIT_BACKUPS}")
+        except FileNotFoundError:
+            pass
+        for index in range(AUDIT_BACKUPS - 1, 0, -1):
+            source = f"{path}.{index}"
+            if os.path.exists(source):
+                os.replace(source, f"{path}.{index + 1}")
+        os.replace(path, f"{path}.1")
+        return True
+    except OSError:
+        return False
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+
+
+def _audit(name: str, action: str) -> None:
+    """One line per lock decision — evidence trail for overlap debugging.
+
+    Fix-Z2 2026-08-21: co tran. Truoc day day la append-only THUAN, khong ai
+    xoay -> 3.8 MB / 28.615 dong va tang mai tren o D: (HDD). Xoay TRUOC khi
+    ghi nen dong vua ghi luon nam nguyen trong file hien tai. Xoay that bai
+    KHONG duoc chan duong ghi (audit la best-effort).
+    """
+    path = os.path.join(_LOCK_DIR, "runlock_audit.log")
+    try:
+        _rotate_audit(path)
+    except Exception:
+        pass
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
                      f"exe={sys.executable} name={name} {action}\n")
     except OSError:
@@ -79,18 +169,158 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str
     path = _lock_path(name)
     try:
         if os.path.exists(path):
-            age = time.time() - os.path.getmtime(path)
+            # Fix-ZC 2026-08-21: khoa BIEN MAT giua cac buoc kiem tra la BINH
+            # THUONG, khong phai loi. Su co that (locks/runlock_audit.log):
+            #   22:28:05 pid=45540 name=folder_watcher RECLAIM dead-lock pid=18488
+            #   22:28:05 pid=45540 name=folder_watcher FAIL-OPEN FileNotFoundError
+            # atexit _release() cua chu cu 18488 chay DUNG khe giua _audit(RECLAIM)
+            # va os.unlink() duoi day. unlink nem FileNotFoundError -> roi vao
+            # `except OSError` -> FAIL-OPEN tra ve path NHUNG khong tao lockfile va
+            # khong dang ky atexit. locks/ trong tron, nen luot 22:38:01 ACQUIRED tu
+            # nhien: HAI clm_folder_watcher.py cung song, do duoc bang hai ket noi
+            # ESTABLISHED tới :8088 - dung cai song song bi cam.
+            #
+            # unlink/getmtime nem FileNotFoundError nghia la khoa da di - dung y
+            # muon - nen di tiep va tao khoa moi. Loi THAT (PermissionError...) van
+            # fail open nhu cu.
             try:
-                with open(path, encoding="utf-8") as fh:
-                    lock_pid = int(fh.read().split("|", 1)[0])
-            except (OSError, ValueError):
-                lock_pid = 0
-            if _pid_alive(lock_pid):
-                _audit(name, f"SKIP live-lock pid={lock_pid} age={int(age)}s")
-                return None
-            if age < stale_after_s:
-                _audit(name, f"RECLAIM dead-lock pid={lock_pid} age={int(age)}s")
-            os.unlink(path)
+                age = time.time() - os.path.getmtime(path)
+                lock_epoch = None
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        _parts = fh.read().split("|", 1)
+                        lock_pid = int(_parts[0])
+                except (OSError, ValueError):
+                    lock_pid = 0
+                else:
+                    # Round-4 review: dinh dang cu "<pid>" khong co epoch KHONG
+                    # duoc lam mat lock_pid (IndexError truoc day ghi đe thanh 0,
+                    # sai lech audit + pha vo so khop victim). Thieu epoch -> chi
+                    # dat lock_epoch=None, van nhan dien dung chu so huu.
+                    if len(_parts) > 1:
+                        try:
+                            lock_epoch = int(_parts[1])
+                        except ValueError:
+                            lock_epoch = None
+                if _pid_alive(lock_pid):
+                    # Q-PERF 2026-08-25 (su co 10:31-14:44): holder CON SONG nhung
+                    # TREO (pid=19136 chi con 164KB RAM sau khi llama :8088 wedge)
+                    # thi branch nay truoc day SKIP vo dieu kien -> chan toan bo
+                    # qnight/qsleep 4 tieng. Docstring dau file da cam ket "stale
+                    # khi mtime cu hon STALE_AFTER_S" nhung code short-circuit
+                    # pid-first khong bao gio den duoc.
+                    # V2 sau review: chi thu hoi khi nghiem ngat thoa man; kill co
+                    # xac minh (cho chet that roi moi unlink); audit ket qua that;
+                    # guard self-PID; POSIX than trong (khong unlink khi con song).
+                    if age <= stale_after_s + _reclaim_grace_s():
+                        _audit(name, f"SKIP live-lock pid={lock_pid} age={int(age)}s")
+                        return None
+                    if lock_pid == os.getpid():
+                        _audit(name, f"SKIP self-lock pid={lock_pid}")
+                        return None
+                    if os.name != "nt":
+                        # Chua co kill co xac minh tren POSIX: than trong, khong
+                        # reclaim khi holder con song (neu tranh chap double-run).
+                        _audit(name, f"SKIP live-lock posix pid={lock_pid} age={int(age)}s")
+                        return None
+
+                    def _still_victim():
+                        # V3: so KHOP ca pid + epoch (token yeu chong PID reuse);
+                        # tra True (van la nan nhan) / False (da doi chu) / None
+                        # (khong doc duoc - khong chac chan).
+                        try:
+                            with open(path, encoding="utf-8") as fh:
+                                parts = fh.read().split("|", 1)
+                                same_pid = int(parts[0]) == lock_pid
+                                same_epoch = (lock_epoch is None or
+                                              (len(parts) > 1 and
+                                               parts[1].strip() == str(lock_epoch)))
+                                return same_pid and same_epoch
+                        except (OSError, ValueError, IndexError):
+                            return None
+
+                    state = _still_victim()
+                    if state is None:
+                        # Khong doc duoc lock de xac minh -> khong du tin de kill.
+                        _audit(name, "RECLAIM-ABORT verify-read-failed")
+                        return None
+                    if state is False:
+                        # Lock doi chu TRUOC KHI kill (PID reuse/runner moi):
+                        # khong kill, khong unlink.
+                        _audit(name, "SKIP replaced-before-kill pid={}".format(lock_pid))
+                        return None
+                    _audit(name, f"RECLAIM hung-lock begin pid={lock_pid} age={int(age)}s reclaim_reason=ttl_expired")
+                    try:
+                        result = subprocess.run(
+                            [_TASKKILL_EXE, "/PID", str(lock_pid), "/F"],
+                            capture_output=True, timeout=10,
+                        )
+                        kill_rc = result.returncode
+                    except Exception as exc:
+                        _audit(name, f"RECLAIM-ABORT kill-spawn-failed {type(exc).__name__}")
+                        return None
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and _pid_alive(lock_pid):
+                        time.sleep(0.5)
+                    if _pid_alive(lock_pid):
+                        _audit(name, f"RECLAIM-ABORT kill-rc={kill_rc} still-alive pid={lock_pid}")
+                        return None
+                    state = _still_victim()
+                    if state is False:
+                        # Fix bug V2 (2.1): lock da DOI CHU sau khi kill -> tuyet
+                        # doi khong unlink lock cua runner khac; chu moi dang giu.
+                        _audit(name, "SKIP replaced-mid-reclaim")
+                        return None
+                    # state None = bien mat hoac khong doc duoc -> KHONG unlink mu,
+                    # nhay thang buoc O_EXCL ben duoi quyet dinh quyen so huu.
+                    may_unlink = state is True
+                    if not may_unlink:
+                        # Lock da bien mat o buoc xac minh -> nhay thang buoc
+                        # O_EXCL ben duoi quyet dinh quyen so huu, khong unlink mu.
+                        _audit(name, "VANISHED lock gone before-unlink")
+                    else:
+                        try:
+                            os.unlink(path)
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            _audit(name, f"RECLAIM-ABORT unlink-failed {type(exc).__name__}")
+                            return None
+                else:
+                    # Q-PERF: audit CA truong hop dead-lock (truoc day im lang khi
+                    # age >= stale_after_s).
+                    if age < stale_after_s:
+                        _audit(name, f"RECLAIM dead-lock pid={lock_pid} age={int(age)}s reclaim_reason=dead_pid")
+                    else:
+                        _audit(name, f"RECLAIM dead-lock-stale pid={lock_pid} age={int(age)}s reclaim_reason=dead_pid")
+                    # V4 (round-5 review): PID reuse cung xay duoc tren NHANH DEAD.
+                    # Chu cu chet khong co nghia file an toan: giua _pid_alive() va
+                    # unlink(), OS co the cap lai dung PID do cho runner moi va no
+                    # ghi lock "pid|epoch_moi". Chi so khop PID là KHONG DU - phai
+                    # khop ca epoch (lock cu thieu epoch -> bat ky lock moi co
+                    # epochdeu bi phát hiện thay thế). Khong doc duoc (OSError/
+                    # ValueError) => lock rac khong chu hop le, cho unlink dọn dẹp.
+                    try:
+                        with open(path, encoding="utf-8") as fh:
+                            parts = fh.read().split("|", 1)
+                            cur_pid = int(parts[0])
+                            cur_epoch = int(parts[1]) if len(parts) > 1 else None
+                    except FileNotFoundError:
+                        pass  # đã biến mất -> bước O_EXCL bên dưới quyết định
+                    except (OSError, ValueError):
+                        cur_pid, cur_epoch = lock_pid, lock_epoch  # lock rác
+                    else:
+                        # So sanh TRUC TIEP ke ca None: legacy (None) khac voi
+                        # writer moi co epoch so -> phai bi coi la thay the.
+                        if cur_pid != lock_pid or cur_epoch != lock_epoch:
+                            _audit(name, f"SKIP dead-lock replaced pid={cur_pid}")
+                            return None
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+            except FileNotFoundError:
+                _audit(name, "VANISHED lock released mid-check")
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with os.fdopen(fd, "w") as fh:
             fh.write(f"{os.getpid()}|{int(time.time())}")
@@ -112,3 +342,114 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str
     atexit.register(_release)
     _audit(name, "ACQUIRED")
     return path
+
+
+# Fix-O 2026-08-21: hai HE KHOA khong thay nhau -> "tuan tu" chi dung ben trong
+# qnight. Do that: p5_embed pass 20260821T00:34 bao errors=15 'database is locked'.
+#   - qnight (p1..p5) dung JOB_FLAGS = qsleep/ledger/<job>.running, kiem qua
+#     clm_qnight_common.other_job_running();
+#   - clm_folder_watcher.py / clm_librarian_vector.py dung runlock nay
+#     (ToolQ/locks/q_runlock_<name>.lock).
+# Watcher la scheduled task RIENG (ClaudeMemLibrarianFolderWatch, rep=PT10M),
+# KHONG phai mot phase cua seq, nen no chay chen vao giua bat ky phase nao. Hai
+# ben deu tin la minh doc quyen writer va ca hai deu dung.
+# Cau tra loi khong phai them lock thu ba, ma la mot cai CAU: moi ben tra loi
+# duoc "ben kia dang chay khong?" trong CUNG mot ham.
+# Fix-U 2026-08-21: them "bm25.running". Neu thieu, cai CAU nay van mu mot ben:
+# watcher khong thay mot lan /ops_bm25 dang chay, nen van chen vao librarian.db.
+_QNIGHT_JOB_FLAGS = ("metadata.running", "dedup.running", "rerank.running",
+                     "purge.running", "embed.running", "bm25.running")
+
+
+def _ledger_dir() -> str:
+    """qsleep/ledger, anh theo ToolQ root nhu _LOCK_DIR (bin/clm_lib -> ToolQ)."""
+    return os.path.join(os.path.dirname(_LOCK_DIR), "qsleep", "ledger")
+
+
+def _flag_owner_pid(path: str) -> int | None:
+    """PID chu so huu mot *.running. Flag moi la JSON; flag cu chi co timestamp."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if raw.startswith("{"):
+        try:
+            import json
+            value = json.loads(raw).get("pid")
+            return int(value) if value is not None else None
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def qnight_phase_running(stale_after_s: int = STALE_AFTER_S) -> str | None:
+    """Ten phase qnight dang chay that, hoac None.
+
+    Doc JOB_FLAGS truc tiep thay vi import clm_qnight_common: module do nam
+    ngoai sys.path cua bin/ va tu no lai import nguoc lai day. Cung mot giao
+    thuc: pid con song = busy; pid da chet = orphan, bo qua NGAY; flag khong co
+    pid thi chi con moc mtime.
+    """
+    ledger = _ledger_dir()
+    me = os.getpid()
+    now = time.time()
+    for flag in _QNIGHT_JOB_FLAGS:
+        path = os.path.join(ledger, flag)
+        if not os.path.exists(path):
+            continue
+        pid = _flag_owner_pid(path)
+        if pid == me:
+            continue
+        if pid is not None:
+            if not _pid_alive(pid):
+                continue
+            return "%s (pid=%d)" % (flag[:-8], pid)
+        try:
+            if now - os.path.getmtime(path) <= stale_after_s:
+                return "%s (no pid, fresh)" % flag[:-8]
+        except OSError:
+            continue
+    return None
+
+
+def foreign_writer_running(self_name: str,
+                           stale_after_s: int = STALE_AFTER_S) -> str | None:
+    """Writer nao dang giu librarian.db ma KHONG phai self_name, hoac None.
+
+    Quet ca hai he: runlock (folder_watcher / vector / distill / capture) VA
+    JOB_FLAGS cua qnight. Day la ham duy nhat can goi de biet "co ai dang ghi
+    khong" - moi ben chi phai biet ten cua chinh minh.
+    """
+    # Fix-ZT 2026-08-22 (root cause "database is locked" luc 17:43/17:53): danh sach
+    # nay THIEU "folder_watcher_purge". Do that tu locks/runlock_audit.log:
+    #   17:28:01 pid=61472 name=folder_watcher_purge ACQUIRED
+    #   17:56:57 pid=61472 name=folder_watcher       ACQUIRED
+    # Giua hai moc do la 28 phut pid 61472 DANG GHI librarian.db duoi ten purge
+    # (run_maintenance_purges mo connection rieng, PRAGMA foreign_keys=ON, commit).
+    # Vi purge khong co trong danh sach, foreign_writer_running() tra None ->
+    # distill/vector tuong DB ranh, chay ensure_schema() (DDL: ALTER TABLE +
+    # CREATE INDEX + INSERT schema_versions) va no nem sqlite3.OperationalError:
+    # database is locked THAY VI nhuong sach bang skipped_overlap. Ket qua: hai luot
+    # distill 17:43 va 17:53 chet bang traceback, khong distill gi ca.
+    # busy_timeout=30000 khong cuu duoc vi mot pass purge dai hon 30 giay.
+    for name in ("folder_watcher", "folder_watcher_purge", "vector", "distill", "capture"):
+        if name == self_name:
+            continue
+        path = _lock_path(name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                pid = int(fh.read().split("|", 1)[0])
+        except (OSError, ValueError):
+            continue
+        if pid == os.getpid():
+            continue
+        if _pid_alive(pid):
+            return "%s (pid=%d)" % (name, pid)
+    if self_name not in _QNIGHT_JOB_FLAGS and not self_name.endswith(".running"):
+        phase = qnight_phase_running(stale_after_s)
+        if phase is not None:
+            return "qnight phase %s" % phase
+    return None
