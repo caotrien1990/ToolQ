@@ -25,11 +25,13 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import (  # noqa: E402
     DEFAULT_DB,
     DEFAULT_URL,
     LEDGER,
     QNightJob,
+    QNightYielded,
     commit_warehouse_scan,
     other_job_running,
     plan_warehouse_scan,
@@ -48,19 +50,14 @@ def jaccard(a, b):
 
 
 def llm_same(url, pa, pb, timeout=120):
+    require_local("dedup", url_override=url)
     prompt = ("Two memory notes. Do they state the SAME fact (just reworded)? Reply ONLY YES or NO.\n"
               "A: %s\nB: %s" % ((pa or "")[:500], (pb or "")[:500]))
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
-    backend = os.environ.get("QNIGHT_BACKEND", "local").strip().lower()
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": 512, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if backend in ("api", "cli"):
-        headers["X-QGen-Backend"] = backend
-        headers["X-QGen-Target"] = "qnight"
-    if backend != "api" and model != "q":
-        headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")
     _attempts = 5
     txt = None
@@ -332,16 +329,27 @@ def main():
         print(json.dumps(_finish_scan_result(result, scan, committed), ensure_ascii=False))
         return
     job = QNightJob("dedup", db=args.db)
+    yielded_to = None
     try:
         result = job.run_clusters(
             sorted(clusters.keys()),
             make_process_fn(args.model_url, clusters, args.no_llm, job),
             track_processed=False,
         )
+    except QNightYielded as y:
+        # Fix-Y 2026-08-21: nhuong luot SAU khi da claim (guard #1 chay truoc
+        # build_clusters nen cua so dua rat rong). Khong goi cleanup o day - de
+        # `finally` lam mot lan duy nhat; ok=False khien commit_warehouse_scan()
+        # bo qua nen cursor KHONG bi day, window nay se duoc quet lai lan sau.
+        yielded_to = y.racer
+        result = {"ok": False, "skipped": "job_running:%s" % y.racer,
+                  "race_lost_after_claim": True, "incomplete": True,
+                  "merges": 0, "candidates": 0}
     finally:
         job.cleanup(release_after=args.release_after)
-    committed = commit_warehouse_scan(scan, result)
-    result["merges"] = int(result.get("candidates", 0))
+    committed = False if yielded_to else commit_warehouse_scan(scan, result)
+    if not yielded_to:
+        result["merges"] = int(result.get("candidates", 0))
     print(json.dumps(_finish_scan_result(result, scan, committed), ensure_ascii=False))
 
 

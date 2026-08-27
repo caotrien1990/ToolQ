@@ -19,6 +19,7 @@ try:
 except Exception:
     mm = None
 from clm_qnight_runner import _run_capture_tree
+from _qbackend_shim import require_local  # noqa: E402
 
 LED = HOME / "qsleep" / "ledger"
 LOCK = LED / "qnight_resident.lock"
@@ -248,26 +249,10 @@ def run_qnight_low(with_qsleep=False):
         cmd += ["--qsleep-max", str(QSLEEP_MAX)]
     else:
         cmd += ["--skip-qsleep", "--qsleep-max", "0"]
-    # 2026-07-17: honor qnight_backend.json (local/api/cli) so the auto-on-ingest
-    # resident dispatches each round to the cloud gen gateway (:8090) when Anh
-    # picks api/cli, exactly like the manual QNight launcher and idle_watcher.
+    require_local("qnight")
     env = dict(os.environ)
-    try:
-        _b = json.loads((LED / "qnight_backend.json").read_text(encoding="utf-8"))
-        if _b.get("backend") in ("api", "cli"):
-            env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
-            env["QSLEEP_DISTILL_BACKEND"] = _b.get("backend")
-            # Doc model tu chinh qnight_backend.json (nguon chuan), khong qua qgen_backend.
-            model = str(_b.get("model") or "").strip() if isinstance(_b, dict) else ""
-            env["QNIGHT_MODEL"] = model
-            env["QNIGHT_BACKEND"] = str(_b.get("backend"))
-            env["QSLEEP_DISTILL_MODEL"] = model
-            # QSLEEP_AUDIT_MODEL is intentionally NOT forced to the QNight model here:
-            # the runner's _resolve_distill_env routes audit to the QSleep model
-            # (qsleep_backend.json, e.g. deepseek-v4-pro) so raw distill stays on flash
-            # and only the audit quality-gate pays for pro.
-    except Exception:
-        pass
+    env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
+    env["QSLEEP_DISTILL_BACKEND"] = "local"
     # Capture only bounded tails while preserving the runner return code.
     _pass_id = time.strftime("%Y%m%dT%H%M%S")
     _t0 = time.time()
@@ -289,33 +274,9 @@ def run_qnight_low(with_qsleep=False):
 
 
 def _recover_gen_circuit():
-    """LTNAI auth blips trip the gen circuit (reason=auth), which does NOT self-close,
-    so distill would stay 503 until the 15-min QAgentWatchdog resets it. Give EVERY pass
-    a fresh circuit: when it is auth-open, optimistically reset + probe once. Best-effort;
-    a probe failure never blocks the pass (the pass is resilient to phase failures)."""
-    import urllib.request
-    try:
-        h = json.loads(urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=6).read())
-        cb = h.get("circuit") or {}
-        if not (cb.get("state") == "open" and cb.get("reason") == "auth"):
-            return
-    except Exception:
-        return
-    try:
-        urllib.request.urlopen(urllib.request.Request(
-            "http://127.0.0.1:8092/api/v2/circuit/reset", data=b"{}",
-            headers={"Content-Type": "application/json"}), timeout=8).read()
-    except Exception:
-        return
-    try:
-        body = json.dumps({"model": "deepseek/deepseek-v4-flash", "reasoning_effort": "none",
-                           "max_tokens": 16, "messages": [{"role": "user", "content": "ping"}]}).encode()
-        urllib.request.urlopen(urllib.request.Request(
-            "http://127.0.0.1:8090/v1/chat/completions", data=body,
-            headers={"Content-Type": "application/json"}), timeout=20).read()
-        _log("gen circuit was auth-open; probe OK -> reset (per-pass auto-recover)")
-    except Exception:
-        pass
+    """Gen-gateway circuit reset is a cloud path. Pipeline stays local; no-op."""
+    require_local("qnight")
+    return
 
 
 def _run_post_dedup():

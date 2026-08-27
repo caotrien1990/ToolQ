@@ -25,6 +25,7 @@ LOG_FILE = LED / 'model_sync_watchdog.log'
 
 sys.path.insert(0, str(HOME))
 from q_agent.config import ConfigStore
+from _qbackend_shim import require_local  # noqa: E402
 
 QNIGHT_BACKEND = LED / 'qnight_backend.json'
 QSLEEP_BACKEND = LED / 'qsleep_backend.json'
@@ -73,6 +74,7 @@ def _sync_store(cfg_file, scope, model, actions):
 
 
 def _sync_slot(src_file, marker_file, cfg_file, slot, actions):
+    require_local("model_sync", target=slot)
     src = _read_json(src_file)
     backend = str(src.get('backend') or '').strip().lower()
     model = str(src.get('model') or '').strip()

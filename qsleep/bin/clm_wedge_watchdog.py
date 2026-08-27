@@ -7,10 +7,12 @@ import json, os, sys, time, urllib.request
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(HOME / "bin"))
 import mode_manager as mm
+from _qbackend_shim import require_local  # noqa: E402
 
-URL = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8088/v1/chat/completions")
+URL = "http://127.0.0.1:8088/v1/chat/completions"
 LOG = HOME / "qsleep" / "ledger" / "wedge_watchdog.log"
 POLL = 60
 PING_TIMEOUT = 25
@@ -30,6 +32,7 @@ def _log(msg):
 
 
 def ping():
+    require_local("wedge", url_override=URL)
     body = json.dumps({"model": "q", "messages": [{"role": "user", "content": "ok"}],
                        "max_tokens": 2, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")

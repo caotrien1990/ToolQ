@@ -37,11 +37,12 @@ _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Fix-U 2026-08-21: dung CHUNG guard voi cac phase qnight khac thay vi tu quan
 # flag mot minh. _flag_pid/_proc_alive de cleanup() biet flag co phai cua minh.
+from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import _flag_pid, _proc_alive, other_job_running, qpause_requested  # noqa: E402
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
 DEFAULT_DB = str(HOME / "librarian.db")
-DEFAULT_URL = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8088/v1/chat/completions")
+DEFAULT_URL = "http://127.0.0.1:8088/v1/chat/completions"
 LEDGER = HOME / "qsleep" / "ledger"
 FLAG = LEDGER / "bm25.running"
 PROGRESS = LEDGER / "bm25_progress.json"
@@ -73,6 +74,7 @@ def _progress(d: dict) -> None:
 
 
 def score_one(url, subject, point, ev, timeout=120):
+    require_local("assist_rerank", url_override=url)
     content = PROMPT.format(subject=subject or "", point=point or "", ev=(ev or "")[:400])
     body = json.dumps({"model": "q", "messages": [{"role": "user", "content": content}],
                        "max_tokens": 8, "temperature": 0,

@@ -13,11 +13,12 @@ import os, sys, time, json, subprocess
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
-for d in (HOME / "bin", HOME / "qsleep" / "controller", HOME / "qsleep" / "ledger"):
+for d in (Path(__file__).resolve().parent, HOME / "bin", HOME / "qsleep" / "controller", HOME / "qsleep" / "ledger"):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
 import mode_manager as mm
 from qsleep_core import get_idle_seconds
+from _qbackend_shim import require_local  # noqa: E402
 
 LOCK = HOME / "qsleep" / "ledger" / "idle_watcher.lock"
 POLL = 30
@@ -115,26 +116,18 @@ def _llama_inference_hung() -> bool:
 
 
 def _launch_qnight():
-    """T15: launch Q-night runner detached khi may idle + da boost Full.
-    2026-07-17: inject QSLEEP_MODEL_URL theo qnight_backend.json (local/api/cli)."""
+    """T15: launch Q-night runner detached khi may idle.
+    Pipeline must stay local; refuse cloud instead of exporting :8090.
+    """
     try:
-        import json as _json
+        require_local("qnight")
+    except Exception:
+        return
+    try:
         runner = HOME / "qsleep" / "bin" / "clm_qnight_runner.py"
         env = dict(os.environ)
-        try:
-            _b = _json.loads((HOME / "qsleep" / "ledger" / "qnight_backend.json").read_text(encoding="utf-8"))
-            if _b.get("backend") in ("api", "cli"):
-                env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
-                env["QSLEEP_DISTILL_BACKEND"] = _b.get("backend")
-                # Doc model tu chinh qnight_backend.json (nguon chuan), khong qua qgen_backend.
-                model = str(_b.get("model") or "").strip() if isinstance(_b, dict) else ""
-                env["QNIGHT_MODEL"] = model
-                env["QNIGHT_BACKEND"] = str(_b.get("backend"))
-                env["QSLEEP_DISTILL_MODEL"] = model
-                # Audit is routed to the QSleep (pro) model by the runner's
-                # _resolve_distill_env; do not force it to the QNight flash model here.
-        except Exception:
-            pass
+        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
+        env["QSLEEP_DISTILL_BACKEND"] = "local"
         subprocess.Popen([sys.executable, str(runner)], cwd=str(runner.parent), env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

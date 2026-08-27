@@ -76,6 +76,7 @@ from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS
 sys.path.insert(0, str(HOME / "bin"))
 from clm_lib.runlock import acquire_singleton_lock
 from state_io import atomic_write_json, new_run_id, read_json, state_envelope
+from _qbackend_shim import resolve_backend  # noqa: E402
 
 BIN = Path(__file__).resolve().parent
 STATE = LEDGER / "qnight_state.json"
@@ -1112,40 +1113,32 @@ def _ensure_local_model_mode(
 
 
 def _resolve_distill_env(base_env=None):
-    """Resolve persisted QNight distill and QSleep audit routes."""
+    """Resolve persisted QNight distill and QSleep audit routes. Local-only."""
     env = dict(base_env or os.environ)
     audit_cfg = _read_pipeline_config("qsleep", persist_migration=True)
     night_cfg = _read_pipeline_config("qnight", persist_migration=True)
-    backend, audit_model = audit_cfg["backend"], audit_cfg["model"]
+    audit_model = audit_cfg["model"]
     distill_model = str(night_cfg.get("model") or "").strip() or audit_model
 
-    if backend in ("api", "cli"):
-        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8090/v1/chat/completions"
-        env["QSLEEP_DISTILL_BACKEND"] = backend
-        env["QSLEEP_DISTILL_MODEL"] = distill_model
-        env["QSLEEP_AUDIT_MODEL"] = audit_model
-        if backend == "api":
-            env["QSLEEP_DISTILL_NO_FALLBACK"] = "1"
-        else:
-            env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
-    else:
-        env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
-        env["QSLEEP_DISTILL_BACKEND"] = "api"
-        env["QSLEEP_DISTILL_MODEL"] = distill_model
-        env["QSLEEP_AUDIT_MODEL"] = audit_model
-        env["QSLEEP_API_NO_THINK"] = "1"
-        env.setdefault(
-            "QSLEEP_API_MAX_TOKENS",
-            os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"),
-        )
-        env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
+    decision = resolve_backend("distill", target="qnight")
+    resolve_backend("distill", target="qsleep")
+    env["QSLEEP_MODEL_URL"] = decision["url"]
+    env["QSLEEP_DISTILL_BACKEND"] = "local"
+    env["QSLEEP_DISTILL_MODEL"] = distill_model
+    env["QSLEEP_AUDIT_MODEL"] = audit_model
+    env["QSLEEP_API_NO_THINK"] = "1"
+    env.setdefault(
+        "QSLEEP_API_MAX_TOKENS",
+        os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"),
+    )
+    env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
 
     env["QSLEEP_MODEL_PROVENANCE"] = json.dumps(
         {"qnight": night_cfg, "qsleep": audit_cfg},
         ensure_ascii=True,
         sort_keys=True,
     )
-    return env, backend, distill_model
+    return env, decision["backend"], distill_model
 
 
 def _load_processed_raw_ids(path: Path) -> set[int]:

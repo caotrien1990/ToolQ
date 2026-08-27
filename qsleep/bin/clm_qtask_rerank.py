@@ -28,7 +28,9 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clm_qnight_common import QNightJob, other_job_running, DEFAULT_DB, DEFAULT_URL, LEDGER  # noqa: E402
+from _qbackend_shim import require_local  # noqa: E402
+from clm_qnight_common import (QNightJob, QNightYielded, other_job_running,  # noqa: E402
+                               DEFAULT_DB, DEFAULT_URL, LEDGER)
 
 WORD = re.compile(r"\w{3,}", re.UNICODE)
 ZONE_WEIGHTS = {"Z1": 1.0, "Z2": 0.8, "Z3": 0.6}
@@ -129,6 +131,7 @@ def candidates(conn, q, n):
 
 
 def rank_qwen(url, q, frags, timeout=120):
+    require_local("rerank", url_override=url)
     idmap = {i: cid for i, (cid, _t, *_rest) in enumerate(frags)}
     lines = "\n".join("[%d] %s" % (i, (t or "")[:200]) for i, (_cid, t, *_rest) in enumerate(frags))
     prompt = ("Rank these memory fragments by relevance to the query (most relevant first). "
@@ -140,13 +143,6 @@ def rank_qwen(url, q, frags, timeout=120):
                        "max_tokens": 1024, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    backend = (os.environ.get("QNIGHT_BACKEND", "").strip().lower()
-               or os.environ.get("QSLEEP_DISTILL_BACKEND", "").strip().lower())
-    if backend in ("api", "cli"):
-        headers["X-QGen-Backend"] = backend
-        headers["X-QGen-Target"] = ("qnight" if os.environ.get("QNIGHT_MODEL", "").strip() else "qsleep")
-    if backend != "api" and model != "q":
-        headers["X-QGen-Model"] = model
     req = _u.Request(url, data=body, headers=headers, method="POST")
     _attempts = 5
     response = None
@@ -353,6 +349,20 @@ def main():
                 make_process_fn(args.model_url, clusters, args.top_n, job),
                 track_processed=False,
             )
+        except QNightYielded as y:
+            # Fix-Y 2026-08-21: PHAI dat TRUOC `except Exception` ben duoi - neu de
+            # nhanh chung bat, mot lan nhuong luot binh thuong se bi bao cao thanh
+            # RERANK_FAILED va set_progress(failed=True), lam UI tuong phase loi.
+            # Nhuong = skip co ly do, khuon giong guard #1 (return 0, khong phai 1).
+            print(json.dumps({
+                "ok": False,
+                "job": "rerank",
+                "skipped": "job_running:%s" % y.racer,
+                "race_lost_after_claim": True,
+                "incomplete": True,
+                "query_snapshot": query_audit,
+            }, ensure_ascii=False))
+            return 1
         except Exception as exc:
             error_name = getattr(exc, "error_name", "RERANK_FAILED")
             error_text = str(exc)[:500]

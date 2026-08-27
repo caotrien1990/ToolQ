@@ -27,6 +27,7 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import (QNightJob, QNightYielded, other_job_running,  # noqa: E402
                                 qpause_requested, DEFAULT_DB, DEFAULT_URL)
 
@@ -86,14 +87,14 @@ def _post_chat(url, content, timeout):
     Raises whatever urlopen / response-envelope decoding raises; retry policy
     lives in _fetch_with_transient_retry, not here.
     """
+    require_local("metadata", url_override=url)
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
-    backend = os.environ.get("QNIGHT_BACKEND", "local").strip().lower()
     # FixQ-2807-B: max_tokens 256->2048 vì mimo bỏ qua enable_thinking=False và
     # sinh reasoning trace dài trước JSON — tokens nhỏ bị cắt mất phần JSON.
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
                        "max_tokens": 2048, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
-    req = _u.Request(url, data=body, headers=_model_request(model, backend), method="POST")
+    req = _u.Request(url, data=body, headers=_model_request(model, "local"), method="POST")
     raw = _u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace")
     return json.loads(raw)["choices"][0]["message"]["content"]
 

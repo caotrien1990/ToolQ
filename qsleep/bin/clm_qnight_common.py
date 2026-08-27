@@ -10,7 +10,7 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
 DEFAULT_DB = str(HOME / "librarian.db")
-DEFAULT_URL = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8088/v1/chat/completions")
+DEFAULT_URL = "http://127.0.0.1:8088/v1/chat/completions"
 LEDGER = HOME / "qsleep" / "ledger"
 QUEUE = HOME / "qsleep" / "queue"
 PROCESSED = LEDGER / "processed_clusters.jsonl"
