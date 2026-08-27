@@ -2292,20 +2292,21 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     import urllib.request as _ur
 
     def _ask_once(_be, _model_id):
+        from clm_lib.backend_guard import resolve_backend
+        _dec = resolve_backend(
+            "ask", target=model_target,
+            backend_override=_be, model_override=_model_id,
+        )
         _headers = {"Content-Type": "application/json"}
+        _headers.update(_dec["headers"])
+        _url = _dec["url"]
         if _be in ("api", "cli"):
-            _url = "http://127.0.0.1:8090/v1/chat/completions"
-            _headers["X-QGen-Backend"] = _be
-            _headers["X-QGen-Target"] = model_target
-            if _model_id:
-                _headers["X-QGen-Model"] = _model_id
             _payload = {"model": "q",
                         "messages": [{"role": "system", "content": sys_prompt},
                                      {"role": "user", "content": user_prompt}],
                         "temperature": 0.3, "max_tokens": _ask_max_tokens}
             _timeout = 300
         else:
-            _url = "http://127.0.0.1:8088/v1/chat/completions"
             _uc = user_prompt
             if image_urls:
                 _parts = [{"type": "text", "text": user_prompt}]
@@ -2741,10 +2742,14 @@ def _distill_progress() -> dict | None:
 
 def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
     """On-demand: translate recent technical log lines into human-readable Vietnamese
-    (raw -> giải thích) via deepseek-v4-flash through the gen gateway. Timestamps and
-    system messages are preserved. The caller passes the lines it is currently showing."""
+    (raw -> giai thich) via local Qwen. Cloud is refused (not ask/pre_search/query).
+    Timestamps and system messages are preserved. The caller passes the lines it
+    is currently showing."""
     _bind_api_globals()
     import urllib.request as _u
+    from clm_lib.backend_guard import (
+        CloudNotAllowedForPipeline, ERROR_NAME, resolve_backend,
+    )
     lines = body.get("lines") if isinstance(body, dict) else None
     if not isinstance(lines, list):
         lines = []
@@ -2760,14 +2765,27 @@ def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
         "Chỉ trả về các cặp theo đúng thứ tự, không thêm mở đầu/kết luận.\n\nLOG:\n"
         + "\n".join(lines)
     )
-    model = os.environ.get("QNIGHT_MODEL", "").strip() or "deepseek-v4-flash"
+    try:
+        decision = resolve_backend(
+            "log_translate",
+            target="qnight",
+            url_override=os.environ.get("QSLEEP_MODEL_URL", ""),
+            model_override=os.environ.get("QNIGHT_MODEL", "").strip(),
+        )
+    except CloudNotAllowedForPipeline as exc:
+        return {"ok": False, "result": "log_translate",
+                "error_name": ERROR_NAME, "error": str(exc)[:160],
+                **exc.as_dict()}
+    model = decision["model"] or "qwen-local"
     payload = {"model": model, "reasoning_effort": "none",
                "messages": [{"role": "user", "content": prompt}],
                "temperature": 0.2, "max_tokens": 4096}
-    url = os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8090/v1/chat/completions")
+    url = decision["url"]
+    _headers = {"Content-Type": "application/json"}
+    _headers.update(decision["headers"])
     try:
         req = _u.Request(url, data=json.dumps(payload).encode("utf-8"),
-                         headers={"Content-Type": "application/json"}, method="POST")
+                         headers=_headers, method="POST")
         raw = _u.urlopen(req, timeout=120).read().decode("utf-8", "replace")
         translation = json.loads(raw)["choices"][0]["message"]["content"]
         return {"ok": True, "result": "log_translate", "translation": translation,

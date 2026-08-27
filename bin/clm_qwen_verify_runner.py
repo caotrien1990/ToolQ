@@ -8,7 +8,6 @@ heuristics cannot masquerade as real Qwen verification.
 from __future__ import annotations
 
 import argparse
-import os
 import json
 import math
 import sqlite3
@@ -30,12 +29,11 @@ SEMANTIC_THRESHOLD = 0.70
 REVIEW_THRESHOLD = 0.40
 DEFAULT_VERIFY_LATENCY_BUDGET_MS = 3000.0
 DEFAULT_CALIBRATION_MIN_SAMPLE = 300
-# Cloud opt-in (Anh 13-07): QBACKEND=cloud + QBACKEND_URL/_KEY redirect the verify
-# LLM call to a cloud model. Unset / != cloud keeps local :8088. --qwen-server-url
-# still overrides. For cloud, also pass --qwen-model (e.g. glm-5.2).
-_QCLOUD = os.environ.get("QBACKEND", "").strip().lower() == "cloud"
-DEFAULT_QWEN_SERVER_URL = (os.environ.get("QBACKEND_URL", "").strip() or "http://127.0.0.1:8088") if _QCLOUD else "http://127.0.0.1:8088"
-DEFAULT_QWEN_KEY = os.environ.get("QBACKEND_KEY", "").strip() if _QCLOUD else ""
+# Pipeline defaults stay local :8088. Cloud via QBACKEND/QBACKEND_URL is
+# refused at call time by require_local("verify") -- never a silent flip.
+# --qwen-server-url still overrides; a cloud URL is refused the same way.
+DEFAULT_QWEN_SERVER_URL = "http://127.0.0.1:8088"
+DEFAULT_QWEN_KEY = ""
 VALID_VERDICTS = {"semantic_verified", "needs_review", "rejected", "quarantine"}
 CONSENSUS_REQUIRED_VOTES = 2
 CONSENSUS_MIN_TOTAL_VOTES = 3
@@ -421,6 +419,8 @@ def local_qwen_server_score(
     timeout_sec: int,
     max_tokens: int,
 ) -> tuple[float, str, str]:
+    from clm_lib.backend_guard import require_local
+    require_local("verify", url_override=base_url)
     url = base_url.rstrip("/")
     url += "/chat/completions" if url.endswith("/v1") else "/v1/chat/completions"
     payload = {

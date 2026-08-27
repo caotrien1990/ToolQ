@@ -1348,6 +1348,10 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
                 "release_after": bool(isinstance(body, dict) and body.get("release_after")),
                 "note": "chay nen; xem panel Model activity"}
     except Exception as exc:
+        from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
+        if isinstance(exc, CloudNotAllowedForPipeline):
+            return {"ok": False, "result": "error", "error_name": ERROR_NAME,
+                    "error": str(exc)[:160], **exc.as_dict()}
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
@@ -1435,6 +1439,10 @@ def handle_qjobs_run(body):
                   creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "qjobs_run", "job": job, "started": True}
     except Exception as exc:
+        from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
+        if isinstance(exc, CloudNotAllowedForPipeline):
+            return {"ok": False, "result": "error", "error_name": ERROR_NAME,
+                    "error": str(exc)[:160], **exc.as_dict()}
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_qjobs_run_qnight(body):
@@ -1452,6 +1460,10 @@ def handle_qjobs_run_qnight(body):
                   creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "qnight", "started": True, "qnight_pause_cleared": resumed}
     except Exception as exc:
+        from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
+        if isinstance(exc, CloudNotAllowedForPipeline):
+            return {"ok": False, "result": "error", "error_name": ERROR_NAME,
+                    "error": str(exc)[:160], **exc.as_dict()}
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_qjobs_pause(body):
@@ -1930,9 +1942,14 @@ def handle_qagent_save(body):
 
 def handle_qagent_probe(body):
     payload = {}
-    target = str((body or {}).get('target') or '').strip().lower() if isinstance(body, dict) else ''
-    if target:
-        payload['target'] = target
+    if isinstance(body, dict):
+        target = str(body.get('target') or '').strip().lower()
+        if target in ('qnight', 'qsleep'):
+            payload['target'] = target
+        for field in ('base_url', 'model', 'key'):
+            val = str(body.get(field) or '').strip()
+            if val:
+                payload[field] = val
     return _qagent_forward('POST', '/api/v2/provider/probe', payload, timeout=240)
 
 
@@ -2045,17 +2062,26 @@ def _read_qgen_model(default: str = "") -> str:
 
 
 def _qnight_spawn_env() -> tuple:
-    """Return QNight P1-P5 env only; QSleep resolves its own config at phase start."""
+    """Return QNight P1-P5 env only; QSleep resolves its own config at phase start.
+
+    Pipeline spawn is fail-closed: a cloud resolve raises CloudNotAllowedForPipeline
+    (error_name CLOUD_NOT_ALLOWED_FOR_PIPELINE) instead of exporting :8090.
+    """
     import os as _os
+    from clm_lib.backend_guard import resolve_backend
     cfg = _read_pipeline_config("qnight")
-    backend, model = cfg["backend"], cfg["model"]
+    decision = resolve_backend(
+        "qnight",
+        target="qnight",
+        backend_override=cfg.get("backend") or "",
+        model_override=cfg.get("model") or "",
+    )
+    backend, model = decision["backend"], decision["model"]
     env = dict(_os.environ)
     env["QNIGHT_BACKEND"] = backend
     env["QNIGHT_MODEL"] = model
-    env["QNIGHT_MODEL_URL"] = _GEN_GATEWAY_URL if backend in ("api", "cli") else _LOCAL_QWEN_URL
-    # Legacy QNight jobs import DEFAULT_URL from QSLEEP_MODEL_URL. Keep the URL
-    # alias only; QSleep backend/model variables remain independently resolved.
-    env["QSLEEP_MODEL_URL"] = env["QNIGHT_MODEL_URL"]
+    env["QNIGHT_MODEL_URL"] = decision["url"]
+    env["QSLEEP_MODEL_URL"] = decision["url"]
     env.pop("QSLEEP_DISTILL_BACKEND", None)
     env.pop("QSLEEP_DISTILL_MODEL", None)
     env.pop("QSLEEP_AUDIT_MODEL", None)

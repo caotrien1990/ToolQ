@@ -12,9 +12,7 @@ computes recall@k / MRR@k for comparison with no-rerank baseline.
 from __future__ import annotations
 
 import argparse
-import os
 import json
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -24,13 +22,12 @@ from typing import Any
 TOOLQ_BIN = Path(__file__).resolve().parent
 TOOLQ_ROOT = TOOLQ_BIN.parent
 
-# Cloud opt-in (Anh 13-07): QBACKEND=cloud + QBACKEND_URL/_MODEL/_KEY route LLM
-# calls to a cloud model (e.g. GLM 5.2 via LTNAI). Unset / != cloud keeps the
-# local llama-server on :8088 unchanged. --qwen-url/--qwen-model still override.
-_QCLOUD = os.environ.get("QBACKEND", "").strip().lower() == "cloud"
-DEFAULT_QWEN_URL = (os.environ.get("QBACKEND_URL", "").strip() or "http://127.0.0.1:8088") if _QCLOUD else "http://127.0.0.1:8088"
-DEFAULT_QWEN_MODEL = (os.environ.get("QBACKEND_MODEL", "").strip() or "qwen-local") if _QCLOUD else "qwen-local"
-DEFAULT_QWEN_KEY = os.environ.get("QBACKEND_KEY", "").strip() if _QCLOUD else ""
+# Pipeline defaults stay local :8088. Cloud via QBACKEND/QBACKEND_URL is
+# refused at call time by require_local("rerank") -- never a silent flip.
+# --qwen-url/--qwen-model still override; a cloud URL is refused the same way.
+DEFAULT_QWEN_URL = "http://127.0.0.1:8088"
+DEFAULT_QWEN_MODEL = "qwen-local"
+DEFAULT_QWEN_KEY = ""
 DEFAULT_API = "http://127.0.0.1:8082"
 DEFAULT_TIMEOUT_SEC = 120
 REAL_TABLE = "real_golden_queries"
@@ -109,6 +106,8 @@ def _call_qwen_rerank(
     payload: dict,
 ) -> list[int] | None:
     """Call Qwen server and parse ranked_ids from response."""
+    from clm_lib.backend_guard import require_local
+    require_local("rerank", url_override=base_url)
     url = base_url.rstrip("/")
     url += "/chat/completions" if url.endswith("/v1") else "/v1/chat/completions"
     data = json.dumps(payload).encode("utf-8")

@@ -434,9 +434,13 @@ def _vram_free_mb() -> int:
 def _cloud_only() -> bool:
     """True when this install runs generation on the cloud gateway and has no Qwen."""
     try:
-        return (LEDGER / "qbackend_cloud.flag").exists()
+        from clm_lib.backend_guard import cloud_flag_raised
+        return cloud_flag_raised(ledger=LEDGER)
     except Exception:
-        return False
+        try:
+            return (LEDGER / "qbackend_cloud.flag").exists()
+        except Exception:
+            return False
 
 
 def set_mode(mode: str, source: str = "manual", wait_health: float = 60.0) -> dict:
