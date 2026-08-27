@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""LLM-distill backfill (2026-07-19): cloud-distill the raw_turns the deterministic
+"""LLM-distill backfill (2026-07-19): distill the raw_turns the deterministic
 extractive distiller left with 0 points (status='distilled', no alive distilled_point).
 Raises the distill coverage % past the extractive ceiling (~87%).
 
 Resumable: raw that gain >=1 point drop out of the query naturally; raw the LLM
 finds nothing in are recorded in an 'empty' ledger so they are not re-processed.
 Short per-raw transactions keep librarian.db lock-friendly (capture/jobs coexist).
-Routes through the gen gateway :8090 (cli deepseek primary + tencent fallback)."""
+Routes through local Qwen :8088. Cloud is refused by require_local("backfill")."""
 from __future__ import annotations
 import json
 import os
@@ -17,9 +17,11 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
+from clm_lib.backend_guard import require_local
+
 HOME = os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ"
 DB = os.path.join(HOME, "librarian.db")
-GATEWAY = "http://127.0.0.1:8090/v1/chat/completions"
+GATEWAY = "http://127.0.0.1:8088/v1/chat/completions"
 LEDGER_DIR = os.path.join(HOME, "qsleep", "ledger")
 EMPTY_LEDGER = os.path.join(LEDGER_DIR, "llm_backfill_empty.json")
 PROGRESS = os.path.join(LEDGER_DIR, "llm_backfill_progress.json")
@@ -206,17 +208,16 @@ def load_batch(empty: set, limit: int, completed: set | None = None):
 
 
 def llm_points(text: str, model_hdr: str | None):
-    # backend=api (LTNAI deepseek direct) — the cli backend is commandcode-agentic
-    # and NARRATES arbitrary content instead of returning JSON, so it cannot do a
-    # structured distill. api follows the JSON instruction cleanly.
-    # max_tokens high: deepseek-v4-pro is a reasoning model; CoT burns tokens
-    # before the JSON payload, so 1500 often cut the points block mid-object.
+    # Pipeline distill stays on local Qwen :8088. require_local refuses any
+    # cloud flip (flag / ledger / env URL) with CLOUD_NOT_ALLOWED_FOR_PIPELINE.
+    # max_tokens stays high: local reasoning models can still emit CoT before JSON.
+    decision = require_local("backfill", url_override=GATEWAY)
     payload = {"model": "q",
                "messages": [{"role": "system", "content": SYS_PROMPT},
                             {"role": "user", "content": "CONTENT:\n" + text[:5500]}],
                "temperature": 0.1, "max_tokens": 4096}
-    headers = {"Content-Type": "application/json", "X-QGen-Backend": "api"}
-    req = urllib.request.Request(GATEWAY, data=json.dumps(payload).encode("utf-8"), headers=headers)
+    headers = {"Content-Type": "application/json"}
+    req = urllib.request.Request(decision["url"], data=json.dumps(payload).encode("utf-8"), headers=headers)
     resp = json.loads(urllib.request.urlopen(req, timeout=REQ_TIMEOUT).read().decode("utf-8"))
     content = (resp.get("choices") or [{}])[0].get("message", {}).get("content", "")
     obj = extract_points_obj(content) or {}
