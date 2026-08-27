@@ -2814,7 +2814,15 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     out["dedup"] = rj("dedup_progress.json")
     out["rerank"] = rj("rerank_progress.json")
     out["purge"] = rj("purge_progress.json")
-    out["qnight"] = rj("qnight_state.json")
+    try:
+        import importlib.util as _ilu
+        _sp = _ilu.spec_from_file_location("_qn_state_io_read", HOME / "qsleep" / "state_io.py")
+        _sm = _ilu.module_from_spec(_sp)
+        assert _sp is not None and _sp.loader is not None
+        _sp.loader.exec_module(_sm)
+        out["qnight"] = _sm.apply_derived(rj("qnight_state.json"))
+    except Exception:
+        out["qnight"] = rj("qnight_state.json")
     # Per-phase live logs (P1-P5) so the UI can show each phase in real time.
     out["p1_log"] = tail("metadata.log")
     out["p2_log"] = tail("dedup.log")
@@ -2853,10 +2861,19 @@ def handle_qjobs_status(body):
             return json.loads((led / name).read_text(encoding="utf-8"))
         except Exception:
             return None
+    try:
+        import importlib.util as _ilu
+        _sp = _ilu.spec_from_file_location("_qn_state_io_status", HOME / "qsleep" / "state_io.py")
+        _sm = _ilu.module_from_spec(_sp)
+        assert _sp is not None and _sp.loader is not None
+        _sp.loader.exec_module(_sm)
+        _qn_view = _sm.apply_derived(rj("qnight_state.json"))
+    except Exception:
+        _qn_view = rj("qnight_state.json")
     out = {"ok": True, "result": "qjobs_status",
            "metadata": rj("metadata_progress.json"), "dedup": rj("dedup_progress.json"),
            "rerank": rj("rerank_progress.json"), "purge": rj("purge_progress.json"),
-           "qnight": rj("qnight_state.json"), "paused": (led / "qnight_pause.json").exists()}
+           "qnight": _qn_view, "paused": (led / "qnight_pause.json").exists()}
     try:
         ensure_bin_path()
         import mode_manager as _mm

@@ -8,10 +8,13 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 SCHEMA_VERSION = 1
-TERMINAL_STATUSES = {"completed", "failed", "paused", "stopped"}
+STALE_ABANDONED = "stale_abandoned"
+TERMINAL_STATUSES = {"completed", "failed", "paused", "stopped", STALE_ABANDONED}
+DEFAULT_STALE_SECONDS = 30 * 60
+PidAliveFn = Callable[[int], bool]
 
 
 def utc_now() -> str:
@@ -72,6 +75,9 @@ def heartbeat_is_stale(state: Dict[str, Any], stale_seconds: int, now: Optional[
     if state.get("status") != "running" and not state.get("running"):
         return False
     stamp = state.get("heartbeat_at") or state.get("updated_at") or state.get("set_at")
+    cw = state.get("current_worker")
+    if isinstance(cw, dict) and cw.get("heartbeat_at"):
+        stamp = cw.get("heartbeat_at") or stamp
     if isinstance(stamp, (int, float)):
         ts = float(stamp)
     elif isinstance(stamp, str):
@@ -82,3 +88,110 @@ def heartbeat_is_stale(state: Dict[str, Any], stale_seconds: int, now: Optional[
     else:
         return True
     return (now if now is not None else time.time()) - ts > stale_seconds
+
+
+def worker_pid(state: Dict[str, Any]) -> Optional[int]:
+    cw = state.get("current_worker")
+    raw = None
+    if isinstance(cw, dict) and cw.get("pid") is not None:
+        raw = cw.get("pid")
+    elif state.get("pid") is not None:
+        raw = state.get("pid")
+    if raw is None:
+        return None
+    try:
+        pid = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return pid if pid > 0 else None
+
+
+def _default_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        from clm_lib.runlock import _pid_alive as _rl_pid_alive
+        return bool(_rl_pid_alive(pid))
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import subprocess
+            result = subprocess.run(
+                ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=10,
+            )
+            return '"%d"' % pid in (result.stdout or "")
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (OSError, PermissionError):
+        return True
+
+
+def apply_derived(
+    state: Optional[Dict[str, Any]],
+    pid_alive_fn: Optional[PidAliveFn] = None,
+    stale_seconds: Optional[int] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Overlay derived running/status. NEVER returns the persisted running field as truth."""
+    if not isinstance(state, dict):
+        return {"running": False, "status": "stopped", "derive_reason": "missing"}
+    out = dict(state)
+    persisted_status = str(state.get("status") or "")
+    claimed = persisted_status == "running" or bool(state.get("running"))
+    if not claimed:
+        out["running"] = False
+        if persisted_status:
+            out["status"] = persisted_status
+        out.setdefault("derive_reason", "not_claimed")
+        return out
+    threshold = DEFAULT_STALE_SECONDS if stale_seconds is None else int(stale_seconds)
+    alive_fn = pid_alive_fn or _default_pid_alive
+    pid = worker_pid(state)
+    if pid is not None:
+        try:
+            alive = bool(alive_fn(pid))
+        except Exception:
+            alive = True
+        if not alive:
+            out["running"] = False
+            out["status"] = STALE_ABANDONED
+            out["derive_reason"] = "dead_pid"
+            return out
+    if heartbeat_is_stale(state, threshold, now=now):
+        out["running"] = False
+        out["status"] = STALE_ABANDONED
+        out["derive_reason"] = "stale_heartbeat"
+        return out
+    out["running"] = True
+    out["status"] = "running"
+    out["derive_reason"] = "live"
+    return out
+
+
+def qnight_is_running(
+    state: Optional[Dict[str, Any]],
+    pid_alive_fn: Optional[PidAliveFn] = None,
+    stale_seconds: Optional[int] = None,
+    now: Optional[float] = None,
+) -> bool:
+    return bool(apply_derived(
+        state, pid_alive_fn=pid_alive_fn, stale_seconds=stale_seconds, now=now,
+    ).get("running"))
+
+
+def read_qnight_derived(
+    path: Path | str,
+    pid_alive_fn: Optional[PidAliveFn] = None,
+    stale_seconds: Optional[int] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    return apply_derived(
+        read_json(path), pid_alive_fn=pid_alive_fn, stale_seconds=stale_seconds, now=now,
+    )

@@ -75,7 +75,7 @@ from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc
 from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS
 sys.path.insert(0, str(HOME / "bin"))
 from clm_lib.runlock import acquire_singleton_lock
-from state_io import atomic_write_json, new_run_id, read_json, state_envelope
+from state_io import atomic_write_json, new_run_id, read_json, state_envelope, apply_derived
 from _qbackend_shim import resolve_backend  # noqa: E402
 
 BIN = Path(__file__).resolve().parent
@@ -593,6 +593,27 @@ def _state(d):
         terminal_reason=(d.get("error") or d.get("failed_at") or d.get("stopped_before")
                          or (status if status != "running" else None)),
     ))
+    if status == "running":
+        merged["current_worker"] = {
+            "pid": os.getpid(),
+            "run_id": _RUN_ID,
+            "phase": phase,
+            "heartbeat_at": merged.get("heartbeat_at"),
+        }
+        merged["pid"] = os.getpid()
+        merged["running"] = True
+    else:
+        _cw = merged.get("current_worker") if isinstance(merged.get("current_worker"), dict) else {}
+        merged["last_result"] = {
+            "run_id": _RUN_ID,
+            "phase": phase,
+            "results": merged.get("results"),
+            "finished_at": merged.get("finished_at") or merged.get("updated_at"),
+            "status": status,
+            "pid": (_cw or {}).get("pid") or merged.get("pid"),
+        }
+        merged["current_worker"] = None
+        merged["running"] = False
     atomic_write_json(STATE, merged)
 
 
@@ -1720,8 +1741,9 @@ def main():
             return 2
     seq = list(jobs) + [("maintenance", None)] + ([] if args.skip_qsleep else [("qsleep", None)]) + [("p5_embed", None)]
     started = time.time()
-    previous = read_json(STATE) or {}
-    resumable = previous.get("status") in ("running", "paused", "failed", "partial")
+    previous = apply_derived(read_json(STATE) or {})
+    # stale_abandoned is a dead prior pass: keep done/results but do not treat as live.
+    resumable = previous.get("status") in ("running", "paused", "failed", "partial", "stale_abandoned")
     done = [str(item) for item in previous.get("done", [])] if resumable else []
     results = dict(previous.get("results") or {}) if resumable else {}
     failed_phases: list[str] = []

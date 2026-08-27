@@ -1414,10 +1414,16 @@ def handle_qjobs_run(body):
             return {"ok": False, "result": "error", "error_name": "JOB_RUNNING",
                     "error": "mot QSleep/BM25 job dang chay — doi xong roi chay lai (tranh DB lock contention)"}
         try:
-            _qn = json.loads((HOME / "qsleep" / "ledger" / "qnight_state.json").read_text(encoding="utf-8"))
-            _qn_running = bool(_qn.get("running")) if isinstance(_qn, dict) else False
-            _qn_current = str(_qn.get("current") or "") if isinstance(_qn, dict) else ""
-        except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+            import importlib.util as _ilu
+            _sio_p = HOME / "qsleep" / "state_io.py"
+            _spec = _ilu.spec_from_file_location("_qn_state_io", _sio_p)
+            _sio = _ilu.module_from_spec(_spec)
+            assert _spec is not None and _spec.loader is not None
+            _spec.loader.exec_module(_sio)
+            _qn = _sio.apply_derived(_sio.read_json(HOME / "qsleep" / "ledger" / "qnight_state.json"))
+            _qn_running = bool(_qn.get("running"))
+            _qn_current = str(_qn.get("current") or _qn.get("phase") or "")
+        except Exception:
             _qn_running, _qn_current = False, ""
         if _qn_running:
             return {"ok": False, "result": "error", "error_name": "QNIGHT_RUNNING",
