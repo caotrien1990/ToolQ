@@ -37,12 +37,8 @@ try {
     # A supervisor failure must never stop the QNight resident from launching.
 }
 
-# FixQ-2607: piggyback the q_agent liveness check on this 15-minute task instead of
-# adding another scheduled task. q_agent owns :8088/:8090/:8092 in one process and had
-# NO supervisor at all — when it died, every cloud path of ToolQ went down silently and
-# stayed down. The watchdog no-ops in well under a second when :8090 is healthy.
-try {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "QAgentWatchdog.ps1") | Out-Null
-} catch {
-    # Never let a watchdog failure stop the QNight resident from launching.
-}
+# Phase -1.1 (2026-08-27): QAgentWatchdog.ps1 is retired as a live restarter.
+# ToolQ_QnightResident used to invoke it every 15 minutes; that second health
+# loop restarted the same :8090 PID on upstream LTNAI errors the supervisor
+# already classified as DEGRADED (local alive). Supervisor is the only SOT.
+# The .ps1 stays on disk until a DESTRUCTIVE 2-TURN deletes it; do not call it.

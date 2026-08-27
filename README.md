@@ -70,7 +70,7 @@ Flow: raw source -> `raw_turns` -> distill -> `distilled_points` ->
 | 8082 | clm-librarian-api | capture/query/pre_search/ask | supervisor (scheduled task) |
 | 8088 | llama-server (Qwen local) | local generation | **supervisor** via `qsleep/bin/start_qwen.bat` |
 | 8089 | BGE-M3 embedding | embeddings | supervisor |
-| 8090 | q-agent gateway | cloud/gen gateway | QAgentWatchdog |
+| 8090 | q-agent gateway | cloud/gen gateway | supervisor (SOT, observe-only; no auto-restart) |
 | 8093 | reranker | online reranking | supervisor |
 | 8094 | sparse retrieval | sparse search | supervisor |
 

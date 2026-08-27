@@ -1,8 +1,9 @@
 # clm_service_supervisor.ps1 - keep the core ToolQ services alive 24/7.
 #
-# Piggybacks the 15-minute ToolQ_QnightResident task (see QnightResidentRunner.ps1),
-# which already revives the q_agent gateway via QAgentWatchdog.ps1. This adds the four
-# services that previously had NO supervisor and stayed down after any mid-session
+# Piggybacks the 15-minute ToolQ_QnightResident task (see QnightResidentRunner.ps1).
+# Phase -1.1 (2026-08-27): this script is the ONLY health SOT. QAgentWatchdog.ps1
+# is no longer invoked by the runner. Do not add a second restarter.
+# Services that previously had NO supervisor and stayed down after any mid-session
 # crash until the next logon:
 #     :8082 librarian API      :8089 BGE-M3 embed      :8093 BGE reranker
 #     :8094 BGE-M3 sparse encoder - DANG CHAY THAT tren duong retrieval production.
@@ -19,8 +20,9 @@
 # is healthy this no-ops in well under a second (three fast /health probes).
 #
 # :8082 is restarted through the sanctioned HighIL kill+relaunch task. That task also
-# cycles the gateway ports (8088/8090/8092); the gateway is brought back by the
-# QAgentWatchdog.ps1 step that QnightResidentRunner.ps1 runs right after this script.
+# cycles the gateway ports (8088/8090/8092); :8088 is recovered here via start_qwen.bat.
+# :8090 is observed (pid/model/generation/last_success_ts) but NOT auto-restarted:
+# upstream LTNAI degrade must not recycle the local gateway process.
 #
 # 2026-08-08 (health-fix): the supervisor now parses the q_agent gateway /health
 # payload (not just 2xx). An upstream_LTNAI outage flips the gateway to
@@ -135,7 +137,7 @@ function Get-GwHealth([int]$Port) {
     local_up = $false; loading = $false; state = "down"; status = $null
     body_preview = ""; upstream_ok = $null; upstream_stale = $false
     upstream_error_class = $null; degraded = $false; error = $null
-    reason = "CONNECTION_ERROR"
+    reason = "CONNECTION_ERROR"; model = ""
   }
   $probe = Invoke-SupervisorHttp $Port "/health"
   $result.status = $probe.status
@@ -157,6 +159,7 @@ function Get-GwHealth([int]$Port) {
       $result.upstream_stale = [bool]$body.upstream_stale
       $result.degraded = [bool]$body.degraded
       if ($body.upstream_error_class) { $result.upstream_error_class = "$($body.upstream_error_class)" }
+      if ($body.model) { $result.model = [string]$body.model }
       if ($body.upstream_last_error) {
         $e = "$($body.upstream_last_error)"
         $result.error = $e.Substring(0, [Math]::Min(120, $e.Length))
@@ -205,15 +208,15 @@ if (-not (Test-Up 8094)) {
 # - local_up = $false           -> DOWN, restart per the port-owner map below
 # - local_up + upstream_ok=$false -> DEGRADED, do NOT restart; log so soak can count it
 # - local_up + upstream_ok=$true  -> healthy
-#
 # FixQ-2615 (ISSUE-04): this block used to delegate BOTH ports to
-# QAgentWatchdog.ps1, but that watchdog only ever probes and restarts :8090
-# (QAgentWatchdog.ps1 L13/L35/L44/L57). :8088 therefore had no actual owner and
-# stayed down until someone ran a launcher by hand. Ownership is now explicit:
-# this supervisor owns :8088 via start_qwen.bat, the watchdog keeps :8090.
+# QAgentWatchdog.ps1, but that watchdog only ever probes and restarts :8090.
+# :8088 therefore had no actual owner and stayed down until a manual launch.
+# Phase -1.1 (2026-08-27): supervisor is the only SOT. It owns :8088 via
+# start_qwen.bat. :8090 is observe-only (pid/model/generation/last_success_ts);
+# local-down is logged, not auto-restarted -- the competing watchdog is retired.
 $PortOwners = @{
   8088 = @{ owner = 'supervisor';      launcher = 'qsleep\bin\start_qwen.bat' }
-  8090 = @{ owner = 'QAgentWatchdog';  launcher = $null }
+  8090 = @{ owner = 'supervisor-observe'; launcher = $null }
 }
 # Persistent state is keyed by port but records PID/start/model generation.
 $RestartStateDir = Join-Path $MemHome "logs"
@@ -230,7 +233,7 @@ function New-SupervisorState([int]$Port) {
     process_start_utc = ""; model = ""; first_seen_utc = ""; last_seen_utc = ""
     recovery_attempted = $false; recovery_attempted_utc = ""; cooldown_until_utc = ""
     pending = $false; pid_before = $null; generation_before = ""
-    last_logged_key = ""; updated_utc = ""
+    last_logged_key = ""; updated_utc = ""; last_success_ts = ""
   }
 }
 
@@ -241,6 +244,12 @@ function Get-SupervisorState([int]$Port) {
     $state = Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json
     if ($null -eq $state -or [int]$state.schema -ne 1 -or [int]$state.port -ne $Port) {
       throw "invalid supervisor state schema"
+    }
+    # ConvertFrom-Json PSCustomObject is closed. Existing on-disk JSON
+    # predates last_success_ts; Add-Member so the ready-path assignment
+    # does not throw SetValueInvocationException.
+    if (-not ($state.PSObject.Properties.Name -contains 'last_success_ts')) {
+      $state | Add-Member -NotePropertyName last_success_ts -NotePropertyValue ''
     }
     return $state
   } catch {
@@ -467,15 +476,20 @@ foreach ($gwPort in 8088, 8090) {
     $loadingRecovery = $true
     $expectedIdentity = $revalidated
   } elseif ($gw.local_up) {
-    $readyIdentity = if ($gwPort -eq 8088) { Get-PortOwnerIdentity $gwPort } else { $null }
+    # Observe-only identity for every gateway port. Previously skipped for
+    # :8090, which left supervisor_state_8090.json with pid:null / generation:"".
+    $readyIdentity = Get-PortOwnerIdentity $gwPort
     $readyGeneration = if ($readyIdentity -and $readyIdentity.known) { [string]$readyIdentity.generation } else { "http-ready" }
     $wasPending = [bool]$state.pending
     $state.state = if ($gw.upstream_ok -eq $false) { "degraded" } else { "ready" }
     $state.last_seen_utc = $nowUtc.ToString("o")
     if ($readyIdentity -and $readyIdentity.known) {
       $state.generation = $readyIdentity.generation; $state.pid = $readyIdentity.pid
-      $state.process_start_utc = $readyIdentity.process_start_utc; $state.model = $readyIdentity.model
+      $state.process_start_utc = $readyIdentity.process_start_utc
+      if ($readyIdentity.model) { $state.model = $readyIdentity.model }
     }
+    if (-not [string]$state.model -and $gw.model) { $state.model = [string]$gw.model }
+    if ($state.state -eq "ready") { $state.last_success_ts = $nowUtc.ToString("o") }
     $state.pending = $false
     if ($gw.upstream_ok -eq $false) {
       $errSnippet = if ($gw.error) { $gw.error } else { '?' }
