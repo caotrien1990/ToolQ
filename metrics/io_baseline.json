@@ -1,0 +1,54 @@
+{
+  "db_path": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db",
+  "db_size_bytes": 5134675968,
+  "samples": 500,
+  "results": [
+    {
+      "table": "rag_chunks",
+      "samples": 500,
+      "p50_ms": 0.01,
+      "p95_ms": 0.02,
+      "p99_ms": 0.05,
+      "max_ms": 0.11,
+      "min_ms": 0.0,
+      "avg_ms": 0.01
+    },
+    {
+      "table": "distilled_points",
+      "samples": 500,
+      "p50_ms": 0.01,
+      "p95_ms": 0.07,
+      "p99_ms": 0.22,
+      "max_ms": 0.26,
+      "min_ms": 0.01,
+      "avg_ms": 0.02
+    },
+    {
+      "table": "raw_turns",
+      "samples": 500,
+      "p50_ms": 0.01,
+      "p95_ms": 0.01,
+      "p99_ms": 0.03,
+      "max_ms": 0.07,
+      "min_ms": 0.01,
+      "avg_ms": 0.01
+    },
+    {
+      "table": "vector_chunks_semantic",
+      "samples": 500,
+      "p50_ms": 0.01,
+      "p95_ms": 0.02,
+      "p99_ms": 0.11,
+      "max_ms": 0.22,
+      "min_ms": 0.01,
+      "avg_ms": 0.01
+    },
+    {
+      "operation": "FTS_search",
+      "samples": 500,
+      "p50_ms": 0.03,
+      "p95_ms": 0.03,
+      "p99_ms": 0.1
+    }
+  ]
+}
