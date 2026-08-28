@@ -1,0 +1,22 @@
+{
+  "source_table": "real_golden_queries",
+  "total_rows": 440,
+  "alive_rows": 320,
+  "dead_rows": 120,
+  "alive_pct": 72.7,
+  "alive_by_qtype": {
+    "paraphrase": 105,
+    "fill_blank": 95,
+    "ambiguous": 51,
+    "code_term": 54,
+    "code_intent": 15
+  },
+  "dead_by_qtype": {
+    "paraphrase": 48,
+    "fill_blank": 15,
+    "ambiguous": 6,
+    "code_term": 26,
+    "code_intent": 25
+  },
+  "sha256_alive_set": "9f9a5de9597f3c57efa8d7eeccdb4183098211c7726aff6645da19c1cb0272a4"
+}

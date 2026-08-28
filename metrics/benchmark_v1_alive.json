@@ -1,0 +1,3522 @@
+[
+  {
+    "id": 121,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề breakdown step live.",
+    "expected_point_ids": [
+      2312
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2312,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 122,
+    "query_text": "Tôi muốn tìm hiểu về verify reject status. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2310
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2310,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 123,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về codo writable toolq?",
+    "expected_point_ids": [
+      2309
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2309,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 124,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về qsleep evidence audit?",
+    "expected_point_ids": [
+      2305
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2305,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 125,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về completion evidence current?",
+    "expected_point_ids": [
+      2304
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2304,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 126,
+    "query_text": "Nội dung đã ghi nhận về verify function leader là gì?",
+    "expected_point_ids": [
+      2302
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2302,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 127,
+    "query_text": "Ghi chú nguồn nói gì về brainstorm working leader?",
+    "expected_point_ids": [
+      2301
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2301,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 128,
+    "query_text": "Chi tiết nào đã được lưu về qnight execution progress?",
+    "expected_point_ids": [
+      2300
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2300,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 129,
+    "query_text": "Ghi chú nguồn nói gì về effort reasoning verbosity?",
+    "expected_point_ids": [
+      2293
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2293,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 130,
+    "query_text": "Nội dung đã ghi nhận về identifier tiếng narration là gì?",
+    "expected_point_ids": [
+      2291
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2291,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 131,
+    "query_text": "Chi tiết nào đã được lưu về task orchestrator installer?",
+    "expected_point_ids": [
+      2286
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2286,
+    "built_at": "2026-07-29T17:46:16.572275+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 138,
+    "query_text": "Ghi chú nguồn nói gì về restart claude http?",
+    "expected_point_ids": [
+      2266
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2266,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 139,
+    "query_text": "Nội dung đã ghi nhận về ngưỡng template tokens là gì?",
+    "expected_point_ids": [
+      2258
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2258,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 140,
+    "query_text": "Ghi chú nguồn nói gì về benchmark warm song?",
+    "expected_point_ids": [
+      2235
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2235,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 141,
+    "query_text": "Nội dung đã ghi nhận về openrouter qwen brainstorm là gì?",
+    "expected_point_ids": [
+      2234
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2234,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 142,
+    "query_text": "Nội dung đã ghi nhận về chạy codo baseline là gì?",
+    "expected_point_ids": [
+      2233
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2233,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 143,
+    "query_text": "Ghi chú nguồn nói gì về artifact broker comc1?",
+    "expected_point_ids": [
+      2227
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2227,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 144,
+    "query_text": "Nội dung đã ghi nhận về verify openrouter function là gì?",
+    "expected_point_ids": [
+      2226
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2226,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 145,
+    "query_text": "Chi tiết nào đã được lưu về destructive codo sandbox?",
+    "expected_point_ids": [
+      2225
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2225,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 146,
+    "query_text": "Nội dung đã ghi nhận về zone pilot predevine là gì?",
+    "expected_point_ids": [
+      2221
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2221,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 147,
+    "query_text": "Nội dung đã ghi nhận về current verify scope là gì?",
+    "expected_point_ids": [
+      2218
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2218,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 148,
+    "query_text": "Nội dung đã ghi nhận về trước openrouter tiếp là gì?",
+    "expected_point_ids": [
+      2215
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2215,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 149,
+    "query_text": "Chi tiết nào đã được lưu về verify plan?",
+    "expected_point_ids": [
+      2214
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2214,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 150,
+    "query_text": "Chi tiết nào đã được lưu về route song codo?",
+    "expected_point_ids": [
+      2213
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2213,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 151,
+    "query_text": "Tóm tắt tình hình liên quan đến openrouter qwen adjudicator.",
+    "expected_point_ids": [
+      2212
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2212,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 152,
+    "query_text": "Cập nhật quan trọng về leader codo verify là gì?",
+    "expected_point_ids": [
+      2210
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2210,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 153,
+    "query_text": "Tóm tắt tình hình liên quan đến dispatch council rồi.",
+    "expected_point_ids": [
+      2208
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2208,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 154,
+    "query_text": "Có gì đáng chú ý về foundation execution function?",
+    "expected_point_ids": [
+      2204
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2204,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 155,
+    "query_text": "Tóm tắt tình hình liên quan đến verify skill execution.",
+    "expected_point_ids": [
+      2202
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2202,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 156,
+    "query_text": "Tóm tắt tình hình liên quan đến council plan verify.",
+    "expected_point_ids": [
+      2201
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2201,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 157,
+    "query_text": "Có gì đáng chú ý về zone coexistence conditions?",
+    "expected_point_ids": [
+      2198
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2198,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 158,
+    "query_text": "Cập nhật quan trọng về eligibility quarantine feedback là gì?",
+    "expected_point_ids": [
+      2196
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2196,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 159,
+    "query_text": "Tóm tắt tình hình liên quan đến constraint gap owner.",
+    "expected_point_ids": [
+      2195
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2195,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 160,
+    "query_text": "Cập nhật quan trọng về quarantine override approve là gì?",
+    "expected_point_ids": [
+      2194
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2194,
+    "built_at": "2026-07-29T17:46:16.573274+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-29T17:46:16.035837+00:00"
+  },
+  {
+    "id": 165,
+    "query_text": "Hệ thống có gì liên quan đến codex reasoning effort không?",
+    "expected_point_ids": [
+      2292
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2292,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 166,
+    "query_text": "Hệ thống có gì liên quan đến technical preamble concise không?",
+    "expected_point_ids": [
+      2289
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2289,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 168,
+    "query_text": "Tôi muốn tìm hiểu về restart claude orchestrator. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2265
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2265,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 169,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề model phần default.",
+    "expected_point_ids": [
+      2257
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2257,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 170,
+    "query_text": "Tôi muốn tìm hiểu về chưa integration vectorizing. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2220
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2220,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 171,
+    "query_text": "Tôi muốn tìm hiểu về approve constraint automation. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2193
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2193,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 172,
+    "query_text": "Tôi muốn tìm hiểu về console predevine timestamp. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2192
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2192,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 173,
+    "query_text": "Hệ thống có gì liên quan đến console dependency brainstorm không?",
+    "expected_point_ids": [
+      2191
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2191,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 174,
+    "query_text": "Hệ thống có gì liên quan đến predevine lỗi matrix không?",
+    "expected_point_ids": [
+      2190
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2190,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 175,
+    "query_text": "Tôi muốn tìm hiểu về console council consoler. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2189
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2189,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 176,
+    "query_text": "Hệ thống có gì liên quan đến council brainstorm workflow không?",
+    "expected_point_ids": [
+      2188
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2188,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 177,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề skill brainstorm đúng.",
+    "expected_point_ids": [
+      2187
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2187,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 178,
+    "query_text": "Hệ thống có gì liên quan đến operational generation readiness không?",
+    "expected_point_ids": [
+      2185
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2185,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 179,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề distiller heuristic candidate.",
+    "expected_point_ids": [
+      2183
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2183,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 180,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về baseline 2171 thay?",
+    "expected_point_ids": [
+      2180
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2180,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 181,
+    "query_text": "Tôi muốn tìm hiểu về verify query distilled. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2179
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2179,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 182,
+    "query_text": "Hệ thống có gì liên quan đến codo routing worker không?",
+    "expected_point_ids": [
+      2178
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2178,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 183,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề council leader model.",
+    "expected_point_ids": [
+      2177
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2177,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 184,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về pipeline vectorizing benchmark?",
+    "expected_point_ids": [
+      2174
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2174,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 185,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về council leader trước?",
+    "expected_point_ids": [
+      2173
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2173,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 186,
+    "query_text": "Hệ thống có gì liên quan đến comc1 comc3 audit không?",
+    "expected_point_ids": [
+      2171
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2171,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 187,
+    "query_text": "Hệ thống có gì liên quan đến route opec song không?",
+    "expected_point_ids": [
+      2166
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2166,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 188,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về cluster distill context?",
+    "expected_point_ids": [
+      2162
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2162,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 189,
+    "query_text": "Tôi muốn tìm hiểu về semantic cluster qssleep. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2153
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2153,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 190,
+    "query_text": "Tôi muốn tìm hiểu về qsleep vectorizing thiếu. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2151
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2151,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 191,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề verify vectorizing pipeline.",
+    "expected_point_ids": [
+      2147
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2147,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 192,
+    "query_text": "Tôi muốn tìm hiểu về artifact đúng chạy. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2146
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2146,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 193,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về semantic vector recall?",
+    "expected_point_ids": [
+      2145
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2145,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 194,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về legacy trước duyệt?",
+    "expected_point_ids": [
+      2142
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2142,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 195,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về algorithmic weighted metadata?",
+    "expected_point_ids": [
+      2141
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2141,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 196,
+    "query_text": "Tôi muốn tìm hiểu về correction artifact watchdog. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2140
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2140,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 197,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề opec2 correction judgement.",
+    "expected_point_ids": [
+      2139
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2139,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 198,
+    "query_text": "Tôi muốn tìm hiểu về council worker model. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2138
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2138,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 199,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề council codo trước.",
+    "expected_point_ids": [
+      2137
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2137,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 200,
+    "query_text": "Tôi muốn tìm hiểu về audit brainstorm codo. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2135
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2135,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 201,
+    "query_text": "Ghi chú nguồn nói gì về vectorizing route runtime?",
+    "expected_point_ids": [
+      2134
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2134,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 202,
+    "query_text": "Chi tiết nào đã được lưu về trước dispatch worker?",
+    "expected_point_ids": [
+      2133
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2133,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 203,
+    "query_text": "Ghi chú nguồn nói gì về console audit codo?",
+    "expected_point_ids": [
+      2132
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2132,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 204,
+    "query_text": "Ghi chú nguồn nói gì về audit console hermc1?",
+    "expected_point_ids": [
+      2131
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2131,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 205,
+    "query_text": "Chi tiết nào đã được lưu về final round synthesis?",
+    "expected_point_ids": [
+      2130
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2130,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 206,
+    "query_text": "Ghi chú nguồn nói gì về brainstormer comc1 score?",
+    "expected_point_ids": [
+      2129
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2129,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 207,
+    "query_text": "Nội dung đã ghi nhận về brainstormer workflow dispatch là gì?",
+    "expected_point_ids": [
+      2128
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2128,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 208,
+    "query_text": "Ghi chú nguồn nói gì về rerank local song?",
+    "expected_point_ids": [
+      2126
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2126,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 209,
+    "query_text": "Nội dung đã ghi nhận về council brainstorm transport là gì?",
+    "expected_point_ids": [
+      2124
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2124,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 210,
+    "query_text": "Nội dung đã ghi nhận về artifact codo verified là gì?",
+    "expected_point_ids": [
+      2123
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2123,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 211,
+    "query_text": "Ghi chú nguồn nói gì về memory assistant response?",
+    "expected_point_ids": [
+      2122
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2122,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 212,
+    "query_text": "Nội dung đã ghi nhận về memory workflow capture là gì?",
+    "expected_point_ids": [
+      2117
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2117,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 213,
+    "query_text": "Chi tiết nào đã được lưu về endpoint preview ingest?",
+    "expected_point_ids": [
+      2116
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2116,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 214,
+    "query_text": "Nội dung đã ghi nhận về launcher data restart là gì?",
+    "expected_point_ids": [
+      2115
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2115,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 215,
+    "query_text": "Nội dung đã ghi nhận về runtime backend file là gì?",
+    "expected_point_ids": [
+      2114
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2114,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 217,
+    "query_text": "Chi tiết nào đã được lưu về breakdown dispatch function?",
+    "expected_point_ids": [
+      2111
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2111,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 218,
+    "query_text": "Chi tiết nào đã được lưu về council trước breakdown?",
+    "expected_point_ids": [
+      2110
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2110,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 219,
+    "query_text": "Chi tiết nào đã được lưu về council dispatch config?",
+    "expected_point_ids": [
+      2109
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2109,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 220,
+    "query_text": "Ghi chú nguồn nói gì về rule codo report?",
+    "expected_point_ids": [
+      2108
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2108,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 221,
+    "query_text": "Chi tiết nào đã được lưu về contained artifact upgrade?",
+    "expected_point_ids": [
+      2107
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2107,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 222,
+    "query_text": "Nội dung đã ghi nhận về dispatch message runtime là gì?",
+    "expected_point_ids": [
+      2105
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2105,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 223,
+    "query_text": "Chi tiết nào đã được lưu về broker event endpoint?",
+    "expected_point_ids": [
+      2104
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2104,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 224,
+    "query_text": "Chi tiết nào đã được lưu về dispatch codo command?",
+    "expected_point_ids": [
+      2103
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2103,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 225,
+    "query_text": "Nội dung đã ghi nhận về skill council notebooklm là gì?",
+    "expected_point_ids": [
+      2102
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2102,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 226,
+    "query_text": "Ghi chú nguồn nói gì về skill song capture?",
+    "expected_point_ids": [
+      2101
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2101,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 227,
+    "query_text": "Chi tiết nào đã được lưu về distil toolq endpoint?",
+    "expected_point_ids": [
+      2100
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2100,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 228,
+    "query_text": "Ghi chú nguồn nói gì về backend dùng function?",
+    "expected_point_ids": [
+      2099
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2099,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 229,
+    "query_text": "Ghi chú nguồn nói gì về constraint rollback distil?",
+    "expected_point_ids": [
+      2094
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2094,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 230,
+    "query_text": "Ghi chú nguồn nói gì về codo phase artifact?",
+    "expected_point_ids": [
+      2091
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2091,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 231,
+    "query_text": "Có gì đáng chú ý về skill workflow vòng?",
+    "expected_point_ids": [
+      2089
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2089,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 232,
+    "query_text": "Cập nhật quan trọng về devineupgrade breakdown plan là gì?",
+    "expected_point_ids": [
+      2084
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2084,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 233,
+    "query_text": "Cập nhật quan trọng về rule trước skill là gì?",
+    "expected_point_ids": [
+      2083
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2083,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 234,
+    "query_text": "Có gì đáng chú ý về dispatch codo context?",
+    "expected_point_ids": [
+      2082
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2082,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 235,
+    "query_text": "Cập nhật quan trọng về council brainstorm trước là gì?",
+    "expected_point_ids": [
+      2080
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2080,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 236,
+    "query_text": "Cập nhật quan trọng về internet opec4 evidence là gì?",
+    "expected_point_ids": [
+      2079
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2079,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 237,
+    "query_text": "Có gì đáng chú ý về unknown devineupgrade breakdown?",
+    "expected_point_ids": [
+      2078
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2078,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 238,
+    "query_text": "Có gì đáng chú ý về availability librarian kiểm?",
+    "expected_point_ids": [
+      2075
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2075,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 239,
+    "query_text": "Tóm tắt tình hình liên quan đến decisions unknowns required.",
+    "expected_point_ids": [
+      2074
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2074,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 240,
+    "query_text": "Tóm tắt tình hình liên quan đến hermc1 audit opec4.",
+    "expected_point_ids": [
+      2073
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2073,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 241,
+    "query_text": "Tóm tắt tình hình liên quan đến council leader brainstorm.",
+    "expected_point_ids": [
+      2071
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2071,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 242,
+    "query_text": "Cập nhật quan trọng về council dispatch loop là gì?",
+    "expected_point_ids": [
+      2070
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2070,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 243,
+    "query_text": "Cập nhật quan trọng về artifact codo harness là gì?",
+    "expected_point_ids": [
+      2067
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2067,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 244,
+    "query_text": "Cập nhật quan trọng về council coordination trước là gì?",
+    "expected_point_ids": [
+      2063
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2063,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 245,
+    "query_text": "Có gì đáng chú ý về skill continuation rule?",
+    "expected_point_ids": [
+      2061
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2061,
+    "built_at": "2026-07-30T02:12:24.185821+00:00",
+    "batch_id": "raw_grounded_v2_2026-07-30T02:12:23.991339+00:00"
+  },
+  {
+    "id": 246,
+    "query_text": "Tôi muốn tìm hiểu về checkpoint verified restate. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2256
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2256,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 247,
+    "query_text": "Tôi muốn tìm hiểu về backup chunks vector. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2182
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2182,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 248,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về qnight guardrail 20260629?",
+    "expected_point_ids": [
+      2125
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2125,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 249,
+    "query_text": "Hệ thống có gì liên quan đến memory thành metadata không?",
+    "expected_point_ids": [
+      2121
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2121,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 250,
+    "query_text": "Hệ thống có gì liên quan đến audit artifact console không?",
+    "expected_point_ids": [
+      2098
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2098,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 251,
+    "query_text": "Hệ thống có gì liên quan đến rule skill canonical không?",
+    "expected_point_ids": [
+      2060
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2060,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 252,
+    "query_text": "Tôi muốn tìm hiểu về leader brainstorm skill. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2058
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2058,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 253,
+    "query_text": "Tôi muốn tìm hiểu về provider model test. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2056
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2056,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 254,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề provider workaround model.",
+    "expected_point_ids": [
+      2055
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2055,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 255,
+    "query_text": "Tôi muốn tìm hiểu về provider commandcode backend. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2052
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2052,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 256,
+    "query_text": "Nội dung đã ghi nhận về skill commandcode workaround là gì?",
+    "expected_point_ids": [
+      2050
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2050,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 257,
+    "query_text": "Nội dung đã ghi nhận về council leader brainstorm là gì?",
+    "expected_point_ids": [
+      2043
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2043,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 258,
+    "query_text": "Nội dung đã ghi nhận về council postmortem timestamps là gì?",
+    "expected_point_ids": [
+      2042
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2042,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 259,
+    "query_text": "Nội dung đã ghi nhận về codo đúng council là gì?",
+    "expected_point_ids": [
+      2041
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2041,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 260,
+    "query_text": "Ghi chú nguồn nói gì về commandcode provider deepseek?",
+    "expected_point_ids": [
+      2040
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 2040,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 261,
+    "query_text": "Cập nhật quan trọng về deepseek round trọng là gì?",
+    "expected_point_ids": [
+      2038
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2038,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 262,
+    "query_text": "Có gì đáng chú ý về dispatch artifact output?",
+    "expected_point_ids": [
+      2037
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2037,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 263,
+    "query_text": "Cập nhật quan trọng về workflow template scoring là gì?",
+    "expected_point_ids": [
+      2028
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2028,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 264,
+    "query_text": "Có gì đáng chú ý về council codo clarify?",
+    "expected_point_ids": [
+      2025
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2025,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 265,
+    "query_text": "Cập nhật quan trọng về đúng trước brainstorm là gì?",
+    "expected_point_ids": [
+      2024
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 2024,
+    "built_at": "2026-08-03T12:31:47.736880+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-03T12:31:47.001862+00:00"
+  },
+  {
+    "id": 266,
+    "query_text": "Tôi muốn tìm hiểu về provider commandcode openrouter. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2039
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2039,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 267,
+    "query_text": "Tôi muốn tìm hiểu về plan reranker research. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2023
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2023,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 268,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về watchdog codo process?",
+    "expected_point_ids": [
+      2022
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2022,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 269,
+    "query_text": "Hệ thống có gì liên quan đến resident qnight controlled không?",
+    "expected_point_ids": [
+      2020
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2020,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 270,
+    "query_text": "Hệ thống có gì liên quan đến qnight verify controlled không?",
+    "expected_point_ids": [
+      2019
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2019,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 271,
+    "query_text": "Hệ thống có gì liên quan đến codo critique phải không?",
+    "expected_point_ids": [
+      2018
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2018,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 272,
+    "query_text": "Tôi muốn tìm hiểu về council codo brainstorm. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2017
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2017,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 273,
+    "query_text": "Tôi muốn tìm hiểu về retrieval session source. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2013
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2013,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 274,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề qnight chứng qbackend.",
+    "expected_point_ids": [
+      2012
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2012,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 275,
+    "query_text": "Tôi muốn tìm hiểu về worker benchmark contained. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2011
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2011,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 276,
+    "query_text": "Tôi muốn tìm hiểu về codo brainstorm loop. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2010
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2010,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 277,
+    "query_text": "Tôi muốn tìm hiểu về hybrid qsleep reliability. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2007
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2007,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 278,
+    "query_text": "Hệ thống có gì liên quan đến benchmark qsleep evidence không?",
+    "expected_point_ids": [
+      2006
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2006,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 279,
+    "query_text": "Hệ thống có gì liên quan đến stop orchestrator conditions không?",
+    "expected_point_ids": [
+      2005
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2005,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 280,
+    "query_text": "Tôi muốn tìm hiểu về benchmark khoanh audit. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2004
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2004,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 281,
+    "query_text": "Hệ thống có gì liên quan đến unprocessed benchmark đúng không?",
+    "expected_point_ids": [
+      2003
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2003,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 282,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề benchmark query artifacts.",
+    "expected_point_ids": [
+      2002
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2002,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 283,
+    "query_text": "Hệ thống có gì liên quan đến codo đọc workspace không?",
+    "expected_point_ids": [
+      2001
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2001,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 284,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề endpoint button downshift.",
+    "expected_point_ids": [
+      2000
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2000,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 285,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về qsleep state mode?",
+    "expected_point_ids": [
+      1999
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1999,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 286,
+    "query_text": "Tôi muốn tìm hiểu về timeout comc1 evidence. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1998
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1998,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 287,
+    "query_text": "Hệ thống có gì liên quan đến metadata process codo không?",
+    "expected_point_ids": [
+      1997
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1997,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 288,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề server simple health.",
+    "expected_point_ids": [
+      1994
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1994,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 289,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về qnight chạy resident?",
+    "expected_point_ids": [
+      1993
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1993,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 290,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về session chưa claude?",
+    "expected_point_ids": [
+      1992
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1992,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 291,
+    "query_text": "Hệ thống có gì liên quan đến session council history không?",
+    "expected_point_ids": [
+      1991
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1991,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 292,
+    "query_text": "Hệ thống có gì liên quan đến bootstrap codo rule không?",
+    "expected_point_ids": [
+      1990
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1990,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 293,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về council bootstrap codo?",
+    "expected_point_ids": [
+      1989
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1989,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 295,
+    "query_text": "Tôi muốn tìm hiểu về canonical skill config. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1900
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1900,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 296,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề research minimax config.",
+    "expected_point_ids": [
+      1899
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1899,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 297,
+    "query_text": "Tôi muốn tìm hiểu về worker cần song. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1898
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1898,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 298,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về extraction reasoning dùng?",
+    "expected_point_ids": [
+      1894
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1894,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 299,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về scan opec2 opec3?",
+    "expected_point_ids": [
+      1890
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1890,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 300,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về dispatch restart leader?",
+    "expected_point_ids": [
+      1876
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1876,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 301,
+    "query_text": "Tôi muốn tìm hiểu về restart server orchestrator. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1874
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1874,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 302,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề codo đúng textarea.",
+    "expected_point_ids": [
+      1870
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1870,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 303,
+    "query_text": "Tôi muốn tìm hiểu về textarea reasoning codo. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1869
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1869,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 304,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề restart codo dashboard.",
+    "expected_point_ids": [
+      1866
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1866,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 305,
+    "query_text": "Tôi muốn tìm hiểu về model worker indicator. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1862
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1862,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 306,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về evidence theo phần?",
+    "expected_point_ids": [
+      1861
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1861,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 307,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về replacement migration revision?",
+    "expected_point_ids": [
+      1859
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1859,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 308,
+    "query_text": "Hệ thống có gì liên quan đến replacement migration local không?",
+    "expected_point_ids": [
+      1856
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1856,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 309,
+    "query_text": "Tôi muốn tìm hiểu về opencode opec codo. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1855
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1855,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 310,
+    "query_text": "Tôi muốn tìm hiểu về marker reply dashboard. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1854
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1854,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 311,
+    "query_text": "Hệ thống có gì liên quan đến council truncate codo không?",
+    "expected_point_ids": [
+      1853
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1853,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 312,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về issue codo rule?",
+    "expected_point_ids": [
+      1848
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1848,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 313,
+    "query_text": "Tôi muốn tìm hiểu về trước council search. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1845
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1845,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 314,
+    "query_text": "Hệ thống có gì liên quan đến guardrail bấm dùng không?",
+    "expected_point_ids": [
+      1821
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1821,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 315,
+    "query_text": "Tôi muốn tìm hiểu về terminal phải khác. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1820
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1820,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 316,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề prompt preflight workspace.",
+    "expected_point_ids": [
+      1815
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1815,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 317,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về prompt update handler?",
+    "expected_point_ids": [
+      1813
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1813,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 318,
+    "query_text": "Cho tôi xem các điểm phân tích về chủ đề prompt brainstorm dispatch.",
+    "expected_point_ids": [
+      1811
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1811,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 319,
+    "query_text": "Gần đây có thảo luận hay quyết định gì về prompt reply lifecycle?",
+    "expected_point_ids": [
+      1810
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1810,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 320,
+    "query_text": "Nội dung đã ghi nhận về command orchestrator spike là gì?",
+    "expected_point_ids": [
+      1809
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1809,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 321,
+    "query_text": "Chi tiết nào đã được lưu về chứng dispatch chưa?",
+    "expected_point_ids": [
+      1808
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1808,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 322,
+    "query_text": "Chi tiết nào đã được lưu về opec dispatch message?",
+    "expected_point_ids": [
+      1807
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1807,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 323,
+    "query_text": "Nội dung đã ghi nhận về persistent dispatch context là gì?",
+    "expected_point_ids": [
+      1805
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1805,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 324,
+    "query_text": "Ghi chú nguồn nói gì về rule opencode sync?",
+    "expected_point_ids": [
+      1804
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1804,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 325,
+    "query_text": "Chi tiết nào đã được lưu về council generated diff?",
+    "expected_point_ids": [
+      1803
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1803,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 326,
+    "query_text": "Ghi chú nguồn nói gì về sync canonical sạch?",
+    "expected_point_ids": [
+      1797
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1797,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 327,
+    "query_text": "Ghi chú nguồn nói gì về trước fallback kiểm?",
+    "expected_point_ids": [
+      1796
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1796,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 328,
+    "query_text": "Ghi chú nguồn nói gì về schema constants generated?",
+    "expected_point_ids": [
+      1795
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1795,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 329,
+    "query_text": "Nội dung đã ghi nhận về process resume prompt là gì?",
+    "expected_point_ids": [
+      1790
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1790,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 330,
+    "query_text": "Ghi chú nguồn nói gì về skill worker guardrail?",
+    "expected_point_ids": [
+      1789
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1789,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 331,
+    "query_text": "Ghi chú nguồn nói gì về skill bootstrap canonical?",
+    "expected_point_ids": [
+      1788
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1788,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 332,
+    "query_text": "Nội dung đã ghi nhận về skill rule phần là gì?",
+    "expected_point_ids": [
+      1787
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1787,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 333,
+    "query_text": "Ghi chú nguồn nói gì về canonical codo rule?",
+    "expected_point_ids": [
+      1786
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1786,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 334,
+    "query_text": "Ghi chú nguồn nói gì về updatebrokersendstate applycouncilpayload setupbroker?",
+    "expected_point_ids": [
+      1779
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1779,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 335,
+    "query_text": "Nội dung đã ghi nhận về updatebrokersendstate kiểm running là gì?",
+    "expected_point_ids": [
+      1778
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1778,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 336,
+    "query_text": "Nội dung đã ghi nhận về worker song model là gì?",
+    "expected_point_ids": [
+      1771
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1771,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 337,
+    "query_text": "Chi tiết nào đã được lưu về model dashboard codo?",
+    "expected_point_ids": [
+      1767
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1767,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 338,
+    "query_text": "Chi tiết nào đã được lưu về phase dispatch function?",
+    "expected_point_ids": [
+      1598
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1598,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 339,
+    "query_text": "Chi tiết nào đã được lưu về plan judgement breakdown?",
+    "expected_point_ids": [
+      1594
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1594,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 340,
+    "query_text": "Ghi chú nguồn nói gì về skill leader trước?",
+    "expected_point_ids": [
+      1593
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1593,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 341,
+    "query_text": "Ghi chú nguồn nói gì về parallel codo broker?",
+    "expected_point_ids": [
+      1592
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1592,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 342,
+    "query_text": "Ghi chú nguồn nói gì về skill chưa codo?",
+    "expected_point_ids": [
+      1591
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1591,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 343,
+    "query_text": "Nội dung đã ghi nhận về folder chroma claude là gì?",
+    "expected_point_ids": [
+      1573
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1573,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 344,
+    "query_text": "Ghi chú nguồn nói gì về scheduled task distill?",
+    "expected_point_ids": [
+      1572
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1572,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 345,
+    "query_text": "Chi tiết nào đã được lưu về qremer file artifact?",
+    "expected_point_ids": [
+      1549
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1549,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 346,
+    "query_text": "Nội dung đã ghi nhận về nemotron source hermc1 là gì?",
+    "expected_point_ids": [
+      1548
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1548,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 347,
+    "query_text": "Nội dung đã ghi nhận về dispatch evidence codo là gì?",
+    "expected_point_ids": [
+      1547
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1547,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 348,
+    "query_text": "Nội dung đã ghi nhận về evidence lock plan là gì?",
+    "expected_point_ids": [
+      1546
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1546,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 349,
+    "query_text": "Chi tiết nào đã được lưu về breakdown evidence function?",
+    "expected_point_ids": [
+      1540
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1540,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 350,
+    "query_text": "Chi tiết nào đã được lưu về codo scheduler breakdown?",
+    "expected_point_ids": [
+      1539
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1539,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 351,
+    "query_text": "Chi tiết nào đã được lưu về entrypoint nhất plan?",
+    "expected_point_ids": [
+      1538
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1538,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 352,
+    "query_text": "Nội dung đã ghi nhận về session importer nguyên là gì?",
+    "expected_point_ids": [
+      1537
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1537,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 353,
+    "query_text": "Nội dung đã ghi nhận về metadata history source là gì?",
+    "expected_point_ids": [
+      1536
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1536,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 354,
+    "query_text": "Ghi chú nguồn nói gì về dispatch pipeline codo?",
+    "expected_point_ids": [
+      1532
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1532,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 355,
+    "query_text": "Ghi chú nguồn nói gì về dispatch codo rule?",
+    "expected_point_ids": [
+      1524
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1524,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 356,
+    "query_text": "Chi tiết nào đã được lưu về codo pipeline portable?",
+    "expected_point_ids": [
+      1523
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1523,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 358,
+    "query_text": "Ghi chú nguồn nói gì về codo clauc artifact?",
+    "expected_point_ids": [
+      1337
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1337,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 359,
+    "query_text": "Chi tiết nào đã được lưu về clauc codo code?",
+    "expected_point_ids": [
+      1336
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1336,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 360,
+    "query_text": "Chi tiết nào đã được lưu về clauc scheduler judgement?",
+    "expected_point_ids": [
+      1335
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1335,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 361,
+    "query_text": "Cập nhật quan trọng về health timeout shell là gì?",
+    "expected_point_ids": [
+      1334
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1334,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 362,
+    "query_text": "Tóm tắt tình hình liên quan đến librarian breakdown implement.",
+    "expected_point_ids": [
+      1332
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1332,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 363,
+    "query_text": "Có gì đáng chú ý về task plan?",
+    "expected_point_ids": [
+      1329
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1329,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 364,
+    "query_text": "Tóm tắt tình hình liên quan đến trước dispatch đúng.",
+    "expected_point_ids": [
+      1325
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1325,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 365,
+    "query_text": "Có gì đáng chú ý về corpus thông câu?",
+    "expected_point_ids": [
+      1320
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1320,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 366,
+    "query_text": "Có gì đáng chú ý về trước attachment evidence?",
+    "expected_point_ids": [
+      1315
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1315,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 367,
+    "query_text": "Cập nhật quan trọng về audit consolidated verify là gì?",
+    "expected_point_ids": [
+      1313
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1313,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 368,
+    "query_text": "Cập nhật quan trọng về verify skill chạy là gì?",
+    "expected_point_ids": [
+      1307
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1307,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 369,
+    "query_text": "Cập nhật quan trọng về blocker council verify là gì?",
+    "expected_point_ids": [
+      1305
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1305,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 370,
+    "query_text": "Tóm tắt tình hình liên quan đến phase verify skill.",
+    "expected_point_ids": [
+      1302
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1302,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 371,
+    "query_text": "Cập nhật quan trọng về phase verify final là gì?",
+    "expected_point_ids": [
+      1301
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1301,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 372,
+    "query_text": "Cập nhật quan trọng về hermes codo chính là gì?",
+    "expected_point_ids": [
+      1298
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1298,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 373,
+    "query_text": "Tóm tắt tình hình liên quan đến hermes idea folder.",
+    "expected_point_ids": [
+      1294
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1294,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 374,
+    "query_text": "Cập nhật quan trọng về hermes qwen artifact là gì?",
+    "expected_point_ids": [
+      1292
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1292,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 375,
+    "query_text": "Tóm tắt tình hình liên quan đến subprocess codo nhận.",
+    "expected_point_ids": [
+      1290
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1290,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 376,
+    "query_text": "Tóm tắt tình hình liên quan đến runner round benchmark.",
+    "expected_point_ids": [
+      1286
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1286,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 377,
+    "query_text": "Có gì đáng chú ý về model song codo?",
+    "expected_point_ids": [
+      1284
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1284,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 378,
+    "query_text": "Có gì đáng chú ý về preflight candidate pass?",
+    "expected_point_ids": [
+      1283
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1283,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 379,
+    "query_text": "Cập nhật quan trọng về round trước candidate là gì?",
+    "expected_point_ids": [
+      1282
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1282,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 380,
+    "query_text": "Tóm tắt tình hình liên quan đến timeout candidate inference.",
+    "expected_point_ids": [
+      1279
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1279,
+    "built_at": "2026-08-08T12:28:39.395153+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-08T12:28:39.395153+00:00"
+  },
+  {
+    "id": 381,
+    "query_text": "Tôi muốn tìm hiểu về brainstorm council codo. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      2016
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 2016,
+    "built_at": "2026-08-13T14:05:40.482853+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-13T14:05:40.320855+00:00"
+  },
+  {
+    "id": 382,
+    "query_text": "Tôi muốn tìm hiểu về scan research fallback. Có ghi chú hay phân tích gì không?",
+    "expected_point_ids": [
+      1897
+    ],
+    "qtype": "paraphrase",
+    "source_point_id": 1897,
+    "built_at": "2026-08-13T14:05:40.483854+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-13T14:05:40.320855+00:00"
+  },
+  {
+    "id": 383,
+    "query_text": "Ghi chú nguồn nói gì về dài write response?",
+    "expected_point_ids": [
+      1893
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1893,
+    "built_at": "2026-08-13T14:05:40.483854+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-13T14:05:40.320855+00:00"
+  },
+  {
+    "id": 384,
+    "query_text": "Chi tiết nào đã được lưu về orchestrator recovery restart?",
+    "expected_point_ids": [
+      1873
+    ],
+    "qtype": "fill_blank",
+    "source_point_id": 1873,
+    "built_at": "2026-08-13T14:05:40.483854+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-13T14:05:40.320855+00:00"
+  },
+  {
+    "id": 385,
+    "query_text": "Có gì đáng chú ý về rule skill hơn?",
+    "expected_point_ids": [
+      1868
+    ],
+    "qtype": "ambiguous",
+    "source_point_id": 1868,
+    "built_at": "2026-08-13T14:05:40.483854+00:00",
+    "batch_id": "raw_grounded_v2_2026-08-13T14:05:40.320855+00:00"
+  },
+  {
+    "id": 391,
+    "query_text": "mcp_client_manager mcp_client_manager",
+    "expected_point_ids": [
+      45425
+    ],
+    "qtype": "code_term",
+    "source_point_id": 45425,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 398,
+    "query_text": "_extract _extract",
+    "expected_point_ids": [
+      48748
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48748,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 399,
+    "query_text": "interfaces interfaces",
+    "expected_point_ids": [
+      48759
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48759,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 400,
+    "query_text": "registry registry",
+    "expected_point_ids": [
+      48760
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48760,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 405,
+    "query_text": "resolve_benchmark lsp_resolver",
+    "expected_point_ids": [
+      48891
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48891,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 407,
+    "query_text": "_emit_function javascript",
+    "expected_point_ids": [
+      48942
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48942,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 408,
+    "query_text": "_emit_import javascript",
+    "expected_point_ids": [
+      48943
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48943,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 409,
+    "query_text": "_emit_callable_ref_from_node javascript",
+    "expected_point_ids": [
+      48945
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48945,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 410,
+    "query_text": "_emit_call javascript",
+    "expected_point_ids": [
+      48946
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48946,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 420,
+    "query_text": "_default_kill_process_tree reaper",
+    "expected_point_ids": [
+      48971
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48971,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 421,
+    "query_text": "_requeue_verify reaper",
+    "expected_point_ids": [
+      48972
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48972,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 422,
+    "query_text": "scan_once reaper",
+    "expected_point_ids": [
+      48973
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48973,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 423,
+    "query_text": "_SCHEMA_SQL store",
+    "expected_point_ids": [
+      48977
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48977,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 424,
+    "query_text": "create_task store",
+    "expected_point_ids": [
+      48980
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48980,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 425,
+    "query_text": "_ensure_db tools",
+    "expected_point_ids": [
+      48985
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48985,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 426,
+    "query_text": "_has_human_gate_approval tools",
+    "expected_point_ids": [
+      48986
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48986,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 427,
+    "query_text": "mission_create tools",
+    "expected_point_ids": [
+      48989
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48989,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 428,
+    "query_text": "mission_dispatch tools",
+    "expected_point_ids": [
+      48990
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48990,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 429,
+    "query_text": "mission_report tools",
+    "expected_point_ids": [
+      48993
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48993,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 430,
+    "query_text": "mission_gate tools",
+    "expected_point_ids": [
+      48996
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48996,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 431,
+    "query_text": "leader_bootstrap tools",
+    "expected_point_ids": [
+      48997
+    ],
+    "qtype": "code_term",
+    "source_point_id": 48997,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 432,
+    "query_text": "_window_meta desktop_dialogs",
+    "expected_point_ids": [
+      49002
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49002,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 433,
+    "query_text": "fill_folder_dialog desktop_dialogs",
+    "expected_point_ids": [
+      49006
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49006,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 434,
+    "query_text": "folder_dialog_snapshot desktop_dialog_controls",
+    "expected_point_ids": [
+      49016
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49016,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 435,
+    "query_text": "_enum_proc desktop_dialog_controls",
+    "expected_point_ids": [
+      49019
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49019,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 436,
+    "query_text": "cancel_native_dialog desktop_dialog_controls",
+    "expected_point_ids": [
+      49020
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49020,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 437,
+    "query_text": "click_and_handle_folder_dialog desktop_dialog_controls",
+    "expected_point_ids": [
+      49022
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49022,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 438,
+    "query_text": "__init__ __init__",
+    "expected_point_ids": [
+      49031
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49031,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 440,
+    "query_text": "symbols symbols",
+    "expected_point_ids": [
+      49076
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49076,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 441,
+    "query_text": "copy_file copy_file",
+    "expected_point_ids": [
+      49078
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49078,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 442,
+    "query_text": "config vite.config",
+    "expected_point_ids": [
+      49888
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49888,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 443,
+    "query_text": "checkbox checkbox",
+    "expected_point_ids": [
+      49892
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49892,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 444,
+    "query_text": "separator separator",
+    "expected_point_ids": [
+      49895
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49895,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 445,
+    "query_text": "ControlTab ControlTab",
+    "expected_point_ids": [
+      49900
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49900,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 446,
+    "query_text": "EdgeLines EdgeLines",
+    "expected_point_ids": [
+      49901
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49901,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 447,
+    "query_text": "ErrorBoundary ErrorBoundary",
+    "expected_point_ids": [
+      49902
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49902,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 448,
+    "query_text": "FilterPanel FilterPanel",
+    "expected_point_ids": [
+      49903
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49903,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 449,
+    "query_text": "GraphScene GraphScene",
+    "expected_point_ids": [
+      49904
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49904,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 450,
+    "query_text": "GraphTab GraphTab",
+    "expected_point_ids": [
+      49905
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49905,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 451,
+    "query_text": "GraphTab GraphTab",
+    "expected_point_ids": [
+      49906
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49906,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 452,
+    "query_text": "NodeCloud NodeCloud",
+    "expected_point_ids": [
+      49912
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49912,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 453,
+    "query_text": "NodeDetailPanel NodeDetailPanel",
+    "expected_point_ids": [
+      49913
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49913,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 454,
+    "query_text": "NodeLabels NodeLabels",
+    "expected_point_ids": [
+      49914
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49914,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 455,
+    "query_text": "NodeTooltip NodeTooltip",
+    "expected_point_ids": [
+      49915
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49915,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 456,
+    "query_text": "ProjectCard ProjectCard",
+    "expected_point_ids": [
+      49916
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49916,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 457,
+    "query_text": "ResizeHandle ResizeHandle",
+    "expected_point_ids": [
+      49917
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49917,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 458,
+    "query_text": "Sidebar Sidebar",
+    "expected_point_ids": [
+      49918
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49918,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 459,
+    "query_text": "StatsTab StatsTab",
+    "expected_point_ids": [
+      49919
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49919,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 460,
+    "query_text": "HealthDot StatsTab",
+    "expected_point_ids": [
+      49920
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49920,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 461,
+    "query_text": "AdrButton StatsTab",
+    "expected_point_ids": [
+      49922
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49922,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 462,
+    "query_text": "CreateIndexModal StatsTab",
+    "expected_point_ids": [
+      49923
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49923,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 463,
+    "query_text": "IndexProgress StatsTab",
+    "expected_point_ids": [
+      49926
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49926,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 464,
+    "query_text": "StatsTab StatsTab",
+    "expected_point_ids": [
+      49927
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49927,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 465,
+    "query_text": "TabBar TabBar",
+    "expected_point_ids": [
+      49930
+    ],
+    "qtype": "code_term",
+    "source_point_id": 49930,
+    "built_at": "2026-08-13T15:52:37.617525+00:00",
+    "batch_id": "code_term_v1_20260813T155237Z"
+  },
+  {
+    "id": 471,
+    "query_text": "hàm mcp_client_manager trong mcp_client_manager.py",
+    "expected_point_ids": [
+      45425
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 45425,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 478,
+    "query_text": "hàm _extract trong _extract.js",
+    "expected_point_ids": [
+      48748
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48748,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 479,
+    "query_text": "hàm interfaces trong interfaces.py",
+    "expected_point_ids": [
+      48759
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48759,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 480,
+    "query_text": "hàm registry trong registry.py",
+    "expected_point_ids": [
+      48760
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48760,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 485,
+    "query_text": "hàm resolve_benchmark trong lsp_resolver.py",
+    "expected_point_ids": [
+      48891
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48891,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 487,
+    "query_text": "hàm _emit_function trong javascript.py",
+    "expected_point_ids": [
+      48942
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48942,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 488,
+    "query_text": "hàm _emit_import trong javascript.py",
+    "expected_point_ids": [
+      48943
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48943,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 489,
+    "query_text": "hàm _emit_callable_ref_from_node trong javascript.py",
+    "expected_point_ids": [
+      48945
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48945,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 490,
+    "query_text": "hàm _emit_call trong javascript.py",
+    "expected_point_ids": [
+      48946
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48946,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 500,
+    "query_text": "hàm _default_kill_process_tree trong reaper.py",
+    "expected_point_ids": [
+      48971
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48971,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 501,
+    "query_text": "hàm _requeue_verify trong reaper.py",
+    "expected_point_ids": [
+      48972
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48972,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 502,
+    "query_text": "hàm scan_once trong reaper.py",
+    "expected_point_ids": [
+      48973
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48973,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 503,
+    "query_text": "hàm _SCHEMA_SQL trong store.py",
+    "expected_point_ids": [
+      48977
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48977,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 504,
+    "query_text": "hàm create_task trong store.py",
+    "expected_point_ids": [
+      48980
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48980,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 505,
+    "query_text": "hàm _ensure_db trong tools.py",
+    "expected_point_ids": [
+      48985
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 48985,
+    "built_at": "2026-08-13T16:20:48.482011+00:00",
+    "batch_id": "code_intent_v1_20260813T162048Z"
+  }
+]
