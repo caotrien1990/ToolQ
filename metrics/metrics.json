@@ -1,22 +1,22 @@
 {
   "schema_version": 12,
-  "ts_utc": "2026-08-28T12:01:50.957342+00:00",
+  "ts_utc": "2026-08-28T13:06:48.512962+00:00",
   "db": {
     "raw_turns": {
-      "rowcount": 86245,
-      "watermark": 2833862
+      "rowcount": 86331,
+      "watermark": 2833961
     },
     "distilled_points": {
-      "rowcount": 599341,
-      "watermark": 1195454
+      "rowcount": 600058,
+      "watermark": 1196455
     },
     "rag_chunks": {
-      "rowcount": 599338,
-      "watermark": 1195039
+      "rowcount": 600055,
+      "watermark": 1196040
     },
     "rag_chunks_fts": {
-      "rowcount": 599171,
-      "watermark": 1195039
+      "rowcount": 599888,
+      "watermark": 1196040
     },
     "rag_chunks_sparse": {
       "rowcount": -1,
@@ -27,8 +27,8 @@
       "watermark": 3263
     },
     "vector_chunks_semantic": {
-      "rowcount": 386079,
-      "watermark": 489330
+      "rowcount": 387549,
+      "watermark": 490800
     },
     "memory_quality_scores": {
       "rowcount": 29,
@@ -52,12 +52,12 @@
     }
   },
   "coverage": {
-    "vector_pct": 64.42,
+    "vector_pct": 64.59,
     "verify_pct": 100.0
   },
   "quality": {
     "suspect_ratio": 4.43,
-    "backlog_age_days": 47.93
+    "backlog_age_days": 47.97
   },
   "latency": {
     "pre_search": {
@@ -94,11 +94,11 @@
     "vector_to_chunk": 0
   },
   "context": {
-    "corpus_epoch": 2833862,
-    "vector_index_epoch": 974042,
+    "corpus_epoch": 2833961,
+    "vector_index_epoch": 975497,
     "source_weight_snapshot": "346327898939a8af944279dcf4bde82a706bae8dba8146fd156cc2035fd3241f",
     "retrieval_policy_version": 1,
-    "stage": "p5_embed"
+    "stage": "p1_metadata"
   },
   "admission": {
     "queue_depth": 0,
@@ -117,7 +117,7 @@
       "readiness": "ready",
       "pid": null,
       "owner": null,
-      "last_success_ts": "2026-08-28T12:02:15.310713+00:00"
+      "last_success_ts": "2026-08-28T13:06:51.579947+00:00"
     },
     "qwen_8088": {
       "http_status": 200,
@@ -125,7 +125,7 @@
       "readiness": "ready",
       "pid": null,
       "owner": null,
-      "last_success_ts": "2026-08-28T12:02:15.312133+00:00"
+      "last_success_ts": "2026-08-28T13:06:51.597107+00:00"
     },
     "bge_8089": {
       "http_status": 200,
@@ -133,7 +133,7 @@
       "readiness": "ready",
       "pid": null,
       "owner": null,
-      "last_success_ts": "2026-08-28T12:02:15.312574+00:00"
+      "last_success_ts": "2026-08-28T13:06:51.615222+00:00"
     }
   },
   "watchdog": {
@@ -164,7 +164,7 @@
   },
   "disk_context": {
     "db_path": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db",
-    "db_size_bytes": 5127712768,
+    "db_size_bytes": 5097881600,
     "physical_disk": "0",
     "media_type": "HDD",
     "pct_idle": null,
@@ -172,10 +172,10 @@
     "queue_length": null
   },
   "cleanliness": {
-    "git_dirty_count": 33,
+    "git_dirty_count": 35,
     "bak_file_count": 128,
     "orphan_lock_count": 2,
-    "stale_state_file_count": 27,
+    "stale_state_file_count": 26,
     "cleanup_dir_bytes": 18413402
   }
 }

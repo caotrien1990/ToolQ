@@ -1,15 +1,15 @@
 {
   "source_table": "real_golden_queries",
-  "total_rows": 440,
-  "alive_rows": 320,
+  "total_rows": 500,
+  "alive_rows": 380,
   "dead_rows": 120,
-  "alive_pct": 72.7,
+  "alive_pct": 76.0,
   "alive_by_qtype": {
     "paraphrase": 105,
     "fill_blank": 95,
     "ambiguous": 51,
     "code_term": 54,
-    "code_intent": 15
+    "code_intent": 75
   },
   "dead_by_qtype": {
     "paraphrase": 48,
@@ -18,5 +18,5 @@
     "code_term": 26,
     "code_intent": 25
   },
-  "sha256_alive_set": "9f9a5de9597f3c57efa8d7eeccdb4183098211c7726aff6645da19c1cb0272a4"
+  "sha256_alive_set": "072e2ad9d73af6c1b13591701198515fa82348ce958068e8521a659272112a31"
 }

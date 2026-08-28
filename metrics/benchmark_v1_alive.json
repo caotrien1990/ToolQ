@@ -3518,5 +3518,665 @@
     "source_point_id": 48985,
     "built_at": "2026-08-13T16:20:48.482011+00:00",
     "batch_id": "code_intent_v1_20260813T162048Z"
+  },
+  {
+    "id": 506,
+    "query_text": "How does cyclomatic work?",
+    "expected_point_ids": [
+      1074439
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1074439,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 507,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      831244
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 831244,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 508,
+    "query_text": "Explain: \"subject\": \"Property initializer function-as-value scanning\",",
+    "expected_point_ids": [
+      1058642
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1058642,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 509,
+    "query_text": "How does _callable_target_for_name work?",
+    "expected_point_ids": [
+      184727
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 184727,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 510,
+    "query_text": "Explain: \"chunk_text_excerpt\": \"Memory point: Great news: **Sheet + Get Footage work → no",
+    "expected_point_ids": [
+      892288
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 892288,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 511,
+    "query_text": "How does moduleToPrefix work?",
+    "expected_point_ids": [
+      56042
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 56042,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 512,
+    "query_text": "How does Derived work?",
+    "expected_point_ids": [
+      468440
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 468440,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 513,
+    "query_text": "How does _snapshot_needs_full_refresh work?",
+    "expected_point_ids": [
+      162456
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 162456,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 514,
+    "query_text": "How does for work?",
+    "expected_point_ids": [
+      1067511
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1067511,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 515,
+    "query_text": "How does _council_recent_transcript work?",
+    "expected_point_ids": [
+      984251
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 984251,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 516,
+    "query_text": "How does _council_build_broker_context work?",
+    "expected_point_ids": [
+      966471
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 966471,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 517,
+    "query_text": "How does Checkbox work?",
+    "expected_point_ids": [
+      951398
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 951398,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 518,
+    "query_text": "How does _http_probe work?",
+    "expected_point_ids": [
+      1040995
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1040995,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 519,
+    "query_text": "How does start_index_run work?",
+    "expected_point_ids": [
+      1010464
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1010464,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 520,
+    "query_text": "Explain: \"user_prompt_excerpt\": \"| Node label | Count | | Node label | Count | |---|---|-",
+    "expected_point_ids": [
+      1006906
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1006906,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 521,
+    "query_text": "How does _council_metrics_table work?",
+    "expected_point_ids": [
+      1032121
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1032121,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 522,
+    "query_text": "How does temp work?",
+    "expected_point_ids": [
+      822091
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 822091,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 523,
+    "query_text": "How does syncFn work?",
+    "expected_point_ids": [
+      56825
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 56825,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 524,
+    "query_text": "How does scan_once work?",
+    "expected_point_ids": [
+      456077
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 456077,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 525,
+    "query_text": "Explain: Hallucination risk: low.\"}, \"status\": \"pending_review\", \"candidate_only\": true, ",
+    "expected_point_ids": [
+      825348
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 825348,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 526,
+    "query_text": "How does test_live_worker_pid_in_active_slot_is_working work?",
+    "expected_point_ids": [
+      971801
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 971801,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 527,
+    "query_text": "How does rx work?",
+    "expected_point_ids": [
+      1087442
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1087442,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 528,
+    "query_text": "How does test_load_dto_from_file work?",
+    "expected_point_ids": [
+      1135927
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1135927,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 529,
+    "query_text": "How does _council_direct_log_events work?",
+    "expected_point_ids": [
+      1031665
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1031665,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 530,
+    "query_text": "How does routeNode work?",
+    "expected_point_ids": [
+      56095
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 56095,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 531,
+    "query_text": "How does uses work?",
+    "expected_point_ids": [
+      1092223
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1092223,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 532,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      1075061
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1075061,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 533,
+    "query_text": "How does _detached_process_references work?",
+    "expected_point_ids": [
+      1159858
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1159858,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 534,
+    "query_text": "How does tearDown work?",
+    "expected_point_ids": [
+      992980
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 992980,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 535,
+    "query_text": "Explain: \\nI maintain strict adherence to transparency, avoiding any simulation of functi",
+    "expected_point_ids": [
+      916805
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 916805,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 536,
+    "query_text": "Explain: \"\"\"`const {cjsHelper} = require(...)` must name cjsHelper, not just the module.",
+    "expected_point_ids": [
+      917802
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 917802,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 537,
+    "query_text": "Explain: // Surface non-file-level failures (e.g. lock-acquisition failure // when anothe",
+    "expected_point_ids": [
+      51029
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 51029,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 538,
+    "query_text": "How does confidence work?",
+    "expected_point_ids": [
+      615592
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 615592,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 539,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      1070299
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1070299,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 540,
+    "query_text": "How does build_tool_map work?",
+    "expected_point_ids": [
+      992768
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 992768,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 541,
+    "query_text": "Explain: I need to explore the codebase more to understand the structure. Let me search f",
+    "expected_point_ids": [
+      72328
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 72328,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 542,
+    "query_text": "How does should work?",
+    "expected_point_ids": [
+      841128
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 841128,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 543,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      1075836
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1075836,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 544,
+    "query_text": "How does baseMatchers work?",
+    "expected_point_ids": [
+      51213
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 51213,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 545,
+    "query_text": "How does _council_usage_s work?",
+    "expected_point_ids": [
+      543421
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 543421,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 546,
+    "query_text": "Explain: \"subtopic\": \"\\\"page_id\\\": {\\\"type\\\": \\\"string\\\"}, \\\"function_name\\\": {\\\"type\\\": ",
+    "expected_point_ids": [
+      992377
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 992377,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 547,
+    "query_text": "How does varDecl work?",
+    "expected_point_ids": [
+      55300
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 55300,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 548,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      1040478
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1040478,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 549,
+    "query_text": "Explain: :18:42] ranked 'Nội dung đã ghi nhận về verify function ' -> 8 frags",
+    "expected_point_ids": [
+      809492
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 809492,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 550,
+    "query_text": "How does trong work?",
+    "expected_point_ids": [
+      929841
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 929841,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 551,
+    "query_text": "Explain: \"user_prompt_excerpt\": \"1. Leader splits `TRUE_BUG`, `TRUE_RISK`, and `TEST_GAP`",
+    "expected_point_ids": [
+      1060864
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1060864,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 552,
+    "query_text": "How does _council_cached_dashboard_payload work?",
+    "expected_point_ids": [
+      982779
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 982779,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 553,
+    "query_text": "How does _task_metadata work?",
+    "expected_point_ids": [
+      1025931
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1025931,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 554,
+    "query_text": "How does _run_hybrid work?",
+    "expected_point_ids": [
+      1135373
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1135373,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 555,
+    "query_text": "How does _council_local_codo_usage work?",
+    "expected_point_ids": [
+      1031478
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1031478,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 556,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      984035
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 984035,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 557,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      1040115
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1040115,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 558,
+    "query_text": "How does _path_quoting_error_payload work?",
+    "expected_point_ids": [
+      1085377
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1085377,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 559,
+    "query_text": "How does vm work?",
+    "expected_point_ids": [
+      56367
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 56367,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 560,
+    "query_text": "Explain: \"point_excerpt\": \"Codo sẽ tiếp tục Phase 1 cho các step `1.6` đến `1.8`, rồi dùn",
+    "expected_point_ids": [
+      889035
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 889035,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 561,
+    "query_text": "How does function work?",
+    "expected_point_ids": [
+      621850
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 621850,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 562,
+    "query_text": "How does ctx work?",
+    "expected_point_ids": [
+      56478
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 56478,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 563,
+    "query_text": "How does d work?",
+    "expected_point_ids": [
+      470052
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 470052,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 564,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      73809
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 73809,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
+  },
+  {
+    "id": 565,
+    "query_text": "How does def work?",
+    "expected_point_ids": [
+      1048484
+    ],
+    "qtype": "code_intent",
+    "source_point_id": 1048484,
+    "built_at": "2026-08-28T00:00:00",
+    "batch_id": "batch_2808_code_intent_v2"
   }
 ]

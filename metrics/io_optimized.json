@@ -1,0 +1,63 @@
+{
+  "db_path": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db",
+  "db_size_bytes": 5137797120,
+  "cache_mb": 512,
+  "vacuum": true,
+  "before_settings": {
+    "cache_size": -2000,
+    "mmap_size": 0,
+    "page_size": 4096,
+    "journal_mode": "wal",
+    "synchronous": 2,
+    "temp_store": 0,
+    "busy_timeout": 5000
+  },
+  "after_settings": {
+    "cache_size": -512,
+    "mmap_size": 0,
+    "page_size": 4096,
+    "journal_mode": "wal",
+    "synchronous": 1,
+    "temp_store": 0,
+    "busy_timeout": 5000
+  },
+  "before_io": {
+    "rag_chunks": {
+      "p50_ms": 0.01,
+      "p95_ms": 0.02,
+      "p99_ms": 0.06
+    },
+    "distilled_points": {
+      "p50_ms": 0.01,
+      "p95_ms": 0.02,
+      "p99_ms": 0.04
+    },
+    "vector_chunks_semantic": {
+      "p50_ms": 0.01,
+      "p95_ms": 0.06,
+      "p99_ms": 17.55
+    }
+  },
+  "after_io": {
+    "rag_chunks": {
+      "p50_ms": 0.02,
+      "p95_ms": 0.04,
+      "p99_ms": 0.1
+    },
+    "distilled_points": {
+      "p50_ms": 0.03,
+      "p95_ms": 0.06,
+      "p99_ms": 0.1
+    },
+    "vector_chunks_semantic": {
+      "p50_ms": 0.02,
+      "p95_ms": 0.03,
+      "p99_ms": 0.07
+    }
+  },
+  "fts_after": {
+    "p50_ms": 0.04,
+    "p95_ms": 0.27,
+    "p99_ms": 0.7
+  }
+}
