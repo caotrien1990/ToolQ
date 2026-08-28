@@ -1,0 +1,44 @@
+{
+  "gate_results": [
+    [
+      "a",
+      "PASS",
+      "Extension loads in python runtime"
+    ],
+    [
+      "b",
+      "PASS",
+      "Works in WAL mode"
+    ],
+    [
+      "g",
+      "PASS",
+      "ROLLBACK clears vec0 (during=1, after=0)"
+    ],
+    [
+      "g-mixed",
+      "PASS",
+      "Both clean after ROLLBACK (vec=0, flag=0)"
+    ],
+    [
+      "g-commit",
+      "PASS",
+      "Both persist after COMMIT (vec=1, flag=1)"
+    ],
+    [
+      "j",
+      "PASS",
+      "Shadow tables: ['gate_vec_info', 'gate_vec_chunks', 'gate_vec_rowids', 'gate_vec_vector_chunks00'], vec_count=1"
+    ]
+  ],
+  "knn_benchmark": {
+    "n_vectors": 10000,
+    "dim": 1024,
+    "insert_time_s": 0.6,
+    "insert_rate": 15474.0,
+    "p50_ms": 6.6,
+    "p95_ms": 6.9,
+    "p99_ms": 7.3,
+    "max_ms": 7.6
+  }
+}
