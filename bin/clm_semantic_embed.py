@@ -12,6 +12,8 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,9 +51,29 @@ def utc_now() -> str:
 # 1. Table creation
 # ---------------------------------------------------------------------------
 
-def ensure_table(conn: sqlite3.Connection) -> None:
-    ensure_schema(conn)
-    conn.commit()
+def ensure_table(conn: sqlite3.Connection, *, attempts: int = 6) -> None:
+    """ensure_schema + commit, chiu duoc 'database is locked'.
+
+    Fix-E 2026-08-20: P5 embed chet ngay dong dau (rc=1,
+    'embed_invalid_json_or_schema') vi ensure_schema() ghi
+    schema_versions/model_registry trong khi P1 metadata dang INSERT review_queue.
+    busy_timeout=30000 co roi nhung 30s van khong du -> sqlite3.OperationalError
+    thoat ngay, ca phase p5 mat trang du 19163 chunk dang cho embed. Nay retry co
+    backoff (~2+4+6+8+10 = 30s nua) roi moi bo cuoc; DDL la idempotent nen retry
+    an toan. Loi khong phai 'locked' van raise nguyen ven."""
+    for attempt in range(attempts):
+        try:
+            ensure_schema(conn)
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if "locked" not in str(exc).casefold() or attempt == attempts - 1:
+                raise
+            time.sleep(2.0 * (attempt + 1))
 
 # ---------------------------------------------------------------------------
 # 2. Embed text via HTTP
@@ -486,6 +508,7 @@ def index(
     limit: int = 2000,
     model_url: str = DEFAULT_MODEL_URL,
     model_version: str = MODEL_VERSION,
+    max_seconds: float = 0.0,
 ) -> dict[str, object]:
     ensure_table(conn)
     all_pending = select_pending(conn, model_version)
@@ -508,11 +531,18 @@ def index(
 
     # Load LIVE candidates once, then extend it after every successful insert.
     live_point_rows = select_live_point_vectors(conn, model_version=model_version)
-    candidate_vecs: list[tuple[int, Any]] = [
-        (int(r["point_id"]), r["embedding"]) for r in live_point_rows
+    candidate_vecs: list[tuple[int, bytes]] = [
+        (int(r["point_id"]), bytes(r["embedding"])) for r in live_point_rows
     ]
 
+    # Fix-N 2026-08-21: ngan sach thoi gian. Ket thuc CHU DONG thi cong da lam duoc
+    # commit va JSON duoc in ra; bi subprocess timeout kill thi khong. Ca hai deu
+    # "chay chua xong", nhung chi mot cai bao duoc cho operator biet no den dau.
+    _deadline = (time.monotonic() + max_seconds) if max_seconds and max_seconds > 0 else None
     for row in pending:
+        if _deadline is not None and time.monotonic() >= _deadline:
+            stats["stopped_on_budget"] = True
+            break
         stats["attempted"] = int(stats["attempted"]) + 1
         savepoint_open = False
         try:
@@ -587,6 +617,21 @@ def index(
             print(f"[WARN] chunk_id={row['chunk_id']} error: {exc}", file=sys.stderr)
             continue
 
+        # Fix-M 2026-08-20 (Anh: 'Q chay 24/24 nen khong can nhanh, can on dinh'):
+        # commit theo LO. Truoc day ca ham chi co MOT conn.commit() o cuoi, nen neu
+        # tien trinh bi kill giua duong - dung luc _embed_pending het timeout la
+        # truong hop that, qnight_state.json tung ghi 'embed timeout 1800s' - thi
+        # TOAN BO cong da embed bi rollback. Nang --limit 5000->10000 lam thiet hai
+        # cua mot lan kill to gap doi, nen phai chot dan. 200 dong/lan: du tha de
+        # khong bam WAL lien tuc, du chat de mat nhieu nhat 200 chunk thay vi 10000.
+        if apply and int(stats['attempted']) % 200 == 0:
+            try:
+                conn.commit()
+            except sqlite3.OperationalError:
+                # commit dinh lock: KHONG bo cuoc, cu embed tiep va de lan commit
+                # sau (hoac commit cuoi ham) chot. Mat cung khong qua 200 chunk.
+                pass
+
     if apply:
         conn.commit()
         remaining = len(select_pending(conn, model_version))
@@ -603,6 +648,22 @@ def index(
 # 5. Semantic search
 # ---------------------------------------------------------------------------
 
+# Q-PERF (2026-08-25): in-process TTL cache for the live semantic-row scan.
+# select_live_semantic_rows pulls ~110MB of embeddings from librarian.db on
+# EVERY pre_search/ask; on a busy HDD each scan takes tens of seconds and
+# concurrent requests pile up. Rows only change on ingest/delete, so a short
+# TTL collapses request bursts into at most one scan per window.
+_LIVE_ROWS_CACHE: dict = {"key": None, "ts": 0.0, "rows": ()}
+_LIVE_ROWS_LOCK = threading.Lock()
+
+
+def _live_rows_ttl_sec() -> int:
+    try:
+        return max(0, int(os.environ.get("CLM_SEMANTIC_ROWS_TTL", "120")))
+    except (TypeError, ValueError):
+        return 120
+
+
 def select_live_semantic_rows(
     conn: sqlite3.Connection,
     model_version: str = MODEL_VERSION,
@@ -612,8 +673,18 @@ def select_live_semantic_rows(
     Q-3 (FixA2507): defense-in-depth — a cascade miss in soft_delete_subtree must
     never let a tombstoned chunk/point/turn surface in retrieval. This is the
     single source of truth for liveness on the vector read path.
+
+    Q-PERF (2026-08-25): results are cached in-process for
+    CLM_SEMANTIC_ROWS_TTL seconds (default 120; 0 disables). New ingests become
+    visible to semantic retrieval at most one TTL window late.
     """
-    return conn.execute(
+    ttl = _live_rows_ttl_sec()
+    now = time.time()
+    if ttl > 0:
+        with _LIVE_ROWS_LOCK:
+            if _LIVE_ROWS_CACHE["key"] == model_version and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
+                return list(_LIVE_ROWS_CACHE["rows"])
+    rows = conn.execute(
         """
         SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
         FROM vector_chunks_semantic vcs
@@ -628,6 +699,12 @@ def select_live_semantic_rows(
         """,
         (model_version,),
     ).fetchall()
+    if ttl > 0:
+        with _LIVE_ROWS_LOCK:
+            _LIVE_ROWS_CACHE["key"] = model_version
+            _LIVE_ROWS_CACHE["ts"] = time.time()
+            _LIVE_ROWS_CACHE["rows"] = rows
+    return rows
 
 
 def semantic_search(
@@ -734,16 +811,139 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--index", action="store_true", help="Index pending chunks")
     p.add_argument("--apply", action="store_true", help="Write to DB (default dry-run)")
     p.add_argument("--limit", type=int, default=2000)
+    # Fix-N 2026-08-21: --limit MOT MINH khong dieu khien duoc thoi luong. Do duoc
+    # tren may nay: 200 chunk / 290s = 1.45 s/chunk (bge-m3 :8089 tranh CPU voi Qwen
+    # 35B --cpu-moe), nen --limit 10000 can ~4 gio trong khi _embed_pending() dat
+    # subprocess timeout 3600s => BI KILL CHAC CHAN, khong phai may rui. Do la vi sao
+    # qnight_state.json ghi 'embed timeout' o MOI pass. --max-seconds cho vong lap tu
+    # dung dung han va IN JSON day du, thay vi bi kill giua duong khong bao gi.
+    p.add_argument("--max-seconds", type=float, default=0.0,
+                   help="Dung vong index khi vuot ngan sach giay (0 = khong gioi han)")
     p.add_argument("--search", type=str, default="", help="Semantic search query")
     p.add_argument("--model-url", type=str, default=DEFAULT_MODEL_URL)
+    # Fix-L 2026-08-20: --force de p5_embed trong chuoi seq bo qua guard (no da la
+    # phase cuoi, khong con ai chay cung). Nguoi goi tay KHONG duoc dung --force.
+    p.add_argument("--force", action="store_true",
+                   help="Bo qua guard tuan tu (chi danh cho p5_embed trong chuoi qnight)")
     return p.parse_args(argv)
+
+
+# Fix-L 2026-08-20: GUARD TUAN TU. Thiet ke qnight la tuan tu - seq trong
+# clm_qnight_runner.main() chay p1_metadata -> p2_dedup -> p3_rerank -> p4_purge ->
+# maintenance -> qsleep -> p5_embed, tung phase tung cum, xong cai nay moi sang cai
+# khac. Nhung file NAY truoc day khong co guard nao ca: khong flag, khong lock, khong
+# hoi other_job_running. Chay tay mot cai la co ngay writer thu hai.
+#
+# Su co that 2026-08-20: hai pass embed duoc goi tay bang nohup (11:25 --limit 20000,
+# 12:35 --limit 12000) trong khi job metadata pid 112632 dang chay => 3 tien trinh cung
+# ghi librarian.db va cung goi model local. Ket qua do duoc: 64/1133 chunk that bai
+# "embed_text failed after retry: timed out" + 1 "database is locked". Server 8089 luc
+# do do truc tiep chi 4-26ms, tuc KHONG phai server yeu - la tranh CPU voi Qwen 35B
+# chay --cpu-moe. Embed va metadata deu can model local, nen chung KHONG duoc dung chung.
+#
+# Nay: truoc khi index, hoi other_job_running(). Co phase khac giu ledger -> YIELD:
+# in ly do va thoat 0 (khong phai loi - la nhuong luot dung thiet ke), KHONG ghi gi.
+# Fix-L: nap clm_qnight_common bang importlib theo duong dan tuyet doi. Khong dung
+# "import clm_qnight_common" tinh vi module nam ngoai bin/ (o qsleep/bin/) nen moi
+# static analyzer - ke ca [A] write_fix - deu bao Import not found.
+def _load_qnight_common():
+    import importlib.util
+    _p = Path(__file__).resolve().parent.parent / "qsleep" / "bin" / "clm_qnight_common.py"
+    _spec = importlib.util.spec_from_file_location("clm_qnight_common", str(_p))
+    if _spec is None or _spec.loader is None:
+        raise ImportError("clm_qnight_common khong nap duoc tu %s" % _p)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    return _mod
+
+
+def _acquire_embed_slot(force: bool = False):
+    """Tra (flag_path, reason). flag_path None = khong duoc chay, reason giai thich.
+
+    force=True bo qua kiem tra nhung VAN dat flag, de mot lan goi tay khac con thay.
+    Thieu module qnight (chay ngoai ToolQ) -> cho chay, khong chan oan.
+    """
+    try:
+        _qc = _load_qnight_common()
+    except Exception:
+        return None, "qnight_common khong import duoc - bo qua guard"
+    flag = Path(_qc.LEDGER) / "embed.running"
+    if not force:
+        busy = _qc.other_job_running("embed")
+        if busy:
+            return None, busy
+    # Fix-O 2026-08-21: ke ngoai HE KHOA JOB_FLAGS. other_job_running() chi quet
+    # qsleep/ledger/*.running, nen no KHONG BAO GIO thay clm_folder_watcher.py -
+    # do la scheduled task rieng (ClaudeMemLibrarianFolderWatch, moi 10 phut) giu
+    # lock runlock "folder_watcher". Hai ben deu tin minh doc quyen writer =>
+    # p5_embed pass 20260821T00:34 an errors=15 'database is locked'.
+    #
+    # Chieu nhuong da xu ly ben watcher (no thay qnight va thoat sach). Con lai
+    # dung mot ke: watcher vao TRUOC, p5 vao sau. O day p5 KHONG nhuong - nhuong
+    # thi p5 bi bo doi, vi watcher chay lai moi 10 phut con p5 la phase cuoi va
+    # von da hiem khi den luot. Thay vao do CHO CO HAN roi chay tiep: cho la tuan
+    # tu, con bo cuoc la mat luot. Het han thi van chay - busy_timeout=30s cua
+    # SQLite lo phan con lai, va moi chunk co savepoint rieng nen mot dong loi
+    # khong lam do ca lo.
+    _wait = float(os.environ.get("CLM_EMBED_YIELD_WAIT_SEC") or 120)
+    if _wait > 0:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from clm_lib.runlock import foreign_writer_running
+        except ImportError:
+            foreign_writer_running = None  # type: ignore[assignment]
+        if foreign_writer_running is not None:
+            _end = time.monotonic() + _wait
+            while time.monotonic() < _end:
+                if foreign_writer_running("embed") is None:
+                    break
+                time.sleep(5)
+    try:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text(json.dumps({"pid": os.getpid(), "job": "embed",
+                                    "started": time.time()}), encoding="utf-8")
+    except OSError:
+        return None, "khong ghi duoc embed.running"
+    return flag, ""
+
+
+def _release_embed_slot(flag):
+    """Chi don flag NEU minh la chu - cung khuon Fix-I cleanup()."""
+    if flag is None:
+        return
+    try:
+        _qc = _load_qnight_common()
+        owner = _qc._flag_pid(flag) if flag.exists() else None
+        if owner is not None and owner != os.getpid() and _qc._proc_alive(owner):
+            return
+    except Exception:
+        pass
+    try:
+        flag.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # --search chi DOC, khong ghi va khong goi model sinh -> khong can guard.
+    slot = None
+    if args.index:
+        slot, reason = _acquire_embed_slot(force=args.force)
+        if slot is None and reason and not reason.startswith(("qnight_common", "khong ghi")):
+            print(json.dumps({"ok": True, "yielded": True, "blocked_by": reason,
+                              "encoded": 0, "errors": 0, "pending_total": 0,
+                              "remaining": None, "incomplete": True, "drained": False,
+                              "info": "phase khac dang chay - nhuong luot theo thiet ke tuan tu"},
+                             ensure_ascii=False))
+            return 0
     conn = sqlite3.connect(args.db, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
+    # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
+    # write-lock lau hon busy_timeout. Day dung la job bao errors=15 'database is
+    # locked' o pass 20260821T00:34. Xem clm_lib/store.py._SYNC_MODE.
+    conn.execute("PRAGMA synchronous=NORMAL")
     exit_code = 0
     try:
         ensure_table(conn)
@@ -751,7 +951,9 @@ def main(argv: list[str] | None = None) -> int:
             results = semantic_search(conn, args.search, model_url=args.model_url)
             print(json.dumps(results, ensure_ascii=False, indent=2))
         elif args.index:
-            stats = index(conn, apply=args.apply, limit=args.limit, model_url=args.model_url)
+            stats = index(conn, apply=args.apply, limit=args.limit,
+                          model_url=args.model_url,
+                          max_seconds=args.max_seconds)
             print(json.dumps(stats, ensure_ascii=False, indent=2))
             if stats.get("ok") is not True:
                 exit_code = 1
@@ -759,6 +961,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"info": "use --index or --search", "db": args.db}))
     finally:
         conn.close()
+        _release_embed_slot(slot)
     return exit_code
 
 

@@ -112,10 +112,14 @@ class JobStore:
     def _cx(self):
         """Commit-and-CLOSE connection scope. sqlite3's own context manager
         never closes, which leaks Windows file locks on the db."""
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        # Fix-S 2026-08-21: 5000 la muc rieng cua q_agent, thap hon chuan F021
+        # 30000 o clm_lib/store.py. Mot phase qnight giu write-lock >5s la
+        # binh thuong, nen job store bo cuoc truoc khi phase kia xong. timeout
+        # cua connect() cung phai >= busy_timeout, khong thi 10s cat truoc.
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             yield conn
@@ -275,26 +279,32 @@ class JobStore:
 
     def recover_expired_leases(self) -> list[str]:
         """Startup recovery: expired-lease running-family jobs go back to a
-        safe durable state (retry_wait) so a fresh worker can resume."""
+        safe durable state (retry_wait) so a fresh worker can resume.
+
+        FIX-JC1 2026-08-28: atomic UPDATE...RETURNING replaces the old
+        SELECT-then-UPDATE loop.  A single statement clears every expired
+        lease and returns the affected (id, status) pairs, so two workers
+        calling this concurrently cannot both recover the same lease —
+        SQLite's write lock serialises the UPDATE and RETURNING sees only
+        the rows *this* connection actually changed.
+        """
         recovered: list[str] = []
         now = _utc_now()
         with self._lock, self._cx() as conn:
             rows = conn.execute(
-                "SELECT * FROM jobs WHERE lease_owner != '' AND lease_expires_utc != ''"
+                "UPDATE jobs SET lease_owner='', lease_expires_utc='',"
+                " updated_at=?"
+                " WHERE lease_owner != '' AND lease_expires_utc != ''"
+                " AND lease_expires_utc < ?"
+                " RETURNING id, status",
+                (_iso(now), _iso(now)),
             ).fetchall()
+            conn.commit()
         for row in rows:
-            try:
-                exp = datetime.datetime.fromisoformat(row["lease_expires_utc"])
-            except ValueError:
-                exp = now
-            if exp > now:
-                continue
-            job_id, status = row["id"], row["status"]
-            with self._lock, self._cx() as conn:
-                conn.execute("UPDATE jobs SET lease_owner='', lease_expires_utc='',"
-                             " updated_at=? WHERE id=?", (_iso(now), job_id))
-            if status in (RUNNING, VALIDATING, COMMITTING, INDEXING, VERIFYING):
-                self.transition(job_id, RETRY_WAIT,
-                                attempt_note=f"lease expired in {status}; recovered at startup")
-                recovered.append(job_id)
+            if row["status"] in (RUNNING, VALIDATING, COMMITTING, INDEXING, VERIFYING):
+                self.transition(
+                    row["id"], RETRY_WAIT,
+                    attempt_note=f"lease expired in {row['status']}; recovered at startup",
+                )
+                recovered.append(row["id"])
         return recovered

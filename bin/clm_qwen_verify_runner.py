@@ -227,10 +227,9 @@ def select_candidates(con: sqlite3.Connection, limit: int, zone: str | None = No
                dp.verify_status, dp.qwen_verify_status, dp.vector_eligible, dp.verify_source
         FROM distilled_points dp
         {join}
-        WHERE dp.qwen_verify_status IS NULL
-          AND dp.vector_eligible = 0
-          AND COALESCE(dp.verify_source, '') IN ('legacy_heuristic','qsleep_repair')
+        WHERE dp.vector_eligible = 0
           AND COALESCE(dp.deleted_at, '') = ''
+          AND COALESCE(dp.verify_status, '') NOT IN ('rejected', 'quarantine')
     """.format(join="JOIN raw_turns rt ON rt.id = dp.raw_turn_id" if zone else "")
     params: list[Any] = []
     if zone:
