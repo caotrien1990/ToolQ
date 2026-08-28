@@ -15,9 +15,11 @@ Safety:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import datetime
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -31,6 +33,9 @@ from .provider import ProviderService
 PROMPT_VERSION = "qagent-distill-v1"
 MAX_POINTS_PER_TURN = 6
 MAX_ATTEMPTS = 3
+PROVIDER_TIMEOUT_SEC = 120  # configurable: max seconds to wait for provider.generate()
+
+_log = logging.getLogger(__name__)
 
 _DISTILL_SYS = (
     "Bạn là bộ chưng cất trí nhớ. Nhận các RAW TURN đánh số theo raw_turn_id, "
@@ -52,9 +57,11 @@ def _norm(text: str) -> str:
 
 @contextmanager
 def _cx(db_path: str | Path):
-    conn = sqlite3.connect(str(db_path), timeout=15)
+    conn = sqlite3.connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=8000")
+    # Fix-S 2026-08-21: 8000 la muc rieng, thap hon chuan F021 30000. Xem
+    # q_agent/jobs.py._cx cho ly do day du. connect(timeout=) phai >= pragma.
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         yield conn
@@ -90,6 +97,33 @@ class DistillPipeline:
             or "clone" in str(self.db_path.parent).lower()
         if not self.allow_live and not looks_clone:
             raise LivePathGuard(str(self.db_path))
+
+    # ---- timeout-safe provider wrapper ------------------------------------
+    def _generate_with_timeout(self, messages: list[dict[str, Any]],
+                                *, max_tokens: int = 1024,
+                                temperature: float = 0.3) -> dict[str, Any]:
+        """Run provider.generate() with a wall-clock timeout.
+
+        On timeout the caller receives a QAgentError with code PROVIDER_TIMEOUT
+        so the pipeline can transition to RETRY_WAIT without hanging forever.
+        Default timeout is controlled by PROVIDER_TIMEOUT_SEC (120 s).
+        """
+        timeout = PROVIDER_TIMEOUT_SEC
+        _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1,
+                                                          thread_name_prefix="prov-gen")
+        try:
+            future = _executor.submit(
+                self.provider.generate, messages,
+                max_tokens=max_tokens, temperature=temperature)
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            _log.warning("provider.generate() timed out after %ds — skipping chunk", timeout)
+            from .errors import PROVIDER_TIMEOUT  # local import to avoid circular
+            raise QAgentError(
+                PROVIDER_TIMEOUT,
+                f"provider.generate() exceeded {timeout}s timeout") from None
+        finally:
+            _executor.shutdown(wait=False, cancel_futures=True)
 
     # ---- 1. eligibility (spec 7.2) ----------------------------------------
     def select_eligible(self, batch_size: int = 5) -> list[dict[str, Any]]:
@@ -296,7 +330,7 @@ class DistillPipeline:
         job = self.jobs.transition(job_id, J.RUNNING, checkpoint={"stage": "distill"})
 
         try:
-            gen = self.provider.generate(
+            gen = self._generate_with_timeout(
                 [{"role": "system", "content": _DISTILL_SYS},
                  {"role": "user", "content": self._distill_user_prompt(turns)}],
                 max_tokens=2000, temperature=0.1)
