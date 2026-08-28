@@ -1136,29 +1136,23 @@ def _ensure_local_model_mode(
 def _resolve_distill_env(base_env=None):
     """Resolve persisted QNight distill and QSleep audit routes. Local-only."""
     env = dict(base_env or os.environ)
+
+    # Guard BEFORE config reads — reject cloud before any network probe.
+    decision = resolve_backend("distill", target="qnight")   # guard moved up
+    resolve_backend("distill", target="qsleep")               # guard moved up
+
     audit_cfg = _read_pipeline_config("qsleep", persist_migration=True)
     night_cfg = _read_pipeline_config("qnight", persist_migration=True)
     audit_model = audit_cfg["model"]
     distill_model = str(night_cfg.get("model") or "").strip() or audit_model
-
-    decision = resolve_backend("distill", target="qnight")
-    resolve_backend("distill", target="qsleep")
     env["QSLEEP_MODEL_URL"] = decision["url"]
     env["QSLEEP_DISTILL_BACKEND"] = "local"
     env["QSLEEP_DISTILL_MODEL"] = distill_model
     env["QSLEEP_AUDIT_MODEL"] = audit_model
     env["QSLEEP_API_NO_THINK"] = "1"
-    env.setdefault(
-        "QSLEEP_API_MAX_TOKENS",
-        os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"),
-    )
+    env.setdefault("QSLEEP_API_MAX_TOKENS", os.environ.get("QSLEEP_LOCAL_MAX_TOKENS", "8192"))
     env.pop("QSLEEP_DISTILL_NO_FALLBACK", None)
-
-    env["QSLEEP_MODEL_PROVENANCE"] = json.dumps(
-        {"qnight": night_cfg, "qsleep": audit_cfg},
-        ensure_ascii=True,
-        sort_keys=True,
-    )
+    env["QSLEEP_MODEL_PROVENANCE"] = json.dumps({"qnight": night_cfg, "qsleep": audit_cfg}, ensure_ascii=True, sort_keys=True)
     return env, decision["backend"], distill_model
 
 
