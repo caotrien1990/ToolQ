@@ -2290,6 +2290,14 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                     "model_target": model_target, "backend": backend}
     _ask_max_tokens = clamp_int(os.environ.get("CLM_ASK_MAX_TOKENS"), 1024, 128, 4096)
     import urllib.request as _ur
+    from clm_lib.admission import AdmissionRejected, get_pool
+    try:
+        _ticket = get_pool().acquire("ask")
+    except AdmissionRejected as _adm:
+        return {"ok": False, "result": "error", "error_name": _adm.error_name,
+                "error": str(_adm), "admission": _adm.as_dict(),
+                "question": question,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
 
     def _ask_once(_be, _model_id):
         from clm_lib.backend_guard import resolve_backend
@@ -2320,6 +2328,7 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                         "temperature": 0.3, "max_tokens": _ask_max_tokens,
                         "chat_template_kwargs": {"enable_thinking": False}}
             _timeout = 180 + 120 * len(image_urls)
+        _timeout = min(_timeout, max(1, int(_ticket.remaining())))
         _req = _ur.Request(_url, data=json.dumps(_payload).encode("utf-8"), headers=_headers, method="POST")
         try:
             _resp = json.loads(_ur.urlopen(_req, timeout=_timeout).read().decode("utf-8"))
@@ -2342,50 +2351,53 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     # slot da chon backend=api + model=laguna-s-2.1 lai gui request KHONG co
     # X-QGen-Model -> gateway 8090 khong biet nap model nao. Nay slot_backend
     # duoc thu DAU chuoi va slot_model la fallback cuoi cho moi chang api/cli.
-    if backend == "auto":
-        _mids = {"api": _pref_api or _ask_model_id or slot_model,
-                 "cli": _pref_cli or _ask_model_id or slot_model,
-                 "local": ""}
-        _order = ["api", "cli", "local"]
-        if slot_backend in _order:
-            _order.remove(slot_backend)
-            _order.insert(0, slot_backend)
-        _chain = [(_b, _mids[_b]) for _b in _order]
-    else:
-        _chain = [(backend, _ask_model_id
-                   or (_pref_api if backend == "api" else
-                       (_pref_cli if backend == "cli" else ""))
-                   or (slot_model if backend in ("api", "cli") else ""))]
-    _last = None; _tried = []
-    for _be, _mid in _chain:
-        try:
-            _co2 = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
-        except Exception:
-            _co2 = False
-        if _be == "local" and _co2:
-            continue
-        _ok, answer, model_used, _en, _er, usage = _ask_once(_be, _mid)
-        _tried.append(_be)
-        if _ok:
-            log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
-                       "retrieval": "librarian/pre_search", "backend": _be,
-                       "model_target": model_target, "model": model_used,
-                       "answer_chars": len(answer), "auto_chain": _tried})
-            return {"ok": True, "result": "answer", "answer": answer,
-                    "sources": sources, "question": question,
-                    "retrieval": "librarian/pre_search", "backend": _be,
-                    "model_target": model_target, "model": model_used, "usage": usage,
-                    "auto_chain": _tried,
-                    "graph_status": (pre or {}).get("graph_status"),
-                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-        _last = {"error_name": _en, "error": _er, "backend": _be}
-    return {"ok": False, "result": "error",
-            "error_name": (_last or {}).get("error_name") or "ASK_ALL_BACKENDS_FAILED",
-            "error": (_last or {}).get("error") or "tat ca backend deu loi",
-            "hint": "auto da thu: " + ", ".join(_tried),
-            "sources": sources, "question": question, "backend": (_last or {}).get("backend"),
-            "model_target": model_target, "auto_chain": _tried,
-            "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    try:
+        if backend == "auto":
+            _mids = {"api": _pref_api or _ask_model_id or slot_model,
+                     "cli": _pref_cli or _ask_model_id or slot_model,
+                     "local": ""}
+            _order = ["api", "cli", "local"]
+            if slot_backend in _order:
+                _order.remove(slot_backend)
+                _order.insert(0, slot_backend)
+            _chain = [(_b, _mids[_b]) for _b in _order]
+        else:
+            _chain = [(backend, _ask_model_id
+                       or (_pref_api if backend == "api" else
+                           (_pref_cli if backend == "cli" else ""))
+                       or (slot_model if backend in ("api", "cli") else ""))]
+        _last = None; _tried = []
+        for _be, _mid in _chain:
+            try:
+                _co2 = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+            except Exception:
+                _co2 = False
+            if _be == "local" and _co2:
+                continue
+            _ok, answer, model_used, _en, _er, usage = _ask_once(_be, _mid)
+            _tried.append(_be)
+            if _ok:
+                log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
+                           "retrieval": "librarian/pre_search", "backend": _be,
+                           "model_target": model_target, "model": model_used,
+                           "answer_chars": len(answer), "auto_chain": _tried})
+                return {"ok": True, "result": "answer", "answer": answer,
+                        "sources": sources, "question": question,
+                        "retrieval": "librarian/pre_search", "backend": _be,
+                        "model_target": model_target, "model": model_used, "usage": usage,
+                        "auto_chain": _tried,
+                        "graph_status": (pre or {}).get("graph_status"),
+                        "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+            _last = {"error_name": _en, "error": _er, "backend": _be}
+        return {"ok": False, "result": "error",
+                "error_name": (_last or {}).get("error_name") or "ASK_ALL_BACKENDS_FAILED",
+                "error": (_last or {}).get("error") or "tat ca backend deu loi",
+                "hint": "auto da thu: " + ", ".join(_tried),
+                "sources": sources, "question": question, "backend": (_last or {}).get("backend"),
+                "model_target": model_target, "auto_chain": _tried,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    finally:
+        _ticket.release()
 
 
 def handle_ingest_status(body: dict[str, Any]) -> dict[str, Any]:

@@ -2724,79 +2724,91 @@ class Handler(BaseHTTPRequestHandler):
             _emit("done", {"ok": True, "result": "no_context", "note": prep.get("note")})
             return
         _emit("sources", {"sources": prep.get("sources") or []})
+        from clm_lib.admission import AdmissionRejected, get_pool
         try:
-            idle_sec = int(_os.environ.get("CLM_ASK_LOCAL_IDLE_SEC") or 120)
-        except Exception:
-            idle_sec = 120
-        try:
-            # Thinking model an nhieu token vao reasoning -> noi budget de con cho tra loi.
-            max_tokens = int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)
-        except Exception:
-            max_tokens = 3072
-        payload = {"model": "qwen-local",
-                   "messages": [{"role": "system", "content": prep["sys_prompt"]},
-                             {"role": "user", "content": prep["user_prompt"]}],
-                   "temperature": 0.3, "max_tokens": max_tokens, "stream": True,
-                   "chat_template_kwargs": {"enable_thinking": True}}
-        req = _ur.Request("http://127.0.0.1:8088/v1/chat/completions",
-                           data=_json.dumps(payload).encode("utf-8"),
-                           headers={"Content-Type": "application/json"}, method="POST")
-        start = _t.perf_counter()
-        answer_chars = 0
-        reason_buf = []
-        try:
-            resp = _ur.urlopen(req, timeout=idle_sec)
-        except Exception as exc:
-            _emit("error", {"error_name": "QWEN_UNAVAILABLE",
-                            "error": "%s: %s" % (type(exc).__name__, exc),
-                            "hint": "Qwen :8088 chua chay hoac dang ban - bat GPU mode roi thu lai."})
-            _emit("done", {"ok": False})
+            _ticket = get_pool().acquire("ask_stream")
+        except AdmissionRejected as _adm:
+            _emit("error", {"error_name": _adm.error_name, "error": str(_adm),
+                            "admission": _adm.as_dict()})
+            _emit("done", {"ok": False, "error_name": _adm.error_name})
             return
         try:
-            while True:
-                try:
-                    line = resp.readline()
-                except _sock.timeout:
-                    _emit("error", {"error_name": "ASK_LOCAL_IDLE_TIMEOUT",
-                                "error": "khong co token moi trong %ds - coi nhu treo, da huy." % idle_sec})
-                    break
-                if not line:
-                    break
-                s = line.decode("utf-8", "replace").strip()
-                if not s or not s.startswith("data:"):
-                    continue
-                data = s[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    obj = _json.loads(data)
-                except Exception:
-                    continue
-                delta = ((obj.get("choices") or [{}])[0]).get("delta") or {}
-                rc = delta.get("reasoning_content")
-                ct = delta.get("content")
-                if rc:
-                    reason_buf.append(rc)
-                    if not _emit("reasoning", {"t": rc}):
-                        break
-                if ct:
-                    answer_chars += len(ct)
-                    if not _emit("answer", {"t": ct}):
-                        break
-        finally:
             try:
-                resp.close()
+                idle_sec = int(_os.environ.get("CLM_ASK_LOCAL_IDLE_SEC") or 120)
             except Exception:
-                pass
-        if answer_chars == 0 and reason_buf:
-            _rc = "".join(reason_buf).strip()
-            if _rc:
-                _fb = "(model chua chot cau tra loi cuoi - phan suy luan):\n" + _rc[-1500:]
-                _emit("answer", {"t": _fb})
-                answer_chars = len(_fb)
-        _emit("done", {"ok": True, "result": "answer", "backend": "local",
-                       "model": "qwen-local", "answer_chars": answer_chars,
-                       "elapsed_ms": int((_t.perf_counter() - start) * 1000)})
+                idle_sec = 120
+            try:
+                # Thinking model an nhieu token vao reasoning -> noi budget de con cho tra loi.
+                max_tokens = int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)
+            except Exception:
+                max_tokens = 3072
+            payload = {"model": "qwen-local",
+                       "messages": [{"role": "system", "content": prep["sys_prompt"]},
+                                 {"role": "user", "content": prep["user_prompt"]}],
+                       "temperature": 0.3, "max_tokens": max_tokens, "stream": True,
+                       "chat_template_kwargs": {"enable_thinking": True}}
+            req = _ur.Request("http://127.0.0.1:8088/v1/chat/completions",
+                               data=_json.dumps(payload).encode("utf-8"),
+                               headers={"Content-Type": "application/json"}, method="POST")
+            start = _t.perf_counter()
+            answer_chars = 0
+            reason_buf = []
+            try:
+                _idle = min(idle_sec, max(1, int(_ticket.remaining())))
+                resp = _ur.urlopen(req, timeout=_idle)
+            except Exception as exc:
+                _emit("error", {"error_name": "QWEN_UNAVAILABLE",
+                                "error": "%s: %s" % (type(exc).__name__, exc),
+                                "hint": "Qwen :8088 chua chay hoac dang ban - bat GPU mode roi thu lai."})
+                _emit("done", {"ok": False})
+                return
+            try:
+                while True:
+                    try:
+                        line = resp.readline()
+                    except _sock.timeout:
+                        _emit("error", {"error_name": "ASK_LOCAL_IDLE_TIMEOUT",
+                                    "error": "khong co token moi trong %ds - coi nhu treo, da huy." % idle_sec})
+                        break
+                    if not line:
+                        break
+                    s = line.decode("utf-8", "replace").strip()
+                    if not s or not s.startswith("data:"):
+                        continue
+                    data = s[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = _json.loads(data)
+                    except Exception:
+                        continue
+                    delta = ((obj.get("choices") or [{}])[0]).get("delta") or {}
+                    rc = delta.get("reasoning_content")
+                    ct = delta.get("content")
+                    if rc:
+                        reason_buf.append(rc)
+                        if not _emit("reasoning", {"t": rc}):
+                            break
+                    if ct:
+                        answer_chars += len(ct)
+                        if not _emit("answer", {"t": ct}):
+                            break
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            if answer_chars == 0 and reason_buf:
+                _rc = "".join(reason_buf).strip()
+                if _rc:
+                    _fb = "(model chua chot cau tra loi cuoi - phan suy luan):\n" + _rc[-1500:]
+                    _emit("answer", {"t": _fb})
+                    answer_chars = len(_fb)
+            _emit("done", {"ok": True, "result": "answer", "backend": "local",
+                           "model": "qwen-local", "answer_chars": answer_chars,
+                           "elapsed_ms": int((_t.perf_counter() - start) * 1000)})
+        finally:
+            _ticket.release()
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
