@@ -1,0 +1,181 @@
+{
+  "schema_version": 12,
+  "ts_utc": "2026-08-28T12:01:50.957342+00:00",
+  "db": {
+    "raw_turns": {
+      "rowcount": 86245,
+      "watermark": 2833862
+    },
+    "distilled_points": {
+      "rowcount": 599341,
+      "watermark": 1195454
+    },
+    "rag_chunks": {
+      "rowcount": 599338,
+      "watermark": 1195039
+    },
+    "rag_chunks_fts": {
+      "rowcount": 599171,
+      "watermark": 1195039
+    },
+    "rag_chunks_sparse": {
+      "rowcount": -1,
+      "watermark": null
+    },
+    "vector_chunks": {
+      "rowcount": 1107,
+      "watermark": 3263
+    },
+    "vector_chunks_semantic": {
+      "rowcount": 386079,
+      "watermark": 489330
+    },
+    "memory_quality_scores": {
+      "rowcount": 29,
+      "watermark": 59
+    },
+    "guardrail_candidates": {
+      "rowcount": 4,
+      "watermark": 12
+    },
+    "toolq_settings": {
+      "rowcount": -1,
+      "watermark": null
+    },
+    "d3_meta_ledger": {
+      "rowcount": 13576,
+      "watermark": 13576
+    },
+    "ingest_jobs": {
+      "rowcount": -1,
+      "watermark": null
+    }
+  },
+  "coverage": {
+    "vector_pct": 64.42,
+    "verify_pct": 100.0
+  },
+  "quality": {
+    "suspect_ratio": 4.43,
+    "backlog_age_days": 47.93
+  },
+  "latency": {
+    "pre_search": {
+      "samples_count": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null
+    },
+    "query": {
+      "samples_count": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null
+    },
+    "ask": {
+      "samples_count": 0,
+      "p50": null,
+      "p95": null,
+      "p99": null
+    }
+  },
+  "lock": {
+    "method": "app_level_busy_retry",
+    "samples_count": 0,
+    "p95_ms": null,
+    "p99_ms": null,
+    "max_ms": null,
+    "coverage": "Phase 0 baseline — no writer contention measured yet"
+  },
+  "orphan": {
+    "point_to_raw": 0,
+    "chunk_to_point": 0,
+    "chunk_to_raw": 0,
+    "vector_to_chunk": 0
+  },
+  "context": {
+    "corpus_epoch": 2833862,
+    "vector_index_epoch": 974042,
+    "source_weight_snapshot": "346327898939a8af944279dcf4bde82a706bae8dba8146fd156cc2035fd3241f",
+    "retrieval_policy_version": 1,
+    "stage": "p5_embed"
+  },
+  "admission": {
+    "queue_depth": 0,
+    "queue_wait_ms": {
+      "p50": null,
+      "p95": null
+    },
+    "active_generations": 0,
+    "rejected_count": 0,
+    "timeout_in_queue_count": 0
+  },
+  "runtime": {
+    "librarian_8082": {
+      "http_status": 200,
+      "body_ok": true,
+      "readiness": "ready",
+      "pid": null,
+      "owner": null,
+      "last_success_ts": "2026-08-28T12:02:15.310713+00:00"
+    },
+    "qwen_8088": {
+      "http_status": 200,
+      "body_ok": true,
+      "readiness": "ready",
+      "pid": null,
+      "owner": null,
+      "last_success_ts": "2026-08-28T12:02:15.312133+00:00"
+    },
+    "bge_8089": {
+      "http_status": 200,
+      "body_ok": true,
+      "readiness": "ready",
+      "pid": null,
+      "owner": null,
+      "last_success_ts": "2026-08-28T12:02:15.312574+00:00"
+    }
+  },
+  "watchdog": {
+    "attempted_count": 0,
+    "transition_count": 0,
+    "suppressed_count": 0,
+    "last_reason": null
+  },
+  "backend_provenance": {
+    "qnight": {
+      "provider_id": "local-llamacpp",
+      "endpoint": "http://127.0.0.1:8088/v1",
+      "model": "Qwen3.6-35B-A3B-MXFP4_MOE.gguf",
+      "model_fingerprint": {
+        "sha256": "ef76e8143b8c6fab96be7a174357671865443a0172740ffce033c7d7996bec69",
+        "n_params": 34660610688
+      }
+    },
+    "qsleep": {
+      "provider_id": "local-llamacpp",
+      "endpoint": "http://127.0.0.1:8088/v1",
+      "model": "Qwen3.6-35B-A3B-MXFP4_MOE.gguf",
+      "model_fingerprint": {
+        "sha256": "ef76e8143b8c6fab96be7a174357671865443a0172740ffce033c7d7996bec69",
+        "n_params": 34660610688
+      }
+    }
+  },
+  "disk_context": {
+    "db_path": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db",
+    "db_size_bytes": 5127712768,
+    "physical_disk": "0",
+    "media_type": "HDD",
+    "pct_idle": null,
+    "avg_sec_per_read": null,
+    "queue_length": null
+  },
+  "cleanliness": {
+    "git_dirty_count": 33,
+    "bak_file_count": 128,
+    "orphan_lock_count": 2,
+    "stale_state_file_count": 27,
+    "cleanup_dir_bytes": 18413402
+  }
+}

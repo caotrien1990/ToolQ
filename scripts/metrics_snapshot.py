@@ -156,6 +156,7 @@ def collect_coverage(conn):
             "JOIN vector_chunks_semantic vcs ON vcs.chunk_id = rc.id"
         ).fetchone()[0]
     except Exception:
+        print("WARN: vector_chunks_semantic join failed, falling back to legacy vector_chunks")
         try:
             vector_count = conn.execute(
                 "SELECT COUNT(*) FROM rag_chunks rc "
@@ -246,7 +247,7 @@ def collect_orphans(conn):
 
     try:
         orphans["vector_to_chunk"] = conn.execute(
-            "SELECT COUNT(*) FROM vector_chunks vc "
+            "SELECT COUNT(*) FROM vector_chunks_semantic vc "
             "LEFT JOIN rag_chunks rc ON rc.id = vc.chunk_id "
             "WHERE vc.chunk_id IS NOT NULL AND rc.id IS NULL"
         ).fetchone()[0]
@@ -509,7 +510,7 @@ def build_metrics(db_path=DEFAULT_DB):
     except Exception:
         pass
     try:
-        max_vec = conn.execute("SELECT MAX(chunk_id) FROM vector_chunks").fetchone()[0]
+        max_vec = conn.execute("SELECT MAX(chunk_id) FROM vector_chunks_semantic").fetchone()[0]
         ctx["vector_index_epoch"] = max_vec or 0
     except Exception:
         pass
