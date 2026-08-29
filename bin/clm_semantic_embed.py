@@ -1006,20 +1006,39 @@ def _acquire_embed_slot(force: bool = False):
         flag.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return None, "fail_closed: khong tao ledger dir: %s" % exc
-    # Reclaim ONLY a flag whose owner PID is known AND dead. Empty / unreadable
-    # / PID-less flags are treated as live (fail-closed) so a second process
-    # cannot unlink an O_EXCL winner that has not written its PID yet.
-    if flag.exists():
-        try:
-            owner = _qc._flag_pid(flag) if flag.exists() else None
-            if owner is not None and not _qc._proc_alive(owner):
-                flag.unlink(missing_ok=True)
-        except Exception:
-            pass
+    # E-M4: exclusive-create FIRST. Unlink-then-O_EXCL can delete a
+    # successor writer that replaced a dead flag in the gap.
+    # Empty / unreadable / PID-less / live PID => fail-closed.
+    # Known-dead PID: unlink only after our O_EXCL failed and the pid
+    # is still the same dead owner, then retry O_EXCL once.
     try:
         fd = os.open(str(flag), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        return None, "fail_closed: embed.running already exists (exclusive create)"
+        try:
+            owner = _qc._flag_pid(flag)
+        except Exception:
+            owner = None
+        if owner is None or _qc._proc_alive(owner):
+            return None, "fail_closed: embed.running already exists (exclusive create)"
+        dead_owner = owner
+        try:
+            owner2 = _qc._flag_pid(flag)
+        except Exception:
+            owner2 = None
+        if owner2 != dead_owner or owner2 is None or _qc._proc_alive(owner2):
+            return None, "fail_closed: embed.running already exists (exclusive create)"
+        try:
+            flag.unlink()
+        except FileNotFoundError:
+            return None, "fail_closed: embed.running already exists (exclusive create)"
+        except OSError as exc:
+            return None, "fail_closed: khong exclusive-create embed.running: %s" % exc
+        try:
+            fd = os.open(str(flag), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return None, "fail_closed: embed.running already exists (exclusive create)"
+        except OSError as exc:
+            return None, "fail_closed: khong exclusive-create embed.running: %s" % exc
     except OSError as exc:
         return None, "fail_closed: khong exclusive-create embed.running: %s" % exc
     try:

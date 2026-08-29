@@ -67,3 +67,76 @@ def test_release_skips_empty_unreadable_flag(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(semantic, "_load_qnight_common", lambda: fake_qc)
     semantic._release_embed_slot(flag)
     assert flag.exists()
+
+
+def test_dead_pid_reclaimed_after_excl_fail(monkeypatch, tmp_path) -> None:
+    semantic = _load()
+    flag = tmp_path / "embed.running"
+    flag.write_text(
+        json.dumps({"pid": 1, "job": "embed", "started": 1.0}), encoding="utf-8"
+    )
+    fake_qc = SimpleNamespace(
+        LEDGER=str(tmp_path),
+        other_job_running=lambda self_job: None,
+        _flag_pid=lambda fp: 1,
+        _proc_alive=lambda pid: False,
+    )
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: fake_qc)
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+
+    got, reason = semantic._acquire_embed_slot()
+    assert got == flag
+    assert reason == ""
+    assert flag.exists()
+    body = json.loads(flag.read_text(encoding="utf-8"))
+    assert body["job"] == "embed"
+    assert body["pid"] != 1
+    semantic._release_embed_slot(flag)
+
+
+def test_live_pid_is_not_unlinked(monkeypatch, tmp_path) -> None:
+    semantic = _load()
+    flag = tmp_path / "embed.running"
+    flag.write_text(
+        json.dumps({"pid": 42, "job": "embed", "started": 1.0}), encoding="utf-8"
+    )
+    fake_qc = SimpleNamespace(
+        LEDGER=str(tmp_path),
+        other_job_running=lambda self_job: None,
+        _flag_pid=lambda fp: 42,
+        _proc_alive=lambda pid: True,
+    )
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: fake_qc)
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+
+    got, reason = semantic._acquire_embed_slot()
+    assert got is None
+    assert "exclusive create" in reason
+    assert json.loads(flag.read_text(encoding="utf-8"))["pid"] == 42
+
+
+def test_owner_change_between_reads_refuses_unlink(monkeypatch, tmp_path) -> None:
+    semantic = _load()
+    flag = tmp_path / "embed.running"
+    flag.write_text(
+        json.dumps({"pid": 1, "job": "embed", "started": 1.0}), encoding="utf-8"
+    )
+    calls = {"n": 0}
+
+    def _flag_pid(_fp):
+        calls["n"] += 1
+        return 1 if calls["n"] == 1 else 99
+
+    fake_qc = SimpleNamespace(
+        LEDGER=str(tmp_path),
+        other_job_running=lambda self_job: None,
+        _flag_pid=_flag_pid,
+        _proc_alive=lambda pid: False,
+    )
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: fake_qc)
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+
+    got, reason = semantic._acquire_embed_slot()
+    assert got is None
+    assert "exclusive create" in reason
+    assert json.loads(flag.read_text(encoding="utf-8"))["pid"] == 1
