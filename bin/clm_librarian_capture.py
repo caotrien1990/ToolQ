@@ -354,7 +354,8 @@ def parse_claude(
                 parse_errors += 1
                 continue
             event_type = event.get("type")
-            message = event.get("message") if isinstance(event.get("message"), dict) else {}
+            raw_message = event.get("message")
+            message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
             role = message.get("role")
             session_id = str(event.get("sessionId") or message.get("sessionId") or path.stem)
             timestamp = str(event.get("timestamp") or message.get("timestamp") or "")
@@ -460,7 +461,8 @@ def parse_codex(
                 parse_errors += 1
                 continue
             event_type = event.get("type")
-            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            raw_payload = event.get("payload")
+            payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
             role = payload.get("role")
             session_id = codex_session_id(event, fallback_session)
             project = codex_project(event, fallback_project)
@@ -541,6 +543,33 @@ def content_hash(turn: Turn) -> str:
     return sha256_text(payload)
 
 
+def _reuse_existing_turn(conn: sqlite3.Connection, combined_hash: str, turn: Turn, zone: str) -> bool:
+    """Reuse raw_turns.id for UNIQUE content_hash. Undelete if tombstoned.
+
+    PLAN 2.7.1: IntegrityError already skipped a live duplicate. A tombstoned
+    same-hash row must come back (file reappeared) without a second INSERT.
+    zone_index is rebuilt because soft_delete_subtree deletes it.
+    """
+    row = conn.execute(
+        "SELECT id, deleted_at FROM raw_turns WHERE content_hash=?",
+        (combined_hash,),
+    ).fetchone()
+    if not row:
+        return False
+    raw_turn_id = int(row[0])
+    if row[1] not in (None, ""):
+        conn.execute(
+            "UPDATE raw_turns SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL WHERE id=?",
+            (raw_turn_id,),
+        )
+    conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (raw_turn_id,))
+    conn.execute(
+        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+        (raw_turn_id, zone, turn.writer if zone == "Z1" else None, utc_now()),
+    )
+    return True
+
+
 def insert_turn(conn: sqlite3.Connection, turn: Turn) -> bool:
     prompt_hash = sha256_text(turn.user_prompt)
     response_hash = sha256_text(turn.assistant_response)
@@ -551,6 +580,8 @@ def insert_turn(conn: sqlite3.Connection, turn: Turn) -> bool:
     # healed zone='' (never 'Z3'), so every new session stayed stuck in Z3.
     _zone = "Z1" if turn.writer in ("claude", "codex") else "Z3"
     _stype = "session" if turn.writer in ("claude", "codex") else "manual"
+    if _reuse_existing_turn(conn, combined_hash, turn, _zone):
+        return False
     try:
         cursor = conn.execute(
             """
@@ -584,6 +615,8 @@ def insert_turn(conn: sqlite3.Connection, turn: Turn) -> bool:
                 _stype,
             ),
         )
+        if cursor.lastrowid is None:
+            raise RuntimeError("raw_turns insert returned no lastrowid")
         raw_turn_id = int(cursor.lastrowid)
         conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (raw_turn_id,))
         conn.execute(
@@ -592,6 +625,7 @@ def insert_turn(conn: sqlite3.Connection, turn: Turn) -> bool:
         )
         return True
     except sqlite3.IntegrityError:
+        _reuse_existing_turn(conn, combined_hash, turn, _zone)
         return False
 
 
@@ -723,14 +757,28 @@ def main() -> int:
     if not args.dry_run:
         # F022: never run two capture instances concurrently (scheduled task
         # overlap amplified DB lock contention).
-        from clm_lib.runlock import acquire_singleton_lock
+        from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
         if acquire_singleton_lock("capture") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "capture"}))
+            return 0
+        # Fix-R 2026-08-21 (Anh: chi chay tuan tu, 1 step moi luc): khoa self-name
+        # chi chan ban sao CUA CHINH MINH. qnight phase (metadata/dedup/purge/
+        # embed/rerank) va folder_watcher dung he khoa khac -> capture van cat
+        # ngang giua phase va gay "database is locked". foreign_writer_running()
+        # quet CA HAI he khoa. Bo qua lan nay la an toan: capture idempotent theo
+        # file_state, chu ky sau se bat lai.
+        _busy = foreign_writer_running("capture")
+        if _busy is not None:
+            print(json.dumps({"ok": True, "skipped_overlap": True,
+                              "runner": "capture", "busy": _busy}))
             return 0
         args.db.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(args.db), timeout=30)
         # F021/F026: standardized writer settings
         conn.execute("PRAGMA busy_timeout=30000")
+        # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
+        # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         init_db(conn)
 
