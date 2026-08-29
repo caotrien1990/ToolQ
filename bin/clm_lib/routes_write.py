@@ -1171,51 +1171,77 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
         _vsource = "qsleep_repair" if _vstatus == "auto_approved" else "human_override"
         dp_cols = _table_columns(conn, "distilled_points")
         qwen_cols = {"qwen_verify_status", "vector_eligible", "verify_source", "qwen_score", "qwen_scored_at", "migration_batch_id"}
-        if qwen_cols.issubset(dp_cols):
-            cur = conn.execute(
-                "INSERT INTO distilled_points(raw_turn_id,subject,subtopic,point,point_type,confidence,"
-                "evidence_snippet,verify_status,rag_indexed,created_at,"
-                "qwen_verify_status,vector_eligible,verify_source,qwen_score,qwen_scored_at,migration_batch_id) "
-                "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?, NULL, 1, ?, NULL, NULL, 'predevine_v0')",
-                (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
-                 float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
-                 _vstatus, datetime.now(timezone.utc).isoformat(), _vsource))
-        else:
-            cur = conn.execute(
-                "INSERT INTO distilled_points(raw_turn_id,subject,subtopic,point,point_type,confidence,"
-                "evidence_snippet,verify_status,rag_indexed,created_at) "
-                "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?)",
-                (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
-                 float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
-                 _vstatus, datetime.now(timezone.utc).isoformat()))
-        pid = int(cur.lastrowid)
-        # Atomic canonical index (P1#3 fidelity): a corrective point must be
-        # searchable, not a dangling distilled_points row. Insert rag_chunks + FTS
-        # and flag it vector-pending (vector_eligible=1 above -> P5 embeds it).
-        _rc = conn.execute(
-            "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,project,subject,"
-            "subtopic,chunk_text,tags_json,aliases_json,source_path,source_line_start,"
-            "source_line_end,token_estimate,created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (pid, anchor, "qsleep", "", "", str(row[2] or "redistill"), "",
-             str(point)[:2000], "[]", "[]", "", 0, 0, max(1, len(str(point)) // 4),
-             datetime.now(timezone.utc).isoformat()))
-        _rcid = int(_rc.lastrowid)
-        conn.execute(
-            "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
-            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
-            "FROM rag_chunks WHERE id=?", (_rcid,))
-        conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (pid,))
-        conn.execute(
-            "UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
-            (pid, qid))
-        conn.commit()
-        return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": pid,
-                "anchor_raw_turn_id": anchor, "rag_chunk_id": _rcid,
-                "verify_status": _vstatus, "point_type": _ptype,
-                "vector_pending": True,
-                "lineage": {"raw_turn_id": anchor, "point_id": pid, "rag_chunk_id": _rcid}}
+        try:
+            if qwen_cols.issubset(dp_cols):
+                cur = conn.execute(
+                    "INSERT INTO distilled_points(raw_turn_id,subject,subtopic,point,point_type,confidence,"
+                    "evidence_snippet,verify_status,rag_indexed,created_at,"
+                    "qwen_verify_status,vector_eligible,verify_source,qwen_score,qwen_scored_at,migration_batch_id) "
+                    "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?, NULL, 1, ?, NULL, NULL, 'predevine_v0')",
+                    (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
+                     float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
+                     _vstatus, datetime.now(timezone.utc).isoformat(), _vsource))
+            else:
+                cur = conn.execute(
+                    "INSERT INTO distilled_points(raw_turn_id,subject,subtopic,point,point_type,confidence,"
+                    "evidence_snippet,verify_status,rag_indexed,created_at) "
+                    "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?)",
+                    (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
+                     float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
+                     _vstatus, datetime.now(timezone.utc).isoformat()))
+            pid = int(cur.lastrowid)
+            # Atomic canonical index (P1#3 fidelity): a corrective point must be
+            # searchable, not a dangling distilled_points row. Insert rag_chunks + FTS
+            # and flag it vector-pending (vector_eligible=1 above -> P5 embeds it).
+            _rc = conn.execute(
+                "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,project,subject,"
+                "subtopic,chunk_text,tags_json,aliases_json,source_path,source_line_start,"
+                "source_line_end,token_estimate,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, anchor, "qsleep", "", "", str(row[2] or "redistill"), "",
+                 str(point)[:2000], "[]", "[]", "", 0, 0, max(1, len(str(point)) // 4),
+                 datetime.now(timezone.utc).isoformat()))
+            _rcid = int(_rc.lastrowid)
+            conn.execute(
+                "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+                "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                "FROM rag_chunks WHERE id=?", (_rcid,))
+            conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (pid,))
+            conn.execute(
+                "UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
+                (pid, qid))
+            conn.commit()
+            return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": pid,
+                    "anchor_raw_turn_id": anchor, "rag_chunk_id": _rcid,
+                    "verify_status": _vstatus, "point_type": _ptype,
+                    "vector_pending": True,
+                    "lineage": {"raw_turn_id": anchor, "point_id": pid, "rag_chunk_id": _rcid}}
+        except sqlite3.IntegrityError:
+            raced = conn.execute(
+                "SELECT id FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
+                (anchor, str(point)[:2000]),
+            ).fetchone()
+            if not raced:
+                raise
+            pid = int(raced[0])
+            conn.execute(
+                "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                "WHERE id=?", (pid,))
+            conn.execute(
+                "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                "WHERE point_id=?", (pid,))
+            conn.execute(
+                "INSERT OR REPLACE INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                "FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (pid,))
+            conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
+                         (pid, qid))
+            conn.commit()
+            return {"ok": True, "result": "review_apply", "queue_id": qid,
+                    "applied_point_id": pid, "anchor_raw_turn_id": anchor,
+                    "mode": "already_applied", "idempotent": True, "race_recovered": True}
     except Exception:
         conn.rollback()
         raise
@@ -1668,10 +1694,14 @@ def handle_zone_create(body: dict[str, Any]) -> dict[str, Any]:
         if existing:
             conn.rollback()
             return {"ok": False, "error": f"zone {name} already exists"}
-        conn.execute(
-            "INSERT INTO zones(name, description, subzones_json, auto_update, rank, created_at) VALUES(?,?,?,?,?,?)",
-            (name, description, json.dumps(subzones), auto_update, rank, utc_now()),
-        )
+        try:
+            conn.execute(
+                "INSERT INTO zones(name, description, subzones_json, auto_update, rank, created_at) VALUES(?,?,?,?,?,?)",
+                (name, description, json.dumps(subzones), auto_update, rank, utc_now()),
+            )
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return {"ok": False, "error": f"zone {name} already exists", "idempotent": True, "race_recovered": True}
         conn.commit()
         invalidate_zone_cache()
         return {"ok": True, "zone": name, "subzones": subzones, "auto_update": bool(auto_update), "rank": rank}

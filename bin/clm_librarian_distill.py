@@ -718,6 +718,32 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
     return points
 
 
+def _reuse_existing_point(
+    conn: sqlite3.Connection, turn: RawTurn, point: Point
+) -> int | None:
+    """Reuse distilled_points.id for unique (raw_turn_id, point).
+
+    PLAN 2.7.1: idx_distilled_points_unique already exists. SELECT-before-INSERT
+    makes a replay skip the autoincrement INSERT. Soft-deleted rows are
+    undeleted — same contract as the IntegrityError recover path. No schema
+    change. No production DB write.
+    """
+    row = conn.execute(
+        "SELECT id, deleted_at FROM distilled_points WHERE raw_turn_id = ? AND point = ?",
+        (turn.id, point.point),
+    ).fetchone()
+    if not row:
+        return None
+    point_id = int(row[0])
+    if len(row) > 1 and row[1] not in (None, ""):
+        conn.execute(
+            "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+            "WHERE id=?",
+            (point_id,),
+        )
+    return point_id
+
+
 def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int | None:
     verify_status = "ok" if point.confidence >= 0.58 else "suspect"
     tags_json = json.dumps(point.tags, ensure_ascii=False)
@@ -725,6 +751,9 @@ def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int |
     mood = "angry" if "mood:angry" in point.tags else "neutral"
     priority = 10 if mood == "angry" else 1
     qwen_gate = has_qwen_gate_columns(conn)
+    existing = _reuse_existing_point(conn, turn, point)
+    if existing is not None:
+        return existing
     try:
         if qwen_gate:
             cur = conn.execute(
@@ -863,20 +892,7 @@ def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int |
             pass
         return _new_point_id
     except sqlite3.IntegrityError:
-        row = conn.execute(
-            "SELECT id, deleted_at FROM distilled_points WHERE raw_turn_id = ? AND point = ?",
-            (turn.id, point.point),
-        ).fetchone()
-        if not row:
-            return None
-        point_id = int(row[0])
-        if len(row) > 1 and row[1] not in (None, ""):
-            conn.execute(
-                "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                "WHERE id=?",
-                (point_id,),
-            )
-        return point_id
+        return _reuse_existing_point(conn, turn, point)
 
 
 def build_chunk_text(turn: RawTurn, point: Point) -> str:
@@ -895,6 +911,42 @@ def build_chunk_text(turn: RawTurn, point: Point) -> str:
     if not integrity.ok:
         raise ValueError(f"chunk_text integrity failed: {','.join(integrity.issues)}")
     return chunk_text
+
+
+def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int) -> bool:
+    """Reuse rag_chunks row for this point_id (first live row, else oldest).
+
+    PLAN 2.7.1: rag_chunks.point_id is NOT UNIQUE. SELECT-before-INSERT still
+    stops a BUSY retry from adding a second live chunk. Soft-deleted rows are
+    undeleted. FTS + rag_indexed stay in sync. No schema change.
+    """
+    existing = conn.execute(
+        "SELECT id, deleted_at FROM rag_chunks WHERE point_id = ? "
+        "ORDER BY CASE WHEN COALESCE(deleted_at,'')='' THEN 0 ELSE 1 END, id LIMIT 1",
+        (point_id,),
+    ).fetchone()
+    if not existing:
+        return False
+    chunk_id = int(existing[0])
+    if len(existing) > 1 and existing[1] not in (None, ""):
+        conn.execute(
+            "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+            "WHERE id=?",
+            (chunk_id,),
+        )
+    fts_exists = conn.execute(
+        "SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid=?", (chunk_id,)
+    ).fetchone()[0]
+    if not fts_exists:
+        conn.execute(
+            "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+            "FROM rag_chunks WHERE id=?",
+            (chunk_id,),
+        )
+    conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (point_id,))
+    return True
 
 
 def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: Point) -> bool:
@@ -924,6 +976,8 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
         chunk_text = build_chunk_text(turn, point)
     except ValueError:
         return False
+    if _reuse_existing_chunk(conn, point_id):
+        return True
     tags_json = json.dumps(point.tags, ensure_ascii=False)
     # STT-41: rag_chunks row, its FTS mirror, and the rag_indexed flag must move
     # together. A SAVEPOINT makes the three writes atomic so a mid-step failure
@@ -969,32 +1023,7 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
     except sqlite3.IntegrityError:
         conn.execute("ROLLBACK TO index_chunk")
         conn.execute("RELEASE index_chunk")
-        existing = conn.execute(
-            "SELECT id, deleted_at FROM rag_chunks WHERE point_id = ?",
-            (point_id,),
-        ).fetchone()
-        if not existing:
-            return False
-        chunk_id = int(existing[0])
-        if len(existing) > 1 and existing[1] not in (None, ""):
-            conn.execute(
-                "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                "WHERE id=?",
-                (chunk_id,),
-            )
-        fts_exists = conn.execute(
-            "SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid=?", (chunk_id,)
-        ).fetchone()[0]
-        if not fts_exists:
-            conn.execute(
-                "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-                "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
-                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
-                "FROM rag_chunks WHERE id=?",
-                (chunk_id,),
-            )
-        conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (point_id,))
-        return True
+        return _reuse_existing_chunk(conn, point_id)
 
 
 def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int]:
