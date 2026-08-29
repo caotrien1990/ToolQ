@@ -1097,7 +1097,7 @@ TQ.api={
         if(j.error&&typeof j.error==='object')j.error=j.error.message||j.error.type||preview||('HTTP '+r.status);
         if(!j.error)j.error=preview||('HTTP '+r.status);
       }
-      if(parseError||!r.ok)throw j;
+      if(parseError||!r.ok||j.ok===false)throw j;
       return j;
     }catch(e){
       if(e&&e.name==='AbortError'){ if(extSignal&&extSignal.aborted)throw{error:'đã dừng',error_name:'ABORTED'}; throw{error:'hết thời gian chờ ('+(timeoutMs/1000)+'s)',error_name:'TIMEOUT'}; }
@@ -1710,6 +1710,7 @@ async function ask(q){
       restore();return;
     }
     const r=await TQ.api.req('POST','/ask',p,askTimeout,ctl.signal);
+    if(r&&r.ok===false)throw r;
     markDone(STEPS.length-1);
     let body;
     if(r.result==='no_context'){
@@ -1831,7 +1832,7 @@ function initAsk(){
   if(_bs){_bs.addEventListener('change',()=>{_tgModel();_saveModelPref();if(typeof renderBe==='function')renderBe()})}
   if(_mi){_mi.addEventListener('change',_saveModelPref)}
   // Nap pref lan cuoi tu ledger + catalog model.
-  (async()=>{try{const p=await TQ.api.get('/ask_pref',15000);if(p&&p.ok){window.__askPref={api_model:p.api_model||'',cli_model:p.cli_model||'',last_backend:p.last_backend||'local'};if(_bs&&['auto','local','api','cli'].includes(window.__askPref.last_backend))_bs.value=window.__askPref.last_backend;if(typeof renderBe==='function')renderBe();}}catch(_){}
+  (async()=>{try{const p=await TQ.api.get('/ask_pref',15000);if(p&&p.ok){window.__askPref={api_model:p.api_model||'',cli_model:p.cli_model||'',last_backend:p.last_backend||'local'};if(_bs){_bs.value=['auto','local'].includes(window.__askPref.last_backend)?window.__askPref.last_backend:'local';}if(typeof renderBe==='function')renderBe();}}catch(_){}
    try{const d=await TQ.api.post('/qagent_models',{},30000);const dl=$('#askModelList');if(dl&&d&&d.ok){dl.innerHTML=(d.models||[]).map(m=>'<option value="'+esc(m)+'">').join('')}}catch(_){}
    _tgModel();})();
   $$('#chips .chipq').forEach(c=>c.onclick=()=>ask(c.textContent))
