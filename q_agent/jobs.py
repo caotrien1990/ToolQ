@@ -99,6 +99,17 @@ def _iso(dt: datetime.datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
+def _parse_lease_expires(expires: str, now: datetime.datetime) -> datetime.datetime:
+    """Naive ISO is UTC. TypeError on naive-vs-aware must not crash acquire."""
+    try:
+        exp_dt = datetime.datetime.fromisoformat(expires)
+    except ValueError:
+        return now
+    if exp_dt.tzinfo is None:
+        return exp_dt.replace(tzinfo=datetime.timezone.utc)
+    return exp_dt.astimezone(datetime.timezone.utc)
+
+
 class JobStore:
     def __init__(self, home: str | Path):
         self.db_path = Path(home) / "state" / "qagent_state.db"
@@ -258,10 +269,7 @@ class JobStore:
             now = _utc_now()
             holder, expires = row["lease_owner"], row["lease_expires_utc"]
             if holder and holder != owner and expires:
-                try:
-                    exp_dt = datetime.datetime.fromisoformat(expires)
-                except ValueError:
-                    exp_dt = now
+                exp_dt = _parse_lease_expires(expires, now)
                 if exp_dt > now:
                     raise QAgentError(STATE_CONFLICT,
                                       f"lease held by {holder} until {expires}",
