@@ -2807,6 +2807,66 @@ def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
                 "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
 
 
+def _p5_from_embed_flag(led) -> dict[str, Any]:
+    """ops_progress view of P5. Truth = embed.running + live PID, not qnight_state.json."""
+    flag = led / "embed.running"
+    base: dict[str, Any] = {"running": False, "job": "embed", "source": "embed.running"}
+    if not flag.exists():
+        return base
+    raw = None
+    try:
+        raw = json.loads(flag.read_text(encoding="utf-8"))
+    except Exception:
+        raw = None
+    pid = None
+    started = None
+    if isinstance(raw, dict):
+        try:
+            if raw.get("pid") is not None:
+                pid = int(raw["pid"])
+        except (TypeError, ValueError):
+            pid = None
+        started = raw.get("started")
+    if pid is not None:
+        base["pid"] = pid
+    if isinstance(started, (int, float)):
+        base["started"] = started
+        try:
+            base["elapsed_s"] = int(max(0, time.time() - float(started)))
+        except Exception:
+            pass
+    # Empty / unreadable / PID-less flag is live (fail-closed), matching embed slot.
+    if pid is None:
+        base["running"] = True
+        base["reason"] = "flag_present_no_pid"
+        return base
+    alive = True
+    try:
+        from clm_lib.runlock import _pid_alive as _rl_pid_alive
+        alive = bool(_rl_pid_alive(pid))
+    except Exception:
+        alive = True
+    if not alive:
+        base["running"] = False
+        base["reason"] = "dead_pid"
+        return base
+    base["running"] = True
+    base["reason"] = "live_pid"
+    return base
+
+
+def _select_qnight_active(out: dict[str, Any]) -> str | None:
+    """First live P1-P4 progress writer, else p5_embed from embed.running."""
+    for job in ("metadata", "dedup", "rerank", "purge"):
+        prog = out.get(job)
+        if isinstance(prog, dict) and prog.get("running"):
+            return job
+    p5 = out.get("p5")
+    if isinstance(p5, dict) and p5.get("running"):
+        return "p5_embed"
+    return None
+
+
 def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     led = HOME / "qsleep" / "ledger"
@@ -2841,15 +2901,21 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     out["p3_log"] = tail("rerank.log")
     out["p4_log"] = tail("purge.log")
     out["p5_log"] = tail("embed.log")
+    out["p5"] = _p5_from_embed_flag(led)
+    if out["p5"].get("running") and not out["p5_log"]:
+        _pid = out["p5"].get("pid") if out["p5"].get("pid") is not None else "?"
+        _el = out["p5"].get("elapsed_s")
+        _bucket = (int(_el) // 30) * 30 if isinstance(_el, int) else "?"
+        out["p5_log"] = ["[p5] embed running pid=%s elapsed~%ss" % (_pid, _bucket)]
     out["paused"] = (led / "qnight_pause.json").exists()
-    _activej = None
-    for _j in ("metadata", "dedup", "rerank", "purge"):
-        _pp = out.get(_j)
-        if _pp and _pp.get("running"):
-            _activej = _j
-            break
+    _activej = _select_qnight_active(out)
     out["qnight_active"] = _activej
-    out["qnight_log"] = tail("%s.log" % _activej, 14) if _activej else (tail("metadata.log", 4) + tail("dedup.log", 4))
+    if _activej == "p5_embed":
+        out["qnight_log"] = list(out.get("p5_log") or [])[-14:]
+    elif _activej:
+        out["qnight_log"] = tail("%s.log" % _activej, 14)
+    else:
+        out["qnight_log"] = tail("metadata.log", 4) + tail("dedup.log", 4)
     try:
         ensure_bin_path()
         import mode_manager as _mm

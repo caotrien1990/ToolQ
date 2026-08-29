@@ -921,7 +921,7 @@ html.rm *{animation:none!important;transition:none!important}
   <div class="g c2 rv" style="--i:1">
     <div class="pnl pad">
       <div class="flabel" style="margin-top:0">endpoint</div>
-      <input class="inp" id="ltHost" value="https://api.ltnai.dev/v1">
+      <input class="inp" id="ltHost" placeholder="https://api.ltnproxy.com/v1" autocomplete="off" spellcheck="false">
       <div class="flabel">api key</div>
       <div style="display:flex;gap:8px"><input class="inp" id="ltKey" type="password" placeholder="sk-…" style="flex:1"><button class="icobtn" id="eyeKey" title="Hiện/ẩn" aria-label="Hiện ẩn khoá"><svg class="i" viewBox="0 0 24 24"><path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></button></div>
       <div class="flabel">slot đích</div>
@@ -2139,10 +2139,10 @@ const LOG_PHASES=[
   {id:'p2',   label:'P2',    logKey:'p2_log',    progKey:'dedup'},
   {id:'p3',   label:'P3',    logKey:'p3_log',    progKey:'rerank'},
   {id:'p4',   label:'P4',    logKey:'p4_log',    progKey:'purge'}];
-/* P5 lazy: chỉ khai báo meta, KHÔNG dựng tab/pane trong ensureLogTabs.
-   Tab sẽ được thêm khi poll thấy p5_log có data (spec: "P5 nếu có data"). */
+/* P5 lazy: tab khi p5_log CO data HOAC p5.running (embed.running + PID song).
+   progKey p5 = /ops_progress.p5 — KHONG dung qnight_state.json. */
 const LOG_PHASE_LAZY=[
-  {id:'p5',   label:'P5',    logKey:'p5_log',    progKey:null}];
+  {id:'p5',   label:'P5',    logKey:'p5_log',    progKey:'p5'}];
 /* trạng thái UI của tab log — giữ lại tab đang chọn giữa các lần poll */
 const LOG_UI={cur:'bm25',seen:{},progCache:{},built:false,lazyBuilt:{}};
 /* D3 liveness: fingerprint phần tử cuối mỗi phase (không chỉ length — bắt được
@@ -2308,36 +2308,51 @@ function startModelPoll(){
   function refreshLivenessUI(){
     let newestTs=0;
     Object.keys(LOG_LIVE.lastActAt).forEach(id=>{if(LOG_LIVE.lastActAt[id]>newestTs)newestTs=LOG_LIVE.lastActAt[id]});
+    const defs=LOG_PHASES.concat(LOG_PHASE_LAZY);
     $$('#logTabs button[data-phase]').forEach(b=>{
       const id=b.dataset.phase;
       const at=LOG_LIVE.lastActAt[id];
       const recent=at&&(Date.now()-at<30000);
-      b.classList.toggle('live',!!recent);
+      const meta=defs.find(p=>p.id===id);
+      const pr=meta&&meta.progKey&&LAST_OPS?LAST_OPS[meta.progKey]:null;
+      const running=!!(pr&&pr.running);
+      b.classList.toggle('live',!!recent||running);
       const age=b.querySelector('[data-age="'+id+'"]');
-      if(age)age.textContent=at?('· '+fmtAge(at)):'';
+      if(age){
+        if(running&&pr.elapsed_s!=null)age.textContent='· '+pr.elapsed_s+'s';
+        else age.textContent=at?('· '+fmtAge(at)):'';
+      }
     });
     return newestTs;
   }
-  /* D3 ticker: nguồn LAST_OPS (/ops_progress đã poll 6s; progKeys metadata/dedup/
-     rerank/purge trùng phase với /qjobs/status nên không cần request thêm) */
+  /* D3 ticker: LAST_OPS. running du khong co done/total (P5 embed). */
   function renderTicker(newestLogTs){
     const tk=$('#ovTicker');if(!tk)return;
-    /* tìm phase đang chạy từ LAST_OPS progress keys */
     let run=null;
     if(LAST_OPS){
-      const defs=LOG_PHASES.concat(LOG_PHASE_LAZY);
+      const defs=LOG_PHASE_LAZY.concat(LOG_PHASES);
       for(const p of defs){
         const pr=p.progKey?LAST_OPS[p.progKey]:null;
-        if(pr&&pr.running&&pr.done!=null&&pr.total!=null&&pr.done<pr.total){
+        if(!(pr&&pr.running))continue;
+        if(pr.done!=null&&pr.total!=null&&pr.done<pr.total){
           const pct=(pr.pct!=null?pr.pct:Math.round(pr.done/pr.total*100));
           run={label:p.label,done:pr.done,total:pr.total,pct:pct};
-          break;
+        }else{
+          run={label:p.label,pid:pr.pid,elapsed:pr.elapsed_s};
         }
+        break;
       }
     }
     if(run){
       const agoTxt=newestLogTs?(' · phát hiện log mới '+fmtAge(newestLogTs)):'';
-      tk.textContent='● Đang chạy: '+run.label+' — cụm '+nf(run.done)+'/'+nf(run.total)+' · '+run.pct+'%'+agoTxt;
+      if(run.done!=null&&run.total!=null){
+        tk.textContent='● Đang chạy: '+run.label+' — cụm '+nf(run.done)+'/'+nf(run.total)+' · '+run.pct+'%'+agoTxt;
+      }else{
+        const bits=[];
+        if(run.pid!=null)bits.push('pid '+run.pid);
+        if(run.elapsed!=null)bits.push(run.elapsed+'s');
+        tk.textContent='● Đang chạy: '+run.label+(bits.length?' — '+bits.join(' · '):'')+agoTxt;
+      }
       tk.style.color='var(--accB)';tk.style.cursor='pointer';
       tk.onclick=()=>go('model');
     }else{
@@ -2358,7 +2373,7 @@ function startModelPoll(){
   let lastAutoPhase=null;
   function autoFollow(){
     if(!LAST_OPS)return;
-    const defs=LOG_PHASES.concat(LOG_PHASE_LAZY.filter(p=>LOG_UI.lazyBuilt[p.id]));
+    const defs=LOG_PHASE_LAZY.filter(p=>LOG_UI.lazyBuilt[p.id]).concat(LOG_PHASES);
     /* Bước 1 (luôn chạy, kể cả trong cooldown): quét trạng thái running và reset
        lastAutoPhase khi phiên job đã kết thúc. */
     let anyRunning=false;
@@ -2388,10 +2403,11 @@ function startModelPoll(){
       if(!r.ok)return;
       LAST_OPS=r;LAST_OPS_AT=Date.now();
       renderDistill();
-      /* Lazy build P5 (và các lazy phase khác) khi backend trả data lần đầu */
+      /* Lazy P5: log co data HOAC p5.running (embed.running + PID song) */
       LOG_PHASE_LAZY.forEach(p=>{
         const arr=r[p.logKey];
-        if(Array.isArray(arr)&&arr.length>0)ensureLazyLogTab(p.id);
+        const pr=p.progKey?r[p.progKey]:null;
+        if((Array.isArray(arr)&&arr.length>0)||(pr&&pr.running))ensureLazyLogTab(p.id);
       });
       /* Duyệt cả phase thường lẫn lazy (chỉ xử lý lazy nếu đã build) */
       const activePhases=LOG_PHASES.concat(LOG_PHASE_LAZY.filter(p=>LOG_UI.lazyBuilt[p.id]));
@@ -2849,6 +2865,11 @@ function provModelRefreshHint(){
   const inp=$('#provModelIn'),hint=$('#provModelHint');if(!inp||!hint)return
   const v=(inp.value||'').trim()
   hint.hidden=!v||(TQ.models||[]).includes(v)
+  if(hint.hidden)return
+  const hits=(TQ.models||[]).filter(function(m){return m.toLowerCase().endsWith('/'+v.toLowerCase())})
+  hint.textContent=hits.length===1
+    ?'id ngoài catalog — gợi ý khớp: '+hits[0]+' (Save sẽ tự dùng id này)'
+    :'id ngoài catalog — sẽ gửi thẳng /qagent'
 }
 function paintCur(r){
   const chip=$('#provModelCur')
@@ -2939,8 +2960,12 @@ function initProvider(){
   $('#ltSave').onclick=async()=>{
     const target=$('#provTarget').value
     const inp=$('#provModelIn')
-    const model=((inp&&inp.value)||'').trim()
+    let model=((inp&&inp.value)||'').trim()
     if(!model){toast('Chưa nhập model id cho slot '+target,'err');if(inp)inp.focus();return}
+    if(!(TQ.models||[]).includes(model)){
+      const hits=(TQ.models||[]).filter(function(m){return m.toLowerCase().endsWith('/'+model.toLowerCase())})
+      if(hits.length===1){model=hits[0];if(inp)inp.value=model;toast('Dùng id catalog: '+model,'ok')}
+    }
     const body={target:target,base_url:$('#ltHost').value.trim(),model:model}
     const key=($('#ltKey').value||'').trim();if(key)body.key=key
     const btn=$('#ltSave');btn.disabled=true
@@ -2955,13 +2980,16 @@ function initProvider(){
     finally{btn.disabled=false}
   }
   $('#ltTest').onclick=async()=>{
-    const log=$('#ltLog');log.innerHTML='→ POST /provider/probe …'
+    const log=$('#ltLog');log.innerHTML='→ POST /provider/probe (giá trị trên form) …'
+    const pbody={target:$('#provTarget').value,base_url:$('#ltHost').value.trim()}
+    const mi=$('#provModelIn');const mv=((mi&&mi.value)||'').trim();if(mv)pbody.model=mv
+    const fk=($('#ltKey').value||'').trim();if(fk)pbody.key=fk
     try{const t0=performance.now()
-      const r=await TQ.api.post('/qagent_probe',{},240000)
+      const r=await TQ.api.post('/qagent_probe',pbody,240000)
       const ms=Math.round(performance.now()-t0)
-      log.innerHTML+='<br>'+(r.ok?'← probe OK':'← probe thất bại: '+esc(TQ.api.err(r)))+' · '+ms+'ms'
-      if(r.detail)log.innerHTML+='<br><span style="color:var(--dim)">'+esc(String(r.detail).slice(0,200))+'</span>'
-      toast(r.ok?'Handshake provider thành công':'Probe thất bại',r.ok?'ok':'err')}
+      log.innerHTML+='<br>'+(r.ok?('← probe OK'+(r.candidate?' · candidate (chưa lưu)':'')):'← probe thất bại: '+esc(TQ.api.err(r)))+' · '+ms+'ms'
+      if(r.model)log.innerHTML+='<br><span style="color:var(--dim)">model='+esc(r.model)+' · base='+esc(r.base_url||'đã lưu')+'</span>'
+      toast(r.ok?'Handshake thành công với giá trị trên form':'Probe thất bại',r.ok?'ok':'err')}
     catch(e){log.innerHTML+='<br>← '+esc(TQ.api.err(e));toast('Probe thất bại: '+TQ.api.err(e),'err')}
   }
   loadProvider()

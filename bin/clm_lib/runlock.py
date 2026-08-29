@@ -149,7 +149,8 @@ def _pid_alive(pid: int) -> bool:
                     continue
                 fields = [field.strip('"') for field in line.split('","')]
                 if len(fields) >= 2 and fields[1] == str(pid):
-                    return fields[0].lower() in {"python.exe", "pythonw.exe"}
+                    name = fields[0].lower()
+                    return name.startswith("python") and name.endswith(".exe")
             return False
         except Exception:
             return True
