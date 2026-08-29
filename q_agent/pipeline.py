@@ -93,6 +93,7 @@ class DistillPipeline:
     _provider_executor = None
     _provider_executor_lock = threading.Lock()
     _provider_cancel = threading.Event()
+    _provider_busy = False
 
     @classmethod
     def _shared_provider_executor(cls):
@@ -129,28 +130,40 @@ class DistillPipeline:
         DistillPipeline._provider_cancel so a cooperative generate() can
         abort. Leftover work is bounded to ONE named `prov-gen` thread
         because we reuse a class-level ThreadPoolExecutor(max_workers=1).
-        shutdown(wait=False, cancel_futures=True) is NOT used here and
-        does NOT kill an already-running future.
+        A later call must NOT Event.clear() while that leftover generate
+        is still in-flight, and must not queue another generate.
+        Timed-out futures are cancelled so they leave the executor queue.
         """
         from .errors import PROVIDER_TIMEOUT  # local import to avoid circular
         timeout = PROVIDER_TIMEOUT_SEC
-        self._provider_cancel.clear()
         box: dict[str, Any] = {}
 
         def _run() -> None:
-            if self._provider_cancel.is_set():
-                return
             try:
-                box["ok"] = self.provider.generate(
-                    messages, max_tokens=max_tokens, temperature=temperature)
-            except BaseException as exc:
-                box["err"] = exc
+                if DistillPipeline._provider_cancel.is_set():
+                    return
+                try:
+                    box["ok"] = self.provider.generate(
+                        messages, max_tokens=max_tokens, temperature=temperature)
+                except BaseException as exc:
+                    box["err"] = exc
+            finally:
+                DistillPipeline._provider_busy = False
 
+        with DistillPipeline._provider_executor_lock:
+            if DistillPipeline._provider_busy:
+                raise QAgentError(
+                    PROVIDER_TIMEOUT,
+                    "provider.generate() still running from a prior timeout "
+                    "(shared slot busy; refuse rather than queue)")
+            DistillPipeline._provider_busy = True
+            DistillPipeline._provider_cancel.clear()
         future = self._shared_provider_executor().submit(_run)
         try:
             future.result(timeout=timeout)
         except TimeoutError:
-            self._provider_cancel.set()
+            DistillPipeline._provider_cancel.set()
+            future.cancel()
             _log.warning(
                 "provider.generate() timed out after %ds — leftover work stays "
                 "on the single shared prov-gen slot (cannot hard-cancel)", timeout)

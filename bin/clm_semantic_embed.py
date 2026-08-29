@@ -676,6 +676,43 @@ def _live_rows_ttl_sec() -> int:
         return 120
 
 
+def _live_rows_db_identity(conn: sqlite3.Connection) -> str:
+    """Stable per-file identity so two DBs cannot share one in-process cache."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+    except sqlite3.Error:
+        return ":unknown:"
+    if row is None:
+        return ":unknown:"
+    file_path = ""
+    try:
+        file_path = str(row["file"] or "")
+    except (IndexError, KeyError, TypeError):
+        try:
+            file_path = str(row[2] or "")
+        except (IndexError, TypeError):
+            file_path = ""
+    if file_path:
+        try:
+            return str(Path(file_path).resolve())
+        except OSError:
+            return file_path
+    return ":memory:%d" % id(conn)
+
+
+def _live_rows_data_version(conn: sqlite3.Connection) -> tuple[int, int]:
+    """SQLite change counters — bump on any write, including another process."""
+    try:
+        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError, IndexError):
+        data_version = -1
+    try:
+        schema_cookie = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError, IndexError):
+        schema_cookie = -1
+    return data_version, schema_cookie
+
+
 def select_live_semantic_rows(
     conn: sqlite3.Connection,
     model_version: str = MODEL_VERSION,
@@ -690,17 +727,23 @@ def select_live_semantic_rows(
     Q-PERF (2026-08-25): results are cached in-process for
     CLM_SEMANTIC_ROWS_TTL seconds (default 120; 0 disables). New ingests become
     visible to semantic retrieval at most one TTL window late. Cache key is
-    (model_version, _LIVE_ROWS_EPOCH); writers that tombstone must call
-    invalidate_live_rows_cache() so the epoch changes inside the TTL window.
+    (model_version, db identity, data_version, schema_version, _LIVE_ROWS_EPOCH).
+    Writers that tombstone must still call invalidate_live_rows_cache(); the
+    data_version half also refuses a stale payload after an out-of-process
+    write. A post-query re-check drops the write if epoch/version moved.
     """
     if force_refresh:
         invalidate_live_rows_cache()
     ttl = _live_rows_ttl_sec()
     now = time.time()
-    cache_key = (model_version, _LIVE_ROWS_EPOCH)
+    db_id = _live_rows_db_identity(conn)
+    data_ver, schema_ver = _live_rows_data_version(conn)
+    epoch = _LIVE_ROWS_EPOCH
+    cache_key = (model_version, db_id, data_ver, schema_ver, epoch)
     if ttl > 0:
         with _LIVE_ROWS_LOCK:
-            if _LIVE_ROWS_CACHE["key"] == cache_key and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
+            cached_key = _LIVE_ROWS_CACHE["key"]
+            if cached_key == cache_key and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
                 return list(_LIVE_ROWS_CACHE["rows"])
     rows = conn.execute(
         """
@@ -718,10 +761,18 @@ def select_live_semantic_rows(
         (model_version,),
     ).fetchall()
     if ttl > 0:
+        post_data, post_schema = _live_rows_data_version(conn)
         with _LIVE_ROWS_LOCK:
-            _LIVE_ROWS_CACHE["key"] = (model_version, _LIVE_ROWS_EPOCH)
-            _LIVE_ROWS_CACHE["ts"] = time.time()
-            _LIVE_ROWS_CACHE["rows"] = rows
+            if (
+                _LIVE_ROWS_EPOCH == epoch
+                and post_data == data_ver
+                and post_schema == schema_ver
+            ):
+                _LIVE_ROWS_CACHE["key"] = (
+                    model_version, db_id, post_data, post_schema, epoch
+                )
+                _LIVE_ROWS_CACHE["ts"] = time.time()
+                _LIVE_ROWS_CACHE["rows"] = rows
     return rows
 
 
@@ -923,12 +974,13 @@ def _acquire_embed_slot(force: bool = False):
         flag.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return None, "fail_closed: khong tao ledger dir: %s" % exc
-    # Reclaim a stale flag (dead PID) THEN exclusive-create. Race: two reclaim,
-    # one O_EXCL wins; the loser refuses instead of writing unmarked.
+    # Reclaim ONLY a flag whose owner PID is known AND dead. Empty / unreadable
+    # / PID-less flags are treated as live (fail-closed) so a second process
+    # cannot unlink an O_EXCL winner that has not written its PID yet.
     if flag.exists():
         try:
             owner = _qc._flag_pid(flag) if flag.exists() else None
-            if owner is None or not _qc._proc_alive(owner):
+            if owner is not None and not _qc._proc_alive(owner):
                 flag.unlink(missing_ok=True)
         except Exception:
             pass
@@ -947,7 +999,9 @@ def _acquire_embed_slot(force: bool = False):
         except OSError:
             pass
         try:
-            flag.unlink(missing_ok=True)
+            # Only unlink if we still own the just-created empty file.
+            if flag.exists() and _qc._flag_pid(flag) is None:
+                flag.unlink(missing_ok=True)
         except OSError:
             pass
         return None, "fail_closed: khong ghi duoc embed.running: %s" % exc
@@ -965,10 +1019,11 @@ def _release_embed_slot(flag):
     try:
         _qc = _load_qnight_common()
         owner = _qc._flag_pid(flag) if flag.exists() else None
-        if owner is not None and owner != os.getpid() and _qc._proc_alive(owner):
+        # Fail-closed: missing/unreadable PID means someone else may own it.
+        if owner is None or owner != os.getpid():
             return
     except Exception:
-        pass
+        return
     try:
         flag.unlink(missing_ok=True)
     except OSError:

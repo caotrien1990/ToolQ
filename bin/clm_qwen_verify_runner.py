@@ -548,6 +548,10 @@ def write_decisions(con: sqlite3.Connection, decisions: list[dict[str, Any]], ru
     now = utc_now()
     con.execute("BEGIN")
     try:
+        evidence_exists = con.execute(
+            "SELECT 1 FROM harness_evidence WHERE run_id=? AND check_name=? LIMIT 1",
+            (run_id, "verify_batch_apply"),
+        ).fetchone()
         for item in decisions:
             pid = int(item["distilled_point_id"])
             current = con.execute(
@@ -560,6 +564,13 @@ def write_decisions(con: sqlite3.Connection, decisions: list[dict[str, Any]], ru
                 or int(current["vector_eligible"] or 0) != 0
                 or (current["verify_status"] or "") in ("rejected", "quarantine")
             ):
+                continue
+            already = con.execute(
+                "SELECT 1 FROM qwen_semantic_scores "
+                "WHERE distilled_point_id=? AND migration_batch_id=? LIMIT 1",
+                (pid, run_id),
+            ).fetchone()
+            if already:
                 continue
             con.execute(
                 """
@@ -598,18 +609,19 @@ def write_decisions(con: sqlite3.Connection, decisions: list[dict[str, Any]], ru
                 """,
                 (pid, item["verdict"], item["model_version"], now, run_id),
             )
-        con.execute(
-            """
-            INSERT INTO harness_evidence(run_id, phase, check_name, status, severity, evidence_json, created_at, source, migration_batch_id)
-            VALUES(?, 'VERIFY', 'verify_batch_apply', 'PASS', 'INFO', ?, ?, 'clm_qwen_verify_runner', ?)
-            """,
-            (
-                run_id,
-                json.dumps({"decisions": len(decisions)}, sort_keys=True),
-                now,
-                run_id,
-            ),
-        )
+        if not evidence_exists:
+            con.execute(
+                """
+                INSERT INTO harness_evidence(run_id, phase, check_name, status, severity, evidence_json, created_at, source, migration_batch_id)
+                VALUES(?, 'VERIFY', 'verify_batch_apply', 'PASS', 'INFO', ?, ?, 'clm_qwen_verify_runner', ?)
+                """,
+                (
+                    run_id,
+                    json.dumps({"decisions": len(decisions)}, sort_keys=True),
+                    now,
+                    run_id,
+                ),
+            )
         con.commit()
     except Exception:
         con.rollback()

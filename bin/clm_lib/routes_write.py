@@ -1142,14 +1142,35 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             conn.execute(
                 "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
                 "WHERE id=?", (pid,))
-            conn.execute(
-                "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                "WHERE point_id=?", (pid,))
-            conn.execute(
-                "INSERT OR REPLACE INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
-                "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
-                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
-                "FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (pid,))
+            live_chunk = conn.execute(
+                "SELECT id FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL LIMIT 1",
+                (pid,),
+            ).fetchone()
+            if not live_chunk:
+                _rc = conn.execute(
+                    "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,project,subject,"
+                    "subtopic,chunk_text,tags_json,aliases_json,source_path,source_line_start,"
+                    "source_line_end,token_estimate,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, anchor, "qsleep", "", "", str(row[2] or "redistill"), "",
+                     str(point)[:2000], "[]", "[]", "", 0, 0, max(1, len(str(point)) // 4),
+                     datetime.now(timezone.utc).isoformat()))
+                _rcid = int(_rc.lastrowid)
+                conn.execute(
+                    "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+                    "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+                    "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                    "FROM rag_chunks WHERE id=?", (_rcid,))
+            else:
+                conn.execute(
+                    "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                    "WHERE point_id=?", (pid,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
+                    "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
+                    "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                    "FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (pid,))
+            conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (pid,))
             conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
                          (pid, qid))
             conn.commit()
@@ -1190,9 +1211,27 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                      float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
                      _vstatus, datetime.now(timezone.utc).isoformat()))
             pid = int(cur.lastrowid)
-            # Atomic canonical index (P1#3 fidelity): a corrective point must be
-            # searchable, not a dangling distilled_points row. Insert rag_chunks + FTS
-            # and flag it vector-pending (vector_eligible=1 above -> P5 embeds it).
+            reuse = False
+        except sqlite3.IntegrityError as exc:
+            constraint = str(exc).casefold()
+            if "distilled_points" not in constraint and "idx_distilled_points_unique" not in constraint:
+                raise
+            raced = conn.execute(
+                "SELECT id FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
+                (anchor, str(point)[:2000]),
+            ).fetchone()
+            if not raced:
+                raise
+            pid = int(raced[0])
+            reuse = True
+        conn.execute(
+            "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+            "WHERE id=?", (pid,))
+        live_chunk = conn.execute(
+            "SELECT id FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL LIMIT 1",
+            (pid,),
+        ).fetchone()
+        if not live_chunk:
             _rc = conn.execute(
                 "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,project,subject,"
                 "subtopic,chunk_text,tags_json,aliases_json,source_path,source_line_start,"
@@ -1207,27 +1246,8 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
                 "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
                 "FROM rag_chunks WHERE id=?", (_rcid,))
-            conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (pid,))
-            conn.execute(
-                "UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
-                (pid, qid))
-            conn.commit()
-            return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": pid,
-                    "anchor_raw_turn_id": anchor, "rag_chunk_id": _rcid,
-                    "verify_status": _vstatus, "point_type": _ptype,
-                    "vector_pending": True,
-                    "lineage": {"raw_turn_id": anchor, "point_id": pid, "rag_chunk_id": _rcid}}
-        except sqlite3.IntegrityError:
-            raced = conn.execute(
-                "SELECT id FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
-                (anchor, str(point)[:2000]),
-            ).fetchone()
-            if not raced:
-                raise
-            pid = int(raced[0])
-            conn.execute(
-                "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                "WHERE id=?", (pid,))
+        else:
+            _rcid = int(live_chunk[0])
             conn.execute(
                 "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
                 "WHERE point_id=?", (pid,))
@@ -1236,12 +1256,20 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
                 "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
                 "FROM rag_chunks WHERE point_id=? AND deleted_at IS NULL", (pid,))
-            conn.execute("UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
-                         (pid, qid))
-            conn.commit()
+        conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (pid,))
+        conn.execute(
+            "UPDATE review_queue SET status='applied', applied_point_id=? WHERE queue_id=?",
+            (pid, qid))
+        conn.commit()
+        if reuse:
             return {"ok": True, "result": "review_apply", "queue_id": qid,
                     "applied_point_id": pid, "anchor_raw_turn_id": anchor,
                     "mode": "already_applied", "idempotent": True, "race_recovered": True}
+        return {"ok": True, "result": "review_apply", "queue_id": qid, "applied_point_id": pid,
+                "anchor_raw_turn_id": anchor, "rag_chunk_id": _rcid,
+                "verify_status": _vstatus, "point_type": _ptype,
+                "vector_pending": True,
+                "lineage": {"raw_turn_id": anchor, "point_id": pid, "rag_chunk_id": _rcid}}
     except Exception:
         conn.rollback()
         raise
