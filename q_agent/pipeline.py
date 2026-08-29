@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -34,6 +35,7 @@ PROMPT_VERSION = "qagent-distill-v1"
 MAX_POINTS_PER_TURN = 6
 MAX_ATTEMPTS = 3
 PROVIDER_TIMEOUT_SEC = 120  # configurable: max seconds to wait for provider.generate()
+_PROVIDER_SLOT_NAME = "prov-gen"
 
 _log = logging.getLogger(__name__)
 
@@ -82,6 +84,24 @@ class LivePathGuard(QAgentError):
 
 
 class DistillPipeline:
+    # One shared slot. ThreadPoolExecutor cannot hard-cancel an already-running
+    # future; cancel_futures=True only drops queued work. A per-call executor
+    # therefore stacked leftover `prov-gen_*` threads on every timeout retry.
+    # This class-level executor bounds leftover provider work to 1 thread.
+    # The Event is a cooperative flag only — generate() that never polls it
+    # still runs to completion; we just refuse to spawn a second named thread.
+    _provider_executor = None
+    _provider_executor_lock = threading.Lock()
+    _provider_cancel = threading.Event()
+
+    @classmethod
+    def _shared_provider_executor(cls):
+        with cls._provider_executor_lock:
+            if cls._provider_executor is None:
+                cls._provider_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix=_PROVIDER_SLOT_NAME)
+            return cls._provider_executor
+
     def __init__(self, *, db_path: str | Path, provider: ProviderService,
                  job_store: J.JobStore, staging_store: "StagingStore | None" = None,
                  vector_indexer: Callable[[sqlite3.Connection, int], dict[str, Any]] | None = None,
@@ -104,26 +124,42 @@ class DistillPipeline:
                                 temperature: float = 0.3) -> dict[str, Any]:
         """Run provider.generate() with a wall-clock timeout.
 
-        On timeout the caller receives a QAgentError with code PROVIDER_TIMEOUT
-        so the pipeline can transition to RETRY_WAIT without hanging forever.
-        Default timeout is controlled by PROVIDER_TIMEOUT_SEC (120 s).
+        HONEST LIMIT: Python threads cannot be hard-killed. This wrapper
+        unblocks the caller after PROVIDER_TIMEOUT_SEC and sets
+        DistillPipeline._provider_cancel so a cooperative generate() can
+        abort. Leftover work is bounded to ONE named `prov-gen` thread
+        because we reuse a class-level ThreadPoolExecutor(max_workers=1).
+        shutdown(wait=False, cancel_futures=True) is NOT used here and
+        does NOT kill an already-running future.
         """
+        from .errors import PROVIDER_TIMEOUT  # local import to avoid circular
         timeout = PROVIDER_TIMEOUT_SEC
-        _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1,
-                                                          thread_name_prefix="prov-gen")
+        self._provider_cancel.clear()
+        box: dict[str, Any] = {}
+
+        def _run() -> None:
+            if self._provider_cancel.is_set():
+                return
+            try:
+                box["ok"] = self.provider.generate(
+                    messages, max_tokens=max_tokens, temperature=temperature)
+            except BaseException as exc:
+                box["err"] = exc
+
+        future = self._shared_provider_executor().submit(_run)
         try:
-            future = _executor.submit(
-                self.provider.generate, messages,
-                max_tokens=max_tokens, temperature=temperature)
-            return future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            _log.warning("provider.generate() timed out after %ds — skipping chunk", timeout)
-            from .errors import PROVIDER_TIMEOUT  # local import to avoid circular
+            future.result(timeout=timeout)
+        except TimeoutError:
+            self._provider_cancel.set()
+            _log.warning(
+                "provider.generate() timed out after %ds — leftover work stays "
+                "on the single shared prov-gen slot (cannot hard-cancel)", timeout)
             raise QAgentError(
                 PROVIDER_TIMEOUT,
                 f"provider.generate() exceeded {timeout}s timeout") from None
-        finally:
-            _executor.shutdown(wait=False, cancel_futures=True)
+        if "err" in box:
+            raise box["err"]
+        return box["ok"]
 
     # ---- 1. eligibility (spec 7.2) ----------------------------------------
     def select_eligible(self, batch_size: int = 5) -> list[dict[str, Any]]:
@@ -177,7 +213,10 @@ class DistillPipeline:
             if not isinstance(p, dict):
                 return {"ok": False, "reason": f"points[{i}] not an object"}
             try:
-                tid = int(p.get("raw_turn_id"))
+                raw_tid = p.get("raw_turn_id")
+                if raw_tid is None:
+                    raise ValueError("raw_turn_id missing")
+                tid = int(raw_tid)
                 subject = str(p.get("subject") or "").strip()
                 point = str(p.get("point") or "").strip()
                 snippet = str(p.get("evidence_snippet") or "").strip()
@@ -248,7 +287,9 @@ class DistillPipeline:
                      turn["source_line_start"], turn["source_line_end"],
                      max(1, len(chunk_text) // 4), now))
                 chunk_id = cur2.lastrowid
-                inserted_chunks.append(chunk_id)
+                if chunk_id is None:
+                    raise RuntimeError("rag_chunks insert returned no lastrowid")
+                inserted_chunks.append(int(chunk_id))
                 conn.execute(
                     "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags)"
                     " VALUES (?,?,?,?,?)",

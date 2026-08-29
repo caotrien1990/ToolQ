@@ -281,30 +281,51 @@ class JobStore:
         """Startup recovery: expired-lease running-family jobs go back to a
         safe durable state (retry_wait) so a fresh worker can resume.
 
-        FIX-JC1 2026-08-28: atomic UPDATE...RETURNING replaces the old
-        SELECT-then-UPDATE loop.  A single statement clears every expired
-        lease and returns the affected (id, status) pairs, so two workers
-        calling this concurrently cannot both recover the same lease —
-        SQLite's write lock serialises the UPDATE and RETURNING sees only
-        the rows *this* connection actually changed.
+        FIX-JC1 residual 2026-08-28: lease-clear AND status transition MUST
+        happen in the same UPDATE. The prior version committed a lease-clear
+        first, then called transition() outside that transaction. A crash
+        after commit left status=running with empty lease fields; the next
+        startup query requires lease_owner != '' so the job was stuck forever.
+        attempt_note is a second-pass write and may be lost; status is not.
         """
         recovered: list[str] = []
         now = _utc_now()
+        now_iso = _iso(now)
+        running_family = (RUNNING, VALIDATING, COMMITTING, INDEXING, VERIFYING)
         with self._lock, self._cx() as conn:
             rows = conn.execute(
                 "UPDATE jobs SET lease_owner='', lease_expires_utc='',"
+                " state_version=state_version + CASE WHEN status IN (?,?,?,?,?)"
+                "                                    THEN 1 ELSE 0 END,"
+                " status=CASE WHEN status IN (?,?,?,?,?)"
+                "             THEN ? ELSE status END,"
                 " updated_at=?"
                 " WHERE lease_owner != '' AND lease_expires_utc != ''"
                 " AND lease_expires_utc < ?"
                 " RETURNING id, status",
-                (_iso(now), _iso(now)),
+                (*running_family, *running_family, RETRY_WAIT, now_iso, now_iso),
             ).fetchall()
-            conn.commit()
+            # _cx() commits on exit. After this WITH, status is already
+            # retry_wait for the running-family rows — even if the note
+            # pass below never runs.
         for row in rows:
-            if row["status"] in (RUNNING, VALIDATING, COMMITTING, INDEXING, VERIFYING):
-                self.transition(
-                    row["id"], RETRY_WAIT,
-                    attempt_note=f"lease expired in {row['status']}; recovered at startup",
-                )
+            if row["status"] == RETRY_WAIT:
+                try:
+                    job = self.get(row["id"])
+                    attempts = list(job.get("attempts") or [])
+                    attempts.append({
+                        "at": now_iso,
+                        "to": RETRY_WAIT,
+                        "note": "lease expired; recovered at startup",
+                    })
+                    with self._lock, self._cx() as conn:
+                        conn.execute(
+                            "UPDATE jobs SET attempts=?, updated_at=? WHERE id=?",
+                            (json.dumps(attempts), now_iso, row["id"]),
+                        )
+                except Exception:
+                    _log = __import__("logging").getLogger(__name__)
+                    _log.warning("recover note write failed for %s", row["id"],
+                                 exc_info=True)
                 recovered.append(row["id"])
         return recovered

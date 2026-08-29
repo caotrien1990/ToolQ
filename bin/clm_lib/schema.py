@@ -191,6 +191,12 @@ def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | 
     if raw_ids:
         ph = ",".join("?" for _ in raw_ids); conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({ph})", raw_ids)
     counts["total"] = sum(counts.values())
+    if int(counts.get("total") or 0) > 0:
+        try:
+            from clm_semantic_embed import invalidate_live_rows_cache
+            invalidate_live_rows_cache()
+        except Exception:
+            pass
     return counts
 
 

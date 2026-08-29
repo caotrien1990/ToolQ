@@ -572,6 +572,7 @@ def index(
                         if int(cur.rowcount > 0):
                             merge_into_existing(conn, int(dup_pid), actor="q7_near_dup_merge")
                             stats["merged"] = int(stats["merged"]) + 1
+                            invalidate_live_rows_cache()
                         conn.execute("RELEASE SAVEPOINT semantic_index_row")
                         savepoint_open = False
                         continue
@@ -655,6 +656,17 @@ def index(
 # TTL collapses request bursts into at most one scan per window.
 _LIVE_ROWS_CACHE: dict = {"key": None, "ts": 0.0, "rows": ()}
 _LIVE_ROWS_LOCK = threading.Lock()
+_LIVE_ROWS_EPOCH = 0
+
+
+def invalidate_live_rows_cache() -> None:
+    """Bump generation so a tombstoned chain cannot be served from TTL cache."""
+    global _LIVE_ROWS_EPOCH
+    with _LIVE_ROWS_LOCK:
+        _LIVE_ROWS_EPOCH += 1
+        _LIVE_ROWS_CACHE["key"] = None
+        _LIVE_ROWS_CACHE["ts"] = 0.0
+        _LIVE_ROWS_CACHE["rows"] = ()
 
 
 def _live_rows_ttl_sec() -> int:
@@ -667,6 +679,7 @@ def _live_rows_ttl_sec() -> int:
 def select_live_semantic_rows(
     conn: sqlite3.Connection,
     model_version: str = MODEL_VERSION,
+    force_refresh: bool = False,
 ) -> list[sqlite3.Row]:
     """Return semantic-vector rows whose entire live chain is intact.
 
@@ -676,13 +689,18 @@ def select_live_semantic_rows(
 
     Q-PERF (2026-08-25): results are cached in-process for
     CLM_SEMANTIC_ROWS_TTL seconds (default 120; 0 disables). New ingests become
-    visible to semantic retrieval at most one TTL window late.
+    visible to semantic retrieval at most one TTL window late. Cache key is
+    (model_version, _LIVE_ROWS_EPOCH); writers that tombstone must call
+    invalidate_live_rows_cache() so the epoch changes inside the TTL window.
     """
+    if force_refresh:
+        invalidate_live_rows_cache()
     ttl = _live_rows_ttl_sec()
     now = time.time()
+    cache_key = (model_version, _LIVE_ROWS_EPOCH)
     if ttl > 0:
         with _LIVE_ROWS_LOCK:
-            if _LIVE_ROWS_CACHE["key"] == model_version and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
+            if _LIVE_ROWS_CACHE["key"] == cache_key and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
                 return list(_LIVE_ROWS_CACHE["rows"])
     rows = conn.execute(
         """
@@ -701,7 +719,7 @@ def select_live_semantic_rows(
     ).fetchall()
     if ttl > 0:
         with _LIVE_ROWS_LOCK:
-            _LIVE_ROWS_CACHE["key"] = model_version
+            _LIVE_ROWS_CACHE["key"] = (model_version, _LIVE_ROWS_EPOCH)
             _LIVE_ROWS_CACHE["ts"] = time.time()
             _LIVE_ROWS_CACHE["rows"] = rows
     return rows
@@ -858,15 +876,18 @@ def _load_qnight_common():
 
 
 def _acquire_embed_slot(force: bool = False):
-    """Tra (flag_path, reason). flag_path None = khong duoc chay, reason giai thich.
+    """Tra (flag_path, reason). flag_path None = khong duoc chay.
 
-    force=True bo qua kiem tra nhung VAN dat flag, de mot lan goi tay khac con thay.
-    Thieu module qnight (chay ngoai ToolQ) -> cho chay, khong chan oan.
+    FAIL-CLOSED 2026-08-29 (Codo P2A residual #5): import fail / cannot
+    exclusive-create the flag => refuse to index. Never run as an unmarked
+    writer. force=True (qnight seq only, also requires CLM_EMBED_SEQ=1)
+    skips other_job_running() but STILL exclusive-creates embed.running.
+    Two callers cannot both win, --force or not.
     """
     try:
         _qc = _load_qnight_common()
-    except Exception:
-        return None, "qnight_common khong import duoc - bo qua guard"
+    except Exception as exc:
+        return None, "fail_closed: qnight_common import failed: %s" % exc
     flag = Path(_qc.LEDGER) / "embed.running"
     if not force:
         busy = _qc.other_job_running("embed")
@@ -900,10 +921,40 @@ def _acquire_embed_slot(force: bool = False):
                 time.sleep(5)
     try:
         flag.parent.mkdir(parents=True, exist_ok=True)
-        flag.write_text(json.dumps({"pid": os.getpid(), "job": "embed",
-                                    "started": time.time()}), encoding="utf-8")
+    except OSError as exc:
+        return None, "fail_closed: khong tao ledger dir: %s" % exc
+    # Reclaim a stale flag (dead PID) THEN exclusive-create. Race: two reclaim,
+    # one O_EXCL wins; the loser refuses instead of writing unmarked.
+    if flag.exists():
+        try:
+            owner = _qc._flag_pid(flag) if flag.exists() else None
+            if owner is None or not _qc._proc_alive(owner):
+                flag.unlink(missing_ok=True)
+        except Exception:
+            pass
+    try:
+        fd = os.open(str(flag), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return None, "fail_closed: embed.running already exists (exclusive create)"
+    except OSError as exc:
+        return None, "fail_closed: khong exclusive-create embed.running: %s" % exc
+    try:
+        os.write(fd, json.dumps({"pid": os.getpid(), "job": "embed",
+                                 "started": time.time()}).encode("utf-8"))
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            flag.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None, "fail_closed: khong ghi duoc embed.running: %s" % exc
+    try:
+        os.close(fd)
     except OSError:
-        return None, "khong ghi duoc embed.running"
+        pass
     return flag, ""
 
 
@@ -929,14 +980,22 @@ def main(argv: list[str] | None = None) -> int:
     # --search chi DOC, khong ghi va khong goi model sinh -> khong can guard.
     slot = None
     if args.index:
-        slot, reason = _acquire_embed_slot(force=args.force)
-        if slot is None and reason and not reason.startswith(("qnight_common", "khong ghi")):
-            print(json.dumps({"ok": True, "yielded": True, "blocked_by": reason,
-                              "encoded": 0, "errors": 0, "pending_total": 0,
-                              "remaining": None, "incomplete": True, "drained": False,
-                              "info": "phase khac dang chay - nhuong luot theo thiet ke tuan tu"},
-                             ensure_ascii=False))
-            return 0
+        seq = os.environ.get("CLM_EMBED_SEQ", "") == "1"
+        # Public --force alone does NOT skip other_job_running. QNight seq
+        # must set CLM_EMBED_SEQ=1 AND pass --force.
+        slot, reason = _acquire_embed_slot(force=bool(args.force and seq))
+        if slot is None:
+            fail_closed = str(reason or "").startswith("fail_closed")
+            print(json.dumps({
+                "ok": not fail_closed,
+                "yielded": not fail_closed,
+                "blocked_by": reason,
+                "encoded": 0, "errors": 0, "pending_total": 0,
+                "remaining": None, "incomplete": True, "drained": False,
+                "info": ("fail-closed: refuse unmarked writer" if fail_closed
+                         else "phase khac dang chay - nhuong luot theo thiet ke tuan tu"),
+            }, ensure_ascii=False))
+            return 1 if fail_closed else 0
     conn = sqlite3.connect(args.db, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")

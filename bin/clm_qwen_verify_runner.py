@@ -551,10 +551,15 @@ def write_decisions(con: sqlite3.Connection, decisions: list[dict[str, Any]], ru
         for item in decisions:
             pid = int(item["distilled_point_id"])
             current = con.execute(
-                "SELECT qwen_verify_status, vector_eligible FROM distilled_points WHERE id=?",
+                "SELECT qwen_verify_status, vector_eligible, verify_status FROM distilled_points WHERE id=?",
                 (pid,),
             ).fetchone()
-            if not current or current["qwen_verify_status"] is not None or int(current["vector_eligible"]) != 0:
+            # CAS matches select_candidates: ve=0 and verify_status not terminal.
+            if (
+                not current
+                or int(current["vector_eligible"] or 0) != 0
+                or (current["verify_status"] or "") in ("rejected", "quarantine")
+            ):
                 continue
             con.execute(
                 """

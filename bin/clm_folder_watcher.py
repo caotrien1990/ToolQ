@@ -1395,6 +1395,12 @@ def reconcile_orphans(conn: sqlite3.Connection, reason: str = "folder_watcher: o
     except sqlite3.OperationalError:
         pass
     stats["total"] = sum(v for k, v in stats.items() if k != "total")
+    if int(stats.get("total") or 0) > 0:
+        try:
+            from clm_semantic_embed import invalidate_live_rows_cache
+            invalidate_live_rows_cache()
+        except Exception:
+            pass
     return stats
 
 

@@ -790,12 +790,14 @@ def _embed_pending(db, budget_sec=None):
             # Luoi an toan: script tu dung o budget, nen den duoc moc nay tuc la no
             # treo that (model khong tra loi, DB khoa cung), khong phai "cham".
             timeout=budget + 300,
-            # Fix-M: CLM_EMBED_TIMEOUT_SEC 8 -> 16 CHI cho tien trinh con nay.
-            # KHONG sua default 8.0 trong clm_semantic_embed.py: mocs do dung chung
-            # voi duong /query (deadline 12s) - nang len se pha /query. Comment goc
-            # tai cho ay da chi ro 'offline batch can raise this via env'. Batch
-            # embed tranh CPU voi Qwen 35B --cpu-moe nen 8s lam timeout ~5.7% chunk.
-            env={**os.environ, 'CLM_EMBED_TIMEOUT_SEC': '16'},
+             # Fix-M: CLM_EMBED_TIMEOUT_SEC 8 -> 16 CHI cho tien trinh con nay.
+             # KHONG sua default 8.0 trong clm_semantic_embed.py: mocs do dung chung
+             # voi duong /query (deadline 12s) - nang len se pha /query. Comment goc
+             # tai cho ay da chi ro 'offline batch can raise this via env'. Batch
+             # embed tranh CPU voi Qwen 35B --cpu-moe nen 8s lam timeout ~5.7% chunk.
+             # CLM_EMBED_SEQ=1: public --force alone must NOT skip other_job_running.
+             # Only this sequential p5 child may pair --force with the seq mark.
+             env={**os.environ, 'CLM_EMBED_TIMEOUT_SEC': '16', 'CLM_EMBED_SEQ': '1'},
             creationflags=_hidden_process_flags(),
         )
         stats = _parse_json(out.stdout or "")

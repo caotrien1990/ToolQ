@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -367,11 +368,11 @@ def test_semantic_cli_returns_nonzero_when_index_reports_errors(monkeypatch, cap
         force=False,
     )
     monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
-    # Guard tuan tu (Fix-L/O) khong phai thu dang test o day, va no ghi flag vao
-    # LEDGER THAT. Stub theo dung nhanh "bo qua guard": slot=None + reason bat dau
-    # bang "qnight_common" => main() chay tiep chu khong nhuong luot.
+    # Guard tuan tu (Fix-L/O + Codo #5 fail-closed) khong phai thu dang test o day.
+    # Stub mot slot thanh cong (Path gia) de main() van vao index() va kiem exit code.
+    # KHONG dung reason "qnight_common ..." - nhanh fail-open do da bi go.
     monkeypatch.setattr(semantic, "_acquire_embed_slot",
-                        lambda force=False: (None, "qnight_common khong import duoc - bo qua guard"))
+                        lambda force=False: (Path(":memory:slot"), ""))
     monkeypatch.setattr(semantic, "_release_embed_slot", lambda flag: None)
     monkeypatch.setattr(
         semantic,
@@ -754,3 +755,116 @@ def test_split_backends_only_ensure_the_local_pipeline(monkeypatch):
     ]
     assert '_ensure_local_model_mode(\n                _ops_call, args.gpu_mode, "qsleep"' in qsleep_block
     assert '_read_pipeline_config("qnight")' not in qsleep_block
+
+
+def test_embed_slot_import_fail_does_not_index(monkeypatch, capsys):
+    """Codo #5: qnight_common import fail must refuse index (fail-closed)."""
+    indexed = {"n": 0}
+    args = SimpleNamespace(
+        db=":memory:", search=None, index=True, apply=True, limit=10,
+        model_url="unused", max_seconds=None, force=False,
+    )
+    monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
+    monkeypatch.setattr(
+        semantic, "_load_qnight_common",
+        lambda: (_ for _ in ()).throw(ImportError("boom")),
+    )
+    monkeypatch.setattr(
+        semantic, "index",
+        lambda *a, **k: indexed.__setitem__("n", indexed["n"] + 1) or {"ok": True},
+    )
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+
+    code = semantic.main([])
+    printed = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert indexed["n"] == 0
+    assert printed["ok"] is False
+    assert str(printed["blocked_by"]).startswith("fail_closed")
+
+
+def test_embed_slot_live_flag_exclusive_create_fails(monkeypatch, tmp_path, capsys):
+    """Codo #5: existing live embed.running => exclusive create fails, no index."""
+    indexed = {"n": 0}
+    flag = tmp_path / "embed.running"
+    flag.write_text(json.dumps({"pid": os.getpid(), "job": "embed", "started": 1}),
+                    encoding="utf-8")
+    fake_qc = SimpleNamespace(
+        LEDGER=str(tmp_path),
+        other_job_running=lambda self_job: None,
+        _flag_pid=lambda fp: os.getpid(),
+        _proc_alive=lambda pid: True,
+    )
+    args = SimpleNamespace(
+        db=":memory:", search=None, index=True, apply=True, limit=10,
+        model_url="unused", max_seconds=None, force=False,
+    )
+    monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: fake_qc)
+    monkeypatch.setattr(
+        semantic, "index",
+        lambda *a, **k: indexed.__setitem__("n", indexed["n"] + 1) or {"ok": True},
+    )
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+
+    code = semantic.main([])
+    printed = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert indexed["n"] == 0
+    assert printed["ok"] is False
+    assert "exclusive create" in str(printed["blocked_by"])
+    assert flag.exists()
+    body = json.loads(flag.read_text(encoding="utf-8"))
+    assert body["pid"] == os.getpid()
+
+
+def test_embed_slot_public_force_still_marks_flag(monkeypatch, tmp_path, capsys):
+    """Codo #5: public --force without CLM_EMBED_SEQ still exclusive-creates a pid flag."""
+    indexed = {"n": 0, "seen": None}
+    flag = tmp_path / "embed.running"
+
+    def _index(*a, **k):
+        indexed["n"] += 1
+        if flag.exists():
+            indexed["seen"] = json.loads(flag.read_text(encoding="utf-8"))
+        return {
+            "ok": True, "errors": 0, "pending_total": 0, "remaining": 0,
+            "incomplete": False, "drained": True,
+        }
+
+    fake_qc = SimpleNamespace(
+        LEDGER=str(tmp_path),
+        other_job_running=lambda self_job: "metadata(pid=1)",
+        _flag_pid=lambda fp: None,
+        _proc_alive=lambda pid: False,
+    )
+    args = SimpleNamespace(
+        db=":memory:", search=None, index=True, apply=True, limit=10,
+        model_url="unused", max_seconds=None, force=True,
+    )
+    monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: fake_qc)
+    monkeypatch.setattr(semantic, "index", _index)
+    monkeypatch.delenv("CLM_EMBED_SEQ", raising=False)
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+
+    code = semantic.main([])
+    printed = json.loads(capsys.readouterr().out)
+    # Public --force alone must NOT skip other_job_running => yield, no index.
+    assert code == 0
+    assert indexed["n"] == 0
+    assert printed.get("yielded") is True
+    assert printed["blocked_by"] == "metadata(pid=1)"
+    assert not flag.exists()
+
+    # Seq + --force skips other_job_running but still writes a pid-marked flag
+    # before index(); _release may unlink after, so snapshot during index.
+    monkeypatch.setenv("CLM_EMBED_SEQ", "1")
+    code2 = semantic.main([])
+    printed2 = json.loads(capsys.readouterr().out)
+    assert code2 == 0
+    assert indexed["n"] == 1
+    assert printed2["ok"] is True
+    assert indexed["seen"] is not None
+    assert indexed["seen"]["pid"] == os.getpid()
+    assert indexed["seen"]["job"] == "embed"
