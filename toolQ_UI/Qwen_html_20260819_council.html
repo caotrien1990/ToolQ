@@ -1699,7 +1699,7 @@ async function ask(q){
           let idx;while((idx=buf.indexOf(String.fromCharCode(10,10)))>=0){const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);
             let ev='message',data='';chunk.split(String.fromCharCode(10)).forEach(function(ln){if(ln.indexOf('event:')===0)ev=ln.slice(6).trim();else if(ln.indexOf('data:')===0)data+=ln.slice(5).trim()});
             if(!data)continue;let o;try{o=JSON.parse(data)}catch(_){continue}
-            if(ev==='sources'){srcN=(o.sources||[]).length;srcBox.innerHTML=srcN?('<div class="cm" style="margin:10px 0 6px">nguồn ('+srcN+')</div>'+(o.sources||[]).map(s=>'<div class="src" style="margin-bottom:6px" title="'+esc(s.source_path||'')+'">⌗ '+esc(s.source_ref||s.source_path||('chunk '+s.chunk_id))+(s.source_line_start?(' :'+s.source_line_start):'')+(s.score!=null?(' · '+Number(s.score).toFixed(2)):'')+'</div>').join('')):'';}
+            if(ev==='sources'){srcN=(o.sources||[]).length;srcBox.innerHTML=srcZoneBlock(o.sources);}
             else if(ev==='reasoning'){think.style.display='block';think.textContent+=o.t||'';think.scrollTop=think.scrollHeight;$('#chatStatus').innerHTML='<span class="typing"><i></i><i></i><i></i></span>&nbsp; đang suy nghĩ… '+Math.round((performance.now()-t0)/1000)+'s'}
             else if(ev==='answer'){if(!gotAns){gotAns=true;markDone(2)}ansP.textContent+=o.t||'';$('#chatScroll').scrollTop=1e9;$('#chatStatus').textContent='đang trả lời (local)… '+Math.round((performance.now()-t0)/1000)+'s'}
             else if(ev==='error'){ansP.innerHTML='<span style="color:var(--red)">✕ '+esc(o.error_name||'')+' — '+esc(o.error||'')+'</span>'+(o.hint?('<div class="cm">'+esc(o.hint)+'</div>'):'')}
@@ -1717,11 +1717,7 @@ async function ask(q){
     }else{
       body='<p>'+esc(r.answer||'(không có nội dung trả lời)')+'</p>';
       if(r.sources&&r.sources.length){
-        body+='<div class="cm" style="margin:10px 0 6px">nguồn ('+r.sources.length+')</div>';
-        body+=r.sources.map(s=>'<div class="src" style="margin-bottom:6px" title="'+esc(s.source_path||'')+'">⌗ '
-          +esc(s.source_ref||s.source_path||('chunk '+s.chunk_id))
-          +(s.source_line_start?(' :'+s.source_line_start):'')
-          +(s.score!=null?(' · '+Number(s.score).toFixed(2)):'')+'</div>').join('');
+        body+=srcZoneBlock(r.sources);
       }
       body+='<div class="cm" style="margin-top:8px">'+esc(r.model||'')+' · '+(r.elapsed_ms!=null?r.elapsed_ms+'ms':'')+'</div>';
     }
@@ -1734,7 +1730,21 @@ async function ask(q){
   }finally{ restore(); }
 }
 
-/* ═════════════════ TỪ KHOÁ · CỤM THEO MÁY · HOÀN TÁC (/query · /machine_cluster_report · /filter_undo) ═════════════════ */
+/* KEYWORD / CLUSTER / UNDO */
+function srcZoneBlock(sources){
+  const arr=sources||[];
+  if(!arr.length)return '';
+  const groups={};
+  arr.forEach(s=>{const z=s.zone||'-';(groups[z]||(groups[z]=[])).push(s)});
+  return Object.keys(groups).sort().map(z=>{
+    const items=groups[z];
+    return '<div class="cm" style="margin:10px 0 6px">vùng '+esc(z)+' ('+items.length+')</div>'
+      +items.map(s=>'<div class="src" style="margin-bottom:6px" title="'+esc(s.source_path||'')+'">⌗ '
+        +esc(s.source_ref||s.source_path||('chunk '+s.chunk_id))
+        +(s.source_line_start?(' :'+s.source_line_start):'')
+        +(s.score!=null?(' · '+Number(s.score).toFixed(2)):'')+'</div>').join('');
+  }).join('');
+}
 function fillKwZone(){
   const z=$('#kwZone');if(!z)return
   const cur=z.value
@@ -1744,7 +1754,7 @@ function fillKwZone(){
 function fillAskZone(){
   const z=$('#askZoneSel');if(!z)return
   const cur=z.value
-  z.innerHTML='<option value="">Mọi vùng</option>'+TQ.zones.map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name)+'</option>').join('')
+  z.innerHTML='<option value="">Mọi vùng</option>'+TQ.zones.map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name)+(x.raw_turns_alive!=null?(' ('+x.raw_turns_alive+')'):'')+'</option>').join('')
   if(cur)z.value=cur
 }
 function kwCard(h){
@@ -1768,7 +1778,7 @@ async function kwRun(pre){
   try{
     const body={query:q,top_k:8}
     const z=$('#kwZone').value;if(z)body.zone=z
-    const r=pre?await TQ.api.post('/pre_search',body,30000):await TQ.api.post('/query',body,30000)
+    const r=pre?await TQ.api.post('/pre_search',body,60000):await TQ.api.post('/query',body,60000)
     if(!r.ok)throw r
     const hits=Array.isArray(r.hits)?r.hits:[]
     if(!hits.length){
@@ -1814,14 +1824,14 @@ function initAsk(){
   const _bs=$('#askBackendSel');
   const _mi=$('#askModelIn');
   // Model-id luu rieng theo backend (api_model / cli_model) trong ledger ask_pref.
-  window.__askPref={api_model:'',cli_model:'',last_backend:'auto'};
+  window.__askPref={api_model:'',cli_model:'',last_backend:'local'};
   const _applyModelFromPref=()=>{if(!_mi||!_bs)return;const be=_bs.value;if(be==='api')_mi.value=window.__askPref.api_model||'';else if(be==='cli')_mi.value=window.__askPref.cli_model||''};
   const _tgModel=()=>{if(!_mi||!_bs)return;const be=_bs.value;_mi.style.display=(be==='api'||be==='cli')?'':'none';_applyModelFromPref()};
   const _saveModelPref=async()=>{if(!_bs)return;const be=_bs.value;const body={last_backend:be};if(be==='api')body.api_model=(_mi&&_mi.value||'').trim();else if(be==='cli')body.cli_model=(_mi&&_mi.value||'').trim();else{ /* auto/local: chi luu last_backend */ }try{const r=await TQ.api.post('/ask_pref',body,15000);if(r&&r.ok){window.__askPref.api_model=r.api_model||'';window.__askPref.cli_model=r.cli_model||'';window.__askPref.last_backend=r.last_backend||be}}catch(_){}};
-  if(_bs){_bs.addEventListener('change',()=>{_tgModel();_saveModelPref()})}
+  if(_bs){_bs.addEventListener('change',()=>{_tgModel();_saveModelPref();if(typeof renderBe==='function')renderBe()})}
   if(_mi){_mi.addEventListener('change',_saveModelPref)}
   // Nap pref lan cuoi tu ledger + catalog model.
-  (async()=>{try{const p=await TQ.api.get('/ask_pref',15000);if(p&&p.ok){window.__askPref={api_model:p.api_model||'',cli_model:p.cli_model||'',last_backend:p.last_backend||'auto'};if(_bs&&['auto','local','api','cli'].includes(window.__askPref.last_backend))_bs.value=window.__askPref.last_backend}}catch(_){}
+  (async()=>{try{const p=await TQ.api.get('/ask_pref',15000);if(p&&p.ok){window.__askPref={api_model:p.api_model||'',cli_model:p.cli_model||'',last_backend:p.last_backend||'local'};if(_bs&&['auto','local','api','cli'].includes(window.__askPref.last_backend))_bs.value=window.__askPref.last_backend;if(typeof renderBe==='function')renderBe();}}catch(_){}
    try{const d=await TQ.api.post('/qagent_models',{},30000);const dl=$('#askModelList');if(dl&&d&&d.ok){dl.innerHTML=(d.models||[]).map(m=>'<option value="'+esc(m)+'">').join('')}}catch(_){}
    _tgModel();})();
   $$('#chips .chipq').forEach(c=>c.onclick=()=>ask(c.textContent))
@@ -2995,8 +3005,11 @@ function initProvider(){
   loadProvider()
 }
 
-function beLabel(){return 'API · LTNAI'}
-function renderBe(){const c=prefs().be||'api';
+function beLabel(){
+  const be=((($('#askBackendSel')||{}).value)||(window.__askPref&&window.__askPref.last_backend)||'local');
+  return {local:'Local Qwen',auto:'Auto',api:'API · LTNAI',cli:'CommandCode'}[be]||be;
+}
+function renderBe(){const c=((($('#askBackendSel')||{}).value)||prefs().be||'local');
   $$('#beCards .pnl').forEach(el=>{const on=el.dataset.be===c;
     el.style.borderColor=on?'rgba(91,140,255,.55)':'var(--line)';
     el.style.boxShadow=on?'0 0 24px rgba(91,140,255,.18),inset 0 0 0 1px rgba(91,140,255,.22)':'';
@@ -3005,12 +3018,13 @@ function renderBe(){const c=prefs().be||'api';
   const il=$('#askBeInline');if(il)il.textContent=beLabel();
 }
 function initBackend(){
-  const p=prefs();
-  if(p.be!=='api'){p.be='api';savePrefs(p);}   /* G3: API mặc định */
+  /* G3 leftover forced API-only; ask() honors #askBackendSel + ask_pref ledger */
   $$('#beCards .pnl').forEach(c=>c.onclick=()=>{
-    if(c.dataset.be!=='api'){toast('Bản API-only: câu hỏi luôn đi API · LTNAI; lựa chọn này chỉ lưu cấu hình hiển thị.','err',6000);}
-    const q2=prefs();q2.be=c.dataset.be;savePrefs(q2);renderBe();
-    toast('Backend trả lời: '+beLabel(),'ok');
+    const q2=prefs();q2.be=c.dataset.be;savePrefs(q2);
+    const bs=$('#askBackendSel');
+    if(bs&&['auto','local','api','cli'].includes(c.dataset.be))bs.value=c.dataset.be;
+    renderBe();
+    toast('Backend: '+beLabel(),'ok');
   });
   const rm=!!prefs().rm;document.documentElement.classList.toggle('rm',rm);
   $('#rmTxt').textContent=rm?'tắt':'bật';
