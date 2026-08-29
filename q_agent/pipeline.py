@@ -64,6 +64,12 @@ def _cx(db_path: str | Path):
     # Fix-S 2026-08-21: 8000 la muc rieng, thap hon chuan F021 30000. Xem
     # q_agent/jobs.py._cx cho ly do day du. connect(timeout=) phai >= pragma.
     conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError as exc:
+        if "lock" not in str(exc).casefold() and "busy" not in str(exc).casefold():
+            raise
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         yield conn
