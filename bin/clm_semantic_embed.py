@@ -75,6 +75,40 @@ def ensure_table(conn: sqlite3.Connection, *, attempts: int = 6) -> None:
                 raise
             time.sleep(2.0 * (attempt + 1))
 
+
+def _embed_commit_every() -> int:
+    """Rows per mid-index commit. Default 200; tests may lower via env."""
+    try:
+        n = int(os.environ.get("CLM_EMBED_COMMIT_EVERY") or "200")
+    except (TypeError, ValueError):
+        n = 200
+    return max(1, n)
+
+
+def _commit_index_batch(conn: sqlite3.Connection, stats: dict[str, object]) -> None:
+    """Persist a 200-row slice. A locked commit is not success."""
+    try:
+        conn.commit()
+    except sqlite3.OperationalError as exc:
+        stats["commit_failures"] = int(stats.get("commit_failures") or 0) + 1
+        print(f"[WARN] index commit locked: {exc}", file=sys.stderr)
+
+
+def _connect_embed_db(db_path: str | Path) -> sqlite3.Connection:
+    """CLI/file writer PRAGMAs. Do not import dirty clm_lib.store."""
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError as exc:
+        if "lock" not in str(exc).casefold() and "busy" not in str(exc).casefold():
+            raise
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
 # ---------------------------------------------------------------------------
 # 2. Embed text via HTTP
 # ---------------------------------------------------------------------------
@@ -526,6 +560,7 @@ def index(
         "merged": 0,
         "errors": 0,
         "contradictions_flagged": 0,
+        "commit_failures": 0,
         "dry_run": not apply,
     }
 
@@ -625,23 +660,20 @@ def index(
         # TOAN BO cong da embed bi rollback. Nang --limit 5000->10000 lam thiet hai
         # cua mot lan kill to gap doi, nen phai chot dan. 200 dong/lan: du tha de
         # khong bam WAL lien tuc, du chat de mat nhieu nhat 200 chunk thay vi 10000.
-        if apply and int(stats['attempted']) % 200 == 0:
-            try:
-                conn.commit()
-            except sqlite3.OperationalError:
-                # commit dinh lock: KHONG bo cuoc, cu embed tiep va de lan commit
-                # sau (hoac commit cuoi ham) chot. Mat cung khong qua 200 chunk.
-                pass
+        # E-M1: locked commit is counted, not swallowed as success.
+        if apply and int(stats['attempted']) % _embed_commit_every() == 0:
+            _commit_index_batch(conn, stats)
 
     if apply:
-        conn.commit()
+        _commit_index_batch(conn, stats)
         remaining = len(select_pending(conn, model_version))
     else:
         remaining = pending_total
     stats["remaining"] = remaining
-    stats["drained"] = remaining == 0 and int(stats["errors"]) == 0
+    commit_fail = int(stats.get("commit_failures") or 0)
+    stats["drained"] = remaining == 0 and int(stats["errors"]) == 0 and commit_fail == 0
     stats["incomplete"] = not bool(stats["drained"])
-    stats["ok"] = int(stats["errors"]) == 0
+    stats["ok"] = int(stats["errors"]) == 0 and commit_fail == 0
     return stats
 
 
@@ -1051,13 +1083,8 @@ def main(argv: list[str] | None = None) -> int:
                          else "phase khac dang chay - nhuong luot theo thiet ke tuan tu"),
             }, ensure_ascii=False))
             return 1 if fail_closed else 0
-    conn = sqlite3.connect(args.db, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
-    # write-lock lau hon busy_timeout. Day dung la job bao errors=15 'database is
-    # locked' o pass 20260821T00:34. Xem clm_lib/store.py._SYNC_MODE.
-    conn.execute("PRAGMA synchronous=NORMAL")
+    # Fix-S + E-M3: WAL/FK/sync NORMAL - khong scoop dirty store.py.
+    conn = _connect_embed_db(args.db)
     exit_code = 0
     try:
         ensure_table(conn)
