@@ -1832,7 +1832,7 @@ function initAsk(){
   if(_bs){_bs.addEventListener('change',()=>{_tgModel();_saveModelPref();if(typeof renderBe==='function')renderBe()})}
   if(_mi){_mi.addEventListener('change',_saveModelPref)}
   // Nap pref lan cuoi tu ledger + catalog model.
-  (async()=>{try{const p=await TQ.api.get('/ask_pref',15000);if(p&&p.ok){window.__askPref={api_model:p.api_model||'',cli_model:p.cli_model||'',last_backend:p.last_backend||'local'};if(_bs){_bs.value=['auto','local'].includes(window.__askPref.last_backend)?window.__askPref.last_backend:'local';}if(typeof renderBe==='function')renderBe();}}catch(_){}
+  (async()=>{try{const p=await TQ.api.get('/ask_pref',15000);if(p&&p.ok){window.__askPref={api_model:p.api_model||'',cli_model:p.cli_model||'',last_backend:p.last_backend||'local'};const keep=['auto','local'].includes(window.__askPref.last_backend);if(_bs)_bs.value=keep?window.__askPref.last_backend:'local';if(!keep){try{await TQ.api.post('/ask_pref',{last_backend:'local'},15000)}catch(_){ }window.__askPref.last_backend='local';}if(typeof renderBe==='function')renderBe();}}catch(_){}
    try{const d=await TQ.api.post('/qagent_models',{},30000);const dl=$('#askModelList');if(dl&&d&&d.ok){dl.innerHTML=(d.models||[]).map(m=>'<option value="'+esc(m)+'">').join('')}}catch(_){}
    _tgModel();})();
   $$('#chips .chipq').forEach(c=>c.onclick=()=>ask(c.textContent))
@@ -3024,6 +3024,7 @@ function initBackend(){
     const q2=prefs();q2.be=c.dataset.be;savePrefs(q2);
     const bs=$('#askBackendSel');
     if(bs&&['auto','local','api','cli'].includes(c.dataset.be))bs.value=c.dataset.be;
+    try{TQ.api.post('/ask_pref',{last_backend:c.dataset.be},15000)}catch(_){}
     renderBe();
     toast('Backend: '+beLabel(),'ok');
   });

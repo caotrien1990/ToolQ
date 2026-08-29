@@ -2366,6 +2366,8 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                        or (_pref_api if backend == "api" else
                            (_pref_cli if backend == "cli" else ""))
                        or (slot_model if backend in ("api", "cli") else ""))]
+            if backend in ("api", "cli"):
+                _chain.append(("local", ""))
         _last = None; _tried = []
         for _be, _mid in _chain:
             try:
