@@ -243,26 +243,36 @@ def enqueue_job(
                 "state": str(done[1]),
             }
     job_id = hashlib.sha256(f"{digest}|{path}|{_now()}|{force}".encode()).hexdigest()[:16]
-    conn.execute(
-        "INSERT INTO ingest_jobs("
-        "job_id,state,reason,ts,payload_hash,source_path,force,"
-        "source_type,zone,parser,mime,parser_version) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            job_id,
-            "queued",
-            "forced re-ingest" if force else None,
-            _now(),
-            digest,
-            path,
-            1 if force else 0,
-            cap.kind if cap else "manual",
-            zone or (cap.default_zone if cap else "Z3"),
-            cap.parser if cap else "",
-            cap.mime if cap else "",
-            PARSER_VERSION,
-        ),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO ingest_jobs("
+            "job_id,state,reason,ts,payload_hash,source_path,force,"
+            "source_type,zone,parser,mime,parser_version) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                job_id,
+                "queued",
+                "forced re-ingest" if force else None,
+                _now(),
+                digest,
+                path,
+                1 if force else 0,
+                cap.kind if cap else "manual",
+                zone or (cap.default_zone if cap else "Z3"),
+                cap.parser if cap else "",
+                cap.mime if cap else "",
+                PARSER_VERSION,
+            ),
+        )
+    except sqlite3.IntegrityError:
+        raced = conn.execute(
+            "SELECT job_id, state FROM ingest_jobs "
+            "WHERE payload_hash=? AND source_path=? AND state IN (?,?,?)",
+            (digest, path, *ACTIVE_STATES),
+        ).fetchone()
+        if raced is not None:
+            raise IngestConflict(str(raced[0]), str(raced[1])) from None
+        raise
     return {
         "ok": True,
         "duplicate": False,

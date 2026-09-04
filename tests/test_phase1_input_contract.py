@@ -82,3 +82,32 @@ def test_claim_next(conn):
     assert claimed is not None
     assert claimed["state"] == "claimed"
     assert ic.claim_next(conn) is None
+
+def test_enqueue_integrity_maps_to_conflict(conn):
+    first = ic.enqueue_job(conn, payload=b"race", source_path="r.md")
+    active_selects = {"n": 0}
+
+    class _Wrap:
+        def __init__(self, real: sqlite3.Connection) -> None:
+            self._real = real
+
+        def execute(self, sql, params=()):
+            text = sql if isinstance(sql, str) else ""
+            if text.startswith("INSERT INTO ingest_jobs"):
+                raise sqlite3.IntegrityError("UNIQUE constraint failed")
+            if "payload_hash=?" in text and "state IN" in text:
+                active_selects["n"] += 1
+                if active_selects["n"] == 1:
+                    class _Empty:
+                        def fetchone(self):
+                            return None
+                    return _Empty()
+            return self._real.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    with pytest.raises(ic.IngestConflict) as ei:
+        ic.enqueue_job(_Wrap(conn), payload=b"race", source_path="r.md")
+    assert ei.value.http_status == 409
+    assert ei.value.job_id == first["job_id"]

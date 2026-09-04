@@ -49,3 +49,31 @@ def test_syntax_error_empty():
     symbols, edges = cg.extract_python("def (", file_path="x.py")
     assert symbols == []
     assert edges == []
+
+
+CLASS_SRC = '''
+def alpha():
+    return 1
+
+class Widget:
+    def render(self):
+        return alpha()
+'''
+
+
+def test_class_method_calls_use_qualified_caller():
+    symbols, edges = cg.extract_python(CLASS_SRC, file_path="mod.py", module="mod")
+    kinds = {s.kind for s in symbols}
+    assert "class" in kinds and "method" in kinds
+    calls = [e for e in edges if e.kind == "calls"]
+    assert any(
+        e.source_qualname == "mod.Widget.render" and e.target_qualname == "mod.alpha"
+        for e in calls
+    )
+    conn = sqlite3.connect(":memory:")
+    cg.apply_schema(conn)
+    cg.persist(conn, symbols, edges)
+    ctx = cg.retrieve_symbol_context(conn, "mod.Widget.render")
+    assert ctx["ok"] is True
+    assert "mod.alpha" in ctx["callees"]
+    conn.close()

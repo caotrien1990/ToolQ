@@ -380,8 +380,9 @@ def _hybrid_retrieve(
     # first, so the request is recorded as a hard timeout instead of returning
     # the lexical/sparse results already in hand. Stay under the caller's limit
     # with room for response serialisation.
-    # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, pre_search cap is the stage
-    # budget (S0=10s / S1=5s / S2=3s). Flag off keeps the 12s wall-clock path.
+    # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, this retrieve+rerank wall is
+    # pre_search_s + rerank_s (S0=15 / S1=8 / S2=5). LLM leftover stays outside.
+    # Flag off keeps the 12s wall-clock path.
     _stage_budget = None
     try:
         from clm_lib.stage_budget import get_budget, stage_budget_enabled
@@ -393,7 +394,7 @@ def _hybrid_retrieve(
         _stage_budget = None
     try:
         if _stage_budget is not None:
-            _budget_ms = int(_stage_budget.pre_search_s * 1000)
+            _budget_ms = int((_stage_budget.pre_search_s + _stage_budget.rerank_s) * 1000)
         else:
             _budget_ms = int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
                              or 12000)

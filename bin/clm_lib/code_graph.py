@@ -88,6 +88,7 @@ def extract_python(src: str, *, file_path: str, module: str | None = None) -> tu
         end = int(getattr(node, "end_lineno", start) or start)
         symbols.append(CodeSymbol(name, kind, qual, file_path, start, end))
         defined[name] = qual
+        defined[qual] = qual
         edges.append(CodeEdge(mod, qual, "defines", file_path, start))
 
     for node in tree.body:
@@ -109,12 +110,26 @@ def extract_python(src: str, *, file_path: str, module: str | None = None) -> tu
     class _Walk(ast.NodeVisitor):
         def __init__(self) -> None:
             self.current = mod
+            self.cls = ""
 
         def _enter_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             prev = self.current
-            self.current = defined.get(node.name, f"{mod}.{node.name}")
+            if self.cls:
+                qual = f"{self.cls}.{node.name}"
+                self.current = defined.get(qual, qual)
+            else:
+                self.current = defined.get(node.name, f"{mod}.{node.name}")
             self.generic_visit(node)
             self.current = prev
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            prev = self.current
+            prev_cls = self.cls
+            self.cls = defined.get(node.name, f"{mod}.{node.name}")
+            self.current = self.cls
+            self.generic_visit(node)
+            self.current = prev
+            self.cls = prev_cls
 
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
             self._enter_fn(node)
