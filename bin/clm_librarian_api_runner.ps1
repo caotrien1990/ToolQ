@@ -87,6 +87,8 @@ try {
   # given a non-serial / GPU backend. The kill-switch also lets ops shed the
   # reranker instantly if it wedges again, without a code change.
   $env:CLM_RERANK_DISABLED = "1"
+  # 2026-09-04: staged retrieve wall = pre_search_s + rerank_s (S0=15/S1=8/S2=5).
+  $env:CLM_STAGE_BUDGET = "1"
 
   $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
   $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"
