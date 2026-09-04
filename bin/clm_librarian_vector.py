@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Local vector index/search for librarian.db.
 
 The encoder is deterministic hashing over Unicode text. It keeps original text
@@ -496,13 +496,28 @@ def main() -> int:
     # clm_lib/runlock.py F022 note). Acquiring before init_db means a skipped run
     # never blocks on DDL. --search / --self-test stay lock-free (query path).
     if not (args.self_test or args.search):
-        from clm_lib.runlock import acquire_singleton_lock
+        from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
         if acquire_singleton_lock("vector") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True,
                               "runner": "vector"}, ensure_ascii=False))
             return 0
+        # Fix-R 2026-08-21 (Anh: chi chay tuan tu, 1 step moi luc): khoa self-name
+        # khong thay he khoa qnight JOB_FLAGS -> vector cat ngang phase va gay
+        # "database is locked". foreign_writer_running() quet ca hai he.
+        _busy = foreign_writer_running("vector")
+        if _busy is not None:
+            print(json.dumps({"ok": True, "skipped_overlap": True,
+                              "runner": "vector", "busy": _busy},
+                             ensure_ascii=False))
+            return 0
     conn = sqlite3.connect(str(args.db))
     conn.row_factory = sqlite3.Row
+    # Fix-S 2026-08-21: vector la writer THAT (init_db DDL + DELETE/INSERT o
+    # index_vectors) nhung la runner duy nhat khong dat busy_timeout -> mot
+    # phase khac dang giu write-lock lam vector nem "database is locked" NGAY,
+    # thay vi cho. 30000 la chuan F021 dung o clm_lib/store.py va moi runner
+    # qnight khac. Chi doi 30s roi moi bo cuoc.
+    conn.execute("PRAGMA busy_timeout=30000")
     init_db(conn)
     try:
         if args.self_test:

@@ -121,7 +121,8 @@ class AnswerService:
              "content": self._user_content(self._user_prompt(question, evidence),
                                            image_urls)}]
         try:
-            gen = self.provider.generate(prompt_messages, max_tokens=900, temperature=0.2)
+            gen = self.provider.generate(prompt_messages, max_tokens=900, temperature=0.2,
+                                         reasoning_effort=None)
         except QAgentError as exc:
             if exc.code not in _GENERATION_BLOCKERS:
                 raise

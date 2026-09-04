@@ -215,7 +215,7 @@ button.chipq:hover{border-color:rgba(91,140,255,.5);color:var(--accB)}
 
 /* ── graph ─ */
 #pg-graph{padding:0;display:flex;flex-direction:column}
-#graphWrap{position:relative;flex:1;min-height:0;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#0a0a0a,#000000);margin:0 0 10px}
+#graphWrap{position:relative;flex:1;min-height:0;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:radial-gradient(ellipse at 50% 45%,var(--bg1),var(--bg0));margin:0 0 10px}
 #gcv{position:absolute;inset:0;width:100%;height:100%;cursor:grab}
 #gcv.drag{cursor:grabbing}
 .hud{position:absolute;z-index:3;pointer-events:none}
@@ -380,6 +380,10 @@ html.rm *{animation:none!important;transition:none!important}
   <div class="rt">vận hành</div>
   <a data-go="model"><svg class="i" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5"/><rect x="10" y="10" width="4" height="4"/><path d="M9 4v3M15 4v3M9 17v3M15 17v3M4 9h3M4 15h3M17 9h3M17 15h3"/></svg>Hoạt động model<kbd>5</kbd></a>
   <a data-go="night"><svg class="i" viewBox="0 0 24 24"><path d="M20 13.5A8 8 0 0 1 10.5 4 8 8 0 1 0 20 13.5z"/></svg>Tác vụ đêm<kbd>6</kbd></a>
+  <a data-go="coverage"><svg class="i" viewBox="0 0 24 24"><path d="M4 19V5h16"/><path d="M7 15h3v4H7zM12 11h3v8h-3zM17 8h3v11h-3z"/></svg>Input Coverage</a>
+  <a data-go="distill"><svg class="i" viewBox="0 0 24 24"><path d="M8 3h8l-1 6H9z"/><path d="M9 9h6l2 11H7z"/></svg>Distill Quality</a>
+  <a data-go="trace"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h7"/></svg>Retrieval Trace</a>
+  <a data-go="provenance"><svg class="i" viewBox="0 0 24 24"><path d="M7 3.5h7l4 4V20a1.5 1.5 0 0 1-1.5 1.5h-9.5A1.5 1.5 0 0 1 5.5 20V5A1.5 1.5 0 0 1 7 3.5z"/><path d="M14 3.5V8h4.5"/></svg>Provenance</a>
   <a data-go="diag"><svg class="i" viewBox="0 0 24 24"><path d="M3 12h4l2.2-5.5 3.6 10.5 2.2-5H21"/></svg>Chẩn đoán bảo trì<kbd>7</kbd></a>
   <a data-go="gpu"><svg class="i" viewBox="0 0 24 24"><path d="M5 17.5a8.5 8.5 0 1 1 14 0"/><path d="M12 13.5 15.5 9"/><circle cx="12" cy="14.5" r="1.4"/></svg>Chế độ GPU<kbd>8</kbd></a>
   <div class="rt">tổ chức</div>
@@ -517,7 +521,7 @@ html.rm *{animation:none!important;transition:none!important}
             <option value="cli">CommandCode</option>
           </select>
           <select class="inp" id="askZoneSel" title="Giới hạn vùng" style="width:auto;min-width:120px;flex:none"><option value="">Mọi vùng</option></select>
-          <input class="inp" id="askTopK" type="number" value="6" min="1" max="16" title="Số nguồn ngữ cảnh (top_k)" style="width:72px;flex:none">
+          <input class="inp" id="askTopK" type="number" value="16" min="1" max="32" title="Số nguồn ngữ cảnh (top_k)" style="width:72px;flex:none">
           <input class="inp" id="askModelIn" list="askModelList" placeholder="model id (khi API/CLI)" title="Model id theo Nhà cung cấp Cloud — chỉ khi backend API/CLI" autocomplete="off" style="width:auto;min-width:150px;flex:none;display:none">
           <datalist id="askModelList"></datalist>
           <input type="file" id="askImgFile" accept="image/*" multiple hidden>
@@ -620,9 +624,9 @@ html.rm *{animation:none!important;transition:none!important}
         <button class="icobtn" id="gGlow" title="Halo phát sáng cho mọi nút" aria-label="Bật tắt halo"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.4"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></svg></button>
         <button class="icobtn" id="gMatchOnly" title="Chỉ nổi nút khớp tìm kiếm (ẩn nhiễu)" aria-label="Chỉ hiện nút khớp"><svg class="i" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5M7.8 10.5h5.4"/></svg></button>
         <select class="inp gsel" id="gLimit" title="Giới hạn số nút tải từ /graph3d" aria-label="Giới hạn nút">
-          <option value="60">60 nút</option>
+          <option value="60" selected>60 nút</option>
           <option value="120">120 nút</option>
-          <option value="180" selected>180 nút</option>
+          <option value="180">180 nút</option>
           <option value="300">300 nút</option>
           <option value="500">500 nút</option>
           <option value="1000">1000 nút</option>
@@ -807,6 +811,50 @@ html.rm *{animation:none!important;transition:none!important}
         </tbody></table>
       </div>
     </div>
+  </div>
+</section>
+
+<!-- ─────────── P4 · INPUT COVERAGE ─────────── -->
+<section class="page" id="pg-coverage">
+  <div class="pghead rv" style="--i:0">
+    <div><h1>Input Coverage</h1><div class="cm">observe-only · /maintenance_diagnostics + /ops_progress + /browse · không hardcode</div></div>
+    <button class="btn pri" id="covBtn">Làm mới</button>
+  </div>
+  <div class="pnl pad rv" style="--i:1" id="covBody"><div class="sub">chưa tải. Bấm Làm mới hoặc mở tab này.</div></div>
+</section>
+
+<!-- ─────────── P4 · DISTILL QUALITY ─────────── -->
+<section class="page" id="pg-distill">
+  <div class="pghead rv" style="--i:0">
+    <div><h1>Distill Quality</h1><div class="cm">funnel raw→point→chunk→vector · review apply rate · không hardcode</div></div>
+    <button class="btn pri" id="dstBtn">Làm mới</button>
+  </div>
+  <div class="pnl pad rv" style="--i:1" id="dstBody"><div class="sub">chưa tải. Bấm Làm mới hoặc mở tab này.</div></div>
+</section>
+
+<!-- ─────────── P4 · RETRIEVAL TRACE ─────────── -->
+<section class="page" id="pg-trace">
+  <div class="pghead rv" style="--i:0">
+    <div><h1>Retrieval Trace</h1><div class="cm">POST /pre_search · stage budget + channel + latency · observe-only</div></div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input class="inp" id="trQ" placeholder="câu hỏi để trace…" style="width:260px;height:36px">
+      <button class="btn pri" id="trBtn">Chạy trace</button>
+    </div>
+  </div>
+  <div class="pnl pad rv" style="--i:1" id="trBody"><div class="sub">nhập câu hỏi rồi Chạy trace — số lấy từ payload timestamped, field thiếu = —.</div></div>
+</section>
+
+<!-- ─────────── P4 · PROVENANCE INSPECTOR ─────────── -->
+<section class="page" id="pg-provenance">
+  <div class="pghead rv" style="--i:0">
+    <div><h1>Provenance Inspector</h1><div class="cm">/browse source_path + line + verify_status · click hàng · không mutate</div></div>
+    <button class="btn pri" id="prvBtn">Làm mới</button>
+  </div>
+  <div class="g c21 rv" style="--i:1">
+    <div class="pnl pad" style="max-height:520px;overflow:auto">
+      <table class="tbl"><thead><tr><th>id</th><th>subject</th><th>path</th><th>verify</th></tr></thead><tbody id="prvList"><tr><td colspan="4" class="sub">chưa tải</td></tr></tbody></table>
+    </div>
+    <div class="pnl pad" id="prvBody"><div class="sub">chọn một điểm để xem file:line / bbox / vector_eligible.</div></div>
   </div>
 </section>
 
@@ -1129,7 +1177,7 @@ function ago(iso){if(!iso)return '—';
 const SRCMAP={S1:'council_routing.md',S2:'qnight_spec.md',S3:'write_pipeline.md',S4:'orchestrator_sec.md',S5:'rerank_bench.log',S6:'rag_schema.md',S7:'watcher.md',S8:'ltnai.yaml'};
 
 /* ═════════════════ router ═════════════════ */
-const ORDER=['overview','ask','graph','ingest','recent','model','night','diag','gpu','zones','watch','provider','backend','danger'];
+const ORDER=['overview','ask','graph','ingest','recent','model','night','coverage','distill','trace','provenance','diag','gpu','zones','watch','provider','backend','danger'];
 let cur='overview';
 function go(id,push=true){
   if(!ORDER.includes(id))id='overview';
@@ -1187,7 +1235,7 @@ addEventListener('resize',()=>{
 });
 let OV_SPARK=null,M_SPARK=null,RR_SPARK=null;
 function startFx(id){
-  if(id==='overview'){drawSparkEmpty('#ovSpark')}
+  if(id==='overview'){drawSparkEmpty('#ovSpark');if(typeof startModelPoll==='function')startModelPoll();}
   if(id==='model'){drawSparkEmpty('#mSpark');
     startModelPoll()}
   if(id==='diag'){drawSparkEmpty('#rrSpark')}
@@ -1195,6 +1243,9 @@ function startFx(id){
   if(id==='zones')renderZones();
   if(id==='gpu')loadGpu();
   if(id==='night')startNightPoll();
+  if(id==='coverage'&&typeof loadCoverage==='function')loadCoverage();
+  if(id==='distill'&&typeof loadDistill==='function')loadDistill();
+  if(id==='provenance'&&typeof loadProvenance==='function')loadProvenance();
 }
 function stopFx(id){
   if(id==='overview'&&OV_SPARK)OV_SPARK.stop();
@@ -1273,8 +1324,8 @@ function anim(el,to,dur=1100){if(!el)return;const from=+el.dataset.from||0;const
 const G=(()=>{
   let cv,ctx,W=0,H=0,nodes=[],edges=[],adj={},tip=null,loaded=false,loading=false,reloadPending=false,phys=true,search='',zone='';
   let yaw=.7,pitch=-.28,dist=640,auto=true,labels=false,raf=null,lastMove=0,dragging=false,lx=0,ly=0,hover=null;
-  let sizeMul=1.0,linkLen=95,glowOn=false,matchOnly=false,nodeLimit=180; /* v4 · graph controls */
-  let focusNode=null,physFrame=0,largeWarn=false,lastRealN=0; /* v6 · zoom-to-node, hub zones, perf guardrails */
+  let sizeMul=1.0,linkLen=95,glowOn=false,matchOnly=false,nodeLimit=60; /* v4 · graph controls — default 60 tranh HDD + embed live */
+  let focusNode=null,focusOrigin=null,zoomAnim=null,_bgGrad=null,physFrame=0,largeWarn=false,lastRealN=0; /* v6 · zoom-to-node, hub zones, perf guardrails */
   let ZANCHOR={}; /* P1-b (2026-08-14 Anh): zone -> {x,y,z} anchor trải trên vòng tròn — TÁCH VÙNG spatial (hub pin vào anchor + node center về anchor vùng, không dồn về 1 tâm chung nên các vùng không dính vào nhau) */
   /* D5 · khoảng cách camera tối thiểu — cho phép zoom sâu vào node (trước clamp 80
      quá xa). Dùng chung cho wheel/keys/zoomToNode. fitView floor 120 GIỮ NGUYÊN. */
@@ -1307,7 +1358,7 @@ const G=(()=>{
       const body={limit:nodeLimit}
       if(zone)body.zone=zone
       if(search)body.query=search
-      const r=await TQ.api.post('/graph3d',body,40000)
+      const r=await TQ.api.post('/graph3d',body,90000)
       if(!r.ok)throw r
       /* v6-fix1 · reset hover/tooltip TRƯỚC khi commit nodes mới — tránh stale hover phá loop */
       hover=null
@@ -1399,14 +1450,15 @@ const G=(()=>{
       const _c=(n.zone&&ZANCHOR[n.zone])||{x:0,y:0,z:0}; /* center về anchor VÙNG thay origin chung -> các vùng KHÔNG dính vào nhau */
       n.vx-=(n.x-_c.x)*.0055;n.vy-=(n.y-_c.y)*.0055;n.vz-=(n.z-_c.z)*.0055
       n.vx*=.85;n.vy*=.85;n.vz*=.85;const _s=Math.hypot(n.vx,n.vy,n.vz);if(_s>40){const _k=40/_s;n.vx*=_k;n.vy*=_k;n.vz*=_k}
-      /* v7-fix2 · pin node đang kéo: bỏ qua integrate (vị trí do chuột quyết), vẫn nhận lực để frame sau có velocity ổn định */
       if(dragNode&&n===dragNode){n.vx=0;n.vy=0;n.vz=0;return}
+      if(focusNode&&n===focusNode&&!focusNode.virtual){n.vx=0;n.vy=0;n.vz=0;return}
       n.x+=n.vx;n.y+=n.vy;n.z+=n.vz})
   }
   function proj(n){
     const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch)
     let ox=0,oy=0,oz=0
-    if(focusNode){ox=focusNode.x;oy=focusNode.y;oz=focusNode.z}
+    if(focusOrigin){ox=focusOrigin.x;oy=focusOrigin.y;oz=focusOrigin.z}
+    else if(focusNode){ox=focusNode.x;oy=focusNode.y;oz=focusNode.z}
     const nx=n.x-ox,ny=n.y-oy,nz=n.z-oz
     const x1=nx*cy-nz*sy,z1=nx*sy+nz*cy
     const y1=ny*cp-z1*sp,z2=ny*sp+z1*cp
@@ -1440,22 +1492,40 @@ const G=(()=>{
     const span=Math.max(maxX-minX,maxY-minY,maxZ-minZ,60)
     /* focusNode giả (không phải node thật) để proj() offset theo tâm bbox */
     focusNode={x:cx,y:cy2,z:cz,virtual:true,id:'__fit__',label:'',type:'dp'}
-    /* dist ≈ span/(2*tan(fov/2)) · proj() dùng per=900/(900+z2+dist) → fov ≈ atan(halfspan/(900+dist))
-       đơn giản: dist ≈ span*1.1 cho vừa khung (padding 10%), clamp [120,1600] */
+    focusOrigin={x:cx,y:cy2,z:cz};zoomAnim=null
+    /* dist approx span; clamp [120,1600] */
     dist=Math.max(120,Math.min(1600,span*1.1))
+  }
+  function easeZoom(t){return t<.5?2*t*t:1-Math.pow(-2*t+2,2)/2}
+  function stepZoom(){
+    if(!zoomAnim)return
+    const u=Math.min(1,(performance.now()-zoomAnim.t0)/zoomAnim.ms)
+    const e=easeZoom(u),a=zoomAnim.from,b=zoomAnim.to
+    focusOrigin={x:a.x+(b.x-a.x)*e,y:a.y+(b.y-a.y)*e,z:a.z+(b.z-a.z)*e}
+    dist=a.dist+(b.dist-a.dist)*e
+    if(u>=1){focusOrigin={x:b.x,y:b.y,z:b.z};dist=b.dist;zoomAnim=null}
   }
   function zoomToNode(n){
     if(!n)return
+    const from={x:focusOrigin?focusOrigin.x:0,y:focusOrigin?focusOrigin.y:0,z:focusOrigin?focusOrigin.z:0,dist:dist}
     focusNode=n
-    /* W3(1): 1-click zoom-to-node. 2026-08-14 (Anh): zoom SÁT node — dist=-500
-       (per≈2.25x, node ở tâm) thay vì 28 (per≈0.97, hầu như không phóng). Wheel/keyboard
-       vẫn tới ZOOM_MIN(-800) nếu muốn sát hơn nữa. */
-    dist=-500
+    const to={x:n.x,y:n.y,z:n.z,dist:-500}
+    zoomAnim={from,to,t0:performance.now(),ms:300}
+    focusOrigin={x:from.x,y:from.y,z:from.z}
   }
   function draw(){
     if(!W||!H)return
+    stepZoom()
     ctx.clearRect(0,0,W,H)
-    frameCx=viewCx(); /* R2-D3: tính 1 lần/frame thay vì mỗi node */
+    if(!_bgGrad||_bgGrad.w!==W||_bgGrad.h!==H){
+      const s=getComputedStyle(document.documentElement)
+      const c0=s.getPropertyValue('--bg0').trim()||'#05070f'
+      const c1=s.getPropertyValue('--bg1').trim()||'#090e1c'
+      const g=ctx.createRadialGradient(W*.5,H*.45,0,W*.5,H*.45,Math.max(W,H)*.72)
+      g.addColorStop(0,c1);g.addColorStop(1,c0)
+      _bgGrad={g,w:W,h:H}}
+    ctx.fillStyle=_bgGrad.g;ctx.fillRect(0,0,W,H)
+    frameCx=viewCx(); /* R2-D3: cache 1 lan/frame */
     const q=search.toLowerCase().trim()
     const P={};nodes.forEach(n=>P[n.id]=proj(n))
     edges.forEach(([a,b])=>{const A=P[a],B=P[b];if(!A||!B)return
@@ -1566,8 +1636,8 @@ const G=(()=>{
         tip.innerHTML='<b>'+esc(hover.label)+'</b><br><span style="color:var(--dim)">'+g.lbl+' · '+(adj[hover.id]?adj[hover.id].size:0)+' liên kết</span>'
         tip.style.left=(mx+16)+'px';tip.style.top=(my+10)+'px';tip.style.opacity=1;cv.style.cursor='pointer'}
       else{tip.style.opacity=0;cv.style.cursor='grab'}})
-    cv.addEventListener('click',()=>{if(dragMoved){dragMoved=false;return}if(hover){if(hover.virtual)return;zoomToNode(hover);openNode(hover)}})
-    cv.addEventListener('wheel',e=>{e.preventDefault();focusNode=null;dist=Math.max(ZOOM_MIN,Math.min(1600,dist+e.deltaY*.6))},{passive:false})
+    cv.addEventListener('click',()=>{if(dragMoved){dragMoved=false;return}if(hover){if(hover.virtual)return;zoomToNode(hover);requestAnimationFrame(()=>openNode(hover))}})
+    cv.addEventListener('wheel',e=>{e.preventDefault();focusNode=null;focusOrigin=null;zoomAnim=null;dist=Math.max(ZOOM_MIN,Math.min(1600,dist+e.deltaY*.6))},{passive:false})
     const zsel=$('#gZoneSel');if(zsel)zsel.onchange=()=>{zone=zsel.value;loaded=false;load()}
     const gsearch=$('#gSearch');if(gsearch){let t;gsearch.oninput=()=>{clearTimeout(t);t=setTimeout(()=>{search=gsearch.value;if(!loaded)load()},500)}
       gsearch.addEventListener('keydown',e=>{if(e.key==='Enter'){search=gsearch.value;loaded=false;load()}})}
@@ -1575,7 +1645,7 @@ const G=(()=>{
     const gphys=$('#gPhysTgl');if(gphys)gphys.onclick=()=>{phys=!phys;gphys.classList.toggle('on',phys)}
     const gaut=$('#gAuto');if(gaut)gaut.onclick=e=>{auto=!auto;e.currentTarget.classList.toggle('on',auto)}
     const glab=$('#gLab');if(glab)glab.onclick=e=>{labels=!labels;e.currentTarget.classList.toggle('on',labels)}
-    const gr=$('#gReset');if(gr)gr.onclick=()=>{focusNode=null;yaw=.7;pitch=-.28;dist=640}
+    const gr=$('#gReset');if(gr)gr.onclick=()=>{focusNode=null;focusOrigin=null;zoomAnim=null;yaw=.7;pitch=-.28;dist=640}
     const gfit=$('#gFit');if(gfit)gfit.onclick=()=>{fitView()}
     /* v4 · graph controls */
     const gclr=$('#gClear');if(gclr)gclr.onclick=()=>{
@@ -1735,15 +1805,16 @@ async function ask(q){
 function srcZoneBlock(sources){
   const arr=sources||[];
   if(!arr.length)return '';
-  const groups={};
-  arr.forEach(s=>{const z=s.zone||'-';(groups[z]||(groups[z]=[])).push(s)});
-  return Object.keys(groups).sort().map(z=>{
-    const items=groups[z];
-    return '<div class="cm" style="margin:10px 0 6px">vùng '+esc(z)+' ('+items.length+')</div>'
-      +items.map(s=>'<div class="src" style="margin-bottom:6px" title="'+esc(s.source_path||'')+'">⌗ '
-        +esc(s.source_ref||s.source_path||('chunk '+s.chunk_id))
-        +(s.source_line_start?(' :'+s.source_line_start):'')
-        +(s.score!=null?(' · '+Number(s.score).toFixed(2)):'')+'</div>').join('');
+  return arr.map(s=>{
+    const ref=String(s.source_ref||s.source_path||('chunk '+(s.chunk_id||''))||'');
+    const lined=/:\d+\s*$/.test(ref);
+    const extra=(!lined && s.source_line_start!=null && String(s.source_line_start)!=='')
+      ? (':'+s.source_line_start) : '';
+    const num=(s.n!=null && String(s.n)!=='') ? '['+s.n+'] ' : '';
+    const zone=(s.zone && s.zone!=='-') ? (' · '+s.zone) : '';
+    return '<div class="src" style="margin-bottom:6px" title="'+esc(s.source_path||'')+'">'
+      +num+'⌗ '+esc(ref+extra)+esc(zone)
+      +(s.score!=null?(' · '+Number(s.score).toFixed(2)):'')+'</div>';
   }).join('');
 }
 function fillKwZone(){
@@ -2016,7 +2087,7 @@ function renderOverview(){
   anim($('#ovRaw'),c.raw_turns||0);
   const ov2=$('#ovRaw2');if(ov2)ov2.textContent=nf(c.raw_turns||0);
   if(TQ.zones.length){anim($('#ovZones'),TQ.zones.length);
-    const zt=$('#ovZoneFoot');if(zt)zt.textContent=TQ.zones.slice(0,4).map(z=>z.name).join(' · ');
+    const zt=$('#ovZoneFoot');if(zt)zt.textContent=TQ.zones.map(z=>z.name).join(' · ');
     const zf=$('#zFoot');if(zf)zf.textContent='/ '+TQ.zones.length;}
   renderDistill();
   const raw=$('#ovRecent');
@@ -3080,24 +3151,148 @@ function initDanger(){
 function initDiag(){
   $('#diagBtn').onclick=async()=>{
     const box=$('#diagList');box.innerHTML='';$('#diagBtn').disabled=true;
-    const rows=[];
-    rows.push({name:'Canvas 2D khả dụng',fn:()=>!!document.createElement('canvas').getContext('2d')});
-    rows.push({name:'localStorage + xác thực ghi/đọc',fn:()=>{try{localStorage.setItem('tq.dg','1');const v=localStorage.getItem('tq.dg')==='1';localStorage.removeItem('tq.dg');return v}catch(e){return false}}});
-    rows.push({name:'File API (đọc metadata tệp)',fn:()=>typeof FileReader==='function'});
-    rows.push({name:'Backend :8082 phản hồi /health',fn:async()=>{try{const r=await TQ.api.get('/health');return r.ok===true}catch(e){return false}}});
-    rows.push({name:'Độ trễ vòng lặp 20 000 bước',fn:()=>{const t0=performance.now();let x=0;for(let i=0;i<20000;i++)x+=Math.sqrt(i);return (performance.now()-t0).toFixed(2)+' ms'}});
-    for(const r of rows){
-      const d=document.createElement('div');d.className='drow';
-      d.innerHTML='<span>'+esc(r.name)+'</span><span class="st">đang đo…</span>';box.appendChild(d);
-      await new Promise(res=>setTimeout(res,120));
-      let v;try{v=await r.fn()}catch(e){v=false}
-      const okv=v===true||typeof v==='string';
-      d.classList.add('show',v===false?'bad':okv?'ok':'wr');
-      d.querySelector('.st').textContent=v===false?'✕ lỗi':(v===true?'✓ đạt':v);
+    try{
+      const rows=[];
+      rows.push({name:'Canvas 2D khả dụng',fn:()=>!!document.createElement('canvas').getContext('2d')});
+      rows.push({name:'localStorage + xác thực ghi/đọc',fn:()=>{try{localStorage.setItem('tq.dg','1');const v=localStorage.getItem('tq.dg')==='1';localStorage.removeItem('tq.dg');return v}catch(e){return false}}});
+      rows.push({name:'File API (đọc metadata tệp)',fn:()=>typeof FileReader==='function'});
+      rows.push({name:'Backend :8082 phản hồi /health',fn:async()=>{try{const r=await TQ.api.get('/health');return r.ok===true}catch(e){return false}}});
+      rows.push({name:'Độ trễ vòng lặp 20 000 bước',fn:()=>{const t0=performance.now();let x=0;for(let i=0;i<20000;i++)x+=Math.sqrt(i);return (performance.now()-t0).toFixed(2)+' ms'}});
+      rows.push({name:'DB bảo trì /maintenance_diagnostics',fn:async()=>{
+        const r=await TQ.api.post('/maintenance_diagnostics',{samples:20},180000);
+        const cov=r.coverage&&r.coverage.rag_to_vector;
+        const pct=(cov&&typeof cov.ratio==='number')?(cov.ratio*100).toFixed(1)+'%':'?';
+        return (r.status||'?')+' · rag→vec '+pct;
+      }});
+      rows.push({name:'P5 /ops_progress',fn:async()=>{
+        const r=await TQ.api.post('/ops_progress',{},15000);
+        const p=r.p5||{};
+        const bits=['reason='+(p.reason||'?')];
+        if(p.pid!=null)bits.push('pid '+p.pid);
+        if(p.ws_mb!=null)bits.push(p.ws_mb+' MB');
+        if(p.wal_mtime_age!=null)bits.push('WAL '+p.wal_mtime_age+'s');
+        if(p.stall)bits.push('STALL');
+        return bits.join(' · ');
+      }});
+      for(const r of rows){
+        const d=document.createElement('div');d.className='drow';
+        d.innerHTML='<span>'+esc(r.name)+'</span><span class="st">đang đo…</span>';box.appendChild(d);
+        await new Promise(res=>setTimeout(res,120));
+        let v;try{v=await r.fn()}catch(e){v=false}
+        const warn=typeof v==='string'&&/STALL|degraded|failed|probe_unknown|\bempty\b|unknown/i.test(v);
+        const okv=v===true||(typeof v==='string'&&v.length>0&&!warn);
+        d.classList.add('show',v===false?'bad':(!v||warn)?'wr':okv?'ok':'wr');
+        d.querySelector('.st').textContent=v===false?'✕ lỗi':(v===true?'✓ đạt':v);
+      }
+      refreshServices(false);
+      toast('Chẩn đoán hoàn tất','ok');
+    }finally{
+      $('#diagBtn').disabled=false;
     }
-    refreshServices(false);
-    $('#diagBtn').disabled=false;toast('Chẩn đoán hoàn tất','ok');
   };
+}
+
+/* ═════════════════ P4 OBSERVE-ONLY (coverage / distill / trace / provenance) ═════════════════ */
+function _p4num(v){return (typeof v==='number'&&isFinite(v))?v:null}
+function _p4pct(ratio){const n=_p4num(ratio);return n==null?'—':(n*100).toFixed(1)+'%'}
+function _p4n(v){const n=_p4num(v);return n==null?'—':String(n)}
+function _p4s(v){return (v==null||v==='')?'—':String(v)}
+function _p4stale(ts){if(!ts)return ' · ts —';const d=new Date(ts);return isNaN(d.getTime())?' · ts '+esc(String(ts)):' · '+ago(d)}
+async function loadCoverage(){
+  const box=$('#covBody');if(!box)return;box.innerHTML='<div class="sub">đang tải /maintenance_diagnostics + /ops_progress…</div>';
+  try{
+    const [diag,ops]=await Promise.all([
+      TQ.api.post('/maintenance_diagnostics',{samples:20},180000),
+      TQ.api.post('/ops_progress',{},15000).catch(()=>null)
+    ]);
+    const cov=diag.coverage||{};
+    const c=diag.counts||{};
+    const z=(diag.zones||[]).map(r=>'<tr><td>'+esc(_p4s(r.zone))+'</td><td style="text-align:right">'+_p4n(r.raw_turns)+'</td></tr>').join('')||'<tr><td colspan="2">—</td></tr>';
+    const src=(diag.source_breakdown||[]).slice(0,12).map(r=>'<tr><td>'+esc(_p4s(r.source))+'</td><td style="text-align:right">'+_p4n(r.raw_turns)+'</td></tr>').join('')||'<tr><td colspan="2">—</td></tr>';
+    const p5=ops&&ops.p5||{};
+    const ts=diag.ts||diag.generated_at||ops&&(ops.ts||ops.updated_at)||'';
+    box.innerHTML='<div class="sub">status '+esc(_p4s(diag.status))+_p4stale(ts)+' · observe-only</div>'
+      +'<table class="tbl" style="margin-top:10px"><tbody>'
+      +'<tr><td>raw_turns</td><td style="text-align:right"><b>'+_p4n(c.raw_turns)+'</b></td></tr>'
+      +'<tr><td>distilled_points</td><td style="text-align:right"><b>'+_p4n(c.distilled_points)+'</b></td></tr>'
+      +'<tr><td>rag_chunks</td><td style="text-align:right"><b>'+_p4n(c.rag_chunks)+'</b></td></tr>'
+      +'<tr><td>unknown_source</td><td style="text-align:right">'+_p4n((diag.contamination||{}).unknown_source)+'</td></tr>'
+      +'<tr><td>orphan_total</td><td style="text-align:right">'+_p4n((diag.contamination||{}).orphan_total)+'</td></tr>'
+      +'<tr><td>P5 reason</td><td style="text-align:right">'+esc(_p4s(p5.reason))+'</td></tr>'
+      +'<tr><td>P5 pid</td><td style="text-align:right">'+_p4n(p5.pid)+'</td></tr>'
+      +'</tbody></table>'
+      +'<div class="cm" style="margin:12px 0 6px">zone / writer (từ endpoint, không hardcode)</div>'
+      +'<div class="g c2"><div class="pnl pad"><h3>zone</h3><table class="tbl"><tbody>'+z+'</tbody></table></div>'
+      +'<div class="pnl pad"><h3>source</h3><table class="tbl"><tbody>'+src+'</tbody></table></div></div>';
+  }catch(e){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(TQ.api.err(e))+'</div>'}
+}
+async function loadDistill(){
+  const box=$('#dstBody');if(!box)return;box.innerHTML='<div class="sub">đang tải funnel…</div>';
+  try{
+    const diag=await TQ.api.post('/maintenance_diagnostics',{samples:20},180000);
+    const cov=diag.coverage||{};
+    const r=diag.review||{};
+    const ts=diag.ts||diag.generated_at||'';
+    function row(k,m){m=m||{};return '<tr><td>'+esc(k)+'</td><td>'+_p4n(m.numerator)+' / '+_p4n(m.denominator)+'</td><td>'+_p4pct(m.ratio)+'</td><td>'+esc(_p4s(m.status))+'</td></tr>'}
+    box.innerHTML='<div class="sub">status '+esc(_p4s(diag.status))+_p4stale(ts)+'</div>'
+      +'<table class="tbl" style="margin-top:10px"><thead><tr><th>funnel</th><th>n/d</th><th>ratio</th><th>status</th></tr></thead><tbody>'
+      +row('raw→distilled',cov.raw_to_distilled)+row('distilled→rag',cov.distilled_to_rag)+row('rag→vector',cov.rag_to_vector)
+      +'</tbody></table>'
+      +'<div class="cm" style="margin:12px 0 6px">review apply rate</div>'
+      +'<table class="tbl"><tbody><tr><td>accepted (applied)</td><td style="text-align:right">'+_p4n((r.accepted_only||{}).count)+'</td></tr>'
+      +Object.entries(r.counts||{}).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td style="text-align:right">'+_p4n(v)+'</td></tr>').join('')
+      +'</tbody></table>'
+      +'<div class="sub" style="margin-top:8px">suspect / encoding / language: field thiếu = — (chưa có endpoint riêng)</div>';
+  }catch(e){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(TQ.api.err(e))+'</div>'}
+}
+async function runTrace(){
+  const box=$('#trBody');if(!box)return;
+  const q=(($('#trQ')&&$('#trQ').value)||'').trim();
+  if(!q){box.innerHTML='<div class="sub">nhập câu hỏi — không hardcode query.</div>';return}
+  box.innerHTML='<div class="sub">POST /pre_search…</div>';
+  try{
+    const r=await TQ.api.post('/pre_search',{q:q,query:q,prompt:q,top_k:5,agent_id:'ui-p4'},20000);
+    const tr=r.trace||r;
+    const ch=tr.channels||tr.channel||{};
+    const stage=tr.retrieve_stage||'—';
+    const bud=tr.stage_budget||tr.query_budget_ms||'—';
+    const lat=tr.latency_ms||tr.elapsed_ms||r.elapsed_ms;
+    const rows=Object.keys(ch).length?Object.entries(ch).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+_p4s(typeof v==='object'?JSON.stringify(v).slice(0,180):v)+'</td></tr>').join(''):'<tr><td colspan="2">channel — (payload không có)</td></tr>';
+    box.innerHTML='<div class="sub">stage '+esc(String(stage))+' · budget '+esc(typeof bud==='object'?JSON.stringify(bud):String(bud))+' · latency '+_p4n(lat)+' ms'+_p4stale(r.ts||tr.ts)+'</div>'
+      +'<table class="tbl" style="margin-top:10px"><thead><tr><th>channel</th><th>payload</th></tr></thead><tbody>'+rows+'</tbody></table>'
+      +'<pre style="margin-top:10px;font:11px var(--mono);white-space:pre-wrap;max-height:280px;overflow:auto">'+esc(JSON.stringify({retrieve_stage:tr.retrieve_stage,stage_budget:tr.stage_budget,query_budget_ms:tr.query_budget_ms,deadline_events:tr.deadline_events,hits:(r.hits||[]).length,ok:r.ok},null,2))+'</pre>';
+  }catch(e){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(TQ.api.err(e))+'</div>'}
+}
+async function loadProvenance(){
+  const tb=$('#prvList');if(!tb)return;tb.innerHTML='<tr><td colspan="4" class="sub">đang tải /browse…</td></tr>';
+  try{
+    const r=await TQ.api.post('/browse',{limit:30},30000);
+    const rows=r.recent_distilled||[];
+    if(!rows.length){tb.innerHTML='<tr><td colspan="4">—</td></tr>';return}
+    tb.innerHTML=rows.map((p,i)=>'<tr data-pi="'+i+'" style="cursor:pointer"><td>'+esc(_p4s(p.id))+'</td><td>'+esc(_p4s(p.subject||p.point))+'</td><td>'+esc(_p4s(p.source_path))+'</td><td>'+esc(_p4s(p.verify_status))+'</td></tr>').join('');
+    window.__p4prv=rows;
+    $$('#prvList tr[data-pi]').forEach(el=>el.onclick=()=>{
+      const p=window.__p4prv[+el.dataset.pi]||{};
+      $('#prvBody').innerHTML='<div class="sub">id '+esc(_p4s(p.id))+' · raw_turn '+esc(_p4s(p.raw_turn_id))+'</div>'
+        +'<table class="tbl" style="margin-top:8px"><tbody>'
+        +'<tr><td>source_path</td><td>'+esc(_p4s(p.source_path))+'</td></tr>'
+        +'<tr><td>source_type</td><td>'+esc(_p4s(p.source_type))+'</td></tr>'
+        +'<tr><td>line</td><td>'+_p4s(p.source_line_start)+'–'+_p4s(p.source_line_end)+'</td></tr>'
+        +'<tr><td>verify_status</td><td>'+esc(_p4s(p.verify_status))+'</td></tr>'
+        +'<tr><td>rag_indexed</td><td>'+esc(_p4s(p.rag_indexed))+'</td></tr>'
+        +'<tr><td>vector_eligible</td><td>'+esc(_p4s(p.vector_eligible))+'</td></tr>'
+        +'<tr><td>zone</td><td>'+esc(_p4s(p.zone))+'</td></tr>'
+        +'<tr><td>project</td><td>'+esc(_p4s(p.project))+'</td></tr>'
+        +'<tr><td>bbox / page / image_id</td><td>'+_p4s(p.bbox)+' / '+_p4s(p.page)+' / '+_p4s(p.image_id)+'</td></tr>'
+        +'</tbody></table><div class="sub" style="margin-top:8px">field thiếu = — · không mutate</div>';
+    });
+  }catch(e){tb.innerHTML='<tr><td colspan="4" style="color:var(--red)">'+esc(TQ.api.err(e))+'</td></tr>'}
+}
+function initP4(){
+  const cov=$('#covBtn');if(cov)cov.onclick=loadCoverage;
+  const dst=$('#dstBtn');if(dst)dst.onclick=loadDistill;
+  const tr=$('#trBtn');if(tr)tr.onclick=runTrace;
+  const prv=$('#prvBtn');if(prv)prv.onclick=loadProvenance;
 }
 
 /* ═════════════════ DRAWER / PALETTE / HELP / phím tắt / vi tương tác ═════════════════ */
@@ -3107,7 +3302,7 @@ function closeInsp(){$('#insp').classList.remove('open');$('#inspBk').classList.
 $('#inspX').onclick=closeInsp;$('#inspBk').onclick=closeInsp;
 
 const PAL_ITEMS=[
- ...ORDER.map(id=>({t:({overview:'Tổng quan',ask:'Hỏi Thủ thư',graph:'Biểu đồ tri thức',ingest:'Nhập liệu nhanh',recent:'Gần đây',model:'Hoạt động model',night:'Tác vụ đêm',diag:'Chẩn đoán bảo trì',gpu:'Chế độ GPU',zones:'Quản lý vùng',watch:'Thư mục theo dõi',provider:'Nhà cung cấp Cloud',backend:'Backend trả lời',danger:'Vùng nguy hiểm'})[id],k:'trang',fn:()=>go(id)})),
+ ...ORDER.map(id=>({t:({overview:'Tổng quan',ask:'Hỏi Thủ thư',graph:'Biểu đồ tri thức',ingest:'Nhập liệu nhanh',recent:'Gần đây',model:'Hoạt động model',night:'Tác vụ đêm',coverage:'Input Coverage',distill:'Distill Quality',trace:'Retrieval Trace',provenance:'Provenance Inspector',diag:'Chẩn đoán bảo trì',gpu:'Chế độ GPU',zones:'Quản lý vùng',watch:'Thư mục theo dõi',provider:'Nhà cung cấp Cloud',backend:'Backend trả lời',danger:'Vùng nguy hiểm'})[id],k:'trang',fn:()=>go(id)})),
  {t:'Chạy chẩn đoán máy khách',k:'lệnh',fn:()=>{go('diag');setTimeout(()=>$('#diagBtn').click(),400)}},
  {t:'Chạy QNight ngay (skip qsleep)',k:'lệnh',fn:()=>{go('night');setTimeout(()=>$('#runNight').click(),400)}},
  {t:'Làm mới trạng thái dịch vụ',k:'lệnh',fn:()=>refreshServices(false)},
@@ -3169,7 +3364,7 @@ setInterval(()=>$('#clock').textContent=new Date().toTimeString().slice(0,8),100
 $('#svcChip').onclick=()=>{$('#svcIco').classList.add('spin');setTimeout(()=>$('#svcIco').classList.remove('spin'),700);refreshServices(false)};
 
 (function boot(){
-  initTilt();initAsk();initRecent();initIngest();initCapture();initNight();initDiag();initGpu();initZones();initWatch();initProvider();initBackend();initDanger();
+  initTilt();initAsk();initRecent();initIngest();initCapture();initNight();initDiag();initP4();initGpu();initZones();initWatch();initProvider();initBackend();initDanger();
   initRipple();initParallax();
   bars();
   const m=location.hash.match(/^#\/(\w+)/);
@@ -3177,10 +3372,11 @@ $('#svcChip').onclick=()=>{$('#svcIco').classList.add('spin');setTimeout(()=>$('
   $('#pg-'+start).classList.add('on');cur=start;
   $$('#rail a').forEach(x=>x.classList.toggle('act',x.dataset.go===start));
   startFx(start);
-  // nạp dữ liệu thật ban đầu
+  // nap du lieu that ban dau — Tong quan can ops_progress de ve ticker / % chat loc
   refreshServices(true);
   loadZones();
   loadBrowse();
+  if(typeof startModelPoll==='function')startModelPoll();
 })();
 
 </script>

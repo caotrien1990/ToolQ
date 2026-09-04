@@ -155,9 +155,18 @@ class JobStore:
     def submit(self, *, kind: str, idempotency_key: str, input_ids: list[Any],
                input_hash: str, provider: str = "", model: str = "",
                prompt_version: str = "") -> dict[str, Any]:
-        """Idempotent: an existing idempotency_key returns the original job."""
+        """Idempotent: an existing idempotency_key returns the original job.
+
+        Two JobStore instances can both miss the pre-insert SELECT
+        (per-instance _lock is not shared). INSERT ON CONFLICT
+        absorbs the Unique race; the loser closes this snapshot
+        and reselects the original row (WAL isolation).
+        """
         if not idempotency_key:
             raise QAgentError(VALIDATION_FAILED, "idempotency_key is required")
+        now = _iso(_utc_now())
+        job_id = uuid.uuid4().hex
+        inserted = False
         with self._lock, self._cx() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE idempotency_key=?",
                                (idempotency_key,)).fetchone()
@@ -165,18 +174,33 @@ class JobStore:
                 job = self._row_to_dict(row)
                 job["idempotent_replay"] = True
                 return job
-            now = _iso(_utc_now())
-            job_id = uuid.uuid4().hex
-            conn.execute(
-                "INSERT INTO jobs (id, idempotency_key, kind, status, input_ids, input_hash,"
-                " provider, model, prompt_version, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, idempotency_key, kind, QUEUED, json.dumps(list(input_ids)),
-                 input_hash, provider, model, prompt_version, now, now))
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-            job = self._row_to_dict(row)
-            job["idempotent_replay"] = False
-            return job
+            try:
+                cur = conn.execute(
+                    "INSERT INTO jobs (id, idempotency_key, kind, status, input_ids, input_hash,"
+                    " provider, model, prompt_version, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT(idempotency_key) DO NOTHING",
+                    (job_id, idempotency_key, kind, QUEUED, json.dumps(list(input_ids)),
+                     input_hash, provider, model, prompt_version, now, now))
+            except sqlite3.IntegrityError:
+                inserted = False
+            else:
+                inserted = cur.rowcount == 1
+            if inserted:
+                row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                job = self._row_to_dict(row)
+                job["idempotent_replay"] = False
+                return job
+        # New snapshot: same-txn reselect can miss the winner under WAL.
+        with self._cx() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE idempotency_key=?",
+                               (idempotency_key,)).fetchone()
+        if not row:
+            raise QAgentError(STATE_CONFLICT,
+                              "idempotency_key conflict without original job")
+        job = self._row_to_dict(row)
+        job["idempotent_replay"] = True
+        return job
 
     def get(self, job_id: str) -> dict[str, Any]:
         with self._cx() as conn:
@@ -210,21 +234,32 @@ class JobStore:
                    output_hashes: list[str] | None = None,
                    canonical_ids: list[Any] | None = None,
                    index_version: str | None = None) -> dict[str, Any]:
-        """Server-side validated transition; stale versions conflict, no mutation."""
+        """Server-side validated transition; stale versions conflict, no mutation.
+
+        N31-04: version check + UPDATE must be one CAS write
+        (WHERE id=? AND state_version=?). Two JobStore instances can both
+        pass the Python compare; only rowcount=1 commits the bump,
+        checkpoint and event in the same transaction.
+        """
         if new_status not in TRANSITIONS:
             raise QAgentError(VALIDATION_FAILED, f"unknown status: {new_status}")
         with self._lock, self._cx() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 raise QAgentError(NOT_FOUND, f"job {job_id} not found")
             cur = row["status"]
+            current_version = int(row["state_version"])
             if expected_state_version is not None \
-                    and int(expected_state_version) != int(row["state_version"]):
+                    and int(expected_state_version) != current_version:
                 raise QAgentError(STATE_CONFLICT,
                                   f"stale state_version {expected_state_version} "
-                                  f"(current {row['state_version']})",
+                                  f"(current {current_version})",
                                   details={"current_status": cur,
-                                           "current_state_version": row["state_version"]})
+                                           "current_state_version": current_version})
+            cas_version = (int(expected_state_version)
+                           if expected_state_version is not None
+                           else current_version)
             if new_status not in TRANSITIONS[cur]:
                 raise QAgentError(STATE_CONFLICT,
                                   f"illegal transition {cur} -> {new_status}",
@@ -237,7 +272,7 @@ class JobStore:
                 attempts.append({"at": _iso(_utc_now()), "to": new_status, "note": attempt_note})
             fields = {
                 "status": new_status,
-                "state_version": int(row["state_version"]) + 1,
+                "state_version": cas_version + 1,
                 "checkpoints": json.dumps(checkpoints),
                 "attempts": json.dumps(attempts),
                 "updated_at": _iso(_utc_now()),
@@ -254,30 +289,66 @@ class JobStore:
                 fields["lease_owner"] = ""
                 fields["lease_expires_utc"] = ""
             sets = ", ".join(f"{k}=?" for k in fields)
-            conn.execute(f"UPDATE jobs SET {sets} WHERE id=?",
-                         (*fields.values(), job_id))
+            cur_ex = conn.execute(
+                f"UPDATE jobs SET {sets} WHERE id=? AND state_version=?",
+                (*fields.values(), job_id, cas_version),
+            )
+            if cur_ex.rowcount != 1:
+                latest = conn.execute(
+                    "SELECT status, state_version FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                latest_status = latest["status"] if latest else cur
+                latest_version = latest["state_version"] if latest else current_version
+                raise QAgentError(
+                    STATE_CONFLICT,
+                    f"stale state_version {cas_version} (current {latest_version})",
+                    details={"current_status": latest_status,
+                             "current_state_version": latest_version},
+                )
             # read back on the SAME connection: the update is not committed yet
             row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             return self._row_to_dict(row)
 
     # ---- leases (spec 9) ---------------------------------------------------
     def acquire_lease(self, job_id: str, owner: str, ttl_sec: int = 300) -> dict[str, Any]:
+        """CAS lease: one winner across JobStore instances (N31-03).
+
+        UPDATE ... WHERE id=? AND (lease free / same owner / expired);
+        rowcount=1 is success. Owner/expiry come from that commit.
+        Sequential foreign-owner still denied.
+        """
+        now = _utc_now()
+        now_iso = _iso(now)
+        new_exp = _iso(now + datetime.timedelta(seconds=int(ttl_sec)))
         with self._lock, self._cx() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if not row:
+            exists = conn.execute(
+                "SELECT id FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if not exists:
                 raise QAgentError(NOT_FOUND, f"job {job_id} not found")
-            now = _utc_now()
-            holder, expires = row["lease_owner"], row["lease_expires_utc"]
-            if holder and holder != owner and expires:
-                exp_dt = _parse_lease_expires(expires, now)
-                if exp_dt > now:
-                    raise QAgentError(STATE_CONFLICT,
-                                      f"lease held by {holder} until {expires}",
-                                      details={"lease_owner": holder})
-            new_exp = _iso(now + datetime.timedelta(seconds=int(ttl_sec)))
-            conn.execute("UPDATE jobs SET lease_owner=?, lease_expires_utc=?, updated_at=?"
-                         " WHERE id=?", (owner, new_exp, _iso(now), job_id))
-        return self.get(job_id)
+            cur_ex = conn.execute(
+                "UPDATE jobs SET lease_owner=?, lease_expires_utc=?, updated_at=?"
+                " WHERE id=? AND ("
+                " lease_owner IS NULL OR lease_owner='' OR lease_owner=?"
+                " OR lease_expires_utc IS NULL OR lease_expires_utc=''"
+                " OR lease_expires_utc <= ?)"
+                " RETURNING *",
+                (owner, new_exp, now_iso, job_id, owner, now_iso),
+            )
+            row = cur_ex.fetchone()
+            if cur_ex.rowcount != 1 or row is None:
+                held = conn.execute(
+                    "SELECT lease_owner, lease_expires_utc FROM jobs WHERE id=?",
+                    (job_id,),
+                ).fetchone()
+                holder = (held["lease_owner"] if held else "") or "unknown"
+                expires = (held["lease_expires_utc"] if held else "") or ""
+                raise QAgentError(
+                    STATE_CONFLICT,
+                    f"lease held by {holder} until {expires}",
+                    details={"lease_owner": holder},
+                )
+            return self._row_to_dict(row)
 
     def heartbeat(self, job_id: str, owner: str, ttl_sec: int = 300) -> dict[str, Any]:
         job = self.get(job_id)

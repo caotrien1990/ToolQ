@@ -20,8 +20,20 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+_FEEDBACK_POOL = None
+
+
+def _feedback_pool():
+    global _FEEDBACK_POOL
+    if _FEEDBACK_POOL is None:
+        _FEEDBACK_POOL = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="retrieval-feedback"
+        )
+    return _FEEDBACK_POOL
 
 
 def _active_api_module():
@@ -40,6 +52,85 @@ def _bind_api_globals():
     return mod
 
 
+def _feedback_busy_timeout_ms() -> int:
+    try:
+        return max(200, min(8000, int(str(os.environ.get("CLM_FEEDBACK_BUSY_MS") or "").strip() or 1500)))
+    except (TypeError, ValueError):
+        return 1500
+
+
+def _is_sqlite_busy(exc: BaseException) -> bool:
+    msg = str(exc).casefold()
+    return "locked" in msg or "busy" in msg
+
+
+def _retrieve_lock_fail_open(exc: BaseException, *, start: float, extra: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Ask/pre_search/query: do not sit on SQLITE_BUSY. Empty hits, ok=true."""
+    if not _is_sqlite_busy(exc):
+        return None
+    out: dict[str, Any] = {
+        "ok": True,
+        "result": "degraded",
+        "reason": "database_locked",
+        "error_name": "DATABASE_LOCKED",
+        "hits": [],
+        "memory_ids": [],
+        "degraded": True,
+        "elapsed_ms": int((time.perf_counter() - start) * 1000),
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, events=None):
+    """Run one hybrid channel under leftover seconds; interrupt SQLite on overrun.
+
+    Query stays on the caller thread (sqlite3 connections are not thread-safe).
+    A watchdog thread only calls conn.interrupt() after leftover expires.
+    """
+    events = events if events is not None else []
+    if leftover < 0.15:
+        events.append({
+            "stage": stage_key, "action": "skipped",
+            "budget_left_ms": round(leftover * 1000, 1),
+        })
+        return [], "deadline_skipped"
+    done = threading.Event()
+    timed_out = threading.Event()
+
+    def _watchdog() -> None:
+        if not done.wait(timeout=max(0.15, leftover)):
+            timed_out.set()
+            try:
+                conn.interrupt()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=_watchdog, name=f"hyb-{stage_key}", daemon=True)
+    worker.start()
+    try:
+        value = fn(*args)
+    except Exception as exc:
+        done.set()
+        msg = str(exc).lower()
+        if timed_out.is_set() or "interrupt" in msg:
+            events.append({
+                "stage": stage_key, "action": "interrupted",
+                "budget_left_ms": 0.0,
+            })
+            return [], "deadline_interrupted"
+        raise
+    done.set()
+    if timed_out.is_set():
+        events.append({
+            "stage": stage_key, "action": "interrupted",
+            "budget_left_ms": 0.0,
+        })
+        return [], "deadline_interrupted"
+    return value, None
+
+
 def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
     """Q-5 (2026-07-25): cheap, non-fatal retrieval-feedback log.
 
@@ -48,6 +139,12 @@ def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
     resolution is best-effort: a hit may carry a chunk_id; we look up the
     owning distilled_point via rag_chunks. Any exception is swallowed — a
     logging failure must NEVER break retrieval.
+
+    2026-09-01: RW connect used 30s busy_timeout and ran on the request thread.
+    Under P5 embed that blocked /pre_search+/query past the council client
+    (~15-20s) and made P5 print [WARN] chunk_id=... database is locked.
+    Connect now uses a short busy_timeout so a contended writer fails open
+    instead of holding the request or fighting P5 for 30s.
     """
     if not hits:
         return
@@ -72,6 +169,10 @@ def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
             return
         _conn = _connect_rw()
         try:
+            try:
+                _conn.execute("PRAGMA busy_timeout=%d" % _feedback_busy_timeout_ms())
+            except Exception:
+                pass
             _ph = ",".join("?" * len(_chunk_ids))
             _mapping = {
                 int(r[0]): int(r[1])
@@ -113,8 +214,30 @@ def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
             _conn.commit()
         finally:
             _conn.close()
-    except Exception:
+    except Exception as exc:
+        if _is_sqlite_busy(exc):
+            return
         return
+
+
+def _schedule_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
+    """Queue Q-5 logging off the request thread. Fail-open if the pool is full.
+
+    Handlers must not wait on the RW connect: P5 holds the WAL write-lock for
+    tens of seconds on HDD. Tests that patch store.connect still drive
+    _record_retrieval_feedback directly (sync, deterministic).
+    """
+    if not hits:
+        return
+    try:
+        snapshot = [dict(_h) for _h in hits]
+        qcopy = str(query or "")
+        _feedback_pool().submit(_record_retrieval_feedback, snapshot, qcopy)
+    except Exception:
+        try:
+            _record_retrieval_feedback(hits, query)
+        except Exception:
+            return
 
 
 def _scoped_candidate_limit(
@@ -257,9 +380,23 @@ def _hybrid_retrieve(
     # first, so the request is recorded as a hard timeout instead of returning
     # the lexical/sparse results already in hand. Stay under the caller's limit
     # with room for response serialisation.
+    # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, pre_search cap is the stage
+    # budget (S0=10s / S1=5s / S2=3s). Flag off keeps the 12s wall-clock path.
+    _stage_budget = None
     try:
-        _budget_ms = int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
-                         or 12000)
+        from clm_lib.stage_budget import get_budget, stage_budget_enabled
+        if stage_budget_enabled():
+            _stage_budget = get_budget()
+            trace["retrieve_stage"] = _stage_budget.stage
+            trace["stage_budget"] = _stage_budget.as_dict()
+    except Exception:
+        _stage_budget = None
+    try:
+        if _stage_budget is not None:
+            _budget_ms = int(_stage_budget.pre_search_s * 1000)
+        else:
+            _budget_ms = int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
+                             or 12000)
     except (TypeError, ValueError):
         _budget_ms = 12000
     _budget_ms = max(2000, min(120000, _budget_ms))
@@ -268,6 +405,13 @@ def _hybrid_retrieve(
 
     def _budget_left() -> float:
         return _query_budget_s - (time.perf_counter() - _query_start)
+
+    def _run_channel_bounded(stage_key: str, fn, *args):
+        leftover = _budget_left()
+        events = trace.setdefault("deadline_events", [])
+        return run_channel_bounded(
+            conn, leftover, stage_key, fn, *args, events=events,
+        )
     if os.environ.get("CLM_BENCH_TRACE", "0") == "1":
         trace["bench"] = {
             "channel_candidates": {}, "rrf_fused": [],
@@ -315,8 +459,12 @@ def _hybrid_retrieve(
         ])
         for channel_name, search_fn in call_specs:
             stage_start = time.perf_counter()
-            channel_hits = search_fn(conn, branch_query, candidate_k)
             stage_key = f"{branch_name}.{channel_name}"
+            channel_hits, ch_deadline = _run_channel_bounded(
+                stage_key, search_fn, conn, branch_query, candidate_k,
+            )
+            if ch_deadline:
+                channel_hits = []
             trace["stage_ms"][stage_key] = round(
                 (time.perf_counter() - stage_start) * 1000, 3
             )
@@ -329,12 +477,18 @@ def _hybrid_retrieve(
             hit_lists.append(channel_hits)
             weights.append(branch_weight * channel_weights[channel_name])
             labels.append(stage_key)
+            if ch_deadline:
+                break
 
         stage_start = time.perf_counter()
-        semantic_hits, semantic_error = _semantic_hits(
-            conn, branch_query, candidate_k
-        )
         stage_key = f"{branch_name}.semantic"
+        sem_out, sem_deadline = _run_channel_bounded(
+            stage_key, _semantic_hits, conn, branch_query, candidate_k,
+        )
+        if sem_deadline:
+            semantic_hits, semantic_error = [], sem_deadline
+        else:
+            semantic_hits, semantic_error = sem_out
         trace["stage_ms"][stage_key] = round(
             (time.perf_counter() - stage_start) * 1000, 3
         )
@@ -355,10 +509,14 @@ def _hybrid_retrieve(
 
         if os.environ.get("CLM_SPARSE", "1") == "1":
             stage_start = time.perf_counter()
-            sparse_hits, sparse_error = sparse_query(
-                conn, branch_query, candidate_k, trace
-            )
             stage_key = f"{branch_name}.sparse"
+            sp_out, sp_deadline = _run_channel_bounded(
+                stage_key, sparse_query, conn, branch_query, candidate_k, trace,
+            )
+            if sp_deadline:
+                sparse_hits, sparse_error = [], sp_deadline
+            else:
+                sparse_hits, sparse_error = sp_out
             trace["stage_ms"][stage_key] = round(
                 (time.perf_counter() - stage_start) * 1000, 3
             )
@@ -1241,11 +1399,13 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
     import sqlite3 as _sq
 
     sample_limit = 20
+    want_integrity = False
     if isinstance(body, dict):
         try:
             sample_limit = max(0, min(100, int(body.get("samples", 20))))
         except (TypeError, ValueError):
             sample_limit = 20
+        want_integrity = bool(body.get("integrity_check"))
     conn = connect_readonly()
     try:
         conn.row_factory = _sq.Row
@@ -1365,7 +1525,9 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
                 "SELECT COUNT(*) FROM zone_index zi LEFT JOIN raw_turns rt ON rt.id=zi.raw_turn_id WHERE rt.id IS NULL"
             ).fetchone()[0])
 
-        integrity_rows = [str(row[0]) for row in conn.execute("PRAGMA integrity_check")]
+        integrity_rows = ["skipped"]
+        if want_integrity:
+            integrity_rows = [str(row[0]) for row in conn.execute("PRAGMA integrity_check")]
         fk_count = 0
         fk_rows = []
         for row in conn.execute("PRAGMA foreign_key_check"):
@@ -1381,7 +1543,7 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
             accepted = review_counts.get("applied", 0)
         schema_issues = [] if vector_chunk_key else ["vector_chunks has no chunk reference column"]
         failure_reasons = []
-        if integrity_rows != ["ok"]:
+        if want_integrity and integrity_rows != ["ok"]:
             failure_reasons.append("integrity_check_failed")
         if fk_count > 0:
             failure_reasons.append("foreign_key_violations=%d" % fk_count)
@@ -1393,9 +1555,15 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
             failure_reasons.append("orphan_zone_index=%d" % zone_index_orphans)
         failures = bool(failure_reasons)
         degraded_coverage = any(item["status"] == "degraded" for item in coverage.values())
-        status = "failed" if failures else (
-            "degraded" if degraded_coverage or unknown_source or schema_issues else "healthy"
-        )
+        empty_db = all(int(counts.get(table, 0) or 0) == 0 for table in required)
+        if failures:
+            status = "failed"
+        elif degraded_coverage or unknown_source or schema_issues:
+            status = "degraded"
+        elif empty_db:
+            status = "empty"
+        else:
+            status = "healthy"
         return {
             "ok": not failures, "result": "maintenance_diagnostics", "status": status,
             "failures": failure_reasons,
@@ -1474,6 +1642,7 @@ def handle_health() -> dict[str, Any]:
         "last_semantic_error": _sem["last_semantic_error"],
         "log_event_failures": log_event_failures,
         "last_log_event_error": last_log_event_error,
+        "generation": str(globals().get("SERVER_GENERATION") or os.getpid()),
     }
     if error:
         result["error"] = error
@@ -1612,7 +1781,7 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
     _tk = body.get("top_k")
     if _tk is None:
         _tk = body.get("limit")
-    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 16)
+    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 32)
     zones = requested_zones(body)
     try:
         subzones = requested_subzones(body, zones)
@@ -1674,7 +1843,7 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
                 hits = enrich_query_hits(conn, query, hits)
             except Exception:
                 pass
-        _record_retrieval_feedback(hits, query)
+        _schedule_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(raw_query or query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(raw_query or query, hits)
@@ -1721,6 +1890,14 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             chunks_checked=len(chunks),
             query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else "",
         ))
+        locked = _retrieve_lock_fail_open(exc, start=start, extra={
+            "suggested_query": "",
+            "auto_queried": False,
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+        })
+        if locked is not None:
+            return _apply_ca_format(body, locked)
         return {
             "ok": False,
             "result": "error",
@@ -1774,7 +1951,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
                 (time.perf_counter() - _t_enrich) * 1000, 3)
         _t_post = time.perf_counter()
-        _record_retrieval_feedback(hits, query)
+        _schedule_retrieval_feedback(hits, query)
         graph_meta = graph_presearch(query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(query, hits)
@@ -1831,6 +2008,9 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             top_k=top_k,
             query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else "",
         ))
+        locked = _retrieve_lock_fail_open(exc, start=start, extra={"query": query})
+        if locked is not None:
+            return _apply_ca_format(body, locked)
         return {
             "ok": False,
             "result": "error",
@@ -2098,61 +2278,48 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
 def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
     """Retrieval + context build cho Ask streaming (local SSE).
 
-    Tách phần pre-search + dùng context ra khỏi buớc ẳgoọi model, để Handler có thể mở SSE
+    Tách phần pre-search + dùng context ra khỏi bước gọi model, để Handler có thể mở SSE
     tới :8088 với idle-watchdog. Trả về: {ok, result, sys_prompt, user_prompt, sources,...}.
     """
     _bind_api_globals()
     question = clean_space(body.get("question") or body.get("query") or body.get("q") or "")
     if not question:
         return {"ok": False, "result": "error", "error_name": "MissingField", "error": "question required"}
-    top_k = clamp_int(body.get("top_k"), 8, 1, 16)
-    pre_body: dict[str, Any] = {"query": question, "agent_id": body.get("agent_id") or "ask", "top_k": top_k}
-    if body.get("zone"):
-        pre_body["zone"] = body["zone"]
-    pre = handle_pre_search(pre_body)
-    if not isinstance(pre, dict) or not pre.get("ok"):
-        pre = pre if isinstance(pre, dict) else {}
+    from clm_lib.ask_planner import run_planned_retrieval
+    planned = run_planned_retrieval(
+        question, body,
+        handle_pre_search=handle_pre_search,
+        graph_presearch=globals().get("graph_presearch"),
+        planner_text=str(body.get("planner_text") or ""),
+    )
+    pre = planned.get("pre") or {}
+    if not planned.get("ok"):
         return {"ok": False, "result": "error",
                 "error_name": pre.get("error_name") or "PRE_SEARCH_ERROR",
                 "error": pre.get("reason") or pre.get("error") or "pre_search failed",
-                "question": question}
-    hits = pre.get("hits") or []
-    if not hits:
+                "question": question,
+                "plan": planned.get("plan"),
+                "plan_source": planned.get("plan_source")}
+    hits = planned.get("hits") or []
+    ctx_lines = planned.get("ctx_lines") or []
+    sources = planned.get("sources") or []
+    graph_hits = planned.get("graph_hits") or []
+    if not hits and not graph_hits and not ctx_lines:
         return {"ok": True, "result": "no_context", "question": question, "sources": [],
-                "note": "Không tìm thấy context liên quan trong memory - thử câu hỏi khác hoặc bỏ filter zone."}
-
-    def _one(s: Any, n: int) -> str:
-        return " ".join(str(s or "").split())[:n]
-
-    sources: list[dict[str, Any]] = []
-    ctx_lines: list[str] = []
-    for i, h in enumerate(hits, 1):
-        sc = h.get("snippet_clean") or {}
-        point = sc.get("point") or h.get("point") or ""
-        text = sc.get("evidence") or h.get("snippet") or h.get("evidence") or point
-        src_ref = clean_space(h.get("source_ref") or h.get("source_friendly") or "")
-        s_path = h.get("source_path")
-        s_line = h.get("source_line_start")
-        if (s_path is None or s_line is None) and src_ref:
-            _p, _sep, _ln = src_ref.rpartition(":")
-            if _sep and _ln.isdigit():
-                s_path = s_path if s_path is not None else _p
-                s_line = s_line if s_line is not None else int(_ln)
-        ctx_lines.append(f"[{i}] {_one(point, 160)} - {_one(text, 620)}")
-        sources.append({"n": i, "raw_turn_id": h.get("raw_turn_id"),
-                        "chunk_id": h.get("chunk_id") or h.get("id"), "zone": h.get("zone"),
-                        "score": h.get("score"), "source_ref": src_ref,
-                        "source_path": s_path, "source_line_start": s_line,
-                        "writer": h.get("writer"), "snippet": _one(text, 220)})
+                "note": "Không tìm thấy context liên quan trong memory - thử câu hỏi khác hoặc bỏ filter zone.",
+                "plan": planned.get("plan"),
+                "plan_source": planned.get("plan_source")}
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
-                  "được cung cấx - không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
+                  "được cung cấp - không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
                   "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
                   "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
     user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
     return {"ok": True, "result": "prepared", "question": question, "sources": sources,
             "sys_prompt": sys_prompt, "user_prompt": user_prompt,
             "model_target": clean_space(body.get("model_target") or "qnight").lower(),
-            "graph_status": (pre or {}).get("graph_status")}
+            "graph_status": (pre or {}).get("graph_status"),
+            "plan": planned.get("plan"),
+            "plan_source": planned.get("plan_source")}
 
 
 def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
@@ -2167,65 +2334,36 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     if not question:
         return {"ok": False, "result": "error", "error": "question required",
                 "error_name": "MissingField"}
-    top_k = clamp_int(body.get("top_k"), 8, 1, 16)
-    pre_body: dict[str, Any] = {"query": question,
-                                "agent_id": body.get("agent_id") or "ask",
-                                "top_k": top_k}
-    if body.get("zone"):
-        pre_body["zone"] = body["zone"]
-    pre = handle_pre_search(pre_body)
-    if not isinstance(pre, dict) or not pre.get("ok"):
-        pre = pre if isinstance(pre, dict) else {}
+    from clm_lib.ask_planner import run_planned_retrieval
+    planned = run_planned_retrieval(
+        question, body,
+        handle_pre_search=handle_pre_search,
+        graph_presearch=globals().get("graph_presearch"),
+        planner_text=str(body.get("planner_text") or ""),
+    )
+    pre = planned.get("pre") or {}
+    if not planned.get("ok"):
         return {
             "ok": False,
             "result": "error",
             "error_name": pre.get("error_name") or "PRE_SEARCH_ERROR",
             "error": pre.get("reason") or pre.get("error") or "pre_search failed",
             "question": question,
+            "plan": planned.get("plan"),
+            "plan_source": planned.get("plan_source"),
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
-    hits = pre.get("hits") or []
-    if not hits:
+    hits = planned.get("hits") or []
+    ctx_lines = planned.get("ctx_lines") or []
+    sources = planned.get("sources") or []
+    graph_hits = planned.get("graph_hits") or []
+    if not hits and not graph_hits and not ctx_lines:
         return {"ok": True, "result": "no_context", "answer": "",
                 "sources": [], "question": question,
                 "note": "Không tìm thấy context liên quan trong memory — thử câu hỏi khác hoặc bỏ filter zone.",
+                "plan": planned.get("plan"),
+                "plan_source": planned.get("plan_source"),
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-
-    def _one(s: Any, n: int) -> str:
-        return " ".join(str(s or "").split())[:n]
-
-    sources: list[dict[str, Any]] = []
-    ctx_lines: list[str] = []
-    for i, h in enumerate(hits, 1):
-        sc = h.get("snippet_clean") or {}
-        point = sc.get("point") or h.get("point") or ""
-        text = sc.get("evidence") or h.get("snippet") or h.get("evidence") or point
-        # Q-10 (2026-07-25): citation is the product for a researcher brain.
-        # Every returned source must carry the raw provenance chain
-        # raw_turn -> source_path -> line, so the renderer can show path:line.
-        # Pre-existing legacy path was dropping source_ref at the answer boundary.
-        src_ref = clean_space(h.get("source_ref") or h.get("source_friendly") or "")
-        # source_path/source_line_start may be absent when the winning hit came
-        # from a fusion channel (fts/sparse/graph) that only carries source_ref.
-        # source_ref is always "path:line"; derive the split so a citation UI can
-        # open path at line without re-parsing. Windows paths contain ':' so split
-        # on the LAST ':' and only accept a trailing integer as the line.
-        s_path = h.get("source_path")
-        s_line = h.get("source_line_start")
-        if (s_path is None or s_line is None) and src_ref:
-            _p, _sep, _ln = src_ref.rpartition(":")
-            if _sep and _ln.isdigit():
-                s_path = s_path if s_path is not None else _p
-                s_line = s_line if s_line is not None else int(_ln)
-        ctx_lines.append(f"[{i}] {_one(point, 160)} — {_one(text, 620)}")
-        sources.append({"n": i, "raw_turn_id": h.get("raw_turn_id"),
-                        "chunk_id": h.get("chunk_id") or h.get("id"), "zone": h.get("zone"),
-                        "score": h.get("score"),
-                        "source_ref": src_ref,
-                        "source_path": s_path,
-                        "source_line_start": s_line,
-                        "writer": h.get("writer"),
-                        "snippet": _one(text, 220)})
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
                   "được cung cấp — không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
                   "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
@@ -2387,6 +2525,8 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                         "model_target": model_target, "model": model_used, "usage": usage,
                         "auto_chain": _tried,
                         "graph_status": (pre or {}).get("graph_status"),
+                        "plan": planned.get("plan"),
+                        "plan_source": planned.get("plan_source"),
                         "elapsed_ms": int((time.perf_counter() - start) * 1000)}
             _last = {"error_name": _en, "error": _er, "backend": _be}
         return {"ok": False, "result": "error",
@@ -2486,6 +2626,11 @@ def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
         counts = {table: count_live(table) for table in (
             "raw_turns", "distilled_points", "rag_chunks", "vector_chunks"
         )}
+        # P5 authority = vector_chunks_semantic; keep legacy vector_chunks key
+        try:
+            counts["vector_chunks_semantic"] = count_live("vector_chunks_semantic")
+        except RuntimeError:
+            counts["vector_chunks_semantic"] = 0
         writers = [dict(r) for r in conn.execute(
             "SELECT writer, COUNT(*) AS n FROM raw_turns "
             "WHERE COALESCE(deleted_at, '') = '' GROUP BY writer"
@@ -2807,8 +2952,169 @@ def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
                 "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
 
 
+def _p5_ws_mb(pid: int):
+    """WorkingSet MB via tasklist CSV. Fail-closed → None. Never os.kill."""
+    if pid <= 0 or os.name != "nt":
+        return None
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=10,
+        )
+        for line in (result.stdout or "").splitlines():
+            if not line.startswith('"'):
+                continue
+            fields = [field.strip('"') for field in line.split('","')]
+            if len(fields) >= 5 and fields[1] == str(pid):
+                raw = fields[4].replace(",", "").replace(" K", "").replace("K", "").strip()
+                return round(float(raw) / 1024.0, 1)
+    except Exception:
+        return None
+    return None
+
+
+def _p5_wal_probe() -> dict[str, Any]:
+    """librarian.db-wal mtime/size. No COUNT. Unbound HOME/DB_PATH → {}."""
+    from pathlib import Path as _P
+    wal = None
+    try:
+        wal = _P(str(DB_PATH) + "-wal")
+    except Exception:
+        try:
+            wal = HOME / "librarian.db-wal"
+        except Exception:
+            return {}
+    out: dict[str, Any] = {}
+    try:
+        if not wal.exists():
+            out["wal_present"] = False
+            return out
+        st = wal.stat()
+        out["wal_present"] = True
+        out["wal_size"] = int(st.st_size)
+        out["wal_mtime_age"] = round(max(0.0, time.time() - float(st.st_mtime)), 1)
+    except Exception:
+        return {}
+    return out
+
+
+_P5_RSS_FLAT_GAP_S = 2.0
+_P5_RSS_FLAT_MIN_GAP_S = 1.0
+_P5_TAIL_MAX_BYTES = 65536
+_P5_WRITER_MARKERS = ("clm_semantic_embed", "embed.py")
+
+
+def _p5_interactive_hold_active(led) -> bool:
+    """True when ask/query hold is live. Fail-open (False). Observe-only."""
+    try:
+        from clm_lib.interactive_hold import active as _hold_active
+        from pathlib import Path as _P
+        return bool(_hold_active(_P(led) / "interactive_gate.json"))
+    except Exception:
+        return False
+
+
+def _p5_pid_identity(pid: int) -> dict[str, Any]:
+    """Observe-only image + create_time. Never os.kill. Tests inject cmdline."""
+    out: dict[str, Any] = {}
+    if not isinstance(pid, int) or pid <= 0 or os.name != "nt":
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return out
+        try:
+            ctime = wintypes.FILETIME()
+            etime = wintypes.FILETIME()
+            ktime = wintypes.FILETIME()
+            utime = wintypes.FILETIME()
+            if kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(ctime),
+                ctypes.byref(etime),
+                ctypes.byref(ktime),
+                ctypes.byref(utime),
+            ):
+                stamp = (int(ctime.dwHighDateTime) << 32) | int(ctime.dwLowDateTime)
+                out["create_time"] = stamp / 10_000_000.0 - 11644473600.0
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(32768)
+            qfpn = getattr(kernel32, "QueryFullProcessImageNameW", None)
+            if qfpn is not None and qfpn(handle, 0, buf, ctypes.byref(size)):
+                out["image"] = buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return out
+    return out
+
+
+def _p5_pid_bind_ok(identity: dict[str, Any], flag_meta: dict | None) -> bool | None:
+    """True=writer, False=mismatch, None=not enough evidence. Observe-only."""
+    if not isinstance(identity, dict):
+        return None
+    cmd = str(identity.get("cmdline") or identity.get("command_line") or identity.get("image") or "")
+    if cmd:
+        low = cmd.lower()
+        if not (any(m in low for m in _P5_WRITER_MARKERS) or "embed" in low):
+            return False
+    meta = flag_meta if isinstance(flag_meta, dict) else {}
+    flag_gen = meta.get("generation")
+    live_gen = identity.get("generation")
+    if flag_gen is not None and live_gen is not None and str(flag_gen) != str(live_gen):
+        return False
+    flag_ct = meta.get("create_time", meta.get("pid_create_time"))
+    live_ct = identity.get("create_time")
+    if isinstance(flag_ct, (int, float)) and isinstance(live_ct, (int, float)):
+        if abs(float(live_ct) - float(flag_ct)) > 120.0:
+            return False
+    if cmd and any(m in cmd.lower() for m in _P5_WRITER_MARKERS):
+        return True
+    return None
+
+
+def _p5_rss_second_sample(pid: int):
+    """Second RSS sample after a real gap so rss_flat can fire."""
+    try:
+        time.sleep(_P5_RSS_FLAT_MIN_GAP_S)
+        ws2 = _p5_ws_mb(pid)
+    except Exception:
+        ws2 = None
+    return ws2, float(_P5_RSS_FLAT_MIN_GAP_S)
+
+
+def _tail_file_lines(path, n=12, max_bytes=_P5_TAIL_MAX_BYTES) -> list[str]:
+    """Last n lines via seek-from-end. Never slurp a large file."""
+    try:
+        n = max(1, int(n))
+        max_bytes = max(256, int(max_bytes))
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size <= max_bytes:
+                data = fh.read()
+            else:
+                fh.seek(-max_bytes, os.SEEK_END)
+                data = fh.read(max_bytes)
+        text = data.decode("utf-8", "replace")
+        if size > max_bytes:
+            cut = text.find("\n")
+            if cut >= 0:
+                text = text[cut + 1:]
+        return text.splitlines()[-n:]
+    except Exception:
+        return []
+
+
 def _p5_from_embed_flag(led) -> dict[str, Any]:
-    """ops_progress view of P5. Truth = embed.running + live PID, not qnight_state.json."""
+    """ops_progress view of P5. Truth = embed.running + live PID, not qnight_state.json.
+
+    Doctor v1: observe-only. Probe fail => reason=probe_unknown (stall insecure).
+    rss_flat requires two working-set samples with gap >= 1s. Never os.kill.
+    """
     flag = led / "embed.running"
     base: dict[str, Any] = {"running": False, "job": "embed", "source": "embed.running"}
     if not flag.exists():
@@ -2838,7 +3144,12 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
     # Empty / unreadable / PID-less flag is live (fail-closed), matching embed slot.
     if pid is None:
         base["running"] = True
-        base["reason"] = "flag_present_no_pid"
+        if _p5_interactive_hold_active(led):
+            base["reason"] = "interactive_hold"
+            base["stall"] = False
+            base["interactive_hold"] = True
+        else:
+            base["reason"] = "flag_present_no_pid"
         return base
     alive = True
     try:
@@ -2850,8 +3161,90 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
         base["running"] = False
         base["reason"] = "dead_pid"
         return base
+    ident: dict[str, Any] = {}
+    try:
+        ident = _p5_pid_identity(pid) or {}
+    except Exception:
+        ident = {}
+    if ident.get("create_time") is not None:
+        base["pid_create_time"] = ident.get("create_time")
+    if ident.get("cmdline"):
+        base["pid_cmdline"] = str(ident.get("cmdline"))[:240]
+    bind = _p5_pid_bind_ok(ident, raw if isinstance(raw, dict) else None)
+    if bind is False:
+        base["running"] = True
+        base["reason"] = "probe_unknown"
+        base["stall"] = None
+        base["probe_ok"] = False
+        base["pid_bind"] = "mismatch"
+        return base
+    if bind is True:
+        base["pid_bind"] = "ok"
     base["running"] = True
+    if _p5_interactive_hold_active(led):
+        base["reason"] = "interactive_hold"
+        base["stall"] = False
+        base["interactive_hold"] = True
+        return base
     base["reason"] = "live_pid"
+    ws = None
+    wal: dict[str, Any] = {}
+    try:
+        ws = _p5_ws_mb(pid)
+        if ws is not None:
+            base["ws_mb"] = ws
+    except Exception:
+        ws = None
+    try:
+        wal = _p5_wal_probe() or {}
+        if wal:
+            base.update(wal)
+    except Exception:
+        wal = {}
+    wal_ok = isinstance(wal, dict) and "wal_present" in wal
+    ws_ok = isinstance(ws, (int, float))
+    wal_age = wal.get("wal_mtime_age") if wal_ok else None
+    wal_idle = isinstance(wal_age, (int, float)) and wal_age >= 120.0
+    rss_low = ws_ok and ws < 50.0
+    if rss_low and wal_idle:
+        base["reason"] = "select_stall"
+        base["stall"] = True
+    elif wal_idle and not rss_low and ws_ok:
+        base["reason"] = "wal_idle"
+        base["stall"] = True
+    elif rss_low and wal_ok and wal.get("wal_present") is False:
+        elapsed = base.get("elapsed_s")
+        if isinstance(elapsed, int) and elapsed >= 90:
+            ws2 = None
+            gap_s = 0.0
+            try:
+                ws2, gap_s = _p5_rss_second_sample(pid)
+            except Exception:
+                ws2, gap_s = None, 0.0
+            try:
+                gap_s = float(gap_s or 0.0)
+            except (TypeError, ValueError):
+                gap_s = 0.0
+            base["sample_gap_s"] = round(gap_s, 3)
+            if ws2 is not None:
+                base["ws_mb_2"] = ws2
+                if isinstance(ws, (int, float)) and isinstance(ws2, (int, float)):
+                    base["ws_delta_mb"] = round(float(ws2) - float(ws), 3)
+            if gap_s < _P5_RSS_FLAT_MIN_GAP_S:
+                base["reason"] = "probe_unknown"
+                base["stall"] = None
+                base["probe_ok"] = False
+            elif isinstance(ws2, (int, float)) and ws2 < 50.0:
+                base["reason"] = "rss_flat"
+                base["stall"] = True
+            else:
+                base["reason"] = "probe_unknown"
+                base["stall"] = None
+                base["probe_ok"] = False
+    elif not ws_ok or not wal_ok:
+        base["reason"] = "probe_unknown"
+        base["stall"] = None
+        base["probe_ok"] = False
     return base
 
 
@@ -2876,10 +3269,7 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             return None
     def tail(name, n=12):
-        try:
-            return (led / name).read_text(encoding="utf-8").splitlines()[-n:]
-        except Exception:
-            return []
+        return _tail_file_lines(led / name, n)
     out = {"ok": True, "result": "progress", "bm25": rj("bm25_progress.json"),
            "bm25_log": tail("bm25.log"), "qsleep": rj("qsleep_progress.json"), "qsleep_log": tail("qsleep.log")}
     out["metadata"] = rj("metadata_progress.json")

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "channel_weight_set": {
+    "schema": 1.15,
+    "fts": 1.0,
+    "hash_vector": 0.9,
+    "semantic": 1.0,
+    "sparse": 0.9
+  },
+  "rerank_model_version": "",
+  "negation_rules": {},
+  "zone_mapping": {}
+}

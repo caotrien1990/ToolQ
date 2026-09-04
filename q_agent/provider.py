@@ -250,15 +250,17 @@ class LTNAIClient:
     # value type is Any, not str. The payload is forwarded verbatim to upstream.
     def chat(self, model: str, messages: list[dict[str, Any]], *,
              max_tokens: int = 1024, temperature: float = 0.3,
-             timeout: float | None = None) -> ProviderResult:
-        res = self._request("POST", "/chat/completions", {
+             timeout: float | None = None,
+             reasoning_effort: str | None = "none") -> ProviderResult:
+        payload = {
             "model": model, "messages": messages,
             "max_tokens": max_tokens, "temperature": temperature,
-            # deepseek-v4-flash is a reasoning model; QNight/qsleep pipelines
-            # need direct JSON (no <think> prose that breaks P1/P2/P3 parsers).
-            # This is the single upstream chokepoint for every phase + probe.
-            "reasoning_effort": "none",
-        }, timeout)
+        }
+        # Default "none" keeps QNight/QSleep distill parsers stable. Ask/Query
+        # pass None to omit the field (grok-4.6-build rejects reasoning_effort=none).
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
+        res = self._request("POST", "/chat/completions", payload, timeout)
         if not res.ok:
             return res
         try:
@@ -269,8 +271,6 @@ class LTNAIClient:
             msg, content, finish = {}, "", None
         reasoning = ""
         if not content:
-            # reasoning-model fallback: budget exhausted inside the hidden
-            # think block leaves content empty but reasoning_content populated
             reasoning = (msg.get("reasoning_content") or "").strip()
             content = reasoning
         if not content:
@@ -283,10 +283,9 @@ class LTNAIClient:
                                     "raw_usage": res.data.get("usage")})
 
     def generation_probe(self, model: str, timeout: float = 30.0) -> ProviderResult:
-        # 512 gives reasoning models room to finish thinking AND answer; local
-        # Qwen answered with 8 but cloud reasoning models need the headroom.
         return self.chat(model, [{"role": "user", "content": "Reply with exactly one word: pong"}],
-                         max_tokens=512, temperature=0.0, timeout=timeout)
+                         max_tokens=512, temperature=0.0, timeout=timeout,
+                         reasoning_effort=None)
 
 
 class ProviderService:
@@ -589,7 +588,8 @@ class ProviderService:
     # Vision (2026-08-18): content may be typed-content list (image parts).
     def generate(self, messages: list[dict[str, Any]], *, max_tokens: int = 1024,
                  temperature: float = 0.3, target: str | None = None,
-                 requested_model: str | None = None) -> dict[str, Any]:
+                 requested_model: str | None = None,
+                 reasoning_effort: str | None = "none") -> dict[str, Any]:
         target = self._target(target)
         breaker = self._breaker(target)
         if not breaker.allow_request():
@@ -599,20 +599,40 @@ class ProviderService:
                               details=snap)
         cfg, _cs, _ss, _es, _ic, _is = self._effective(target)
         requested_model = (requested_model or "").strip()
+        use_model = requested_model or cfg.get("model") or ""
         if requested_model and requested_model != cfg.get("model"):
-            raise QAgentError(PROVIDER_MODEL_MISSING,
-                              f"requested model '{requested_model}' does not match "
-                              f"configured {target or 'default'} model '{cfg.get('model', '')}'")
+            # Ask/Query may pick any catalog model on the same LTNAI key.
+            # Reject only when the id is unknown (same contract as probe).
+            try:
+                catalog = self.list_models(target)
+            except QAgentError:
+                catalog = []
+            if requested_model not in (catalog or []):
+                raise QAgentError(PROVIDER_MODEL_MISSING,
+                                  f"requested model '{requested_model}' is not in live catalog "
+                                  f"(configured {target or 'default'} model '{cfg.get('model', '')}')")
         floor = int(cfg.get("min_completion_tokens", 512))
         max_tokens = max(int(max_tokens), floor)
         client = self._client(cfg, target=target)
-        res = client.chat(cfg["model"], messages, max_tokens=max_tokens, temperature=temperature)
+        res = client.chat(use_model, messages, max_tokens=max_tokens,
+                          temperature=temperature, reasoning_effort=reasoning_effort)
         self._record(res, target)
         res.raise_for_kind()
-        return {"content": res.data["content"], "model": cfg["model"],
+        return {"content": res.data["content"], "model": use_model,
                 "provider": "ltnai", "target": target or "default"}
 
-    def probe(self, target: str | None = None) -> dict[str, Any]:
+    def probe(self, target: str | None = None, *, base_url: str | None = None,
+              model: str | None = None,
+              submitted_key: str | None = None) -> dict[str, Any]:
+        # Candidate mode (2026-08-26): any of base_url/model/key present probes the
+        # FORM values pre-save; no persistence, no circuit mutation. Stored-config
+        # probes keep original breaker semantics below.
+        if any(str(v or "").strip() for v in (base_url, model, submitted_key)):
+            return self._probe_candidate(
+                target,
+                base_url=str(base_url or "").strip(),
+                model=str(model or "").strip(),
+                submitted_key=str(submitted_key or "").strip())
         target = self._target(target)
         breaker = self._breaker(target)
         if not breaker.try_begin_probe():
@@ -641,6 +661,43 @@ class ProviderService:
         except Exception as exc:
             breaker.end_probe(False, cb.TRANSIENT)
             raise QAgentError(PROVIDER_UNAVAILABLE, f"probe failed: {exc}") from exc
+
+    def _probe_candidate(self, target, *, base_url, model, submitted_key) -> dict[str, Any]:
+        """Probe un-persisted form values; never writes state, never moves breaker."""
+        cfg, _cs, _ss, eff_secret, _ic, _is = self._effective(self._target(target))
+        use_base = validate_base_url(base_url) if base_url else cfg.get("base_url", "")
+        use_model = model or cfg.get("model", "")
+        if not use_base:
+            raise QAgentError(CONFIG_INVALID, "base_url missing: form empty and none stored")
+        if submitted_key:
+            use_key = submitted_key
+        else:
+            meta = eff_secret.metadata()
+            if not meta["configured"] or not meta["decryptable"]:
+                raise QAgentError(SECRET_NOT_CONFIGURED,
+                                  "no usable stored key; paste one in the form")
+            use_key = eff_secret.unprotect()
+        client = LTNAIClient(use_base, use_key, transport=self.transport,
+                             timeout=float(cfg.get("probe_timeout_sec", 20)),
+                             max_retries=1, sleep=self._sleep)
+        models = client.list_models(timeout=float(cfg.get("probe_timeout_sec", 20)))
+        if not models.ok:
+            models.raise_for_kind()
+        if use_model not in (models.data or []):
+            suffix = "/" + use_model.lower()
+            close = [m for m in (models.data or [])
+                     if isinstance(m, str) and m.lower().endswith(suffix)]
+            raise QAgentError(PROVIDER_MODEL_MISSING,
+                              f"selected model '{use_model}' not in live catalog",
+                              details={"catalog_size": len(models.data or []),
+                                       "suffix_matches": close[:5]})
+        gen = client.generation_probe(use_model, timeout=float(cfg.get("probe_timeout_sec", 20)))
+        if not gen.ok:
+            gen.raise_for_kind()
+        return {"probed": True, "candidate": True,
+                "target": self._target(target) or "default",
+                "model": use_model, "base_url": use_base,
+                "catalog_size": len(models.data or [])}
 
     def list_models(self, target: str | None = None) -> list[str]:
         target = self._target(target)

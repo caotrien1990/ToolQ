@@ -297,11 +297,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 temperature = 0.3
 
             started = time.time()
-            # Per-request override lets a caller (e.g. the Ask panel) pick
-            # api/cli/model per query; QNight sends no header and uses the marker.
             hdr_backend = (self.headers.get("X-QGen-Backend") or "").strip().lower()
             hdr_model = (self.headers.get("X-QGen-Model") or "").strip()
             hdr_target = (self.headers.get("X-QGen-Target") or "").strip().lower()
+            hdr_reason = (self.headers.get("X-QGen-Reasoning") or "").strip().lower()
             if self.allow_cli and hdr_backend in ("api", "cli"):
                 backend = hdr_backend
             elif self.allow_cli and self.root:
@@ -315,10 +314,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                                timeout=240.0)
                 model_id = "commandcode/" + primary
             else:
+                # Ask/Query set X-QGen-Reasoning=1 ? omit reasoning_effort.
+                # QNight/QSleep (no header) keep default "none".
+                _re = None if hdr_reason in ("1", "true", "on") else "none"
                 gen = self.provider.generate(
                     clean_messages, max_tokens=max(1, min(max_tokens, 8192)),
                     temperature=temperature, target=hdr_target or None,
-                    requested_model=hdr_model or None)
+                    requested_model=hdr_model or None,
+                    reasoning_effort=_re)
                 content = gen["content"]
                 model_id = gen.get("model", "")
             self._send(200, {
