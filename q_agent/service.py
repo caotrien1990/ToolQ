@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import urllib.request
 from typing import Any, Callable
+from http.server import ThreadingHTTPServer
 
 from pathlib import Path
 
@@ -80,12 +81,12 @@ class QAgentService:
             root = Path(home).resolve().parent
             if (root / "qsleep").is_dir():
                 fallback = FallbackController(root)
-        self.fallback = fallback
+        self.fallback: FallbackController | None = fallback
         self.answer_service = AnswerService(self.provider, self.retrieval,
                                             fallback=self.fallback)
         # Compat shell (phase 4/6): off by default on staging; the cutover
         # runbook flips compat_proxy_enabled when q_agent takes over 8082.
-        self.compat = None
+        self.compat: Any = None
         if cfg.get("compat_proxy_enabled"):
             from .compat import CompatProxy
             self.compat = CompatProxy(_str_or(cfg.get("legacy_api_url"), "http://127.0.0.1:8082"))
@@ -93,8 +94,8 @@ class QAgentService:
         self.pipeline_paused = True   # phase 1: resident pipeline not yet enabled
         self.generation_paused = False
         self.preflight_report: dict[str, Any] = {}
-        self.gateway_server = None    # cloud-mode OpenAI gateway (owns 8088)
-        self.gen_gateway_server = None  # always-on generation gateway (8090)
+        self.gateway_server: ThreadingHTTPServer | None = None    # cloud-mode OpenAI gateway (owns 8088)
+        self.gen_gateway_server: ThreadingHTTPServer | None = None  # always-on generation gateway (8090)
 
     # ---- preflight (spec 5.3) -------------------------------------------
     def preflight(self) -> dict[str, Any]:

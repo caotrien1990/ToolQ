@@ -72,14 +72,17 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, fmt, *args):  # redacted, quiet server log
-        pass
+    def log_message(self, format: str, *args: Any) -> None:  # redacted, quiet server log
+        return
 
     def _proxy(self, method: str) -> None:
         """Compat shell: forward a legacy route verbatim (spec 14)."""
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length > 0 else None
-        status, headers, payload = self.service.compat.forward(
+        svc = self.service
+        if svc is None or svc.compat is None:
+            raise QAgentError("INTERNAL", "compat proxy not injected")
+        status, headers, payload = svc.compat.forward(
             method, self.path, dict(self.headers.items()), body)
         self.send_response(status)
         for key, value in headers.items():
@@ -139,6 +142,8 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
     # ---- routes (spec 13) --------------------------------------------------
     def _route(self, method: str, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         svc = self.service
+        if svc is None:
+            raise QAgentError("INTERNAL", "service not injected")
         if method == "GET" and path == "/api/v2/status":
             return 200, svc.status()
 
@@ -164,7 +169,11 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
             return 200, {"models": svc.provider.list_models(body.get("target"))}
 
         if method == "POST" and path == "/api/v2/provider/probe":
-            result = svc.provider.probe(body.get("target"))
+            result = svc.provider.probe(
+                body.get("target"),
+                base_url=body.get("base_url"),
+                model=body.get("model"),
+                submitted_key=body.get("key"))
             svc.preflight()
             return 200, result
 
@@ -305,7 +314,7 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
             # a failed enable lands back in state=off with a note.
             op_id = uuid.uuid4().hex[:12]
             threading.Thread(
-                target=lambda: _swallow(lambda: svc.fallback.enable(confirm=True)),
+                target=lambda fb=svc.fallback: _swallow(lambda: fb.enable(confirm=True)),
                 daemon=True, name=f"fallback-enable-{op_id}").start()
             return 202, {"operation": "fallback_enable", "operation_id": op_id,
                          "poll": "/api/v2/fallback/status"}
@@ -315,7 +324,7 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
                 raise QAgentError(NOT_IMPLEMENTED, "no fallback controller on this host")
             op_id = uuid.uuid4().hex[:12]
             threading.Thread(
-                target=lambda: _swallow(lambda: svc.fallback.disable()),
+                target=lambda fb=svc.fallback: _swallow(lambda: fb.disable()),
                 daemon=True, name=f"fallback-disable-{op_id}").start()
             return 202, {"operation": "fallback_disable", "operation_id": op_id,
                          "poll": "/api/v2/fallback/status"}
