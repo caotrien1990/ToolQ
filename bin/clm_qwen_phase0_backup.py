@@ -82,12 +82,24 @@ def quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+class _AutoCloseReadonly(sqlite3.Connection):
+    def __exit__(self, exc_type, exc, tb):  # type: ignore[override]
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def connect_readonly(db: Path) -> sqlite3.Connection:
-    uri = db.resolve().as_uri()
-    con = sqlite3.connect(f"{uri}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA query_only=ON")
-    return con
+    uri = db.resolve().as_uri() + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, factory=_AutoCloseReadonly)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        return con
+    except BaseException:
+        con.close()
+        raise
 
 
 def connect_rw(path: Path) -> sqlite3.Connection:

@@ -17,11 +17,25 @@ from .config import DB_PATH
 # phai set o TUNG writer - khong co cho nao set mot lan cho ca DB.
 _SYNC_MODE = "NORMAL"
 
-# Fix-IO 2026-08-28: cache_size = -512 means 512MB page cache (negative = KB units).
-# librarian.db ~5.14 GB on HDD D: -> default 2MB cache causes repeated disk reads for
-# cold/warm queries. 512MB keeps hot data in memory; safe even if DB shrinks (SQLite
-# just ignores excess cache). synchronous=NORMAL under WAL is already set above.
-_CACHE_SIZE = -512  # 512MB page cache
+# Fix-IO 2026-08-28 claimed cache_size=-512 = 512MB. Wrong unit: PRAGMA
+# cache_size=-N is N KiB, so -512 = 512 KiB (smaller than SQLite default
+# -2000 ≈ 2 MiB). 2026-09-05: raise to -8192 (8 MiB) — above default, still
+# tiny vs ThreadingHTTPServer × N readers. Do NOT jump to 64/256 MiB + mmap.
+_CACHE_SIZE = -8192  # 8 MiB page cache (negative = KiB)
+
+
+class _AutoCloseReadonly(sqlite3.Connection):
+    """Reader factory: ``with connect_readonly() as conn`` MUST close.
+
+    sqlite3.Connection.__exit__ only commit/rollback. Writers keep the stock
+    class so ``with conn:`` stays a transaction scope.
+    """
+
+    def __exit__(self, exc_type, exc, tb):  # type: ignore[override]
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
 
 
 def _retrieve_busy_timeout_ms() -> int:
@@ -32,26 +46,32 @@ def _retrieve_busy_timeout_ms() -> int:
         return 1500
 
 
+def _apply_writer_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Apply writer pragmas; close-then-raise on any failure (N-03)."""
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute(f"PRAGMA synchronous={_SYNC_MODE}")  # Fix-S: HDD fsync -> lock hold
+        conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")
+        # DB is long-lived WAL; this pragma is a no-op except for the first creator.
+        # Under a heavy concurrent writer (capture backlog after a reboot) even the
+        # no-op check can raise SQLITE_BUSY past busy_timeout and crash startup /
+        # every caller. Tolerate contention: a busy DB is already in WAL mode.
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as _exc:
+            if "lock" not in str(_exc).casefold() and "busy" not in str(_exc).casefold():
+                raise
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    # F021: one standardized busy_timeout for every writer (was 5s API vs 10s
-    # watcher vs 15s z2_ingest -> lock-contention churn on a single WAL).
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute(f"PRAGMA synchronous={_SYNC_MODE}")  # Fix-S: HDD fsync -> lock hold
-    conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")  # Fix-IO: 512MB page cache for HDD
-    # DB is long-lived WAL; this pragma is a no-op except for the first creator.
-    # Under a heavy concurrent writer (capture backlog after a reboot) even the
-    # no-op check can raise SQLITE_BUSY past busy_timeout and crash startup /
-    # every caller. Tolerate contention: a busy DB is already in WAL mode.
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError as _exc:
-        if "lock" not in str(_exc).casefold() and "busy" not in str(_exc).casefold():
-            raise
-    # F026: FKs are declared across the pipeline but SQLite defaults them OFF.
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    return _apply_writer_pragmas(conn)
 
 
 def connect_readonly() -> sqlite3.Connection:
@@ -60,30 +80,33 @@ def connect_readonly() -> sqlite3.Connection:
     Sets PRAGMA query_only so accidental writes fail loudly. Hot paths that must
     refresh the rule bridge still use connect(); use this for read-only helpers.
 
+    MUST be request-private; never cache or reuse across requests (P1-#12:
+    Connection.interrupt() is per-connection and would abort a sibling query).
+
+    Factory ``_AutoCloseReadonly`` so ``with connect_readonly() as conn`` closes
+    (stock sqlite3.Connection.__exit__ does not). try/finally close and
+    contextlib.closing remain correct (double-close is a no-op).
+
     2026-09-03 (HOLD-RETRIEVE): busy_timeout 30s sat outside CLM_QUERY_DEADLINE_MS
     and hung /pre_search 45s while P5 held the HDD WAL lock. Interactive reads
     fail open after CLM_RETRIEVE_BUSY_MS (default 1500). Writers keep 30s.
     """
-    uri = DB_PATH.resolve().as_posix()
+    uri = DB_PATH.resolve().as_uri() + "?mode=ro"
     busy_ms = _retrieve_busy_timeout_ms()
-    conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True, timeout=busy_ms / 1000.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=%d" % busy_ms)
-    conn.execute("PRAGMA query_only=ON")
-    conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")  # Fix-IO: 512MB page cache for HDD
-    return conn
+    conn = sqlite3.connect(
+        uri, uri=True, timeout=busy_ms / 1000.0, factory=_AutoCloseReadonly,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=%d" % busy_ms)
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _connect_db_path(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute(f"PRAGMA synchronous={_SYNC_MODE}")  # Fix-S
-    conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")  # Fix-IO: 512MB page cache for HDD
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError as _exc:
-        if "lock" not in str(_exc).casefold() and "busy" not in str(_exc).casefold():
-            raise
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+    return _apply_writer_pragmas(conn)

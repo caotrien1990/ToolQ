@@ -6,8 +6,10 @@
 # unknown names become Unknown/object, which then trips reportArgumentType on
 # int(x)/float(x) coercions and reportGeneralTypeIssues on member access. All
 # three rules are therefore disabled only for THIS file (HEAD had 145+14 such
-# errors before any 2026-08-07 edit). Other files remain fully type-checked
-# under the repo's standard mode; this commit changes zero runtime behaviour.
+# errors before any 2026-08-07 edit). KEEP the pragma: re-enabling
+# reportUndefinedVariable floods 145+ late-bind errors. Other files remain
+# fully type-checked under the repo's standard mode; this commit changes
+# zero runtime behaviour.
 """Read-only route handlers split from clm_librarian_api.
 
 These handlers intentionally late-bind globals from the active clm_librarian_api
@@ -24,31 +26,72 @@ import threading
 import time
 from typing import Any
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+
+def _hint_of(hit: Any) -> dict[str, Any]:
+    if not isinstance(hit, dict):
+        return {"id": None, "score": None, "subject": None, "source": None, "mood": None}
+    return {
+        "id": hit.get("id"),
+        "score": hit.get("score"),
+        "subject": hit.get("subject"),
+        "source": hit.get("source"),
+        "mood": hit.get("mood"),
+    }
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = str(os.environ.get(name, "1" if default else "0") or "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no", ""):
+        return False
+    return default
+
+
+def _bench_hit_id(hit: Any) -> int | None:
+    try:
+        return int(hit["id"])
+    except Exception:
+        return None
+
+
 _FEEDBACK_POOL = None
+_FEEDBACK_POOL_LOCK = threading.Lock()
+_FEEDBACK_MAX_PENDING = 32
+_FEEDBACK_PENDING = threading.BoundedSemaphore(_FEEDBACK_MAX_PENDING)
 
 
 def _feedback_pool():
     global _FEEDBACK_POOL
     if _FEEDBACK_POOL is None:
-        _FEEDBACK_POOL = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="retrieval-feedback"
-        )
+        with _FEEDBACK_POOL_LOCK:
+            if _FEEDBACK_POOL is None:
+                _FEEDBACK_POOL = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="retrieval-feedback"
+                )
     return _FEEDBACK_POOL
 
 
 def _active_api_module():
     for name in ("clm_librarian_api", "__main__"):
         mod = sys.modules.get(name)
-        if mod is not None and str(getattr(mod, "__file__", "")).replace("\\", "/").endswith("/clm_librarian_api.py"):
+        if mod is None:
+            continue
+        path = str(getattr(mod, "__file__", "") or "").replace("\\", "/")
+        if path.rsplit("/", 1)[-1] == "clm_librarian_api.py":
             return mod
     raise RuntimeError("active clm_librarian_api module is not loaded")
 
 
 def _bind_api_globals():
     mod = _active_api_module()
+    _local = set(globals())
     for key, value in vars(mod).items():
-        if key not in {"__name__", "__loader__", "__package__", "__spec__"}:
-            globals()[key] = value
+        if key.startswith("__") or key in _local:
+            continue
+        globals()[key] = value
     return mod
 
 
@@ -60,8 +103,17 @@ def _feedback_busy_timeout_ms() -> int:
 
 
 def _is_sqlite_busy(exc: BaseException) -> bool:
+    import sqlite3 as _sq
+    if not isinstance(exc, _sq.OperationalError):
+        return False
     msg = str(exc).casefold()
     return "locked" in msg or "busy" in msg
+
+
+def _live_deleted_at(alias: str = "") -> str:
+    """SQL fragment: row is live (deleted_at IS NULL). Cache + semantic share this."""
+    prefix = (alias + ".") if alias else ""
+    return "%sdeleted_at IS NULL" % prefix
 
 
 def _retrieve_lock_fail_open(exc: BaseException, *, start: float, extra: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -98,9 +150,14 @@ def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, e
         return [], "deadline_skipped"
     done = threading.Event()
     timed_out = threading.Event()
+    lock = threading.Lock()
 
     def _watchdog() -> None:
-        if not done.wait(timeout=max(0.15, leftover)):
+        if done.wait(timeout=max(0.15, leftover)):
+            return
+        with lock:
+            if done.is_set():
+                return
             timed_out.set()
             try:
                 conn.interrupt()
@@ -111,23 +168,23 @@ def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, e
     worker.start()
     try:
         value = fn(*args)
-    except Exception as exc:
-        done.set()
-        msg = str(exc).lower()
-        if timed_out.is_set() or "interrupt" in msg:
+    except Exception:
+        if timed_out.is_set():
             events.append({
                 "stage": stage_key, "action": "interrupted",
                 "budget_left_ms": 0.0,
             })
             return [], "deadline_interrupted"
         raise
-    done.set()
+    finally:
+        with lock:
+            done.set()
     if timed_out.is_set():
         events.append({
-            "stage": stage_key, "action": "interrupted",
+            "stage": stage_key, "action": "over_budget",
             "budget_left_ms": 0.0,
         })
-        return [], "deadline_interrupted"
+        return value, None
     return value, None
 
 
@@ -153,16 +210,24 @@ def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
         from .store import connect as _connect_rw
         _ts = _dt.now(_tz.utc).isoformat()
         _q = (query or "")[:1024]
-        _rows: list[tuple[int, int, int, int, str]] = []
+        _rows: list[tuple[int, int, str, int, int, str]] = []
         _chunk_ids: list[int] = []
         _seen_chunk: set[int] = set()
         for _h in hits:
-            _cid = int(_h.get("id") or 0)
+            try:
+                _cid = int(_h.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
             if not _cid or _cid in _seen_chunk:
                 continue
+            try:
+                _rank = int(_h.get("rank") or 0)
+            except (TypeError, ValueError):
+                _rank = 0
+            if not _rank:
+                _rank = len(_seen_chunk) + 1
             _seen_chunk.add(_cid)
             _chunk_ids.append(_cid)
-            _rank = int(_h.get("rank") or (_seen_chunk and len(_seen_chunk)) or 0)
             _used = 1 if _h.get("used") else 0
             _rows.append((0, _cid, _q, _rank, _used, _ts))  # point_id=0 placeholder
         if not _chunk_ids:
@@ -173,55 +238,71 @@ def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
                 _conn.execute("PRAGMA busy_timeout=%d" % _feedback_busy_timeout_ms())
             except Exception:
                 pass
-            _ph = ",".join("?" * len(_chunk_ids))
-            _mapping = {
-                int(r[0]): int(r[1])
-                for r in _conn.execute(
-                    f"SELECT id, point_id FROM rag_chunks WHERE id IN ({_ph}) AND deleted_at IS NULL",
-                    _chunk_ids,
-                ).fetchall()
-            }
-            _final_rows: list[tuple[int, str, int, int, str]] = []
-            _point_ids: set[int] = set()
-            for _i, _cid in enumerate(_chunk_ids):
-                _pid = _mapping.get(_cid)
-                if not _pid:
-                    continue
-                _point_ids.add(_pid)
-                _rank, _used, _ts2 = _rows[_i][3], _rows[_i][4], _rows[_i][5]
-                _final_rows.append((_pid, _q, _rank, _used, _ts2))
-            if _final_rows:
-                _conn.executemany(
-                    "INSERT INTO retrieval_log(point_id, query, rank, used, ts) VALUES(?,?,?,?,?)",
-                    _final_rows,
-                )
-            if _point_ids:
-                _pph = ",".join("?" * len(_point_ids))
-                _conn.execute(
-                    f"UPDATE distilled_points SET retrieval_hits = COALESCE(retrieval_hits,0)+1, "
-                    f"last_retrieved_at = ? WHERE id IN ({_pph}) AND COALESCE(deleted_at,'')=''",
-                    [_ts, *sorted(_point_ids)],
-                )
-                # Q-8 (2026-07-25): refresh posterior confidence for every
-                # point that was just served by retrieval. The base stays
-                # whatever the extractor assigned; this only nudges the
-                # score using observation/retrieval/authority/age signals.
+            # P1-#7 / R1-g: one IMMEDIATE txn so SELECT+INSERT+UPDATE+recompute
+            # cannot interleave with another writer. Request thread never waits
+            # (job is off-thread); busy → retrieval_feedback_busy + drop.
+            _conn.execute("BEGIN IMMEDIATE")
+            try:
+                _ph = ",".join("?" * len(_chunk_ids))
+                _mapping = {
+                    int(r[0]): int(r[1])
+                    for r in _conn.execute(
+                        f"SELECT id, point_id FROM rag_chunks WHERE id IN ({_ph}) AND deleted_at IS NULL",
+                        _chunk_ids,
+                    ).fetchall()
+                }
+                _final_rows: list[tuple[int, str, int, int, str]] = []
+                _point_ids: set[int] = set()
+                for _i, _cid in enumerate(_chunk_ids):
+                    _pid = _mapping.get(_cid)
+                    if not _pid:
+                        continue
+                    _point_ids.add(_pid)
+                    _rank, _used, _ts2 = _rows[_i][3], _rows[_i][4], _rows[_i][5]
+                    _final_rows.append((_pid, _q, _rank, _used, _ts2))
+                if _final_rows:
+                    _conn.executemany(
+                        "INSERT INTO retrieval_log(point_id, query, rank, used, ts) VALUES(?,?,?,?,?)",
+                        _final_rows,
+                    )
+                if _point_ids:
+                    _pph = ",".join("?" * len(_point_ids))
+                    _conn.execute(
+                        f"UPDATE distilled_points SET retrieval_hits = COALESCE(retrieval_hits,0)+1, "
+                        f"last_retrieved_at = ? WHERE id IN ({_pph}) AND deleted_at IS NULL",
+                        [_ts, *sorted(_point_ids)],
+                    )
+                    # Q-8 (2026-07-25): refresh posterior confidence for every
+                    # point that was just served by retrieval. The base stays
+                    # whatever the extractor assigned; this only nudges the
+                    # score using observation/retrieval/authority/age signals.
+                    try:
+                        from .posterior import recompute_confidence
+                        recompute_confidence(_conn, sorted(_point_ids), now_iso=_ts)
+                    except Exception:
+                        pass
+                _conn.commit()
+            except Exception:
                 try:
-                    from .posterior import recompute_confidence
-                    recompute_confidence(_conn, sorted(_point_ids), now_iso=_ts)
+                    _conn.rollback()
                 except Exception:
                     pass
-            _conn.commit()
+                raise
         finally:
             _conn.close()
     except Exception as exc:
-        if _is_sqlite_busy(exc):
-            return
+        try:
+            _log = globals().get("log_event")
+            kind = "retrieval_feedback_busy" if _is_sqlite_busy(exc) else "retrieval_feedback_error"
+            if callable(_log):
+                _log({"kind": kind, "error": repr(exc)[:300]})
+        except Exception:
+            pass
         return
 
 
 def _schedule_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
-    """Queue Q-5 logging off the request thread. Fail-open if the pool is full.
+    """Queue Q-5 logging off the request thread. Drop if the pool is busy.
 
     Handlers must not wait on the RW connect: P5 holds the WAL write-lock for
     tens of seconds on HDD. Tests that patch store.connect still drive
@@ -229,15 +310,29 @@ def _schedule_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None
     """
     if not hits:
         return
+    acquired = False
     try:
         snapshot = [dict(_h) for _h in hits]
         qcopy = str(query or "")
-        _feedback_pool().submit(_record_retrieval_feedback, snapshot, qcopy)
-    except Exception:
-        try:
-            _record_retrieval_feedback(hits, query)
-        except Exception:
+        if not _FEEDBACK_PENDING.acquire(blocking=False):
             return
+        acquired = True
+
+        def _job() -> None:
+            try:
+                _record_retrieval_feedback(snapshot, qcopy)
+            finally:
+                _FEEDBACK_PENDING.release()
+
+        _feedback_pool().submit(_job)
+        acquired = False
+    except Exception:
+        if acquired:
+            try:
+                _FEEDBACK_PENDING.release()
+            except Exception:
+                pass
+        return
 
 
 def _scoped_candidate_limit(
@@ -254,29 +349,16 @@ def _scoped_candidate_limit(
     a wider pool than the final result count: cutting every channel at top_k
     made a relevant rank-12 memory impossible for RRF/rerank to recover.
     """
-    if not (zones or subzones):
-        try:
-            configured = int(os.environ.get("CLM_QUERY_CANDIDATE_K", "50"))
-        except (TypeError, ValueError):
-            configured = 50
-        base_k = max(top_k, min(200, max(10, configured)))
-        # P1a candidate-depth gate (2026-08-10): deterministic re-bucket after
-        # the P0 pool fix showed B_rrf_cut = 11 misses where the gold chunk
-        # sat at mid-rank (~11-40) inside exactly one channel (usually sparse
-        # or hash_vector) and was evicted from rrf_fused because RRF k=60 +
-        # weighted fusion + top_k=candidate_k=50 filled the fused list with
-        # higher-ranked docs from the other channels before the gold's RRF
-        # score could place. CLM_CAND_DEPTH=1 doubles the per-channel and
-        # fused depth (50->100, still capped at 200) so a mid-rank gold can
-        # enter rrf_fused; the rerank pool bound (_RERANK_TOPN=30) and the
-        # served top_k are unchanged. Default "0" is byte-identical to P0.
-        if str(os.environ.get("CLM_CAND_DEPTH", "0") or "0").strip() not in ("", "0"):
-            base_k = min(200, base_k * 2)
-        return base_k
-    row = conn.execute(
-        "SELECT COUNT(*) FROM rag_chunks WHERE COALESCE(deleted_at, '') = ''"
-    ).fetchone()
-    return max(top_k, int((row or [0])[0] or 0))
+    try:
+        configured = int(os.environ.get("CLM_QUERY_CANDIDATE_K", "50"))
+    except (TypeError, ValueError):
+        configured = 50
+    base_k = max(top_k, min(200, max(10, configured)))
+    # P2-#7: scoped uses the same cap as unscoped. Zone starve is handled
+    # by filtering fused hits before the rerank-pool cut (P2-#1).
+    if _env_flag("CLM_CAND_DEPTH", False):
+        base_k = min(200, base_k * 2)
+    return base_k
 
 
 def _read_rerank_cache(
@@ -306,7 +388,7 @@ def _read_rerank_cache(
         cutoff = _dt.now(_tz.utc).timestamp() - ttl_hours * 3600.0
         rows = conn.execute(
             "SELECT c.chunk_id, c.rank, c.created_at FROM rerank_cache c "
-            "JOIN rag_chunks r ON r.id = c.chunk_id AND r.deleted_at IS NULL "
+            "JOIN rag_chunks r ON r.id = c.chunk_id AND " + _live_deleted_at("r") + " "
             "WHERE c.query_sha256 = ?",
             (qid,),
         ).fetchall()
@@ -316,9 +398,12 @@ def _read_rerank_cache(
                 cid = int(chunk_id)
                 if cid not in cand_ids:
                     continue
-                # created_at is ISO-8601 with tz (P3 writes datetime.now(timezone.utc).isoformat())
-                # so string comparison against the cutoff ISO is safe.
-                ts = _dt.fromisoformat(str(created_at)).timestamp()
+                # created_at is ISO-8601; naive values are treated as UTC
+                # so TTL compare matches P3 writer (datetime.now(timezone.utc)).
+                _created = _dt.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                if _created.tzinfo is None:
+                    _created = _created.replace(tzinfo=_tz.utc)
+                ts = _created.timestamp()
                 if ts < cutoff:
                     continue
                 valid[cid] = int(rank)
@@ -423,7 +508,7 @@ def _hybrid_retrieve(
     # slightly-helpful (+1.4pt @5 vs raw-only), so the audit's "expansion hurts" did
     # not generalize here. Set CLM_QUERY_EXPAND=0 to force the raw query only.
     branches = [("raw", query, 1.0)]
-    if os.environ.get("CLM_QUERY_EXPAND", "1") == "1":
+    if _env_flag("CLM_QUERY_EXPAND", True):
         try:
             from clm_query_expand import build_search_branches
             branches = build_search_branches(query) or branches
@@ -472,8 +557,9 @@ def _hybrid_retrieve(
             trace["channels"][stage_key] = len(channel_hits)
             if trace["bench"] is not None:
                 trace["bench"]["channel_candidates"][stage_key] = [
-                    {"id": int(h["id"]), "score": h.get("score")}
+                    {"id": _bid, "score": h.get("score")}
                     for h in channel_hits
+                    if (_bid := _bench_hit_id(h)) is not None
                 ]
             hit_lists.append(channel_hits)
             weights.append(branch_weight * channel_weights[channel_name])
@@ -496,8 +582,9 @@ def _hybrid_retrieve(
         trace["channels"][stage_key] = len(semantic_hits)
         if trace["bench"] is not None:
             trace["bench"]["channel_candidates"][stage_key] = [
-                {"id": int(h["id"]), "score": h.get("score")}
+                {"id": _bid, "score": h.get("score")}
                 for h in semantic_hits
+                if (_bid := _bench_hit_id(h)) is not None
             ]
         if semantic_error:
             trace["semantic_errors"].append({
@@ -508,7 +595,7 @@ def _hybrid_retrieve(
         weights.append(branch_weight * channel_weights["semantic"])
         labels.append(stage_key)
 
-        if os.environ.get("CLM_SPARSE", "1") == "1":
+        if _env_flag("CLM_SPARSE", True):
             stage_start = time.perf_counter()
             stage_key = f"{branch_name}.sparse"
             sp_out, sp_deadline = _run_channel_bounded(
@@ -524,8 +611,9 @@ def _hybrid_retrieve(
             trace["channels"][stage_key] = len(sparse_hits)
             if trace["bench"] is not None:
                 trace["bench"]["channel_candidates"][stage_key] = [
-                    {"id": int(h["id"]), "score": h.get("score")}
+                    {"id": _bid, "score": h.get("score")}
                     for h in sparse_hits
+                    if (_bid := _bench_hit_id(h)) is not None
                 ]
             if sparse_error:
                 trace["sparse_errors"].append({
@@ -555,8 +643,17 @@ def _hybrid_retrieve(
         )
         hits = merge_hits(*hit_lists, top_k=candidate_k)
     if trace["bench"] is not None:
-        trace["bench"]["rrf_fused"] = [int(h["id"]) for h in hits]
+        trace["bench"]["rrf_fused"] = [
+            _bid for h in hits if (_bid := _bench_hit_id(h)) is not None
+        ]
     if hits:
+        if zones or subzones:
+            zone_start = time.perf_counter()
+            hits = filter_hits_by_zone(conn, hits, zones, subzones)
+            trace["stage_ms"]["zone_filter"] = round(
+                (time.perf_counter() - zone_start) * 1000, 3
+            )
+            trace["zone_filter_pre_pool"] = True
         # P1b Lever A pool-size gate (2026-08-10): P1a lifted recall to 0.726
         # but re-bucket showed C_pool_cutoff=12 deterministic misses where the
         # gold sat at rrf_fused rank 31-88 and was cut by the pool-30 bound.
@@ -568,7 +665,10 @@ def _hybrid_retrieve(
             _pool_size_cfg = int(str(os.environ.get("CLM_POOL_SIZE", "30") or "30").strip())
         except (TypeError, ValueError):
             _pool_size_cfg = 30
-        _RERANK_TOPN = _pool_size_cfg if _pool_size_cfg in (30, 50) else 30
+        _cfg_pool = _pool_size_cfg if _pool_size_cfg in (30, 50) else 30
+        # R1-h / P2-#4: never cut the rerank pool below served top_k.
+        # Default live (top_k 1–10, pool 30/50) is byte-identical.
+        _RERANK_TOPN = max(int(top_k or 0), _cfg_pool)
         # P0 pool-mode gate (2026-08-10): re-bucket of 73 deterministic misses
         # showed C_pool_cutoff 41/56% — gold was inside rrf_fused but was evicted
         # from the rerank pool because the pool was built in channel baseline
@@ -666,7 +766,7 @@ def _hybrid_retrieve(
         else:
             _cand = list(_baseline_pool)
             _sparse_ids = set()
-            if os.environ.get("CLM_SPARSE", "1") == "1":
+            if _env_flag("CLM_SPARSE", True):
                 _sparse_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
                 _sparse_retrieved = 0
                 for _li, _label in enumerate(labels):
@@ -711,9 +811,11 @@ def _hybrid_retrieve(
         if not _cand:
             _cand = hits[:_RERANK_TOPN]
         if trace["bench"] is not None:
-            trace["bench"]["rerank_input"] = [int(h["id"]) for h in _cand]
+            trace["bench"]["rerank_input"] = [
+                _bid for h in _cand if (_bid := _bench_hit_id(h)) is not None
+            ]
             trace["bench"]["pre_rerank_top5"] = [
-                int(h["id"]) for h in _cand[:5]
+                _bid for h in _cand[:5] if (_bid := _bench_hit_id(h)) is not None
             ]
         # Online reranker (fail-open): on success the reranked pool BECOMES the
         # candidate list so finalize ranks it; if the service is down rerank()
@@ -725,8 +827,7 @@ def _hybrid_retrieve(
         # timeout and pile threads up in this API. CLM_RERANK_DISABLED=1 skips it
         # entirely and serves the RRF-fused order, which keeps retrieval alive
         # (at some MRR cost) while the reranker is recovered out of band.
-        _rerank_disabled = str(os.environ.get("CLM_RERANK_DISABLED", "0")
-                               or "0").strip().lower() in ("1", "true", "on", "yes")
+        _rerank_disabled = _env_flag("CLM_RERANK_DISABLED", False)
         try:
             if _rerank_disabled:
                 # Skip only the reranker network call; the RRF-fused order in
@@ -735,7 +836,7 @@ def _hybrid_retrieve(
                 raise _RerankDisabled()
             from clm_lib.rerank import rerank as _online_rerank
             _cand_ids = {int(h["id"]) for h in _cand}
-            _min_cache = min(top_k, len(_cand))
+            _min_cache = max(1, len(_cand_ids))
             _cached_ranks, _cache_src = _read_rerank_cache(
                 conn, query, _cand_ids, _min_cache,
             )
@@ -827,6 +928,7 @@ def _hybrid_retrieve(
                     trace["bench"]["post_rerank_top5"] = (
                         trace["bench"]["rerank_output"][:5]
                     )
+                _cand = [dict(h) for h in _cand]
                 for _pos, (_oi, _sc) in enumerate(_ranked):
                     if 0 <= _oi < len(_cand):
                         _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
@@ -845,7 +947,7 @@ def _hybrid_retrieve(
                 # cutoff without demoting candidates the reranker correctly
                 # placed at rank 1-5 (E protection). Default "0" is
                 # byte-identical to P1a. Served top_k is unchanged.
-                if str(os.environ.get("CLM_RERANK_BORDER", "0") or "0").strip() not in ("", "0"):
+                if _env_flag("CLM_RERANK_BORDER", False):
                     _border_boosted = 0
                     for _pi, _cand_hit in enumerate(_cand):
                         _rrf_rank = _pi + 1  # 1-based pool (rrf_fused) rank
@@ -916,11 +1018,12 @@ def _hybrid_retrieve(
                 _h["assist_score"] = _asc.get(int(_h["id"]))
         except Exception:
             pass
-        zone_start = time.perf_counter()
-        hits = filter_hits_by_zone(conn, hits, zones, subzones)
-        trace["stage_ms"]["zone_filter"] = round(
-            (time.perf_counter() - zone_start) * 1000, 3
-        )
+        if not trace.get("zone_filter_pre_pool"):
+            zone_start = time.perf_counter()
+            hits = filter_hits_by_zone(conn, hits, zones, subzones)
+            trace["stage_ms"]["zone_filter"] = round(
+                (time.perf_counter() - zone_start) * 1000, 3
+            )
         # CD-P0-A containment (2026-08-11): retrieval_class filter, feature-
         # gated OFF by default. When CODE_MEMORY_FILTER_ENABLED=0 (default)
         # this block is skipped entirely and the hit list that reaches
@@ -933,7 +1036,7 @@ def _hybrid_retrieve(
         #     are dropped (no code intent detected). The "conversation" intent
         #     is reachable ONLY via an explicit conversational signal; it is
         #     never the default for an unmatched non-empty query.
-        #   * query intent "code"          -> keep "code" / "mixed" / "doc".
+        #   * query intent "code"          -> keep "code" / "mixed" / "documentation".
         #   * query intent "documentation" -> keep "documentation" / "mixed".
         #   * query intent "mixed" / unset -> keep everything (no filtering).
         #   * legacy rows (retrieval_class='legacy' or NULL) are ALWAYS kept
@@ -947,10 +1050,7 @@ def _hybrid_retrieve(
         # Read the env var directly here; only import code_classifier inside
         # the enabled branch, and let any ImportError propagate (fail loud,
         # per repo convention) rather than silently degrading to "off".
-        _rc_filter_env = str(
-            os.environ.get("CODE_MEMORY_FILTER_ENABLED", "0") or "0"
-        ).strip().lower()
-        if _rc_filter_env in ("1", "true", "on", "yes"):
+        if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
             # Import inside the enabled branch only. An ImportError here is a
             # real misconfiguration (filter enabled but helper missing) and
             # MUST propagate — silently degrading to "off" would mask it.
@@ -1094,6 +1194,12 @@ def _hybrid_retrieve(
             trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
                 1 for _h in hits if int(_h["id"]) in _sparse_ids
             )
+    if "reranker" not in trace:
+        trace["reranker"] = {
+            "applied": False,
+            "source": "skipped",
+            "reason": "empty_hits",
+        }
     return hits
 
 def _semantic_hits(
@@ -1121,9 +1227,9 @@ def _semantic_hits(
                 "FROM rag_chunks r "
                 "JOIN distilled_points dp ON dp.id = r.point_id "
                 "JOIN raw_turns rt ON rt.id = r.raw_turn_id "
-                "LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND v.deleted_at IS NULL "
+                "LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND " + _live_deleted_at("v") + " "
                 "WHERE r.id IN (" + placeholders + ") "
-                "AND r.deleted_at IS NULL AND dp.deleted_at IS NULL AND rt.deleted_at IS NULL",
+                "AND " + _live_deleted_at("r") + " AND " + _live_deleted_at("dp") + " AND " + _live_deleted_at("rt"),
                 batch,
             ).fetchall():
                 enriched[int(row["id"])] = row
@@ -1268,6 +1374,23 @@ def _finalize_hit_ranking(
 ) -> list[dict[str, Any]]:
     """Apply literal boosts and keep one raw turn from flooding the answer."""
     phrases, identifiers = _literal_anchors(query)
+    try:
+        _rec_max = float(os.environ.get("CLM_RECENCY_BOOST", "0.02") or 0.02)
+    except (TypeError, ValueError):
+        _rec_max = 0.02
+    try:
+        _hl = float(os.environ.get("CLM_RECENCY_HALFLIFE_DAYS", "30") or 30)
+    except (TypeError, ValueError):
+        _hl = 30.0
+    _hl = _hl if _hl > 0 else 30.0
+    from datetime import datetime as _rdt
+
+    def _priority_of(hit: dict[str, Any]) -> int:
+        try:
+            return int(hit.get("priority") or 1)
+        except (TypeError, ValueError):
+            return 1
+
     for hit in hits:
         haystack = " ".join(
             str(hit.get(key) or "")
@@ -1294,23 +1417,13 @@ def _finalize_hit_ranking(
         # a genuinely more relevant older memory. Tunable via CLM_RECENCY_BOOST
         # (max, default 0.02) and CLM_RECENCY_HALFLIFE_DAYS (default 30); set the
         # max to 0 to disable.
-        try:
-            _rec_max = float(os.environ.get("CLM_RECENCY_BOOST", "0.02") or 0.02)
-        except (TypeError, ValueError):
-            _rec_max = 0.02
         if _rec_max > 0:
             _ca = hit.get("created_at")
             if _ca:
                 try:
-                    from datetime import datetime as _rdt
                     _age_days = max(0.0, (time.time() - _rdt.fromisoformat(str(_ca)).timestamp()) / 86400.0)
-                    try:
-                        _hl = float(os.environ.get("CLM_RECENCY_HALFLIFE_DAYS", "30") or 30)
-                    except (TypeError, ValueError):
-                        _hl = 30.0
-                    _hl = _hl if _hl > 0 else 30.0
                     rank_score += _rec_max * (0.5 ** (_age_days / _hl))
-                except (ValueError, OverflowError, OSError):
+                except (ValueError, OverflowError, OSError, TypeError):
                     pass
         hit["literal_phrase_matches"] = phrase_hits
         hit["identifier_matches"] = identifier_hits
@@ -1319,7 +1432,7 @@ def _finalize_hit_ranking(
         key=lambda hit: (
             float(hit.get("ranking_score") or 0.0),
             float(hit.get("rrf_score") or 0.0),
-            int(hit.get("priority") or 1),
+            _priority_of(hit),
         ),
         reverse=True,
     )
@@ -1482,7 +1595,6 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()[0])
         else:
             with_vector = 0
-        distilled_live = counts["distilled_points"]
         raw_with_distilled = int(conn.execute(
             "SELECT COUNT(DISTINCT rt.id) FROM raw_turns rt JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
             "WHERE %s AND %s" % (live_where("raw_turns", "rt"), live_where("distilled_points", "dp"))
@@ -1616,7 +1728,7 @@ def handle_health() -> dict[str, Any]:
     error = None
     if ok:
         try:
-            with connect_readonly() as conn:
+            with closing(connect_readonly()) as conn:
                 conn.execute("SELECT 1").fetchone()
         except Exception as exc:
             ok = False
@@ -1714,9 +1826,12 @@ def handle_help() -> dict[str, Any]:
 def handle_filter_preview(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     start = time.perf_counter()
-    limit = clamp_int(body.get("limit") or body.get("top_k"), 10, 1, 50)
+    _lim = body.get("limit")
+    if _lim is None:
+        _lim = body.get("top_k")
+    limit = clamp_int(_lim, 10, 1, 50)
     try:
-        with connect_readonly() as conn:
+        with closing(connect_readonly()) as conn:
             targets, raw_ids, query = resolve_filter_targets(conn, body)
             counts = {t: len(v) for t, v in targets.items()}
             samples = _preview_samples(conn, targets, limit)
@@ -1751,7 +1866,7 @@ def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str
         return response
     compact = []
     for h in (response.get("hits") or []):
-        sc = h.get("snippet_clean") or {}
+        sc = h.get("snippet_clean") if isinstance(h.get("snippet_clean"), dict) else {}
         # P0 surface (2026-07-14): CA primary text = dialog point, not path wrapper.
         primary = (
             h.get("primary_text")
@@ -1774,18 +1889,22 @@ def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str
             slim[key] = response[key]
     return slim
 
+def _parse_search_scope(body: dict[str, Any], max_top_k: int):
+    """Shared top_k/limit + zone parse. Keep both public handlers."""
+    _tk = body.get("top_k")
+    if _tk is None:
+        _tk = body.get("limit")
+    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, max_top_k)
+    zones = requested_zones(body)
+    subzones = requested_subzones(body, zones)
+    return top_k, zones, subzones
 def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     start = time.perf_counter()
     # limit=0 fix (2026-07-12 stress-test): see handle_query — accept `limit` alias,
     # treat explicit 0 as clamp-to-min rather than default.
-    _tk = body.get("top_k")
-    if _tk is None:
-        _tk = body.get("limit")
-    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 32)
-    zones = requested_zones(body)
     try:
-        subzones = requested_subzones(body, zones)
+        top_k, zones, subzones = _parse_search_scope(body, 32)
     except InvalidSubzone as exc:
         return {
             "ok": False,
@@ -1823,6 +1942,7 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             "memory_ids": [],
             "auto_queried": False,
             "hits": [],
+            "hit_gate": evaluate_hit_gate([]),
             "chunks_checked": len(chunks),
             "gatekeeper": gatekeeper,
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
@@ -1830,13 +1950,44 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
         log_event({"kind": "pre_search", "result": "no", "reason": reason, "agent_id": body.get("agent_id"), "hits": 0, "gatekeeper": gatekeeper})
         return _apply_ca_format(body, response)
     try:
-        with connect_readonly() as conn:
+        retrieval_trace: dict[str, Any] = {
+            "candidate_k": 0,
+            "final_top_k": top_k,
+            "channels": {},
+            "stage_ms": {},
+            "semantic_errors": [],
+            "deadline_events": [],
+        }
+        with closing(connect_readonly()) as conn:
             candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            retrieval_trace["candidate_k"] = candidate_k
             if query_is_latest_responses(query):
+                retrieval_trace["mode"] = "latest_responses"
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+            elif body.get("fts_only") and callable(globals().get("fts_query")):
+                # Cheap fallback: 4s cap so FTS cannot add a second hybrid wall.
+                retrieval_trace["mode"] = "fts_only"
+                _fts_budget_ms = 4000
+                retrieval_trace["query_budget_ms"] = _fts_budget_ms
+                _t_fts = time.perf_counter()
+                hits, _fts_deadline = run_channel_bounded(
+                    conn, _fts_budget_ms / 1000.0, "fts_only",
+                    fts_query, conn, query, candidate_k,
+                    events=retrieval_trace["deadline_events"],
+                )
+                if not isinstance(hits, list):
+                    hits = []
+                if _fts_deadline:
+                    retrieval_trace["fts_deadline"] = _fts_deadline
+                if (zones or subzones) and hits:
+                    hits = filter_hits_by_zone(conn, hits, zones, subzones)
+                if hits:
+                    hits = hits[:top_k]
+                retrieval_trace.setdefault("stage_ms", {})["fts_only"] = round(
+                    (time.perf_counter() - _t_fts) * 1000, 3)
             else:
                 hits = _hybrid_retrieve(
-                    conn, query, top_k, zones, subzones, candidate_k
+                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
                 )
             # Q-4 (2026-07-12): pre_search hits carry the same enrichment
             # contract as /query (snippet_clean, source_friendly, zone, ts).
@@ -1868,16 +2019,8 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             "graph_used": graph_meta["graph_used"],
             "graph_degraded_reason": graph_meta["graph_degraded_reason"],
             "graph_hits": graph_meta["graph_hits"],
-            "hints": [
-                {
-                    "id": hit["id"],
-                    "score": hit["score"],
-                    "subject": hit["subject"],
-                    "source": hit["source"],
-                    "mood": hit["mood"],
-                }
-                for hit in hits
-            ],
+            "retrieval_trace": retrieval_trace,
+            "hints": [_hint_of(hit) for hit in hits],
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
         log_event({"kind": "pre_search", "result": result, "agent_id": body.get("agent_id"), "hits": len(hits), "gatekeeper": gatekeeper})
@@ -1914,13 +2057,8 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
     # limit=0 fix (2026-07-12 stress-test): honor `limit` as an alias for `top_k`
     # and distinguish "not provided" (None -> default) from an explicit 0 (clamps to
     # the min of 1, instead of silently falling through to the default).
-    _tk = body.get("top_k")
-    if _tk is None:
-        _tk = body.get("limit")
-    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, 10)
-    zones = requested_zones(body)
     try:
-        subzones = requested_subzones(body, zones)
+        top_k, zones, subzones = _parse_search_scope(body, 10)
     except InvalidSubzone as exc:
         return {
             "ok": False,
@@ -1931,7 +2069,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
     try:
-        with connect_readonly() as conn:
+        with closing(connect_readonly()) as conn:
             candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
             retrieval_trace: dict[str, Any] = {
                 "candidate_k": candidate_k,
@@ -1974,16 +2112,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             "graph_degraded_reason": graph_meta["graph_degraded_reason"],
             "graph_hits": graph_meta["graph_hits"],
             "retrieval_trace": retrieval_trace,
-            "hints": [
-                {
-                    "id": hit["id"],
-                    "score": hit["score"],
-                    "subject": hit["subject"],
-                    "source": hit["source"],
-                    "mood": hit["mood"],
-                }
-                for hit in hits
-            ],
+            "hints": [_hint_of(hit) for hit in hits],
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
         if graph_meta["graph_hits"]:
@@ -2026,21 +2155,35 @@ def handle_machine_cluster_report(body: dict[str, Any]) -> dict[str, Any]:
     start = time.perf_counter()
     raw_ids = normalize_ints(body.get("raw_ids") or body.get("raw_turn_ids") or body.get("raw_id") or body.get("raw_turn_id"))
     query = clean_space(body.get("query") or body.get("q") or "")
-    limit = clamp_int(body.get("limit") or body.get("top_k"), 10, 1, 50)
+    _lim = body.get("limit")
+    if _lim is None:
+        _lim = body.get("top_k")
+    limit = clamp_int(_lim, 10, 1, 50)
     recent_n = clamp_int(body.get("recent_n"), 0, 0, 100)
     zone = clean_space(body.get("zone") or "").upper() or None
     if recent_n and not raw_ids:
-        with connect_readonly() as _rc:
+        with closing(connect_readonly()) as _rc:
             raw_ids = [int(r[0]) for r in _rc.execute(
                 "SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')='' ORDER BY id DESC LIMIT ?",
                 (recent_n,)).fetchall()]
     if not raw_ids and not query:
+        if recent_n:
+            return {
+                "ok": True,
+                "result": "machine_cluster_report",
+                "raw_ids": [],
+                "warnings": ["recent_n produced no live raw_turns"],
+                "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                "candidate_only": True,
+                "read_only": True,
+                "schema_issues": [],
+            }
         raise ValueError("missing required field: raw_ids/raw_turn_ids or query/q")
     try:
         ensure_bin_path()
         from clm_machine_cluster_report import build_report
 
-        with connect_readonly() as conn:
+        with closing(connect_readonly()) as conn:
             report = build_report(
                 conn,
                 cluster_id=clean_space(body.get("cluster_id") or "") or None,
@@ -2088,12 +2231,13 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
         t = _re.sub(r"```.*?```", " ", t, flags=_re.S)       # code blocks
         t = _re.sub(r"`[^`]*`", " ", t)                       # inline code
         t = _re.sub(r"https?://\S+", " ", t)                  # urls
-        t = _re.sub(r"[#*_>|~\[\]{}=-]{1,}", " ", t)          # md tokens/rulers
+        t = _re.sub(r"[#*|>~\[\]{}]{1,}", " ", t)             # md tokens
+        t = _re.sub(r"[=-]{3,}", " ", t)                      # md rulers
         t = " ".join(t.split())
         return t[:n]
 
     try:
-        with connect_readonly() as conn:
+        with closing(connect_readonly()) as conn:
             raw_rows = []
             if query:
                 match = '"' + query.replace('"', '""') + '"'
@@ -2112,6 +2256,14 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                 sql += "ORDER BY rt.id DESC LIMIT ?"
                 params.append(limit)
                 raw_rows = conn.execute(sql, params).fetchall()
+            if query and not raw_rows:
+                max_raw = conn.execute(
+                    "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
+                return {"ok": True, "nodes": [], "links": [],
+                        "counts": {"raw": 0, "dp": 0, "rc": 0},
+                        "max_raw_id": int(max_raw), "zone": zone or None,
+                        "query": query, "reason": "no_match",
+                        "elapsed_ms": int((time.perf_counter() - start) * 1000)}
             if not raw_rows:
                 # default view: PREFER turns that already have distilled
                 # knowledge — a graph of structure, not a star of raw backlog
@@ -2276,6 +2428,35 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
 
 
+def _ask_fields(planned: dict[str, Any], result: str) -> dict[str, Any]:
+    """Ask diagnostic fields. Quality is not coverage %."""
+    pre = planned.get("pre") or {}
+    tr = pre.get("retrieval_trace") or {}
+    hits = planned.get("hits") or []
+    graph_hits = planned.get("graph_hits") or []
+    hit_count = len(hits) + len(graph_hits)
+    gate = pre.get("hit_gate") or {}
+    if result == "no_context":
+        gate_reason = gate.get("reason_code") or "no_hits"
+    elif planned.get("fallback_used"):
+        gate_reason = "fts_fallback"
+    else:
+        gate_reason = gate.get("reason_code") or "accepted"
+    out = {
+        "hit_count": hit_count,
+        "gate_reason": gate_reason,
+        "query_budget_ms": tr.get("query_budget_ms"),
+        "fallback_used": bool(planned.get("fallback_used")),
+        "ask_quality": {
+            "result": result,
+            "hit_count": hit_count,
+            "fallback_used": bool(planned.get("fallback_used")),
+            "plan_source": planned.get("plan_source"),
+        },
+    }
+    if tr.get("retrieve_stage") is not None:
+        out["retrieve_stage"] = tr.get("retrieve_stage")
+    return out
 def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
     """Retrieval + context build cho Ask streaming (local SSE).
 
@@ -2309,7 +2490,8 @@ def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "result": "no_context", "question": question, "sources": [],
                 "note": "Không tìm thấy context liên quan trong memory - thử câu hỏi khác hoặc bỏ filter zone.",
                 "plan": planned.get("plan"),
-                "plan_source": planned.get("plan_source")}
+                "plan_source": planned.get("plan_source"),
+                **_ask_fields(planned, "no_context")}
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
                   "được cung cấp - không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
                   "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
@@ -2320,7 +2502,8 @@ def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
             "model_target": clean_space(body.get("model_target") or "qnight").lower(),
             "graph_status": (pre or {}).get("graph_status"),
             "plan": planned.get("plan"),
-            "plan_source": planned.get("plan_source")}
+            "plan_source": planned.get("plan_source"),
+            **_ask_fields(planned, "prepared")}
 
 
 def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
@@ -2335,6 +2518,17 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     if not question:
         return {"ok": False, "result": "error", "error": "question required",
                 "error_name": "MissingField"}
+    model_target = clean_space(body.get("model_target") or body.get("target") or "qnight").lower()
+    if model_target not in ("qnight", "qsleep"):
+        return {"ok": False, "result": "error", "error_name": "ASK_TARGET_INVALID",
+                "error": "model_target must be qnight or qsleep"}
+    backend = clean_space(body.get("backend") or "auto").lower()
+    if backend == "commandcode":
+        backend = "cli"
+    if backend not in ("auto", "local", "api", "cli"):
+        return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
+                "error": "backend must be auto, local, api, or cli",
+                "model_target": model_target}
     from clm_lib.ask_planner import run_planned_retrieval
     planned = run_planned_retrieval(
         question, body,
@@ -2364,7 +2558,8 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                 "note": "Không tìm thấy context liên quan trong memory — thử câu hỏi khác hoặc bỏ filter zone.",
                 "plan": planned.get("plan"),
                 "plan_source": planned.get("plan_source"),
-                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+                "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                **_ask_fields(planned, "no_context")}
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
                   "được cung cấp — không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
                   "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
@@ -2386,14 +2581,12 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     if isinstance(_imgs_raw, list):
         for _u in _imgs_raw[:_ASK_MAX_IMAGES]:
             _u = str(_u or "").strip()
-            if _u.startswith(("data:image/", "http://", "https://")):
-                image_urls.append(_u)
-    # Ask is always Librarian retrieval first; inference then follows one explicit
-    # pipeline slot. The selected QNight/QSleep slot owns backend, model, and API key.
-    model_target = clean_space(body.get("model_target") or body.get("target") or "qnight").lower()
-    if model_target not in ("qnight", "qsleep"):
-        return {"ok": False, "result": "error", "error_name": "ASK_TARGET_INVALID",
-                "error": "model_target must be qnight or qsleep"}
+            if not _u.startswith(("data:image/", "http://", "https://")):
+                continue
+            if _u.startswith("data:image/") and len(_u) > 1_500_000:
+                continue
+            image_urls.append(_u)
+    # model_target / backend already validated before retrieval (M-08 d).
     try:
         _slot_name = "qsleep_backend.json" if model_target == "qsleep" else "qnight_backend.json"
         _slot = json.loads((HOME / "qsleep" / "ledger" / _slot_name).read_text(encoding="utf-8"))
@@ -2403,13 +2596,6 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         _slot = {}
     slot_backend = clean_space(_slot.get("backend") or "").lower()
     slot_model = clean_space(_slot.get("model") or "")
-    backend = clean_space(body.get("backend") or "auto").lower()
-    if backend == "commandcode":
-        backend = "cli"
-    if backend not in ("auto", "local", "api", "cli"):
-        return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
-                "error": "backend must be auto, local, api, or cli",
-                "model_target": model_target}
     _ask_model_id = clean_space(body.get("model_id") or body.get("ask_model") or "")
     # Doc model-id da luu tu ledger ask_pref.json (UI/CA nap truoc, tu luu lan cuoi).
     _pref_api = ""; _pref_cli = ""
@@ -2427,6 +2613,13 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "result": "error", "error_name": "ASK_MODEL_NOT_CONFIGURED",
                     "error": "%s chua co model (nap o tab Nha cung cap Cloud hoac gui model_id)" % backend,
                     "model_target": model_target, "backend": backend}
+        if image_urls:
+            # H-03: images only attach on local; refuse silent drop on api/cli.
+            return {"ok": False, "result": "error",
+                    "error_name": "ASK_IMAGES_REQUIRE_LOCAL",
+                    "error": "images chi gui duoc qua backend=local (Qwen-VL)",
+                    "model_target": model_target, "backend": backend,
+                    "images_used": False}
     _ask_max_tokens = clamp_int(os.environ.get("CLM_ASK_MAX_TOKENS"), 1024, 128, 4096)
     import urllib.request as _ur
     from clm_lib.admission import AdmissionRejected, get_pool
@@ -2470,20 +2663,31 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         _timeout = min(_timeout, max(1, int(_ticket.remaining())))
         _req = _ur.Request(_url, data=json.dumps(_payload).encode("utf-8"), headers=_headers, method="POST")
         try:
-            _resp = json.loads(_ur.urlopen(_req, timeout=_timeout).read().decode("utf-8"))
+            with _ur.urlopen(_req, timeout=_timeout) as _fh:
+                _resp = json.loads(_fh.read().decode("utf-8"))
         except Exception as _exc:
             _en = {"api": "ASK_API_ERROR", "cli": "ASK_CLI_ERROR"}.get(_be, "QWEN_UNAVAILABLE")
-            return False, "", "", _en, "%s: %s" % (type(_exc).__name__, _exc), None
+            _detail = "%s: %s" % (type(_exc).__name__, _exc)
+            if isinstance(_exc, _ur.HTTPError):
+                try:
+                    _detail = "HTTP %s: %s" % (
+                        _exc.code, _exc.read()[:300].decode("utf-8", "replace"),
+                    )
+                except Exception:
+                    pass
+            return False, "", "", _en, _detail, None, None
         _m = ((_resp.get("choices") or [{}])[0]).get("message") or {}
         _ans = (_m.get("content") or "").strip()
+        _akind = "final"
         if not _ans:
             _rc = (_m.get("reasoning_content") or "").strip()
             if _rc:
                 _ans = "(model chua chot cau tra loi cuoi - phan suy luan):" + chr(10) + _rc[-1200:]
+                _akind = "reasoning_fallback"
         _mu = _resp.get("model") or ("qwen-local" if _be == "local" else "")
         if not _ans.strip():
-            return False, "", _mu, "ASK_EMPTY_ANSWER", "backend tra loi rong", _resp.get("usage")
-        return True, _ans.strip(), _mu, None, None, _resp.get("usage")
+            return False, "", _mu, "ASK_EMPTY_ANSWER", "backend tra loi rong", _resp.get("usage"), None
+        return True, _ans.strip(), _mu, None, None, _resp.get("usage"), _akind
 
     # Fix-ZB 2026-08-21: slot (qnight/qsleep_backend.json) VAN la chu so huu
     # backend+model. Ban chuoi-fallback truoc do chi doc ask_pref.json, nen mot
@@ -2492,11 +2696,15 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     # duoc thu DAU chuoi va slot_model la fallback cuoi cho moi chang api/cli.
     try:
         if backend == "auto":
-            _mids = {"api": _pref_api or _ask_model_id or slot_model,
-                     "cli": _pref_cli or _ask_model_id or slot_model,
+            # H-02: request model_id > ask_pref > slot (explicit branch already does this).
+            _mids = {"api": _ask_model_id or _pref_api or slot_model,
+                     "cli": _ask_model_id or _pref_cli or slot_model,
                      "local": ""}
             _order = ["api", "cli", "local"]
-            if slot_backend in _order:
+            if image_urls:
+                # H-03: images only attach on local; try local first even if require=off.
+                _order = ["local", "api", "cli"]
+            elif slot_backend in _order:
                 _order.remove(slot_backend)
                 _order.insert(0, slot_backend)
             _chain = [(_b, _mids[_b]) for _b in _order]
@@ -2505,37 +2713,54 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                        or (_pref_api if backend == "api" else
                            (_pref_cli if backend == "cli" else ""))
                        or (slot_model if backend in ("api", "cli") else ""))]
-        _last = None; _tried = []
+        _last = None; _tried = []; _skipped_cloud_local = False
         for _be, _mid in _chain:
             try:
                 _co2 = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
             except Exception:
                 _co2 = False
             if _be == "local" and _co2:
+                _skipped_cloud_local = True
                 continue
-            _ok, answer, model_used, _en, _er, usage = _ask_once(_be, _mid)
+            _ok, answer, model_used, _en, _er, usage, _akind = _ask_once(_be, _mid)
             _tried.append(_be)
             if _ok:
                 log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
                            "retrieval": "librarian/pre_search", "backend": _be,
                            "model_target": model_target, "model": model_used,
-                           "answer_chars": len(answer), "auto_chain": _tried})
+                           "answer_chars": len(answer), "auto_chain": _tried,
+                           "answer_kind": _akind or "final",
+                           "images_used": bool(image_urls) and _be == "local"})
+                _fields = _ask_fields(planned, "answer")
                 return {"ok": True, "result": "answer", "answer": answer,
                         "sources": sources, "question": question,
                         "retrieval": "librarian/pre_search", "backend": _be,
                         "model_target": model_target, "model": model_used, "usage": usage,
                         "auto_chain": _tried,
+                        "answer_kind": _akind or "final",
+                        "images_used": bool(image_urls) and _be == "local",
                         "graph_status": (pre or {}).get("graph_status"),
                         "plan": planned.get("plan"),
                         "plan_source": planned.get("plan_source"),
-                        "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+                        "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                        **_fields}
             _last = {"error_name": _en, "error": _er, "backend": _be}
+        if not _tried and _skipped_cloud_local:
+            return {"ok": False, "result": "error",
+                    "error_name": "LOCAL_DISABLED_CLOUD_ONLY",
+                    "error": "backend local bi tat (qbackend_cloud.flag)",
+                    "hint": "tat qbackend_cloud.flag hoac dung backend=api/cli",
+                    "sources": sources, "question": question, "backend": "local",
+                    "model_target": model_target, "auto_chain": _tried,
+                    "images_used": False,
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
         return {"ok": False, "result": "error",
                 "error_name": (_last or {}).get("error_name") or "ASK_ALL_BACKENDS_FAILED",
                 "error": (_last or {}).get("error") or "tat ca backend deu loi",
                 "hint": "auto da thu: " + ", ".join(_tried),
                 "sources": sources, "question": question, "backend": (_last or {}).get("backend"),
                 "model_target": model_target, "auto_chain": _tried,
+                "images_used": False,
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
     finally:
         _ticket.release()
@@ -2755,7 +2980,9 @@ def handle_review_list(body: dict[str, Any]) -> dict[str, Any]:
         selected = [dict(r) for r in conn.execute(
             "SELECT queue_id,cluster_id,candidate_type,payload_json,source_refs_json,status,"
             "ingested_at,decided_at,decided_by,applied_point_id FROM review_queue "
-            "WHERE status=? ORDER BY ingested_at DESC LIMIT ?", (status, 200 if zone else limit))]
+            "WHERE status=? AND (? = '' OR upper(trim(COALESCE(json_extract(payload_json, '$.zone'), ''))) = ?) "
+            "ORDER BY ingested_at DESC LIMIT ?",
+            (status, zone, zone, limit))]
         rows = []
         for item in selected:
             try:
@@ -2764,10 +2991,7 @@ def handle_review_list(body: dict[str, Any]) -> dict[str, Any]:
                 payload = {}
             item_zone = str(payload.get("zone") or "").strip().upper()
             item["zone"] = item_zone or None
-            if not zone or item_zone == zone:
-                rows.append(item)
-            if len(rows) >= limit:
-                break
+            rows.append(item)
         counts = {r[0]: r[1] for r in conn.execute("SELECT status,COUNT(*) FROM review_queue GROUP BY status")}
         return {"ok": True, "result": "review_list", "status": status, "zone": zone or None,
                 "accepted_only": status == "applied" and bool(isinstance(body, dict) and body.get("accepted_only")),
@@ -2793,8 +3017,28 @@ def handle_ops_mode_status(body: dict[str, Any]) -> dict[str, Any]:
 # cheaper than probing/querying on every poll.
 _QGEN_HB_CACHE: dict = {"ts": 0.0, "data": None, "last_ok_at": None}
 _DISTILL_CACHE: dict = {"ts": 0.0, "data": None, "busy": False}
+_DISTILL_CACHE_LOCK = threading.Lock()
+_STATE_IO_MOD = None
+_STATE_IO_LOCK = threading.Lock()
 
 
+def _load_state_io():
+    """Load qsleep/state_io.py once. Polls reuse the module object."""
+    global _STATE_IO_MOD
+    if _STATE_IO_MOD is not None:
+        return _STATE_IO_MOD
+    with _STATE_IO_LOCK:
+        if _STATE_IO_MOD is not None:
+            return _STATE_IO_MOD
+        import importlib.util as _ilu
+        _sp = _ilu.spec_from_file_location(
+            "_qn_state_io", HOME / "qsleep" / "state_io.py",
+        )
+        _sm = _ilu.module_from_spec(_sp)
+        assert _sp is not None and _sp.loader is not None
+        _sp.loader.exec_module(_sm)
+        _STATE_IO_MOD = _sm
+        return _sm
 def _qgen_heartbeat(led) -> dict:
     """api/cli generation heartbeat: markers + :8090 gateway health probe."""
     import time as _t
@@ -2845,9 +3089,13 @@ def _distill_progress() -> dict | None:
     import threading
     import time as _t
     now = _t.time()
-    stale = now - _DISTILL_CACHE["ts"] >= 300
-    if stale and not _DISTILL_CACHE["busy"]:
-        _DISTILL_CACHE["busy"] = True
+    start_worker = False
+    with _DISTILL_CACHE_LOCK:
+        stale = now - _DISTILL_CACHE["ts"] >= 300
+        if stale and not _DISTILL_CACHE["busy"]:
+            _DISTILL_CACHE["busy"] = True
+            start_worker = True
+    if start_worker:
         _connect = connect_readonly
 
         def _worker():
@@ -2891,9 +3139,10 @@ def _distill_progress() -> dict | None:
                         "computed_at": _t.strftime("%H:%M:%S", _t.localtime())}
             except Exception:
                 data = _DISTILL_CACHE["data"]  # keep last good value
-            _DISTILL_CACHE["data"] = data
-            _DISTILL_CACHE["ts"] = _t.time()
-            _DISTILL_CACHE["busy"] = False
+            with _DISTILL_CACHE_LOCK:
+                _DISTILL_CACHE["data"] = data
+                _DISTILL_CACHE["ts"] = _t.time()
+                _DISTILL_CACHE["busy"] = False
 
         threading.Thread(target=_worker, daemon=True).start()
     return _DISTILL_CACHE["data"]
@@ -2935,17 +3184,26 @@ def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
                 "error_name": ERROR_NAME, "error": str(exc)[:160],
                 **exc.as_dict()}
     model = decision["model"] or "qwen-local"
-    payload = {"model": model, "reasoning_effort": "none",
+    payload = {"model": model,
                "messages": [{"role": "user", "content": prompt}],
-               "temperature": 0.2, "max_tokens": 4096}
+               "temperature": 0.2, "max_tokens": 4096,
+               "chat_template_kwargs": {"enable_thinking": False}}
     url = decision["url"]
     _headers = {"Content-Type": "application/json"}
     _headers.update(decision["headers"])
     try:
         req = _u.Request(url, data=json.dumps(payload).encode("utf-8"),
                          headers=_headers, method="POST")
-        raw = _u.urlopen(req, timeout=120).read().decode("utf-8", "replace")
-        translation = json.loads(raw)["choices"][0]["message"]["content"]
+        with _u.urlopen(req, timeout=120) as _fh:
+            raw = _fh.read().decode("utf-8", "replace")
+        msg = json.loads(raw)["choices"][0]["message"]
+        translation = (msg.get("content") or "").strip()
+        if not translation:
+            translation = (msg.get("reasoning_content") or "").strip()
+        if not translation:
+            return {"ok": False, "result": "log_translate",
+                    "error_name": "EMPTY_TRANSLATION",
+                    "error": "backend tra loi rong"}
         return {"ok": True, "result": "log_translate", "translation": translation,
                 "model": model, "n_lines": len(lines)}
     except Exception as exc:
@@ -3016,6 +3274,29 @@ def _p5_interactive_hold_active(led) -> bool:
         return False
 
 
+def _p5_hold_recently_released(led, grace_s: float = 180.0) -> bool:
+    """True when interactive hold just ended. WAL idle is expected then."""
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        from pathlib import Path as _P
+        gate = _P(led) / "interactive_gate.json"
+        if not gate.exists():
+            return False
+        data = json.loads(gate.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        if float(data.get("until") or 0) > time.time():
+            return False
+        ts = data.get("ts")
+        if not ts:
+            return False
+        created = _dt.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=_tz.utc)
+        age = time.time() - created.timestamp()
+        return 0.0 <= age < float(grace_s)
+    except Exception:
+        return False
 def _p5_pid_identity(pid: int) -> dict[str, Any]:
     """Observe-only image + create_time. Never os.kill. Tests inject cmdline."""
     out: dict[str, Any] = {}
@@ -3025,6 +3306,18 @@ def _p5_pid_identity(pid: int) -> dict[str, Any]:
         import ctypes
         from ctypes import wintypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
         handle = kernel32.OpenProcess(0x1000, False, int(pid))
         if not handle:
             return out
@@ -3045,8 +3338,14 @@ def _p5_pid_identity(pid: int) -> dict[str, Any]:
             size = wintypes.DWORD(32768)
             buf = ctypes.create_unicode_buffer(32768)
             qfpn = getattr(kernel32, "QueryFullProcessImageNameW", None)
-            if qfpn is not None and qfpn(handle, 0, buf, ctypes.byref(size)):
-                out["image"] = buf.value
+            if qfpn is not None:
+                qfpn.restype = wintypes.BOOL
+                qfpn.argtypes = [
+                    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                if qfpn(handle, 0, buf, ctypes.byref(size)):
+                    out["image"] = buf.value
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
@@ -3058,11 +3357,20 @@ def _p5_pid_bind_ok(identity: dict[str, Any], flag_meta: dict | None) -> bool | 
     """True=writer, False=mismatch, None=not enough evidence. Observe-only."""
     if not isinstance(identity, dict):
         return None
-    cmd = str(identity.get("cmdline") or identity.get("command_line") or identity.get("image") or "")
+    # Marker check only on a REAL cmdline (test inject / WMI). Image path of
+    # python.exe never contains clm_semantic_embed — treating it as cmdline
+    # labelled every live embed pid_bind=mismatch (H-01).
+    cmd = str(identity.get("cmdline") or identity.get("command_line") or "")
+    image = str(identity.get("image") or "")
     if cmd:
         low = cmd.lower()
         if not (any(m in low for m in _P5_WRITER_MARKERS) or "embed" in low):
             return False
+    elif image:
+        low_img = image.lower()
+        if not low_img.endswith(("python.exe", "pythonw.exe", "py.exe")):
+            if not (any(m in low_img for m in _P5_WRITER_MARKERS) or "embed" in low_img):
+                return False
     meta = flag_meta if isinstance(flag_meta, dict) else {}
     flag_gen = meta.get("generation")
     live_gen = identity.get("generation")
@@ -3142,6 +3450,15 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
             base["elapsed_s"] = int(max(0, time.time() - float(started)))
         except Exception:
             pass
+    elif isinstance(started, str) and started.strip():
+        base["started"] = started
+        try:
+            from datetime import datetime as _dt_iso
+            _iso = started.strip().replace("Z", "+00:00")
+            _ts = _dt_iso.fromisoformat(_iso).timestamp()
+            base["elapsed_s"] = int(max(0, time.time() - _ts))
+        except Exception:
+            pass
     # Empty / unreadable / PID-less flag is live (fail-closed), matching embed slot.
     if pid is None:
         base["running"] = True
@@ -3211,8 +3528,13 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
         base["reason"] = "select_stall"
         base["stall"] = True
     elif wal_idle and not rss_low and ws_ok:
-        base["reason"] = "wal_idle"
-        base["stall"] = True
+        if _p5_hold_recently_released(led):
+            base["reason"] = "live_pid"
+            base["stall"] = False
+            base["hold_grace"] = True
+        else:
+            base["reason"] = "wal_idle"
+            base["stall"] = True
     elif rss_low and wal_ok and wal.get("wal_present") is False:
         elapsed = base.get("elapsed_s")
         if isinstance(elapsed, int) and elapsed >= 90:
@@ -3278,12 +3600,7 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     out["rerank"] = rj("rerank_progress.json")
     out["purge"] = rj("purge_progress.json")
     try:
-        import importlib.util as _ilu
-        _sp = _ilu.spec_from_file_location("_qn_state_io_read", HOME / "qsleep" / "state_io.py")
-        _sm = _ilu.module_from_spec(_sp)
-        assert _sp is not None and _sp.loader is not None
-        _sp.loader.exec_module(_sm)
-        out["qnight"] = _sm.apply_derived(rj("qnight_state.json"))
+        out["qnight"] = _load_state_io().apply_derived(rj("qnight_state.json"))
     except Exception:
         out["qnight"] = rj("qnight_state.json")
     # Per-phase live logs (P1-P5) so the UI can show each phase in real time.
@@ -3331,12 +3648,7 @@ def handle_qjobs_status(body):
         except Exception:
             return None
     try:
-        import importlib.util as _ilu
-        _sp = _ilu.spec_from_file_location("_qn_state_io_status", HOME / "qsleep" / "state_io.py")
-        _sm = _ilu.module_from_spec(_sp)
-        assert _sp is not None and _sp.loader is not None
-        _sp.loader.exec_module(_sm)
-        _qn_view = _sm.apply_derived(rj("qnight_state.json"))
+        _qn_view = _load_state_io().apply_derived(rj("qnight_state.json"))
     except Exception:
         _qn_view = rj("qnight_state.json")
     out = {"ok": True, "result": "qjobs_status",
@@ -3363,7 +3675,8 @@ def handle_qjobs_finals(body):
     files = []
     for fp in sorted(_g.glob(str(qd / "*-final-*.jsonl")), reverse=True)[:40]:
         try:
-            n = sum(1 for _ in open(fp, encoding="utf-8"))
+            with open(fp, encoding="utf-8") as _fh:
+                n = sum(1 for _ in _fh)
         except Exception:
             n = 0
         files.append({"name": _os.path.basename(fp), "lines": n})
@@ -3377,7 +3690,8 @@ def handle_qjobs_finals_view(body):
     if not name or not fp.exists():
         return {"ok": False, "result": "error", "error_name": "NOT_FOUND"}
     try:
-        lines = [l.rstrip("\n") for l in open(fp, encoding="utf-8") if l.strip()][:200]
+        with open(fp, encoding="utf-8") as _fh:
+            lines = [l.rstrip("\n") for l in _fh if l.strip()][:200]
         return {"ok": True, "result": "finals_view", "file": fp.name, "lines": lines}
     except Exception as exc:
         return {"ok": False, "result": "error", "error": str(exc)[:160]}
@@ -3399,7 +3713,10 @@ def handle_zone_list(body: dict[str, Any]) -> dict[str, Any]:
                           "auto_update": bool(au), "rank": rank, "created_at": ca})
         # also count raw_turns per zone
         counts = {}
-        for row in conn.execute("SELECT zone, COUNT(*) FROM raw_turns WHERE deleted_at IS NULL GROUP BY zone").fetchall():
+        for row in conn.execute(
+            "SELECT zone, COUNT(*) FROM raw_turns "
+            "WHERE COALESCE(deleted_at,'')='' GROUP BY zone"
+        ).fetchall():
             counts[row[0]] = row[1]
         for z in zones:
             z["raw_turns_alive"] = counts.get(z["name"], 0)
@@ -3409,28 +3726,12 @@ def handle_zone_list(body: dict[str, Any]) -> dict[str, Any]:
 
 def handle_ui_zones() -> dict[str, Any]:
     """GET /ui/zones — list all zones for the zone management UI."""
-    _bind_api_globals()
-    conn = connect()
-    try:
-        zones = []
-        for row in conn.execute("SELECT name, description, subzones_json, auto_update, rank FROM zones ORDER BY rank"):
-            zones.append({
-                "name": row[0],
-                "description": row[1],
-                "subzones": json.loads(row[2]) if row[2] else [],
-                "auto_update": bool(row[3]),
-                "rank": row[4],
-            })
-        return {"ok": True, "zones": zones}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-    finally:
-        conn.close()
+    return handle_zone_list({})
 
 def handle_ui_watched() -> dict[str, Any]:
     """GET /ui/watched — list watched folders for the zone management UI."""
     _bind_api_globals()
-    conn = connect()
+    conn = connect_readonly()
     try:
         folders = []
         for row in conn.execute("SELECT path, zone, subzone, recursive, auto_delete_after_hours FROM watched_folders"):
@@ -3443,6 +3744,7 @@ def handle_ui_watched() -> dict[str, Any]:
             })
         return {"ok": True, "folders": folders}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "result": "error",
+                "error_name": type(exc).__name__, "error": str(exc)}
     finally:
         conn.close()

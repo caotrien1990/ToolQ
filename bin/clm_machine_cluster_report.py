@@ -79,12 +79,24 @@ def excerpt(text: Any, limit: int = 240) -> str:
     return head + " ..."
 
 
+class _AutoCloseReadonly(sqlite3.Connection):
+    def __exit__(self, exc_type, exc, tb):  # type: ignore[override]
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def connect_readonly(db: Path) -> sqlite3.Connection:
-    uri = db.resolve().as_posix()
-    conn = sqlite3.connect(f"file:{uri}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only=ON")
-    return conn
+    uri = db.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, factory=_AutoCloseReadonly)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def table_exists(conn: sqlite3.Connection, table: str) -> bool:

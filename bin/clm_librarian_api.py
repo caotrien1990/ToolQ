@@ -43,6 +43,7 @@ from typing import Any
 from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import urlparse
+from contextlib import closing
 
 # Process-local cloud gatekeeper circuit breaker. A single probe is admitted
 # after the open interval; concurrent requests keep using the local fallback.
@@ -232,24 +233,21 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# I1 phân luồng (2026-08-14, Anh): mỗi /query|/pre_search|/ask (interactive) chạm
-# interactive_gate.json với until = now + cooldown. Distill (qnight/qsleep, process
-# riêng) đọc gate qua qpause_requested() -> tự nhường CPU + slot Qwen :8088 trong
-# lúc phục vụ. Chỉ ghi ở HTTP layer nên distill nội bộ không tự trigger. Fail-open.
+# I1 phan luong: /query|/pre_search|/ask giu interactive_gate (holders+TTL).
+# Writers (qnight/qsleep/p5) poll active() roi cho; request xong release -> resume ngay.
+# Khong ghi qnight_pause.json. Fail-open.
 _INTERACTIVE_GATE_HOME = Path(os.environ.get("CLAUDE_MEM_HOME")
                              or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
 _INTERACTIVE_GATE_PATH = _INTERACTIVE_GATE_HOME / "qsleep" / "ledger" / "interactive_gate.json"
 
 
 def touch_interactive_gate(reason: str = "query") -> None:
+    """Compat shim: one-shot TTL bump. Prefer InteractiveHold on HTTP routes."""
     try:
-        cooldown = clamp_int(os.environ.get("CLM_INTERACTIVE_COOLDOWN_SEC"), 45, 5, 600)
-        payload = {"until": time.time() + cooldown, "reason": reason, "ts": utc_now()}
-        tmp = _INTERACTIVE_GATE_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, _INTERACTIVE_GATE_PATH)
+        from clm_lib.interactive_hold import hold
+        hold(reason)
     except Exception:
-        pass  # fail-open: gate là tối ưu, không được làm hỏng request
+        pass  # fail-open: gate la toi uu, khong duoc lam hong request
 
 
 def source_sha256() -> str:
@@ -2539,6 +2537,7 @@ class Handler(BaseHTTPRequestHandler):
         api_health = handle_health()
         qwen_local = self._probe_local_service(8088, "/v1/models")
         bge_local = self._probe_local_service(8089, "/v1/models")
+        bge_8094 = self._probe_local_service(8094, "/v1/models")
         reranker_local = self._probe_local_service(8093, "/v1/models")
         # For gateway-served services (qwen=8088 cloud drop-in, qgen=8090 gen
         # gateway) ALSO fetch the upstream verdict from the q_agent background
@@ -2624,6 +2623,7 @@ class Handler(BaseHTTPRequestHandler):
             "api": {"ok": bool(api_health.get("ok")), "status": 200 if api_health.get("ok") else 503},
             "qwen": qwen_tile,
             "bge": bge_local,
+            "bge_8094": bge_8094,
             "qgen": qgen_tile,
             "reranker": reranker_local,
         }}
@@ -2688,6 +2688,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/zone/list", "/api/zone/list"):
             self._send(200, handle_zone_list({}))
             return
+        if path in ("/ops_progress", "/api/ops_progress"):
+            self._send(200, handle_ops_progress({}))
+            return
         self._send(404, {"ok": False, "error": "not_found"})
 
     def _ask_stream_local(self, body) -> None:
@@ -2742,9 +2745,18 @@ class Handler(BaseHTTPRequestHandler):
                 max_tokens = int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)
             except Exception:
                 max_tokens = 3072
+            # Build multimodal user content — forward images from body (#2)
+            _image_urls = body.get("images") or []
+            _uc = prep["user_prompt"]
+            if _image_urls:
+                _parts = [{"type": "text", "text": prep["user_prompt"]}]
+                for _k, _u in enumerate(_image_urls, 1):
+                    _parts.append({"type": "text", "text": "[anh %d]" % _k})
+                    _parts.append({"type": "image_url", "image_url": {"url": _u}})
+                _uc = _parts
             payload = {"model": "qwen-local",
                        "messages": [{"role": "system", "content": prep["sys_prompt"]},
-                                 {"role": "user", "content": prep["user_prompt"]}],
+                                     {"role": "user", "content": _uc}],
                        "temperature": 0.3, "max_tokens": max_tokens, "stream": True,
                        "chat_template_kwargs": {"enable_thinking": True}}
             req = _ur.Request("http://127.0.0.1:8088/v1/chat/completions",
@@ -2763,10 +2775,12 @@ class Handler(BaseHTTPRequestHandler):
                 _emit("done", {"ok": False})
                 return
             try:
+                _timed_out = False
                 while True:
                     try:
                         line = resp.readline()
                     except _sock.timeout:
+                        _timed_out = True
                         _emit("error", {"error_name": "ASK_LOCAL_IDLE_TIMEOUT",
                                     "error": "khong co token moi trong %ds - coi nhu treo, da huy." % idle_sec})
                         break
@@ -2798,14 +2812,18 @@ class Handler(BaseHTTPRequestHandler):
                     resp.close()
                 except Exception:
                     pass
+            _akind = "final"
             if answer_chars == 0 and reason_buf:
                 _rc = "".join(reason_buf).strip()
                 if _rc:
                     _fb = "(model chua chot cau tra loi cuoi - phan suy luan):\n" + _rc[-1500:]
-                    _emit("answer", {"t": _fb})
+                    _emit("answer", {"t": _fb, "answer_kind": "reasoning_fallback"})
                     answer_chars = len(_fb)
-            _emit("done", {"ok": True, "result": "answer", "backend": "local",
+                    _akind = "reasoning_fallback"
+            # done.ok=False when timeout or error (#3)
+            _emit("done", {"ok": not _timed_out, "result": "answer", "backend": "local",
                            "model": "qwen-local", "answer_chars": answer_chars,
+                           "answer_kind": _akind,
                            "elapsed_ms": int((_t.perf_counter() - start) * 1000)})
         finally:
             _ticket.release()
@@ -2817,16 +2835,20 @@ class Handler(BaseHTTPRequestHandler):
                              "error_name": "HOST_NOT_ALLOWED"})
             return
         try:
-            # /ask can carry base64 images (vision query-time) → larger body cap.
-            _max_body = MAX_ASK_BODY_BYTES if path in ("/ask", "/api/ask") else MAX_BODY_BYTES
+            # /ask and /ask_stream can carry base64 images -> larger body cap.
+            _max_body = MAX_ASK_BODY_BYTES if path in ("/ask", "/api/ask", "/ask_stream", "/api/ask_stream") else MAX_BODY_BYTES
             body = self._read_json(_max_body)
             if path in ("/pre_search", "/api/pre_search"):
-                touch_interactive_gate("pre_search")
-                self._send(200, handle_pre_search(body))
+                from clm_lib.interactive_hold import InteractiveHold
+                with InteractiveHold("pre_search") as _hold:
+                    _hold.wait_for_writer_yield()
+                    self._send(200, handle_pre_search(body))
                 return
             if path in ("/query", "/api/query"):
-                touch_interactive_gate("query")
-                self._send(200, handle_query(body))
+                from clm_lib.interactive_hold import InteractiveHold
+                with InteractiveHold("query") as _hold:
+                    _hold.wait_for_writer_yield()
+                    self._send(200, handle_query(body))
                 return
             if path in ("/qwen_feedback", "/api/qwen_feedback"):
                 self._send(200, handle_qwen_feedback(body))
@@ -2838,12 +2860,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_graph3d(body))
                 return
             if path in ("/ask_stream", "/api/ask_stream"):
-                touch_interactive_gate("ask")
-                self._ask_stream_local(body)
+                from clm_lib.interactive_hold import InteractiveHold
+                with InteractiveHold("ask") as _hold:
+                    _hold.wait_for_writer_yield()
+                    self._ask_stream_local(body)
                 return
             if path in ("/ask", "/api/ask"):
-                touch_interactive_gate("ask")
-                self._send(200, handle_ask(body))
+                from clm_lib.interactive_hold import InteractiveHold
+                with InteractiveHold("ask") as _hold:
+                    _hold.wait_for_writer_yield()
+                    self._send(200, handle_ask(body))
                 return
             if path in ("/librarian_adjudication", "/api/librarian_adjudication"):
                 self._send(200, handle_librarian_adjudication(body))
@@ -3046,7 +3072,7 @@ def _api_schema_ready(conn: sqlite3.Connection) -> bool:
 
 
 def _prepare_startup_database() -> str:
-    with connect() as conn:
+    with closing(connect()) as conn:
         conn.execute("PRAGMA busy_timeout=30000")
         schema_ready = _api_schema_ready(conn)
         status = "ready"
