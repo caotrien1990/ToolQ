@@ -4,11 +4,12 @@ P1-P4 = subprocess generator scripts; QSleep = local controller run over unproce
 Usage: python clm_qnight_runner.py [--skip-qsleep] [--p2-llm] [--release-after]
        [--qsleep-max N] [--qsleep-max-audit-fails N] [--qsleep-hermes-timeout-sec N]
 """
-import argparse, hashlib, json, os, subprocess, sys, threading, time, urllib.request
+import argparse, hashlib, json, math, os, subprocess, sys, threading, time, urllib.request
 try:
     from http.client import HTTPConnection as _HTTPConnection
     _KEEPALIVE_AVAILABLE = True
 except Exception:
+    _KEEPALIVE_AVAILABLE = False
     _KEEPALIVE_AVAILABLE = False
 
 
@@ -29,50 +30,89 @@ def _ka_reset() -> None:
 
 
 def _ka_post(url: str, body: bytes, timeout: float) -> bytes:
-    """POST a JSON body to 127.0.0.1:8082 reusing one HTTPConnection across the cycle.
-
-    Falls back to fresh urllib.urlopen if keep-alive is unavailable or the
-    server closes the socket. Returns response body bytes.
-    """
+    """Send once: a missing response does not prove a mutating POST failed."""
     global _KA_CONN
-    if not _KEEPALIVE_AVAILABLE or not url.startswith("http://127.0.0.1:8082"):
-        req = urllib.request.Request(url, data=body,
-                                     headers={"Content-Type": "application/json"},
-                                     method="POST")
-        return urllib.request.urlopen(req, timeout=timeout).read()
-    host, _, port = url[len("http://"):].partition("/")
-    h, p = host.split(":")
-    path = "/" + port
-    headers = {"Content-Type": "application/json",
-               "Content-Length": str(len(body)),
+    from urllib.parse import urlsplit
+    from urllib.error import HTTPError
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("POST timeout must be finite and positive")
+    parts = urlsplit(url)
+    limit = 8 * 1024 * 1024
+
+    def read_bounded(response):
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("POST response too large")
+        return data
+
+    if not _KEEPALIVE_AVAILABLE or (parts.scheme, parts.hostname, parts.port) != ("http", *_KA_HOST):
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return read_bounded(response)
+        except HTTPError as exc:
+            exc.close()
+            raise
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    headers = {"Content-Type": "application/json", "Content-Length": str(len(body)),
                "Connection": "keep-alive"}
     if _KA_CONN is None or _KA_CONN.sock is None:
-        _KA_CONN = _HTTPConnection(h, int(p), timeout=timeout)  # type: ignore[possibly-unbound]
+        _ka_reset()
+        assert _KEEPALIVE_AVAILABLE
+        _KA_CONN = _HTTPConnection(*_KA_HOST, timeout=timeout)  # type: ignore[possibly-unbound]
+    _KA_CONN.timeout = timeout
+    _KA_CONN.timeout = timeout
+    if _KA_CONN.sock is not None:
+        _KA_CONN.sock.settimeout(timeout)
     try:
         _KA_CONN.request("POST", path, body=body, headers=headers)
-        resp = _KA_CONN.getresponse()
+        response = _KA_CONN.getresponse()
         try:
-            data = resp.read()
+            status, reason = response.status, response.reason
+            response_headers = response.headers
+            close_connection = response.getheader("Connection", "").lower() == "close"
+            data = read_bounded(response)
         finally:
-            resp.close()
-    except Exception:
+            response.close()
+        if not 200 <= status < 300:
+            raise HTTPError(url, status, reason, response_headers, None)
+    except BaseException:
         _ka_reset()
-        req = urllib.request.Request(url, data=body,
-                                     headers={"Content-Type": "application/json"},
-                                     method="POST")
-        return urllib.request.urlopen(req, timeout=timeout).read()
-    if resp.getheader("Connection", "").lower() == "close":
+        raise
+    if close_connection:
         _ka_reset()
     return data
+
+
+def _live_apply_generation() -> str:
+    """GET :8082/health generation so apply_all does not refuse GENERATION_MISSING."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8082/health", timeout=5) as response:
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            return ""
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return ""
+        gen = str((data or {}).get("generation") or "").strip()
+        if gen:
+            return gen
+    except Exception:
+        pass
+    # leftover-P0: fail closed. A PID is not a generation — live 14020 /health
+    # has no field, so inventing os.getpid() caused GENERATION_MISMATCH.
+    return ""
 from datetime import datetime, timezone
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from clm_qnight_common import LEDGER, HOME, qpause_requested
+from clm_qnight_common import LEDGER, HOME, qpause_requested, wait_interactive_hold
 # Fix-I 2026-08-20: A3 sweep can hoi 'chu so huu flag con song khong', khong chi mtime.
 # Fix-U 2026-08-21: JOB_FLAGS de sweep dung CHUNG danh sach, khong hard-code lai.
 from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc_alive
-from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS
+from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS, other_job_running as _qc_other_job_running
 sys.path.insert(0, str(HOME / "bin"))
 from clm_lib.runlock import acquire_singleton_lock
 from state_io import atomic_write_json, new_run_id, read_json, state_envelope, apply_derived
@@ -270,8 +310,8 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
     except OSError as exc:
         return "err: popen_fail %s" % str(exc)[:160]
     last_ts = 0
-    deadline = time.time() + stale_sec
-    hard_deadline = time.time() + hard_cap_sec
+    deadline = time.monotonic() + stale_sec
+    hard_deadline = time.monotonic() + hard_cap_sec
     while True:
         rc = proc.poll()
         if rc is not None:
@@ -285,18 +325,24 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
             with open(prog_file, encoding="utf-8") as f:
                 data = json.load(f)
             ts = data.get("updated_at", 0)
-            if isinstance(ts, (int, float)) and ts > last_ts:
+            if isinstance(ts, str):
+                try:
+                    ts = float(ts)
+                except ValueError:
+                    parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    ts = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+            if not isinstance(ts, bool) and isinstance(ts, (int, float)) and math.isfinite(ts) and ts > last_ts:
                 last_ts = ts
-                deadline = time.time() + stale_sec
+                deadline = time.monotonic() + stale_sec
         except Exception:
             pass
-        now = time.time()
-        if now > deadline or now > hard_deadline:
+        now = time.monotonic()
+        if now >= deadline or now >= hard_deadline:
             _kill_process_tree(proc)
             _finish_bounded(proc, out_tail, err_tail, threads)
             reason = "stale_kill_%ss" % stale_sec if now > deadline else "hardcap_%ss" % hard_cap_sec
             return "err: watchdog %s (last_progress_ts=%s)" % (reason, last_ts)
-        time.sleep(poll_sec)
+        time.sleep(max(0.001, min(poll_sec, deadline - now, hard_deadline - now)))
 
 
 MAX_HARDCAP_RETRY = 2
@@ -321,64 +367,112 @@ _DEFAULT_STALE_SEC = 1800
 _QSLEEP_PROGRESS_STALE_SEC = 5400
 
 
-def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, budget_left_cb=None):
-    """Retry chi khi hardcap (progress van dieu ra, het thoi gian) - KHONG retry stale_kill.
-    Idempotent: clm_qtask_metadata.py:72-73 filter review_queue status=applied -> retry skip clusters da xu ly.
-    Tra ve (result_cuoi, so_retry, danh_sach_attempts) de audit.
+def _writer_busy_reason(result):
+    """Only structured admission refusal with no work is safe to retry."""
+    payload = result
+    if not isinstance(payload, dict):
+        text = str(payload or "").strip()
+        if text.startswith("err: exit="):
+            parts = text.split(" ", 2)
+            text = parts[2] if len(parts) == 3 else ""
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(payload, dict) or payload.get("ok") is not False:
+        return None
+    if any(payload.get(key) for key in (
+            "candidates", "completed", "clusters", "applied", "attempted", "final", "errors")):
+        return None
+    reason = payload.get("skipped")
+    if not isinstance(reason, str) or not reason.startswith("job_running:"):
+        reason = payload.get("error") if payload.get("error_name") == "JOB_RUNNING" else None
+    return reason if isinstance(reason, str) and reason.startswith("job_running:") else None
 
-    Fix-ZZ 2026-08-22: hard_cap_sec gio la THAM SO (mac dinh giu 14400s cho moi caller
-    cu), va truoc moi retry phai hoi budget_left_cb: retry chi co nghia khi con du gio
-    de no chay het. Truoc day 3 luot x 4h = 12h co the vuot pass budget 6h, lam resident
-    cat ca cay va maintenance/p5_embed mat trang."""
+
+def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, budget_left_cb=None):
+    """Retry bounded writer admission separately from hardcap/model/SQLite errors."""
     stale_sec = _PHASE_STALE_SEC.get(name, _DEFAULT_STALE_SEC)
-    attempts = [_run_with_watchdog(run_cmd, job_key, str(LEDGER), stale_sec=stale_sec,
-                                   hard_cap_sec=hard_cap_sec)]
+    attempts = []
     retries = 0
-    while "watchdog hardcap" in attempts[-1] and retries < MAX_HARDCAP_RETRY:
-        _cap = hard_cap_sec
-        if budget_left_cb is not None:
-            try:
-                _left = float(budget_left_cb())
-            except Exception:
-                _left = 0.0
-            if _left < 600:
-                attempts.append("err: watchdog hardcap_budget_exhausted (left=%.0fs)" % _left)
+    hardcap_retries = 0
+    busy_deadline = None
+
+    def budget_left():
+        if budget_left_cb is None:
+            return float("inf")
+        try:
+            value = float(budget_left_cb())
+            return value if math.isfinite(value) else 0.0
+        except Exception:
+            return 0.0
+
+    while True:
+        result = _run_with_watchdog(run_cmd, job_key, str(LEDGER),
+                                   stale_sec=stale_sec, hard_cap_sec=hard_cap_sec)
+        attempts.append(result)
+        busy = _writer_busy_reason(result)
+        if busy:
+            if busy_deadline is None:
+                busy_deadline = time.monotonic() + min(300.0, float(hard_cap_sec))
+            while True:
+                if qpause_requested():
+                    paused = {"ok": True, "paused": True, "incomplete": True,
+                              "blocked_by": busy}
+                    return paused, retries, attempts
+                remaining_wait = busy_deadline - time.monotonic()
+                reserve = budget_left() - hard_cap_sec
+                if remaining_wait <= 0 or reserve <= 0:
+                    pending = {"ok": False, "deferred": True, "retryable": True,
+                               "incomplete": True, "drained": False,
+                               "error_name": "WRITER_BUSY", "blocked_by": busy,
+                               "reason": "writer_wait_budget_exhausted"}
+                    attempts.append(pending)
+                    return pending, retries, attempts
+                state_cb({"current": name, "waiting_for_writer": busy,
+                          "retry": "%s:writer#%d" % (name, retries + 1)})
+                time.sleep(max(0.001, min(5.0, remaining_wait, reserve)))
+                if qpause_requested():
+                    continue
+                # Probe the existing guards without claiming/reclaiming any lock.
+                # A race after this probe is checked again by the phase itself.
+                try:
+                    blocker = _qc_other_job_running(job_key, ledger=LEDGER,
+                                                   lock_dir=LEDGER.parent.parent / "locks")
+                except Exception:
+                    blocker = "probe_unknown"
+                if blocker:
+                    busy = str(blocker)
+                    continue
+                # The sleep/probe may have consumed the reserved execution budget.
+                if time.monotonic() >= busy_deadline or budget_left() < hard_cap_sec:
+                    continue
+                state_cb({"current": name, "waiting_for_writer": None,
+                          "retry": "%s:writer#%d" % (name, retries + 1)})
+                retries += 1
                 break
-            _cap = int(min(hard_cap_sec, _left))
-        retries += 1
-        state_cb({"retry": "%s#%d" % (name, retries), "current": name})
-        attempts.append(_run_with_watchdog(run_cmd, job_key, str(LEDGER), stale_sec=stale_sec,
-                                           hard_cap_sec=_cap))
-    return attempts[-1], retries, attempts
+            continue
+        if "watchdog hardcap" in str(result) and hardcap_retries < MAX_HARDCAP_RETRY:
+            if budget_left() < hard_cap_sec:
+                exhausted = "err: watchdog hardcap_budget_exhausted (left=%.0fs)" % budget_left()
+                attempts.append(exhausted)
+                return exhausted, retries, attempts
+            hardcap_retries += 1
+            retries += 1
+            state_cb({"retry": "%s#%d" % (name, hardcap_retries), "current": name})
+            continue
+        return result, retries, attempts
 
 def _cleanup_kick_timeout(qroot, raw_ids, reason):
-    """Best-effort cleanup when outer kick_qsleep timeout kills before finally."""
-    ledger = qroot / "ledger"
-    try:
-        (ledger / "qsleep.lock").unlink(missing_ok=True)
-    except Exception:
-        pass
-    prefix = "raw-" + "-".join(str(x) for x in raw_ids)
-    leases = ledger / "cluster_leases"
-    try:
-        for f in leases.glob(prefix + "*.lease"):
-            f.unlink(missing_ok=True)
-    except Exception:
-        pass
-    try:
-        progress = {
-            "running": False,
-            "job": "qsleep",
-            "step": reason,
-            "cluster": prefix,
-            "loop": None,
-            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        }
-        tmp = (ledger / "qsleep_progress.json.tmp")
-        tmp.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, ledger / "qsleep_progress.json")
-    except Exception:
-        pass
+    """A timed-out child is not proof that any current lock/lease belongs to it.
+
+    The prior prefix glob could remove raw-10 or raw-1-2 while handling raw-1.
+    Leave ownership files and progress intact. The next admission/wake performs
+    its normal owner/expiry checks, including leases created after the timeout.
+    """
+    return {"cleanup_deferred": True, "reason": reason, "raw_ids": list(raw_ids),
+            "ledger": str(qroot / "ledger"),
+            "next_action": "owner_checked_admission_and_expired_lease_recovery"}
 
 
 def _load_deferred_raw(path):
@@ -440,6 +534,7 @@ _RECOVERABLE_REASONS = (
 _INVALID_REASONS = (
     "json_corrupt", "invalid_json", "json_error", "parse", "malformed",
     "invalid_phase_result", "invalid output", "schema", "empty_phase_result",
+    "no_converge", "no_approved", "self_log",
 )
 MAX_INVALID_ATTEMPTS = 3
 
@@ -450,9 +545,9 @@ def _classify_reason(reason):
         return "invalid"
     if any(k in r for k in _RECOVERABLE_REASONS):
         return "recoverable"
-    # Unknown: treat as recoverable (safe default — bounded by nothing but cooldown),
-    # matching the pre-WS2 unbounded behaviour so we never strand a group silently.
-    return "recoverable"
+    # leftover-P1: unknown quality-fail stays bounded-invalid.
+    # Transient tokens stay recoverable. Unknown leftovers are no longer unbounded.
+    return "invalid"
 
 
 def _prior_attempts(path, raw_ids, reason):
@@ -546,7 +641,65 @@ def _defer_group(path, raw_ids, reason, cooldown_sec=86400):
 _RUN_ID = None
 
 
+_STATE_LOCK = threading.RLock()
+_RUNNER_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def _heartbeat_once():
+    """Refresh this runner's liveness only; never progress or watchdog deadlines."""
+    with _STATE_LOCK:
+        state = read_json(STATE) or {}
+        worker = state.get("current_worker")
+        if (not _RUN_ID or not state.get("running") or state.get("status") != "running"
+                or state.get("run_id") != _RUN_ID or not isinstance(worker, dict)
+                or worker.get("pid") != os.getpid() or worker.get("run_id") != _RUN_ID):
+            return False
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        state["heartbeat_at"] = stamp
+        state["heartbeat_kind"] = "runner_liveness"
+        state["current_worker"] = {**worker, "heartbeat_at": stamp}
+        atomic_write_json(STATE, state)
+        return True
+
+
+class _RunnerHeartbeat:
+    """One owned thread for a CLI run; terminal writes share the same lock."""
+
+    def __init__(self, interval=15.0):
+        self.interval = max(0.005, float(interval))
+        self.stop = threading.Event()
+        self.thread = None
+
+    def __enter__(self):
+        def beat():
+            reported = False
+            while not self.stop.wait(self.interval):
+                try:
+                    _heartbeat_once()
+                    reported = False
+                except Exception as exc:
+                    if not reported:
+                        print("qnight_heartbeat_write_failed: %s: %s" %
+                              (type(exc).__name__, str(exc)[:240]), file=sys.stderr, flush=True)
+                        reported = True
+        self.thread = threading.Thread(target=beat, name="qnight-runner-heartbeat", daemon=True)
+        self.thread.start()
+        return self
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+            if self.thread.is_alive():
+                print("qnight_heartbeat_stop_timeout", file=sys.stderr, flush=True)
+            print("qnight_heartbeat_stop_timeout", file=sys.stderr, flush=True)
+
+
 def _state(d):
+    with _STATE_LOCK:
+        return _write_state(d)
+
+
+def _write_state(d):
     global _RUN_ID
     previous = read_json(STATE) or {}
     _RUN_ID = d.get("run_id") or _RUN_ID or previous.get("run_id") or new_run_id("qnight")
@@ -574,7 +727,7 @@ def _state(d):
     if d.get("current") == "start" or d.get("finished"):
         # Failure diagnostics describe one pass. Keeping them across a resumed
         # partial pass makes the live UI blame an already-successful old phase.
-        for key in ("last_failed", "failed_phases", "phase_error"):
+        for key in ("last_failed", "failed_phases", "phase_error", "deferred_phases", "waiting_for_writer"):
             merged.pop(key, None)
     merged.update(d)
     try:
@@ -589,7 +742,8 @@ def _state(d):
         )
     merged.update(state_envelope(
         _RUN_ID, phase, status,
-        started_at=previous.get("started_at") or d.get("started") or time.time(),
+        started_at=(previous.get("started_at") if previous.get("run_id") == _RUN_ID else None)
+                   or d.get("started") or time.time(),
         terminal_reason=(d.get("error") or d.get("failed_at") or d.get("stopped_before")
                          or (status if status != "running" else None)),
     ))
@@ -599,6 +753,7 @@ def _state(d):
             "run_id": _RUN_ID,
             "phase": phase,
             "heartbeat_at": merged.get("heartbeat_at"),
+            "loaded_source_sha256": _RUNNER_SOURCE_SHA256,
         }
         merged["pid"] = os.getpid()
         merged["running"] = True
@@ -1086,6 +1241,7 @@ def _ensure_local_model_mode(
             model_state, detail = _probe_local_model_state(expected_model)
 
             while model_state == "loading":
+                wait_interactive_hold()
                 if qpause_requested():
                     return {
                         "ok": False,
@@ -1137,11 +1293,12 @@ def _ensure_local_model_mode(
 
 def _resolve_distill_env(base_env=None):
     """Resolve persisted QNight distill and QSleep audit routes. Local-only."""
-    env = dict(base_env or os.environ)
+    env = dict(os.environ if base_env is None else base_env)
 
-    # Guard BEFORE config reads — reject cloud before any network probe.
-    decision = resolve_backend("distill", target="qnight")   # guard moved up
-    resolve_backend("distill", target="qsleep")               # guard moved up
+    # Guard the exact ledger and environment subsequently used for model lookup.
+    # Reject cloud before provenance probes or migration writes.
+    decision = resolve_backend("distill", target="qnight", env=env, ledger=LEDGER)
+    resolve_backend("distill", target="qsleep", env=env, ledger=LEDGER)
 
     audit_cfg = _read_pipeline_config("qsleep", persist_migration=True)
     night_cfg = _read_pipeline_config("qnight", persist_migration=True)
@@ -1230,13 +1387,27 @@ def _eligible_qsleep_rows(
                 "NOT EXISTS (SELECT 1 FROM distilled_points dp "
                 "WHERE dp.raw_turn_id=rt.id AND %s)" % dp_live
             )
+        path_expr = "COALESCE(NULLIF(TRIM(rt.source_path),''),'')" if "source_path" in raw_cols else "''"
         sql = (
-            "SELECT rt.id AS id, %s AS zone, %s AS source_type, %s AS created_at "
+            "SELECT rt.id AS id, %s AS zone, %s AS source_type, %s AS created_at, %s AS source_path "
             "FROM raw_turns rt %s ORDER BY rt.id" % (
-                zone_expr, source_expr, created_expr,
+                zone_expr, source_expr, created_expr, path_expr,
                 ("WHERE " + " AND ".join(where)) if where else ""
             )
         )
+        _ctrl = str(Path(__file__).resolve().parent.parent / "controller")
+        if _ctrl not in sys.path:
+            sys.path.insert(0, _ctrl)
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location(
+            "qsleep_core_select",
+            Path(_ctrl) / "qsleep_core.py",
+        )
+        assert _spec is not None
+        _mod = _ilu.module_from_spec(_spec)
+        assert _spec.loader is not None
+        _spec.loader.exec_module(_mod)
+        _is_self_log_path = _mod.is_self_log_source_path
         rows = []
         for row in con.execute(sql):
             try:
@@ -1244,6 +1415,8 @@ def _eligible_qsleep_rows(
             except Exception:
                 continue
             if rid in deferred_raw:
+                continue
+            if _is_self_log_path(row["source_path"]):
                 continue
             rows.append({
                 "id": rid,
@@ -1510,6 +1683,7 @@ def _select_qsleep_groups(
         "zone_quotas": quota_by_zone,
         "group_size": group_size,
         "selection_order": selection_order,
+        "deferred_raw_total": len(deferred_raw),
     }
 
 
@@ -1564,6 +1738,7 @@ def run_qsleep_loop(max_clusters):
         g = group["raw_ids"]
         if len(processed) >= max_clusters or tried >= max_clusters:
             break
+        wait_interactive_hold()
         if qpause_requested():
             paused = True
             break
@@ -1573,7 +1748,7 @@ def run_qsleep_loop(max_clusters):
         cmd = [PY, str(ctrl / "kick_qsleep.py"), label, str(qroot),
                str(qroot / "skills"), str(qroot / "queue")]
         try:
-            timeout = int(env.get("QSLEEP_KICK_TIMEOUT_SEC", "3600"))
+            timeout = int(env.get("QSLEEP_KICK_TIMEOUT_SEC", "7200"))
             code, stdout, stderr, run_error = _run_capture_tree(cmd, timeout, env=env)
             if run_error:
                 _cleanup_kick_timeout(qroot, g, run_error.split(":", 1)[0])
@@ -1608,26 +1783,35 @@ def run_qsleep_loop(max_clusters):
         detail.append(rec)
     review_ingest = {}
     redistill_apply = {}
-    try:
-        review_ingest = json.loads(_ka_post(
-            "http://127.0.0.1:8082/review_ingest",
-            json.dumps({"queue_dir": str(qroot / "queue")}).encode(),
-            120,
-        ).decode())
-        if not review_ingest.get("ok"):
-            raise RuntimeError("review_ingest_failed:%s" % review_ingest.get("error"))
-        redistill_apply = json.loads(_ka_post(
-            "http://127.0.0.1:8082/qjobs/apply_all",
-            json.dumps({"candidate_type": "redistill_candidate", "limit": 5000}).encode(),
-            1800,
-        ).decode())
-        if not redistill_apply.get("ok"):
-            raise RuntimeError("redistill_apply_failed:%s" % redistill_apply.get("error"))
-    except Exception as exc:
-        errors += 1
-        if not redistill_apply:
-            redistill_apply = {"ok": False, "error": str(exc)[:200]}
-
+    if paused:
+        # DS-08: pause must not POST mutate endpoints.
+        review_ingest = {"ok": True, "skipped": "paused"}
+        redistill_apply = {"ok": True, "skipped": "paused"}
+    else:
+        try:
+            review_ingest = json.loads(_ka_post(
+                "http://127.0.0.1:8082/review_ingest",
+                json.dumps({"queue_dir": str(qroot / "queue")}).encode(),
+                120,
+            ).decode())
+            if not review_ingest.get("ok"):
+                raise RuntimeError("review_ingest_failed:%s" % review_ingest.get("error"))
+            # R31-04: recheck pause before every mutation (apply_all / server commit).
+            if qpause_requested():
+                paused = True
+                redistill_apply = {"ok": True, "skipped": "paused"}
+            else:
+                redistill_apply = json.loads(_ka_post(
+                    "http://127.0.0.1:8082/qjobs/apply_all",
+                    json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode(),
+                    1800,
+                ).decode())
+                if not redistill_apply.get("ok"):
+                    raise RuntimeError("redistill_apply_failed:%s" % redistill_apply.get("error"))
+        except Exception as exc:
+            errors += 1
+            if not redistill_apply:
+                redistill_apply = {"ok": False, "error": str(exc)[:200]}
     # Completion is database truth after review ingest/apply, never queue receipts.
     post_apply = _select_qsleep_groups(
         db, processed_raw=set(), deferred_raw=_load_deferred_raw(failed_path),
@@ -1635,7 +1819,9 @@ def run_qsleep_loop(max_clusters):
     )
     pending_total = int(selection.get("eligible_groups_total", 0) or 0)
     remaining = int(post_apply.get("eligible_groups_total", 0) or 0)
-    drained = remaining == 0 and errors == 0 and skipped == 0
+    deferred_count = int(post_apply.get("deferred_raw_total", 0) or 0)
+    # DS-10: deferred backlog is still pending; remaining==0 must not drain it.
+    drained = remaining == 0 and errors == 0 and skipped == 0 and deferred_count == 0
     try:
         model_provenance = json.loads(env.get("QSLEEP_MODEL_PROVENANCE", "{}"))
     except (TypeError, ValueError):
@@ -1644,6 +1830,7 @@ def run_qsleep_loop(max_clusters):
               "errors": errors, "groups_tried": tried, "pending_total": pending_total,
               "remaining": remaining, "drained": drained, "incomplete": not drained,
               "paused": paused, "unprocessed_groups_total": pending_total,
+              "deferred_raw_total": deferred_count,
               "backend": distill_backend, "model": distill_model,
               "review_ingest": review_ingest, "redistill_apply": redistill_apply,
               "model_provenance": model_provenance, "detail": detail,
@@ -1652,7 +1839,6 @@ def run_qsleep_loop(max_clusters):
                   "zone_quota_default", "zone_quotas", "group_size")}}
     if errors:
         result["ok"] = False
-        result["error"] = "qsleep_group_errors:%d" % errors
     elif tried and not processed and skipped == tried:
         result["ok"] = False
         result["error"] = "qsleep_all_groups_failed"
@@ -1669,6 +1855,7 @@ def main():
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-qsleep", action="store_true")
+    ap.add_argument("--p5-only", action="store_true")
     ap.add_argument("--p2-llm", action="store_true")
     ap.add_argument("--release-after", action="store_true")
     ap.add_argument("--qsleep-max", type=int, default=12)
@@ -1681,6 +1868,7 @@ def main():
     # C-A fix 12-07: check qpause TRUOC khi ensure GPU mode. Dong race:
     # resident spawn runner ngay truoc/luc user qpause -> ops_set_mode se
     # relaunch model vua bi kill. Pause-signal do ops_qpause/ops_qwake/qjobs_pause ghi.
+    wait_interactive_hold()
     if qpause_requested():
         _state({"running": False, "paused": True, "done": [], "stopped_before": "gpu_mode",
                 "started": time.time(), "updated": time.time()})
@@ -1694,6 +1882,10 @@ def main():
         ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
                       ("report" if args.no_auto_apply else "delete")]),
     ]
+    if args.p5_only:
+        # Coverage poll: skip p1-p4 so a 585k metadata backlog cannot eat the
+        # 21600s budget before p5_embed. maintenance + p5 still run below.
+        jobs = []
     # ensure safe GPU mode (mid) truoc chuoi: full nghet VRAM voi GPG -> model wedge/timeout
     # F023/F042 fix (2026-07-11): was fail-open (bare except: pass) — when
     # mode_manager was down the runner proceeded on an UNCONFIRMED GPU mode.
@@ -1735,20 +1927,29 @@ def main():
             print(json.dumps({"ok": False, "error": "gpu_mode_switch_failed",
                               "detail": _mode_err, "target_mode": args.gpu_mode}))
             return 2
-    seq = list(jobs) + [("maintenance", None)] + ([] if args.skip_qsleep else [("qsleep", None)]) + [("p5_embed", None)]
+    # RC-A 2026-09-03: p5 BEFORE qsleep. Old order put p5 last; QSLEEP_MAX=500
+    # + thousands of distill_raw let qsleep eat the 21600s pass so p5 got 0.
+    # Embeddings of THIS pass miss qsleep-new points (next pass picks them up).
+    seq = list(jobs) + [("maintenance", None)] + [("p5_embed", None)] + ([] if args.skip_qsleep else [("qsleep", None)])
     started = time.time()
     previous = apply_derived(read_json(STATE) or {})
-    # stale_abandoned is a dead prior pass: keep done/results but do not treat as live.
-    resumable = previous.get("status") in ("running", "paused", "failed", "partial", "stale_abandoned")
+    # leftover-P1: copy leftover results only when THIS run_id is still live.
+    # A new run_id (or stale_abandoned prior) must not mix p4_purge_apply / p5_embed
+    # leftovers into the new pass. last_result keeps the prior snapshot via _state.
+    global _RUN_ID
+    prior_run = str(previous.get("run_id") or "").strip()
+    resumable = bool(prior_run) and previous.get("status") in ("running", "paused", "failed", "partial")
+    _RUN_ID = prior_run if resumable else new_run_id("qnight")
     done = [str(item) for item in previous.get("done", [])] if resumable else []
     results = dict(previous.get("results") or {}) if resumable else {}
     failed_phases: list[str] = []
+    deferred_phases: list[dict] = []
     # Fix-AAC 2026-08-23: phase con backlog (permanent slice) khong con lam dung
     # pass; ghi lai o day de bao cao that thay vi im lang. Xem dong ~1767.
     partial_phases: list[dict] = []
     _state({"running": True, "current": "start", "done": done, "results": results,
             "started": previous.get("started") or started, "resumed": bool(done),
-            "updated": time.time()})
+            "run_id": _RUN_ID, "updated": time.time()})
     # A3: don *.running orphan tu cycle truoc (SIGKILL bo qua try/finally).
     # Fix-I 2026-08-20: moc 'mtime > 1800s' MOT MINH la sai. p1_metadata chay
     # 5400s (xem _PHASE_STALE_SEC) va heartbeat() chi cham progress json, KHONG
@@ -1846,6 +2047,7 @@ def main():
     for name, cmd in seq:
         if name in done:
             continue
+        wait_interactive_hold()
         if qpause_requested():
             _state({"running": False, "paused": True, "done": done, "stopped_before": name,
                     "started": started, "updated": time.time()})
@@ -1877,10 +2079,10 @@ def main():
         elif name == "maintenance":
             results[name] = _maintenance(str(HOME / "librarian.db"))
         elif name == "p5_embed":
-            # Fix-N 2026-08-21: p5 la phase CUOI, nen thoi luong cua no la phan con
-            # lai cua pass, khong phai mot hang so. Resident kick runner voi
-            # timeout=21600s (clm_qnight_resident.py: _run_capture_tree(..., 21600)):
-            # neu p5 chay qua moc do thi ca cay tien trinh bi cat va p5 mat trang.
+            # RC-A 2026-09-03: p5 now sits after maintenance, before qsleep.
+            # Budget is still leftover of the 21600s pass minus 600s so the
+            # resident timeout cannot cut the tree mid-commit.
+            # timeout=21600s (clm_qnight_resident.py: _run_capture_tree(..., 21600)).
             # Tru 600s de con cho lo commit cuoi + ghi state kip.
             _pass_cap = float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or 21600)
             _left = _pass_cap - (time.time() - started) - 600
@@ -1907,7 +2109,8 @@ def main():
             result, retries, attempts = _run_phase_with_retry(
                 run_cmd, job_key, name,
                 lambda st: _state({"running": True, "current": name, "retry": st.get("retry"),
-                                   "done": done, "results": results, "started": started, "updated": time.time()}),
+                                    "waiting_for_writer": st.get("waiting_for_writer"),
+                                    "done": done, "results": results, "started": started, "updated": time.time()}),
                 hard_cap_sec=_phase_cap, budget_left_cb=lambda: _pass_cap - (time.time() - started) - 600
             )
             results[name] = _normalize_phase_result(result)
@@ -1922,7 +2125,14 @@ def main():
             print(json.dumps({"ok": True, "paused": True, "done": done,
                               "stopped_before": name}, ensure_ascii=False))
             return
-        # Fix-AAB 2026-08-23: phase tu dung vi het budget la BINH THUONG, khong
+        if phase_result.get("deferred") and phase_result.get("error_name") == "WRITER_BUSY":
+            deferred_phases.append({"phase": name, "blocked_by": phase_result.get("blocked_by"),
+                                    "reason": phase_result.get("reason")})
+            _state({"running": True, "current": name + ":deferred", "done": done,
+                    "deferred_phases": deferred_phases, "results": results,
+                    "started": started, "updated": time.time()})
+            continue
+        # Phase cap preserves completed work and leaves backlog for later.
         # phai loi va khong phai QPause: no giu duoc phan da lam va di tiep phase
         # sau (dung y do Fix-ZZ: maintenance/p5_embed phai co gio). _phase_failed
         # tra False vi ok=True + khong co "error", nen chi can log cho thay ro.
@@ -1945,12 +2155,17 @@ def main():
                              ensure_ascii=False), flush=True)
             continue
         # Apply completed P-job batches before yielding a partial warehouse sweep.
-        # Pause/failure gates above still prevent applying an interrupted batch.
         if not args.no_auto_apply and name in ("p1_metadata", "p2_dedup", "p4_purge"):
+            if qpause_requested():
+                _state({"running": False, "paused": True, "stopped_before": name + "_apply",
+                        "done": done, "results": results, "started": started, "updated": time.time()})
+                print(json.dumps({"ok": True, "paused": True, "done": done,
+                                  "stopped_before": name + "_apply"}, ensure_ascii=False))
+                return
             _ct = {"p1_metadata": "metadata_enrich", "p2_dedup": "dedup_merge",
                    "p4_purge": "purge_candidate"}[name]
             try:
-                _b = json.dumps({"candidate_type": _ct, "limit": 5000}).encode("utf-8")
+                _b = json.dumps({"candidate_type": _ct, "limit": 5000, "generation": _live_apply_generation()}).encode("utf-8")
                 _raw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
                 results[name + "_apply"] = _parse_apply_result(_raw)
             except Exception as _e:
@@ -1985,13 +2200,16 @@ def main():
     # Closed-loop self-adjudication of pending QSleep redistill candidates: Q reranks
     # each distilled candidate against its raw evidence and auto-approves the faithful,
     # grounded, confident ones into canonical (no human). Soft -- never fails the run.
-    if not args.no_auto_apply:
-        try:
-            _rb = json.dumps({"candidate_type": "redistill_candidate", "limit": 5000}).encode("utf-8")
-            _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
-            results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
-        except Exception as _e:
-            results["redistill_self_adjudicate"] = "err: %s" % str(_e)[:120]
+    if not args.no_auto_apply and not deferred_phases:
+        if qpause_requested():
+            results["redistill_self_adjudicate"] = {"ok": True, "skipped": "paused"}
+        else:
+            try:
+                _rb = json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode("utf-8")
+                _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
+                results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
+            except Exception as _e:
+                results["redistill_self_adjudicate"] = "err: %s" % str(_e)[:120]
     if failed_phases:
         failed_at = failed_phases[-1]
         _state({"running": False, "failed": True, "failed_at": failed_at,
@@ -2003,6 +2221,15 @@ def main():
                           "partial_phases": partial_phases, "done": done,
                           "results": results}, ensure_ascii=False))
         return 1
+    if deferred_phases:
+        _state({"running": False, "partial": True, "incomplete": True,
+                "deferred_phases": deferred_phases, "partial_phases": partial_phases,
+                "done": done, "results": results, "started": started, "updated": time.time()})
+        print(json.dumps({"ok": True, "incomplete": True, "drained": False,
+                          "deferred_phases": deferred_phases, "partial_phases": partial_phases,
+                          "done": done, "results": results}, ensure_ascii=False))
+        # EX_TEMPFAIL also keeps older residents from running post-dedup.
+        return 75
     _state({"running": False, "finished": True, "done": done, "results": results,
             "partial_phases": partial_phases,
             "started": started, "updated": time.time()})
@@ -2012,17 +2239,18 @@ def main():
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except SystemExit:
-        raise
-    except BaseException as exc:
+    with _RunnerHeartbeat():
         try:
-            _previous = read_json(STATE) or {}
-            _failed_at = _previous.get('failed_at') or _previous.get('current') or 'top_level'
-            _state({'running': False, 'failed': True, 'failed_at': _failed_at,
-                    'top_level_exception': '%s: %s' % (type(exc).__name__, str(exc)[:500]),
-                    'error': _previous.get('error') or '%s: %s' % (type(exc).__name__, str(exc)[:500]),
-                    'updated': time.time()})
-        finally:
+            raise SystemExit(main())
+        except SystemExit:
             raise
+        except BaseException as exc:
+            try:
+                _previous = read_json(STATE) or {}
+                _failed_at = _previous.get('failed_at') or _previous.get('current') or 'top_level'
+                _state({'running': False, 'failed': True, 'failed_at': _failed_at,
+                        'top_level_exception': '%s: %s' % (type(exc).__name__, str(exc)[:500]),
+                        'error': _previous.get('error') or '%s: %s' % (type(exc).__name__, str(exc)[:500]),
+                        'updated': time.time()})
+            finally:
+                raise

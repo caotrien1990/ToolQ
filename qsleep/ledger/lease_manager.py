@@ -8,10 +8,25 @@ ledger_dir/cluster_leases/ and updates clusters_manifest.jsonl
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+def _open_reclaim(path: Path) -> int:
+    # Windows deletes O_TEMPORARY on last close, including abnormal process exit.
+    # Keep the legacy marker name visible while held so older workers still wait.
+    return os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_TEMPORARY", 0), 0o600)
+
+
+def _close_reclaim(fd: int, path: Path) -> None:
+    os.close(fd)
+    if not getattr(os, "O_TEMPORARY", 0):
+        path.unlink(missing_ok=True)
+    # Never unlink again on Windows: a successor may already hold a new marker.
 
 
 class LeaseManager:
@@ -40,10 +55,15 @@ class LeaseManager:
         self._leases_dir = self._root / self.LEASES_DIR
         self._manifest_path = self._root / self.MANIFEST
         self._leases_dir.mkdir(parents=True, exist_ok=True)
+        self._owned: Dict[str, str] = {}
 
     # ── path helpers ───────────────────────────────────────────────────
 
     def _lease_path(self, cluster_id: str) -> Path:
+        if (not isinstance(cluster_id, str) or not cluster_id or len(cluster_id) > 180
+                or cluster_id in {".", ".."} or cluster_id.rstrip(". ") != cluster_id
+                or any(ch in cluster_id for ch in '/\\:<>"|?*\0')):
+            raise ValueError("invalid cluster_id")
         return self._leases_dir / f"{cluster_id}{self.LEASE_EXT}"
 
     def _lease_data(self, cluster_id: str, run_id: str,
@@ -59,20 +79,25 @@ class LeaseManager:
 
     def _create_lease_exclusive(self, cluster_id: str, run_id: str,
                                 ttl: int) -> Optional[Dict[str, Any]]:
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must be non-empty text")
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl):
+            raise ValueError("ttl must be finite seconds")
         data = self._lease_data(cluster_id, run_id, ttl)
         path = self._lease_path(cluster_id)
+        # Publish complete JSON with no-replace semantics, never an empty placeholder.
+        temporary = path.with_name("." + path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return None
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with temporary.open("x", encoding="utf-8") as handle:
                 json.dump(data, handle, ensure_ascii=False, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
-        except Exception:
-            path.unlink(missing_ok=True)
-            raise
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                return None
+        finally:
+            temporary.unlink(missing_ok=True)
         return data
 
     def _delete_lease(self, cluster_id: str) -> bool:
@@ -167,17 +192,23 @@ class LeaseManager:
         with open(self._manifest_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    def _read_lease_unsafe(
-        self, cluster_id: str
-    ) -> Optional[Dict[str, Any]]:
-        """Return lease dict or None if missing / corrupt."""
-        p = self._lease_path(cluster_id)
-        if not p.exists():
-            return None
+    def _read_lease_unsafe(self, cluster_id: str) -> Optional[Dict[str, Any]]:
+        """Missing/corrupt returns None; I/O failures propagate and cannot authorize reclaim."""
+        path = self._lease_path(cluster_id)
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                return json.load(f)  # type: ignore[no-any-return]
-        except (json.JSONDecodeError, OSError):
+            with open(path, "r", encoding="utf-8") as stream:
+                text = stream.read(65537)
+            if len(text) > 65536:
+                return None
+            data = json.loads(text)
+            if not isinstance(data, dict) or not isinstance(data.get("run_id"), str) or not data["run_id"]:
+                return None
+            for key in ("leased_at", "ttl"):
+                value = data.get(key)
+                if isinstance(value, bool) or not math.isfinite(float(value or 0)):
+                    return None
+            return data
+        except (FileNotFoundError, ValueError, TypeError, OverflowError, UnicodeError):
             return None
 
     # ── public API ─────────────────────────────────────────────────────
@@ -198,19 +229,21 @@ class LeaseManager:
             if data is not None:
                 break
             try:
-                reclaim_fd = os.open(
-                    str(reclaim_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-                )
+                reclaim_fd = _open_reclaim(reclaim_path)
             except FileExistsError:
                 return False
             try:
-                os.close(reclaim_fd)
                 existing = self._read_lease_unsafe(cluster_id)
                 if existing is not None:
-                    leased_at = float(existing.get("leased_at", 0.0) or 0.0)
-                    existing_ttl = float(existing.get("ttl", ttl) or ttl)
-                    if (time.time() - leased_at) < existing_ttl:
+                    if not self._lease_still_expired(existing):
                         return False
+                else:
+                    # Older writers may expose incomplete JSON briefly. Never steal it.
+                    try:
+                        if time.time() - path.stat().st_mtime < 60:
+                            return False
+                    except FileNotFoundError:
+                        pass
                 try:
                     path.unlink()
                 except FileNotFoundError:
@@ -221,10 +254,11 @@ class LeaseManager:
                 if data is not None:
                     break
             finally:
-                reclaim_path.unlink(missing_ok=True)
+                _close_reclaim(reclaim_fd, reclaim_path)
         else:
             return False
 
+        self._owned[cluster_id] = run_id
         self._append_manifest({
             "cluster_id": cluster_id,
             "status": "leased",
@@ -238,8 +272,8 @@ class LeaseManager:
                        run_id: Optional[str]) -> bool:
         if existing is None:
             return False
-        if run_id is None:
-            return True
+        if not run_id:
+            return False
         return existing.get("run_id") == run_id
 
     def _lease_still_expired(self, existing: Optional[Dict[str, Any]],
@@ -251,14 +285,19 @@ class LeaseManager:
             now = time.time()
         try:
             leased_at = float(existing.get("leased_at", 0.0) or 0.0)
-            ttl_val = float(existing.get("ttl", 300) or 300)
+            ttl_val = float(existing.get("ttl", 300))
         except (TypeError, ValueError):
             return True
-        return (now - leased_at) > ttl_val
+        return not (math.isfinite(leased_at) and math.isfinite(ttl_val)) or (now - leased_at) >= ttl_val
 
     def _with_owner_fence(self, cluster_id: str, run_id: Optional[str],
                           action, require_expired: bool = False) -> bool:
         """Atomic owner fence: exclusive reclaim + double-read before mutate."""
+        self._lease_path(cluster_id)  # validate before constructing a fence path
+        run_id = run_id or getattr(self, "_owned", {}).get(cluster_id)
+        if not run_id:
+            return False
+
         def _guarded() -> bool:
             existing = self._read_lease_unsafe(cluster_id)
             if not self._owner_matches(existing, run_id):
@@ -280,20 +319,25 @@ class LeaseManager:
         if leases_dir is None:
             return _guarded()
         reclaim_path = Path(leases_dir) / (".%s.reclaim" % cluster_id)
+        fd = None
+        for attempt in range(6):
+            try:
+                fd = _open_reclaim(reclaim_path)
+                break
+            except FileExistsError:
+                if attempt == 5:
+                    return False
+                time.sleep(0.02 * (attempt + 1))
+            except OSError:
+                return False
         try:
-            fd = os.open(str(reclaim_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return False
-        except OSError:
-            return _guarded()
-        try:
-            os.close(fd)
             return _guarded()
         finally:
-            try:
-                reclaim_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if fd is not None:
+                try:
+                    _close_reclaim(fd, reclaim_path)
+                except OSError:
+                    pass
 
     def release(self, cluster_id: str, status: str = "done",
                 run_id: Optional[str] = None) -> bool:
@@ -328,10 +372,13 @@ class LeaseManager:
         Chi gia han khi lease TON TAI va (neu run_id duoc truyen) dung chu. Tra
         False neu lease da bi xoa/cuop - caller coi do la mat quyen, khong raise.
         """
+        if ttl is not None and (isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl)):
+            raise ValueError("ttl must be finite seconds")
+        run_id = run_id or getattr(self, "_owned", {}).get(cluster_id)
         def _do(existing: Dict[str, Any]) -> bool:
             existing["leased_at"] = time.time()
             if ttl is not None:
-                existing["ttl"] = int(ttl)
+                existing["ttl"] = ttl
             path = self._lease_path(cluster_id)
             tmp = path.with_suffix(".lease.tmp")
             try:
@@ -392,29 +439,24 @@ class LeaseManager:
             if child.suffix != self.LEASE_EXT:
                 continue
             try:
-                with open(child, "r", encoding="utf-8") as f:
-                    data: Dict[str, Any] = json.load(f)
-                leased_at = data.get("leased_at", 0.0)
-                ttl_val = data.get("ttl", 300)
-                if (now - leased_at) > ttl_val:
+                data = self._read_lease_unsafe(child.stem)
+                if data is None:
+                    results.append({"cluster_id": child.stem, "status": "corrupt", "path": str(child)})
+                elif self._lease_still_expired(data, now):
                     results.append(data)
-            except (json.JSONDecodeError, OSError, KeyError):
-                results.append({
-                    "cluster_id": child.stem,
-                    "status": "corrupt",
-                    "path": str(child),
-                })
+            except OSError as exc:
+                results.append({"cluster_id": child.stem, "status": "io_error",
+                                "path": str(child), "error": type(exc).__name__})
 
         return results
 
     def is_leased(self, cluster_id: str) -> bool:
         """Return ``True`` if *cluster_id* has a non-expired lease."""
-        data = self._read_lease_unsafe(cluster_id)
-        if data is None:
-            return False
-        leased_at = data.get("leased_at", 0.0)
-        ttl_val = data.get("ttl", 300)
-        return (time.time() - leased_at) < ttl_val
+        try:
+            data = self._read_lease_unsafe(cluster_id)
+        except OSError:
+            return True  # Unknown is occupied; do not admit a competing writer.
+        return data is not None and not self._lease_still_expired(data)
 
 
 # ── self-test ──────────────────────────────────────────────────────────
@@ -433,37 +475,44 @@ if __name__ == "__main__":
 
         # 1. acquire → is_leased == True
         a1 = mgr.acquire(cid, rid, ttl=300)
-        passed = passed and a1, print(f"  acquire: {'PASS' if a1 else 'FAIL'}")
+        passed = passed and a1
+        print(f"  acquire: {'PASS' if a1 else 'FAIL'}")
 
         le = mgr.is_leased(cid)
-        passed = passed and le, print(f"  is_leased after acquire: {'PASS' if le else 'FAIL'}")
+        passed = passed and le
+        print(f"  is_leased after acquire: {'PASS' if le else 'FAIL'}")
 
         # 2. double acquire → False
         a2 = mgr.acquire(cid, rid, ttl=300)
-        passed = passed and not a2, print(f"  double acquire blocked: {'PASS' if not a2 else 'FAIL'}")
+        passed = passed and not a2
+        print(f"  double acquire blocked: {'PASS' if not a2 else 'FAIL'}")
 
         # 3. release → is_leased == False
         rel = mgr.release(cid, "done")
-        passed = passed and rel, print(f"  release: {'PASS' if rel else 'FAIL'}")
+        passed = passed and rel
+        print(f"  release: {'PASS' if rel else 'FAIL'}")
 
         le2 = mgr.is_leased(cid)
-        passed = passed and not le2, print(f"  is_leased after release: {'PASS' if not le2 else 'FAIL'}")
+        passed = passed and not le2
+        print(f"  is_leased after release: {'PASS' if not le2 else 'FAIL'}")
 
         # 4. rollback
         mgr.acquire(cid, rid, ttl=300)
         rb = mgr.rollback_pending(cid)
-        passed = passed and rb, print(f"  rollback: {'PASS' if rb else 'FAIL'}")
+        passed = passed and rb
+        print(f"  rollback: {'PASS' if rb else 'FAIL'}")
 
         le3 = mgr.is_leased(cid)
-        passed = passed and not le3, print(f"  is_leased after rollback: {'PASS' if not le3 else 'FAIL'}")
+        passed = passed and not le3
+        print(f"  is_leased after rollback: {'PASS' if not le3 else 'FAIL'}")
 
         # 5. scan_expired_leases
         cid2 = "raw-99-deadbeef00"
         mgr.acquire(cid2, rid, ttl=-1)  # immediately expired
         time.sleep(0.01)
         expired = mgr.scan_expired_leases()
-        passed = passed and len(expired) >= 1, \
-            print(f"  scan_expired ({len(expired)} found): {'PASS' if len(expired) >= 1 else 'FAIL'}")
+        passed = passed and len(expired) >= 1
+        print(f"  scan_expired ({len(expired)} found): {'PASS' if len(expired) >= 1 else 'FAIL'}")
 
         # 6. release corrupted
         mgr.release(cid2)  # should not raise
@@ -472,3 +521,4 @@ if __name__ == "__main__":
         print(f"\nSelf-test result: {total}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    raise SystemExit(0 if passed else 1)

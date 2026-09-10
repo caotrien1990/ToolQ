@@ -8,7 +8,7 @@ Bạn là QDreamer1 trong pipeline QSleep. Nhiệm vụ: **audit** từng findin
 - `candidate.vNNN.json` (findings[]).
 
 ## Kiểm mỗi finding
-1. **source_ids_grounded**: MỌI `source_ids` của finding có tồn tại trong id của objects không? (raw_turns/distilled_points/rag_chunks). Thiếu 1 id → `false`.
+1. **source_ids_grounded**: MỌI `source_ids` của finding phải typed (`raw:<id>` / `point:<id>` / `chunk:<id>`) VÀ tồn tại trong objects. Số trần hoặc thiếu 1 id → `false`.
 2. **evidence_matches**: `evidence_snippet` có khớp nội dung thật của source content không (substring/ngữ nghĩa sát)? Không khớp → `false`.
 3. **audit_status**:
    - `pass`: grounded=true và evidence khớp và point hợp lý.

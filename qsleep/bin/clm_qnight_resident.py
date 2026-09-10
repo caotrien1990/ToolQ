@@ -40,6 +40,20 @@ POLL = 90
 QSLEEP_MAX = max(1, int(os.environ.get("QNIGHT_QSLEEP_MAX", "500") or 500))
 
 
+def _live_apply_generation() -> str:
+    """GET :8082/health generation so apply_all does not refuse GENERATION_MISSING."""
+    try:
+        import urllib.request
+        raw = urllib.request.urlopen("http://127.0.0.1:8082/health", timeout=5).read()
+        data = json.loads(raw.decode("utf-8", "replace"))
+        gen = str((data or {}).get("generation") or "").strip()
+        if gen:
+            return gen
+    except Exception:
+        pass
+    # leftover-P0: fail closed. Never invent os.getpid() as a generation.
+    return ""
+
 def _log(m):
     try:
         with open(LOG, "a", encoding="utf-8") as f:
@@ -241,11 +255,15 @@ def distill_pending():
         return 0
 
 
-def run_qnight_low(with_qsleep=False):
+def run_qnight_low(with_qsleep=False, p5_only=False):
     """Lowmode pass. with_qsleep=True -> kem QSleep distill raw moi (gioi han
-    QNIGHT_QSLEEP_MAX cum/pass de pass ngan, kip nha lease + check pause)."""
+    QNIGHT_QSLEEP_MAX cum/pass de pass ngan, kip nha lease + check pause).
+    p5_only=True -> runner skips p1-p4 so a metadata backlog cannot eat the
+    21600s budget before p5_embed."""
     cmd = [PY, str(RUNNER), "--gpu-mode", "low"]
-    if with_qsleep:
+    if p5_only:
+        cmd += ["--p5-only", "--skip-qsleep", "--qsleep-max", "0"]
+    elif with_qsleep:
         cmd += ["--qsleep-max", str(QSLEEP_MAX)]
     else:
         cmd += ["--skip-qsleep", "--qsleep-max", "0"]
@@ -264,10 +282,21 @@ def run_qnight_low(with_qsleep=False):
         _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs err=%s"
              % (_pass_id, run_error, code, _elapsed, (err or out).strip()[-1200:]))
         return False
-    if code == 0:
-        _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs out=%s"
-             % (_pass_id, _elapsed, out.strip()[-400:]))
-        return True
+    if code in (0, 75):
+        try:
+            summary = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError, AttributeError):
+            summary = {}
+        if (isinstance(summary, dict) and summary.get("incomplete") is True
+                and isinstance(summary.get("deferred_phases"), list)
+                and summary["deferred_phases"]):
+            _log("qnight pass %s RESULT=deferred_writer rc=%s elapsed=%.1fs"
+                 % (_pass_id, code, _elapsed))
+            return None
+        if code == 0:
+            _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs out=%s"
+                 % (_pass_id, _elapsed, out.strip()[-400:]))
+            return True
     _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs out=%s"
          % (_pass_id, code, _elapsed, (err or out).strip()[-1200:]))
     return False
@@ -291,7 +320,7 @@ def _run_post_dedup():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
         import urllib.request
-        b = json.dumps({"candidate_type": "dedup_merge", "limit": 5000}).encode()
+        b = json.dumps({"candidate_type": "dedup_merge", "limit": 5000, "generation": _live_apply_generation()}).encode()
         urllib.request.urlopen(urllib.request.Request(
             "http://127.0.0.1:8082/qjobs/apply_all", data=b,
             headers={"Content-Type": "application/json"}), timeout=600).read()
@@ -299,20 +328,114 @@ def _run_post_dedup():
         _log("post-dedup err: %s" % str(e)[:80])
 
 
+P5_COVERAGE_TARGET = 0.95
+
+
+def p5_coverage_pending():
+    """True when live searchable vectors cover < 95% of embeddable rag.
+
+    Searchable = vector_chunks_semantic.deleted_at IS NULL (what search uses).
+    Embeddable rag = live rag minus chunks already tombstoned as
+    near_duplicate (select_pending will never re-embed those).
+    COUNT(*) of all vec rows counts tombstones and cannot hit 95% live.
+    Fail closed on DB errors so a locked DB does not spawn a second writer.
+    """
+    try:
+        uri = Path(DB).resolve().as_uri() + "?mode=ro"
+        c = sqlite3.connect(uri, uri=True, timeout=20)
+        try:
+            names = _table_names(c)
+            if "rag_chunks" not in names or "vector_chunks_semantic" not in names:
+                return False
+            rag = int(c.execute(
+                "SELECT COUNT(*) FROM rag_chunks WHERE COALESCE(deleted_at,'')=''"
+            ).fetchone()[0] or 0)
+            if rag <= 0:
+                return False
+            near = int(c.execute(
+                "SELECT COUNT(DISTINCT chunk_id) FROM vector_chunks_semantic "
+                "WHERE deleted_reason LIKE 'near_duplicate%'"
+            ).fetchone()[0] or 0)
+            denom = rag - near
+            if denom <= 0:
+                return False
+            vec = int(c.execute(
+                "SELECT COUNT(*) FROM vector_chunks_semantic "
+                "WHERE deleted_at IS NULL"
+            ).fetchone()[0] or 0)
+            return (float(vec) / float(denom)) < P5_COVERAGE_TARGET
+        finally:
+            c.close()
+    except Exception:
+        return False
+
+
+def embed_slot_busy():
+    """True when a live embed.running owner holds the exclusive P5 slot."""
+    flag = LED / "embed.running"
+    if not flag.exists():
+        return False
+    try:
+        pid = int(json.loads(flag.read_text(encoding="utf-8")).get("pid") or 0)
+    except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
+        pid = 0
+    if pid > 0:
+        return _pid_alive(pid)
+    # Empty/unreadable flag: fail closed busy (do not second-writer).
+    return True
+
+
 def cycle():
+    try:
+        from clm_qnight_common import interactive_gate_active, wait_interactive_hold
+        if interactive_gate_active():
+            wait_interactive_hold()
+            if interactive_gate_active():
+                return "paused(interactive)"
+    except Exception:
+        pass
     if qsleep_active():
         return "paused(qsleep/qpause)"
     if mm and mm.job_running():
         return "paused(job)"
     n_distill = distill_pending()
     resume_partial = resume_pending()
-    if n_distill or has_work() or resume_partial:
+    enrich = has_work()
+    # New raw still needs a full distill pass. Metadata hunger (has_work) and a
+    # leftover partial must NOT starve P5: live search sits ~65% while p1 never
+    # drains (585k remaining / 2699s cap). Prefer a p5-only poll when the gap
+    # exists and the embed slot is free.
+    if n_distill:
         _recover_gen_circuit()
         _log("work found (distill_raw=%d resume_partial=%d) -> qnight low pass"
              % (n_distill, int(resume_partial)))
-        # A partial pass can have stopped before QSleep even when the current raw
-        # selector is empty, so preserve the full sequence while resuming.
-        if not run_qnight_low(with_qsleep=n_distill > 0 or resume_partial):
+        outcome = run_qnight_low(with_qsleep=True)
+        if outcome is None:
+            _log("qnight writer admission deferred; skip post-dedup, retry next cycle")
+            return "deferred(writer)"
+        if not outcome:
+            _log("qnight low pass failed; skip post-dedup and preserve failure")
+            return "failed"
+        _run_post_dedup()
+        return "ran"
+    if p5_coverage_pending():
+        if embed_slot_busy():
+            _log("p5 gap but embed slot busy; donot second-writer")
+            return "paused(embed)"
+        _log("p5 coverage gap -> p5-only poll")
+        if not run_qnight_low(with_qsleep=False, p5_only=True):
+            _log("p5 poll failed; preserve failure")
+            return "failed"
+        return "ran_p5"
+    if enrich or resume_partial:
+        _recover_gen_circuit()
+        _log("work found (distill_raw=0 resume_partial=%d) -> qnight low pass"
+             % int(resume_partial))
+        outcome = run_qnight_low(with_qsleep=bool(resume_partial))
+        if outcome is None:
+            _log("qnight writer admission deferred; skip post-dedup, retry next cycle")
+            return "deferred(writer)"
+        if not outcome:
             _log("qnight low pass failed; skip post-dedup and preserve failure")
             return "failed"
         _run_post_dedup()
@@ -324,7 +447,8 @@ def main():
     if "--once" in sys.argv:
         cycle_result = cycle()
         print(json.dumps({"cycle": cycle_result, "qsleep_active": qsleep_active(),
-                          "has_work": has_work(), "distill_pending": distill_pending()}))
+                          "has_work": has_work(), "distill_pending": distill_pending(),
+                          "p5_coverage_pending": p5_coverage_pending()}))
         return 1 if cycle_result == "failed" else 0
     if not singleton():
         print("another qnight resident running; exit")

@@ -135,17 +135,17 @@ exit /b 0
 :invoke_hidden
 if exist "%QWEN_MMPROJ%" goto :invoke_hidden_mmproj
 if defined RECOVER_PID (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -ExtraArgs "--jinja --temp 0.5" -RecoverPid %RECOVER_PID% -RecoverGeneration "%RECOVER_GENERATION%" -ExpectedModel "%RECOVER_MODEL%"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -ExtraArgs "--jinja --temp 0.5 --no-mmap" -RecoverPid %RECOVER_PID% -RecoverGeneration "%RECOVER_GENERATION%" -ExpectedModel "%RECOVER_MODEL%"
 ) else (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -ExtraArgs "--jinja --temp 0.5"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -ExtraArgs "--jinja --temp 0.5 --no-mmap"
 )
 exit /b %ERRORLEVEL%
 
 :invoke_hidden_mmproj
 if defined RECOVER_PID (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -MmprojPath "%QWEN_MMPROJ%" -ExtraArgs "--jinja --temp 0.5" -RecoverPid %RECOVER_PID% -RecoverGeneration "%RECOVER_GENERATION%" -ExpectedModel "%RECOVER_MODEL%"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -MmprojPath "%QWEN_MMPROJ%" -ExtraArgs "--jinja --temp 0.5 --no-mmap" -RecoverPid %RECOVER_PID% -RecoverGeneration "%RECOVER_GENERATION%" -ExpectedModel "%RECOVER_MODEL%"
 ) else (
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -MmprojPath "%QWEN_MMPROJ%" -ExtraArgs "--jinja --temp 0.5"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_llama_hidden.ps1" -ExePath "%QWEN_EXE%" -ModelPath "%QWEN_MODEL%" -Port 8088 -Ngl %QWEN_NGL% -MmprojPath "%QWEN_MMPROJ%" -ExtraArgs "--jinja --temp 0.5 --no-mmap"
 )
 exit /b %ERRORLEVEL%
 

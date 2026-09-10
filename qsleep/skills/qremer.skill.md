@@ -11,6 +11,7 @@ Bạn là QRemer trong pipeline QSleep. Nhiệm vụ: đọc `raw_packet.json` (
 
 ## LUẬT CỨNG — chống bịa (source_ids grounding)
 - Mọi `source_ids` trong mỗi finding **CHỈ** được lấy từ `id` có thật trong `raw_turns[]`, `distilled_points[]`, hoặc `rag_chunks[]` của `raw_packet.json`.
+- Format BẮT BUỘC typed: `"raw:<id>"` / `"point:<id>"` / `"chunk:<id>"`. CẤM số trần (`2653594`) — adjudicate N31 fail-closed untyped = hallucination_risk high → cả cụm hỏng.
 - TUYỆT ĐỐI không bịa, đoán, hoặc tạo id mới. Một source_id không có trong objects sẽ bị adjudication loại = hallucination → cả cụm hỏng.
 - Nếu không có finding nào đủ evidence/actionable, `findings: []` là kết quả hợp lệ và phải được giữ nguyên; không tạo finding để lấp chỗ.
 
@@ -24,7 +25,7 @@ Ghi `candidate.v001.json` — JSON đúng schema:
   "candidate_only": true,
   "findings": [
     {
-      "source_ids": [<id thật từ objects>],
+      "source_ids": ["raw:<id thật từ raw_turns>"],
       "subject": "<chủ đề>",
       "point": "<điểm ghi nhớ/cải thiện, cô đọng>",
       "point_type": "extractive | abstractive | corrective",

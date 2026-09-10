@@ -5,6 +5,7 @@ candidate_only: job ghi review_queue; framework lo lease/loop/pause/final/proces
 Tai dung LeaseManager (qsleep/ledger/lease_manager.py).
 """
 import json, os, sqlite3, subprocess, sys, time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,16 +34,35 @@ def now_iso():
 
 
 def interactive_gate_active(gate_path=INTERACTIVE_GATE):
-    """True khi có /query hoặc /ask interactive đang được ưu tiên (gate.until còn ở
-    tương lai). Fail-open: mọi lỗi đọc/parse -> False (distill chạy bình thường)."""
+    """True khi /query|/ask|/pre_search dang giu hold (until con o tuong lai). Fail-open."""
     try:
-        p = Path(gate_path)
-        if not p.exists():
-            return False
-        until = float(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
-        return time.time() < until
+        from clm_lib.interactive_hold import active
+        return active(Path(gate_path))
     except Exception:
-        return False
+        try:
+            p = Path(gate_path)
+            if not p.exists():
+                return False
+            until = float(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
+            return time.time() < until
+        except Exception:
+            return False
+
+
+def wait_interactive_hold(max_wait=0.0, gate_path=INTERACTIVE_GATE):
+    """Cho hold het. Khong ghi qnight_pause.json. max_wait<=0 = khong tran."""
+    try:
+        from clm_lib.interactive_hold import wait_clear
+        return wait_clear(path=Path(gate_path), max_wait=max_wait)
+    except Exception:
+        waited = 0.0
+        bounded = bool(max_wait and max_wait > 0)
+        while interactive_gate_active(gate_path):
+            if bounded and waited >= max_wait:
+                break
+            time.sleep(1.0)
+            waited += 1.0
+        return waited
 
 
 def qpause_requested(pause_signal=PAUSE_SIGNAL):
@@ -217,10 +237,55 @@ def _proc_alive(pid):
     except Exception:
         return True
 
+
+def _proc_cmdline(pid):
+    """CommandLine of pid, or None when unreadable.
+
+    None is fail-closed for ownership: callers treat unknown as live owner.
+    """
+    try:
+        pid = int(pid)
+    except Exception:
+        return None
+    if pid <= 0:
+        return None
+    script = (
+        "$ErrorActionPreference='Stop';"
+        "$w=Get-CimInstance Win32_Process -Filter \"ProcessId = %d\" -ErrorAction Stop;"
+        "Write-Output $w.CommandLine"
+    ) % pid
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script],
+            capture_output=True, text=True, timeout=10,
+            creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                          if os.name == "nt" else 0),
+        )
+        if out.returncode != 0:
+            return None
+        line = (out.stdout or "").strip()
+        return line or None
+    except Exception:
+        return None
+
+
+def _embed_owner_alive(pid):
+    """True only when pid exists AND cmdline is clm_semantic_embed.py.
+
+    Recycled PID Adobe 40004 class -> False so exclusive-create can reclaim.
+    Unreadable cmdline -> True (do not steal).
+    _proc_alive stays PID-existence only; p1/qsleep keep that contract.
+    """
+    if not _proc_alive(pid):
+        return False
+    cmd = _proc_cmdline(pid)
+    if cmd is None:
+        return True
+    return "clm_semantic_embed.py" in cmd.lower()
 # Fix-W 2026-08-21: he khoa THU HAI. folder_watcher/vector/distill/capture khong
 # dung *.running ma dung ToolQ/locks/q_runlock_<name>.lock (bin/clm_lib/runlock.py).
 _RUNLOCK_DIR = HOME / "locks"
-_RUNLOCK_WRITERS = ("folder_watcher", "vector", "distill", "capture")
+_RUNLOCK_WRITERS = ("folder_watcher", "folder_watcher_purge", "vector", "distill", "capture")
 
 
 def _runlock_pid(name, lock_dir=None):
@@ -300,8 +365,9 @@ def other_job_running(self_job, ledger=LEDGER, lock_dir=None):
         except OSError:
             continue
         if pid is not None:
-            if not _proc_alive(pid):
-                continue  # chu so huu chet -> orphan, bo qua ngay
+            _alive = _embed_owner_alive(pid) if j == "embed" else _proc_alive(pid)
+            if not _alive:
+                continue  # chu so huu chet hoac recycle khong phai embed
         elif age > RUNNING_STALE_SEC:
             # C4 fix (2026-07-12): flag cu khong co pid -> chi con moc tuoi. Runner
             # A3 sweep se unlink no o lan start sau.
@@ -310,26 +376,36 @@ def other_job_running(self_job, ledger=LEDGER, lock_dir=None):
     foreign = runlock_writer_running(self_job, lock_dir)
     if foreign is not None:
         return foreign
-    if (Path(ledger) / "qsleep.lock").exists():
-        return "qsleep"
+    # RC-B 2026-09-03: qsleep.lock used to block on existence alone, so a
+    # dead/stale lock (or Hidden public P5) fail-closed forever. Mirror
+    # resident.qsleep_active(): live PID = busy; dead PID = ignore (do not
+    # unlink here -- resident self-heals). Unreadable / no-pid = fail-closed.
+    qs = Path(ledger) / "qsleep.lock"
+    if qs.exists():
+        qpid = _flag_pid(qs)
+        if qpid is not None:
+            if _proc_alive(qpid):
+                return "qsleep"
+        else:
+            return "qsleep"
     return None
 
 
 def processed_set(job_type, processed=PROCESSED):
-    s = set()
-    p = Path(processed)
-    if p.exists():
-        for line in open(p, encoding="utf-8"):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                d = json.loads(line)
-                if d.get("job_type") == job_type:
-                    s.add(str(d.get("cluster_id")))
-            except Exception:
-                pass
-    return s
+    result = set()
+    path = Path(processed)
+    if path.exists():
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict) and row.get("job_type") == job_type:
+                        cid = row.get("cluster_id")
+                        if cid is not None:
+                            result.add(str(cid))
+                except (ValueError, TypeError):
+                    continue
+    return result
 
 
 def mark_processed(job_type, cluster_id, stats, processed=PROCESSED):
@@ -340,9 +416,11 @@ def mark_processed(job_type, cluster_id, stats, processed=PROCESSED):
                        or os.environ.get("QSLEEP_DISTILL_BACKEND") or "local"),
            "model": (os.environ.get("QNIGHT_MODEL")
                      or os.environ.get("QSLEEP_DISTILL_MODEL") or "")}
-    rec.update(stats or {})
+    rec = {**(stats or {}), **rec}
     with open(processed, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 LOG_MAX_BYTES = 10 * 1024 * 1024
@@ -474,7 +552,7 @@ class QNightJob:
         # Xem cap_reached() de biet tai sao can cai nay.
         try:
             self._max_sec = int(float(os.environ.get("QNIGHT_PHASE_MAX_SEC") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self._max_sec = 0
         if self._max_sec < 0:
             self._max_sec = 0
@@ -596,10 +674,15 @@ class QNightJob:
             pass
 
     def write_final(self):
-        path = self.queue / ("%s-final-%s.jsonl" % (self.job, time.strftime("%Y%m%d-%H%M%S")))
-        with open(path, "w", encoding="utf-8") as f:
-            for it in self.final_items:
-                f.write(json.dumps(it, ensure_ascii=False) + "\n")
+        stem = "%s-final-%s-%s" % (self.job, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex)
+        path = self.queue / (stem + ".jsonl")
+        temporary = self.queue / (stem + ".tmp")
+        with temporary.open("x", encoding="utf-8") as stream:
+            for item in self.final_items:
+                stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
         return path
 
     def run_clusters(self, cluster_ids, process_fn, track_processed=True):
@@ -694,6 +777,12 @@ class QNightJob:
                 if str(cid) in done:
                     continue
                 current_cid = cid
+                gate = self.ledger / "interactive_gate.json"
+                while interactive_gate_active(gate):
+                    if qpause_requested(self.pause_signal) or self.cap_reached():
+                        break
+                    self.heartbeat(current_cluster=str(cid), waiting_for_interactive=True)
+                    wait_interactive_hold(max_wait=1.0, gate_path=gate)
                 if qpause_requested(self.pause_signal):
                     paused = 1
                     self.log("QPause -> stop after %d" % i)
@@ -716,20 +805,23 @@ class QNightJob:
                     break
                 lease_key = "%s__%s" % (self.job, cid)
                 rid = "%s-%d" % (self.job, int(time.time() * 1000))
-                # Fix-J 2026-08-20: nho lai key+rid de heartbeat() gia han duoc lease.
-                self._lease_key = lease_key
-                self._lease_rid = rid
                 if self.lease and not self.lease.acquire(lease_key, rid, ttl=LEASE_TTL_SEC):
                     lease_busy += 1
                     self.log("lease busy %s" % cid)
                     continue
+                self._lease_key = lease_key
+                self._lease_rid = rid
                 cluster_paused = False
                 lease_outcome = "done"
                 try:
                     cands, stats = process_fn(conn, cid)
                     stats = stats or {}
-                    if cands:
-                        self.final_items.extend(cands)
+                    if stats.get("cluster_failed"):
+                        conn.rollback()
+                    else:
+                        conn.commit()
+                        if cands:
+                            self.final_items.extend(cands)
                     # Fix-B 2026-08-20: process_fn khong con raise khi ca cluster loi
                     # model; no tra ve stats['cluster_failed']. Ghi nhan roi DI TIEP
                     # (truoc: raise -> thoat ca job vi 1 cluster). Cluster loi KHONG
@@ -756,12 +848,16 @@ class QNightJob:
                         failed_clusters.append({"cluster": str(cid), "error": str(_cf)[:300]})
                     elif track_processed:
                         mark_processed(self.job, cid, stats, self.processed_path)
-                except Exception:
+                except BaseException:
                     lease_outcome = "failed"
                     raise
                 finally:
-                    if self.lease:
-                        self.lease.release(lease_key, lease_outcome)
+                    try:
+                        if self.lease:
+                            self.lease.release(lease_key, lease_outcome, run_id=rid)
+                    finally:
+                        self._lease_key = None
+                        self._lease_rid = None
                 if cluster_paused:
                     break
                 i += 1
@@ -772,7 +868,7 @@ class QNightJob:
                                    "skipped_processed": already_done,
                                    "last_cluster": str(cid), "started_at": started,
                                    "updated_at": time.time()})
-        except Exception as exc:
+        except BaseException as exc:
             try:
                 conn.rollback()
             except Exception:

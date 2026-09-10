@@ -12,6 +12,7 @@ Phase 4 Loop Orchestrator — QRemer -> QDreamer1 <-> QDreamer2
 
 Pattern inline Hermes: subprocess run, skill_body + task, doc file JSON output.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -25,7 +26,12 @@ if str(_build_dir) not in sys.path:
     sys.path.insert(0, str(_build_dir))
 
 from stop_conditions import check as check_stop
-from artifact_schemas import validate_candidate, validate_audit
+from artifact_schemas import (
+    _expand_grounded_ids,
+    _grounding_keys,
+    validate_audit,
+    validate_candidate,
+)
 
 HERMES_BASE = ['hermes', 'chat', '-p', 'qsleep', '-Q', '-t', 'file']
 
@@ -50,15 +56,22 @@ def _interactive_gate_active() -> bool:
 
 
 def _yield_to_interactive(run_dir, phase):
-    """Chờ (không gửi request Qwen) trong khi có /query|/ask, tối đa
-    QSLEEP_INTERACTIVE_MAX_WAIT giây (mặc định 300) để distill không starve."""
-    try:
-        max_wait = int(os.environ.get('QSLEEP_INTERACTIVE_MAX_WAIT', '300'))
-    except Exception:
-        max_wait = 300
+    """Cho hold het (TTL failsafe van ap dung). Khong resume giua Ask dai."""
     waited = 0.0
     logged = False
-    while waited < max_wait and _interactive_gate_active():
+    try:
+        from clm_lib.interactive_hold import wait_clear
+        if _interactive_gate_active():
+            try:
+                _log_event(run_dir, 'interactive_yield', phase=phase)
+                logged = True
+            except Exception:
+                pass
+            waited = float(wait_clear(path=_INTERACTIVE_GATE) or 0.0)
+        return waited
+    except Exception:
+        pass
+    while _interactive_gate_active():
         if not logged:
             try:
                 _log_event(run_dir, 'interactive_yield', phase=phase)
@@ -115,6 +128,50 @@ def _write_json_atomic(path: Path, data: dict) -> None:
                 tmp.unlink()
         except OSError:
             pass
+
+_AUDIT_POLICY_ID = 'qsleep-audit-policy:det+sem-v2:fail-and-coverage-strict'
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _audit_policy_hash() -> str:
+    return hashlib.sha256(_AUDIT_POLICY_ID.encode('utf-8')).hexdigest()
+
+
+def _norm_ver(value) -> str:
+    text = str(value or '').strip().lower()
+    if text.startswith('v'):
+        text = text[1:]
+    return text.lstrip('0') or '0'
+
+
+def _versions_aligned(marker: dict, candidate: Path, audit_obj: dict) -> bool:
+    marker_ver = _norm_ver(marker.get('version'))
+    stem = candidate.stem
+    cand_ver = _norm_ver(stem.rsplit('.v', 1)[-1] if '.v' in stem else '')
+    audit_cand = _norm_ver(audit_obj.get('candidate_version'))
+    audit_ver = _norm_ver(audit_obj.get('audit_version'))
+    return bool(marker_ver) and marker_ver == cand_ver == audit_cand and (
+        not audit_obj.get('audit_version') or audit_ver == cand_ver
+    )
+
+
+def _hashes_bound(marker: dict, candidate: Path, run_dir: Path) -> bool:
+    expected_cand = marker.get('candidate_hash')
+    expected_src = marker.get('source_hash')
+    expected_pol = marker.get('policy_hash')
+    if not expected_cand or not expected_src or not expected_pol:
+        return False
+    if expected_cand != _sha256_file(candidate):
+        return False
+    raw = run_dir / 'raw_packet.json'
+    source_path = raw if raw.is_file() else candidate
+    if expected_src != _sha256_file(source_path):
+        return False
+    return expected_pol == _audit_policy_hash()
+
 
 def _log_event(run_dir: Path, event: str, **fields) -> None:
     try:
@@ -361,22 +418,28 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
     distill_backend = os.environ.get('QSLEEP_DISTILL_BACKEND', '').strip().lower()
     if distill_backend == 'api':
         return _run_api_model(prompt, run_dir, timeout, phase)
-    if _cli_enabled(phase):
-        try:
-            return _run_hermes_cli(prompt, run_dir, timeout, phase)
-        except Exception as cli_exc:
-            if os.environ.get('QSLEEP_DISTILL_NO_FALLBACK', '').strip() == '1':
-                raise
-            _log_event(run_dir, 'cli_fallback', phase=phase, error=str(cli_exc)[:240])
-    # C-B ULTRA: env-flag opt-in -> council worker; loi -> fallback Qwen/Hermes
-    if _ultra_enabled(phase):
-        try:
-            return _run_hermes_ultra(prompt, run_dir, timeout, phase)
-        except Exception as ultra_exc:
-            if os.environ.get('QSLEEP_ULTRA_NO_FALLBACK', '').strip() == '1':
-                raise
-            _log_event(run_dir, 'ultra_fallback', phase=phase,
-                       error=str(ultra_exc)[:240])
+    # R31-01: local/hermes/empty use the same HTTP 3-phase path as api.
+    # Do not paper over by flipping config; keep HERMES_BASE unused on this path.
+    if distill_backend in ('local', 'hermes', ''):
+        return _run_api_model(prompt, run_dir, timeout, phase)
+    # DS-01: pinned local/hermes policy must not fall through to CLI/ultra.
+    if distill_backend not in ('local', 'hermes', ''):
+        if _cli_enabled(phase):
+            try:
+                return _run_hermes_cli(prompt, run_dir, timeout, phase)
+            except Exception as cli_exc:
+                if os.environ.get('QSLEEP_DISTILL_NO_FALLBACK', '').strip() == '1':
+                    raise
+                _log_event(run_dir, 'cli_fallback', phase=phase, error=str(cli_exc)[:240])
+        # C-B ULTRA: env-flag opt-in -> council worker; loi -> fallback Qwen/Hermes
+        if _ultra_enabled(phase):
+            try:
+                return _run_hermes_ultra(prompt, run_dir, timeout, phase)
+            except Exception as ultra_exc:
+                if os.environ.get('QSLEEP_ULTRA_NO_FALLBACK', '').strip() == '1':
+                    raise
+                _log_event(run_dir, 'ultra_fallback', phase=phase,
+                           error=str(ultra_exc)[:240])
     cmd = HERMES_BASE + ['-q', prompt]
     _log_event(run_dir, 'hermes_start', phase=phase, timeout=timeout,
                prompt_chars=len(prompt))
@@ -723,8 +786,16 @@ def _resume_artifacts(run_dir: Path, grounded_ids: list) -> tuple:
             marked = _read_json(marker)
             candidate = Path(marked.get('final_candidate') or '')
             audit = Path(marked.get('final_audit') or '')
-            if candidate.is_file() and audit.is_file() and _valid_candidate_path(candidate, grounded_ids) and _valid_audit_path(audit):
-                return candidate, audit, True
+            if (candidate.is_file() and audit.is_file()
+                    and _valid_candidate_path(candidate, grounded_ids)
+                    and _valid_audit_path(audit)):
+                # DS-05: structure-only is not enough; require overall=pass.
+                # R31-02: bind marker/candidate/audit version + source/policy hash.
+                audit_obj = _read_json(audit)
+                if (audit_obj.get('overall') == 'pass'
+                        and _versions_aligned(marked, candidate, audit_obj)
+                        and _hashes_bound(marked, candidate, run_dir)):
+                    return candidate, audit, True
         except (OSError, json.JSONDecodeError, TypeError):
             pass
     candidates = sorted(run_dir.glob('candidate.v*.json'))
@@ -845,15 +916,32 @@ def step_qdreamer1(run_dir: Path, candidate_path: Path,
         # Field-name-agnostic: gom MOI gia tri chuoi cua object -> ho tro ca ban
         # trimmed '*_excerpt' lan ban day du. (Bug cu: doc cung 'user_prompt'/'point'/
         # 'chunk_text' trong khi raw_packet dung '*_excerpt' -> text rong -> false-fail.)
-        return ' '.join(str(v) for v in obj.values() if isinstance(v, str))
+        strings = []
+        stack = list(reversed(list(obj.values())))
+        while stack:
+            value = stack.pop()
+            if isinstance(value, str):
+                strings.append(value)
+            elif isinstance(value, dict):
+                stack.extend(reversed(list(value.values())))
+            elif isinstance(value, list):
+                stack.extend(reversed(value))
+        return ' '.join(strings)
 
     text_by_id: dict = {}
     for _grp in ('raw_turns', 'distilled_points', 'rag_chunks', 'vector_chunks'):
         for _obj in raw.get(_grp, []):
             if not isinstance(_obj, dict):
                 continue
-            _k = str(_obj.get('id'))
-            text_by_id[_k] = text_by_id.get(_k, '') + ' ' + _obj_text(_obj)
+            ident = _obj.get('id', _obj.get('_id'))
+            if ident is None:
+                continue
+            _k = str(ident)
+            content = _obj_text(_obj)
+            text_by_id[_k] = text_by_id.get(_k, '') + ' ' + content
+            namespace = {'raw_turns': 'raw', 'distilled_points': 'point',
+                         'rag_chunks': 'chunk', 'vector_chunks': 'vector'}[_grp]
+            text_by_id[namespace + ':' + _k] = content
 
     import re as _re
     _MD_DECOR = _re.compile(r'[*`#|>_~\\\[\]()]+')
@@ -868,17 +956,27 @@ def step_qdreamer1(run_dir: Path, candidate_path: Path,
     findings = cand.get('findings', [])
     for entry in audit.get('findings_audit', []):
         idx = entry.get('finding_index')
-        if not isinstance(idx, int) or idx < 0 or idx >= len(findings):
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= len(findings):
             continue
         f = findings[idx]
         sids = {str(s) for s in (f.get('source_ids') or [])}
-        is_grounded = bool(sids) and sids.issubset(grounded)
-        entry['source_ids_grounded'] = is_grounded
-        src = _norm(' '.join(text_by_id.get(s, '') for s in sids))
+        gset = _expand_grounded_ids(set(str(g) for g in grounded))
+        is_grounded = bool(sids) and all(_grounding_keys(s) & gset for s in sids)
+        def _text_for(sid: str) -> str:
+            if sid in text_by_id:
+                return text_by_id[sid]
+            # Typed refs cannot borrow source text from another namespace.
+            if ':' in sid:
+                return ''
+            keys = _grounding_keys(sid)
+            return next((text_by_id[k] for k in sorted(keys) if k in text_by_id), '')
+        src = _norm(' '.join(_text_for(s) for s in sids))
         ev = _norm(f.get('evidence_snippet', ''))
         ev_match = bool(src) and bool(ev) and ev in src
         entry['evidence_matches'] = ev_match
         ptype = f.get('point_type')
+        # DS-03: keep the LLM semantic verdict before the deterministic overwrite.
+        entry['semantic_audit_status'] = entry.get('audit_status')
         # DETERMINISTIC gate (khong tin LLM phan):
         #  - ungrounded -> fail (QDreamer2 sua source_ids hoac bo finding)
         #  - extractive + evidence khong khop -> fail (QDreamer2 sua evidence/bo)
@@ -895,15 +993,46 @@ def step_qdreamer1(run_dir: Path, candidate_path: Path,
         else:
             entry['audit_status'] = 'pass'
             entry['notes'] = 'grounded + evidence matched'
+        # Combine semantic+deterministic: never revive semantic-fail -> pass.
+        if entry.get('semantic_audit_status') == 'fail' and entry.get('audit_status') != 'fail':
+            entry['audit_status'] = 'fail'
+            entry['notes'] = (str(entry.get('notes') or '') + '; semantic fail kept').strip('; ')
     fa = audit.get('findings_audit', [])
     if not findings:
         audit['findings_audit'] = []
         audit['overall'] = 'pass'
         audit['terminal_reason'] = 'no_actionable_findings'
     else:
-        audit['overall'] = 'needs_fix' if any(
-            e.get('audit_status') == 'fail' for e in fa) else 'pass'
+        # DS-02: every finding must have an audit entry; missing coverage is fail.
+        covered = {
+            e.get('finding_index')
+            for e in fa
+            if isinstance(e, dict) and isinstance(e.get('finding_index'), int)
+            and not isinstance(e.get('finding_index'), bool)
+        }
+        missing = [i for i in range(len(findings)) if i not in covered]
+        if missing:
+            for i in missing:
+                fa.append({
+                    'finding_index': i,
+                    'source_ids_grounded': False,
+                    'evidence_matches': False,
+                    'audit_status': 'fail',
+                    'notes': 'missing findings_audit entry',
+                    'semantic_audit_status': 'fail',
+                })
+            audit['findings_audit'] = fa
+            audit['overall'] = 'needs_fix'
+            audit['terminal_reason'] = 'incomplete_findings_audit'
+        else:
+            audit['overall'] = 'needs_fix' if any(
+                e.get('audit_status') == 'fail' for e in fa) else 'pass'
+    audit['candidate_version'] = audit.get('candidate_version') or ('v' + ver)
+    audit['audit_version'] = audit.get('audit_version') or ('v' + ver)
+    _require_valid_artifact(audit, validate_audit, 'qdreamer1')
     _write_json_atomic(out, audit)
+    persisted = _read_json(out)
+    _require_valid_artifact(persisted, validate_audit, 'qdreamer1')
     _update_meta(run_dir, latest_audit=str(out), status='qdre1_done')
     return out
 
@@ -923,17 +1052,24 @@ def step_qdreamer2(run_dir: Path, candidate_path: Path, audit_path: Path,
         final_cand['status'] = 'audit_clean'
         final_cand['cluster_id'] = cid
         _write_json(candidate_path, final_cand)
-        # ghi marker, cap nhat meta
         marker = run_dir / 'audit_clean.marker'
+        source_path = raw_packet_path if raw_packet_path.is_file() else candidate_path
         _write_json(marker, {
             'status': 'audit_clean',
             'final_candidate': str(candidate_path),
             'final_audit': str(audit_path),
             'version': candidate_path.stem.rsplit('.v', 1)[-1],
+            'candidate_hash': _sha256_file(candidate_path),
+            'source_hash': _sha256_file(source_path),
+            'policy_hash': _audit_policy_hash(),
             'finalized_at': datetime.utcnow().isoformat() + 'Z',
         })
-        _update_meta(run_dir, status='audit_clean',
-                     final_candidate=str(candidate_path))
+        _update_meta(
+            run_dir,
+            status='audit_clean',
+            final_candidate=str(candidate_path),
+            latest_audit=str(audit_path),
+        )
         return marker
 
     # needs_fix: sinh candidate next version
@@ -978,7 +1114,7 @@ def step_qdreamer2(run_dir: Path, candidate_path: Path, audit_path: Path,
 # ---------------------------------------------------------------------------
 
 def loop_until_clean(run_dir: Path, skill_dir: Path,
-                     max_versions: int = 8) -> dict:
+                     max_versions: int = 8, should_abort=None) -> dict:
     """Vong lap chinh:
     v001: qremer -> qdre1 (audit) -> qdre2 (finalize | fix -> v002).
     vNNN: qdre1 -> qdre2 (finalize | fix -> vNNN+1).
@@ -1020,6 +1156,14 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
         'max_versions': max_versions,
         'max_consecutive_audit_fail': int(os.environ.get('QSLEEP_MAX_AUDIT_FAILS', '5')),
     }
+    def cancelled():
+        if should_abort is not None and should_abort():
+            _update_meta(run_dir, status='stopped', stopped_reason='lease_lost', bail_out=True)
+            return True
+        return False
+
+    if cancelled():
+        return _load_meta(run_dir)
     grounded_ids = _get_grounded_ids(run_dir)
     candidate_path, resumed_audit, already_clean = _resume_artifacts(run_dir, grounded_ids)
     if already_clean:
@@ -1031,6 +1175,8 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
         _update_meta(run_dir, latest_candidate=str(candidate_path), resumed=True)
 
     for ver in range(start_ver, max_versions + 1):
+        if cancelled():
+            return _load_meta(run_dir)
         state['loop_count'] = ver
         _update_meta(run_dir, loop_count=ver)
 
@@ -1054,6 +1200,8 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
                              stopped_reason=reason, bail_out=True)
                 return _load_meta(run_dir)
 
+        if cancelled():
+            return _load_meta(run_dir)
         # -- QDreamer1 --
         try:
             if resumed_audit is not None and ver == start_ver:
@@ -1076,6 +1224,8 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
                          stopped_reason=reason, bail_out=True)
             return _load_meta(run_dir)
 
+        if cancelled():
+            return _load_meta(run_dir)
         # -- QDreamer2 --
         try:
             result_path = step_qdreamer2(
@@ -1095,8 +1245,15 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
                          stopped_reason=reason, bail_out=True)
             return _load_meta(run_dir)
 
-        # Kiem tra audit_clean marker
+        if cancelled():
+            return _load_meta(run_dir)
         if (run_dir / 'audit_clean.marker').exists():
+            _update_meta(
+                run_dir,
+                status='audit_clean',
+                final_candidate=str(candidate_path),
+                latest_audit=str(audit_path),
+            )
             return _load_meta(run_dir)
 
         # Chuan bi vong tiep

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -35,6 +36,7 @@ from clm_qnight_common import (  # noqa: E402
     commit_warehouse_scan,
     other_job_running,
     plan_warehouse_scan,
+    qpause_requested,
 )
 
 SIM_AUTO = 0.85
@@ -51,57 +53,71 @@ def jaccard(a, b):
 
 def llm_same(url, pa, pb, timeout=120):
     require_local("dedup", url_override=url)
+    try:
+        budget = float(timeout)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("DEDUP_TIMEOUT_INVALID") from None
+    if isinstance(timeout, bool) or not math.isfinite(budget) or budget <= 0:
+        raise ValueError("DEDUP_TIMEOUT_INVALID")
+    deadline = time.monotonic() + budget
     prompt = ("Two memory notes. Do they state the SAME fact (just reworded)? Reply ONLY YES or NO.\n"
               "A: %s\nB: %s" % ((pa or "")[:500], (pb or "")[:500]))
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": 512, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    req = _u.Request(url, data=body, headers=headers, method="POST")
-    _attempts = 5
-    txt = None
-    _last_exc = None
-    for _a in range(_attempts):
+    req = _u.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    for attempt in range(5):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("DEDUP_REQUEST_DEADLINE")
+        delay = min(12.0, 3.0 * (attempt + 1))
         try:
-            txt = json.loads(_u.urlopen(req, timeout=timeout).read().decode(
-                "utf-8", errors="replace"))["choices"][0]["message"]["content"]
-            break
-        except _ue.HTTPError as _e:
-            # HTTP status received. Retry only for transient/5xx/rate-limit;
-            # 4xx other than 401/429 is non-transient and must not retry.
-            _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
-            _last_exc = _e
-            if not _retryable or _a >= _attempts - 1:
-                raise
-            _retry_after = _e.headers.get("Retry-After") if _e.headers else None
-            if _retry_after is not None:
+            with _u.urlopen(req, timeout=remaining) as response:
+                raw = response.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("DEDUP_RESPONSE_INVALID: response too large")
+            try:
+                txt = json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"]
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                raise ValueError("DEDUP_RESPONSE_INVALID: invalid envelope") from exc
+            if not isinstance(txt, str):
+                raise ValueError("DEDUP_RESPONSE_INVALID: content must be text")
+            match = re.fullmatch(r"\s*(YES|NO)[.!]?\s*", txt, re.I)
+            if match is None:
+                raise ValueError("DEDUP_RESPONSE_INVALID: expected unambiguous YES or NO")
+            return match.group(1).upper() == "YES"
+        except _ue.HTTPError as exc:
+            try:
+                if not (exc.code in (401, 429) or 500 <= exc.code <= 599) or attempt == 4:
+                    raise
                 try:
-                    _delay = min(60.0, max(0.0, float(_retry_after)))
-                except (TypeError, ValueError):
-                    _delay = min(12.0, 3.0 * (_a + 1))
-            else:
-                _delay = min(12.0, 3.0 * (_a + 1))
-            time.sleep(_delay)
-        except (_ue.URLError, TimeoutError, socket.timeout, ConnectionError,
-                ConnectionResetError, ConnectionAbortedError,
-                ConnectionRefusedError, BrokenPipeError) as _e:
-            # Transient transport failure: gateway down/timeout/circuit
-            # half-open reset/DNS. Retry with bounded exponential backoff.
-            _last_exc = _e
-            if _a >= _attempts - 1:
+                    retry_after = float(exc.headers.get("Retry-After") or "")
+                    if math.isfinite(retry_after):
+                        delay = min(60.0, max(0.0, retry_after))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            finally:
+                exc.close()
+        except (_ue.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
+            if attempt == 4:
                 raise
-            _delay = min(12.0, 3.0 * (_a + 1))
-            time.sleep(_delay)
-    if txt is None:
-        if _last_exc is not None:
-            raise RuntimeError(
-                "dedup llm_same: no response after %d attempts (last=%s: %s)"
-                % (_attempts, type(_last_exc).__name__, str(_last_exc)[:120])
-            ) from _last_exc
-        raise RuntimeError("dedup llm_same: no response after retries")
-    matches = re.findall(r"\b(YES|NO)\b", txt.upper())
-    return bool(matches) and matches[-1] == "YES"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or delay >= remaining:
+            raise TimeoutError("DEDUP_REQUEST_DEADLINE")
+        time.sleep(delay)
+    raise RuntimeError("DEDUP_REQUEST_FAILED")
+
+
+def _llm_failure_retryable(exc):
+    # HTTPError is a URLError subclass: classify status before transport.
+    if isinstance(exc, _ue.HTTPError):
+        return exc.code in (401, 429) or 500 <= exc.code <= 599
+    if isinstance(exc, (TimeoutError, socket.timeout, _ue.URLError, ConnectionError)):
+        return True
+    if isinstance(exc, ValueError) and "DEDUP_RESPONSE_INVALID" in str(exc):
+        return True
+    return False
 
 
 def _sanitize(value):
@@ -143,7 +159,7 @@ def _dedup_queue_id(survivor_id, duplicate_ids):
 
 def build_clusters(db, limit, ledger=LEDGER):
     """Return one bounded keyset window plus at most one applied incumbent per key."""
-    conn = sqlite3.connect(db, timeout=30)
+    conn = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)
     conn.row_factory = sqlite3.Row
     try:
         scan = plan_warehouse_scan(conn, "dedup", limit, ledger=ledger)
@@ -214,6 +230,8 @@ def build_clusters(db, limit, ledger=LEDGER):
 
 def make_process_fn(url, clusters, no_llm, job):
     def process(conn, cid):
+        if conn.in_transaction:
+            raise RuntimeError("DEDUP_OPEN_TRANSACTION_BEFORE_MODEL")
         members = []
         for pid in clusters.get(cid, []):
             row = conn.execute(
@@ -229,11 +247,29 @@ def make_process_fn(url, clusters, no_llm, job):
                   for row in members}
         used = set()
         candidates = []
+        staged = []
+        stale_groups = 0
+
+        def stop_reason():
+            cap = getattr(job, "cap_reached", None)
+            if callable(cap) and cap():
+                return {"merges": 0, "stopped_on_budget": True}
+            pause = getattr(job, "pause_signal", None)
+            if pause is not None and qpause_requested(pause):
+                return {"merges": 0, "paused": True}
+            return None
+
         for index, base in enumerate(members):
+            stop = stop_reason()
+            if stop:
+                return [], stop
             if base["id"] in used:
                 continue
             duplicate_cluster = [base]
             for candidate in members[index + 1:]:
+                stop = stop_reason()
+                if stop:
+                    return [], stop
                 if candidate["id"] in used:
                     continue
                 similarity = jaccard(tokens[base["id"]], tokens[candidate["id"]])
@@ -241,11 +277,29 @@ def make_process_fn(url, clusters, no_llm, job):
                     duplicate_cluster.append(candidate)
                 elif similarity >= SIM_LLM and not no_llm:
                     try:
-                        if llm_same(url, base["point"], candidate["point"]):
+                        budget = 120.0
+                        max_sec = getattr(job, "_max_sec", 0)
+                        started = getattr(job, "_cap_started", None)
+                        if max_sec and started is not None:
+                            budget = min(budget, max_sec - (time.time() - started))
+                            if budget <= 0:
+                                return [], {"merges": 0, "stopped_on_budget": True}
+                        same = llm_same(url, base["point"], candidate["point"], timeout=int(budget))
+                        heartbeat = getattr(job, "heartbeat", None)
+                        if callable(heartbeat):
+                            heartbeat(current_cluster=str(cid))
+                        if same:
                             duplicate_cluster.append(candidate)
                     except Exception as exc:
-                        job.log("llm error: %s" % str(exc)[:80])
-                        raise RuntimeError("DEDUP_LLM_FAILURE") from exc
+                        # Cluster-local: timeout/transport/poison retryable;
+                        # auth/config 4xx not. Never abort remaining clusters.
+                        retryable = _llm_failure_retryable(exc)
+                        failure = "DEDUP_LLM_FAILURE: %s: %s" % (type(exc).__name__, str(exc)[:200])
+                        if retryable:
+                            job.log("cluster %s retryable: %s" % (cid, failure))
+                        else:
+                            job.log("cluster %s nonretryable: %s" % (cid, failure))
+                        return [], {"merges": 0, "cluster_failed": failure, "retryable": retryable}
             if len(duplicate_cluster) < 2:
                 continue
             duplicate_cluster.sort(
@@ -258,7 +312,9 @@ def make_process_fn(url, clusters, no_llm, job):
             merged_tags = set()
             for row in duplicate_cluster:
                 try:
-                    merged_tags.update(json.loads(row["tags"] or "[]"))
+                    values = json.loads(row["tags"] or "[]")
+                    if isinstance(values, list):
+                        merged_tags.update(v.strip() for v in values if isinstance(v, str) and v.strip())
                 except Exception:
                     pass
             queue_id = _dedup_queue_id(survivor["id"], duplicate_ids)
@@ -272,23 +328,51 @@ def make_process_fn(url, clusters, no_llm, job):
             }
             raw_by_id = {int(row["id"]): row["raw_turn_id"] for row in duplicate_cluster}
             source_refs = [survivor["raw_turn_id"]] + [raw_by_id[pid] for pid in duplicate_ids]
-            inserted = conn.execute(
-                "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
-                "payload_json,source_refs_json,status,ingested_at) "
-                "VALUES(?,?,?,?,?, 'pending', ?)",
-                (queue_id, "dedup_merge", "dedup_merge",
-                 json.dumps(payload, ensure_ascii=False),
-                 json.dumps(source_refs, ensure_ascii=False),
-                 datetime.now(timezone.utc).isoformat()),
-            ).rowcount
-            if inserted:
-                candidates.append({"queue_id": queue_id,
-                                   "survivor_id": int(survivor["id"]),
-                                   "duplicate_ids": duplicate_ids})
-                job.log("merge survivor=%s + dups=%s" %
-                        (survivor["id"], duplicate_ids))
-        conn.commit()
-        return candidates, {"merges": len(candidates)}
+            staged.append((queue_id, payload, source_refs, [dict(row) for row in duplicate_cluster]))
+
+        stop = stop_reason()
+        if stop:
+            return [], stop
+        if not staged:
+            return [], {"merges": 0, "stale_groups": 0}
+        # No SQLite write lock was held while the model ran. Re-check the exact
+        # evidence under the writer lock before publishing any merge proposal.
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for queue_id, payload, source_refs, snapshots in staged:
+                current = []
+                for row in snapshots:
+                    live = conn.execute(
+                        "SELECT id, raw_turn_id, point, COALESCE(observation_count,1) oc, "
+                        "COALESCE(confidence,0.5) cf, tags FROM distilled_points "
+                        "WHERE id=? AND COALESCE(deleted_at,'')=''", (row["id"],)
+                    ).fetchone()
+                    if live is not None:
+                        current.append(dict(live))
+                if current != snapshots:
+                    stale_groups += 1
+                    continue
+                inserted = conn.execute(
+                    "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
+                    "payload_json,source_refs_json,status,ingested_at) "
+                    "VALUES(?,?,?,?,?, 'pending', ?)",
+                    (queue_id, "dedup_merge", "dedup_merge",
+                     json.dumps(payload, ensure_ascii=False),
+                     json.dumps(source_refs, ensure_ascii=False),
+                     datetime.now(timezone.utc).isoformat()),
+                ).rowcount
+                if inserted:
+                    candidates.append({"queue_id": queue_id,
+                                       "survivor_id": payload["survivor_id"],
+                                       "duplicate_ids": payload["duplicate_ids"]})
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        for candidate in candidates:
+            job.log("merge survivor=%s + dups=%s" %
+                    (candidate["survivor_id"], candidate["duplicate_ids"]))
+        return candidates, {"merges": len(candidates), "stale_groups": stale_groups}
     return process
 
 

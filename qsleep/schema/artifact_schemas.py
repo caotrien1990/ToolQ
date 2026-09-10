@@ -70,9 +70,34 @@ CLUSTER_META_SCHEMA: Dict[str, type] = {
     "stopped_reason": object,  # str or None
 }
 
+# Typed citation prefixes from qremer/qdreamer skills. Grounded set is bare ids.
+_TYPED_REF_PREFIXES = ("raw:", "point:", "chunk:")
+
+
+def _grounding_keys(value: Any) -> Set[str]:
+    """Keys that count as the same grounded id: raw form plus typed aliases."""
+    text = str(value).strip()
+    keys = {text}
+    if not text:
+        return keys
+    if ":" in text:
+        prefix, _, rest = text.partition(":")
+        if prefix in ("raw", "point", "chunk") and rest:
+            keys.add(rest)
+            return keys
+    for prefix in _TYPED_REF_PREFIXES:
+        keys.add(f"{prefix}{text}")
+    return keys
+
+
+def _expand_grounded_ids(grounded_ids: Set[str]) -> Set[str]:
+    expanded: Set[str] = set()
+    for item in grounded_ids:
+        expanded.update(_grounding_keys(item))
+    return expanded
+
 
 # ── Internal helpers ───────────────────────────────────────────────────
-
 def _check_fields(obj: Any, schema: Dict[str, type], label: str) -> List[str]:
     """Verify *obj* is a dict with all *schema* keys and matching types.
 
@@ -139,16 +164,16 @@ def _check_finding_list(findings: List[Any],
                 if not isinstance(val, typ):
                     errs.append(f"{tag}.{field}: expected {typ.__name__}, got {type(val).__name__}")
 
-        # Grounding check
+        # Grounding check: accept raw:N / point:N / chunk:N when N is grounded.
         if grounded_ids is not None:
             sids = f.get("source_ids", [])
             if isinstance(sids, list):
-                actual = {str(s) for s in sids}
-                missing = actual - grounded_ids
+                gset = _expand_grounded_ids(set(str(g) for g in grounded_ids))
+                missing = [s for s in sids if not (_grounding_keys(s) & gset)]
                 if missing:
                     errs.append(
                         f"{tag}.source_ids: IDs not in grounded set: "
-                        f"{sorted(missing, key=str)}"
+                        f"{sorted((str(x) for x in missing), key=str)}"
                     )
     return errs
 

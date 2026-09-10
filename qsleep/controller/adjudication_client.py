@@ -13,13 +13,13 @@ import threading
 from http.client import HTTPConnection
 from typing import Any, Dict
 from urllib import request
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 
 def _configure_stdout() -> None:
     """Best-effort UTF-8 stdout without re-wrapping a possibly closed buffer."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # type: ignore[attr-defined]
     except Exception:
         pass
 
@@ -58,7 +58,7 @@ def adjudicate(
     raw: Dict[str, Any]
     try:
         raw = _ka_post_json(url, body, timeout=120)
-    except (URLError, OSError, json.JSONDecodeError) as exc:
+    except (URLError, OSError, json.JSONDecodeError, HTTPError) as exc:
         return {
             "ok": False,
             "hallucination_risk": "unknown",
@@ -67,14 +67,29 @@ def adjudicate(
             "note": str(exc),
         }
 
+    # R31-05: missing/malformed risk fail-closed even when librarian says ok:true.
+    ALLOWED_RISK = {"low", "medium", "high"}
+    raw_ok = raw.get("ok")
+    raw_risk = raw.get("hallucination_risk")
+    if isinstance(raw_risk, str):
+        risk = raw_risk.strip().lower()
+    else:
+        risk = ""
+    if risk not in ALLOWED_RISK:
+        risk = "unknown"
     result: Dict[str, Any] = {
-        "ok": True,
-        "hallucination_risk": raw.get("hallucination_risk", "unknown"),
+        "ok": False,
+        "hallucination_risk": risk,
         "approved_candidates": raw.get("approved_candidates", []),
         "rejected_candidates": raw.get("rejected_candidates", []),
     }
+    if raw_ok is not True:
+        result["error_name"] = raw.get("error_name") or "ADJUDICATION_NOT_OK"
+    elif risk == "unknown":
+        result["error_name"] = "ADJUDICATION_RISK_UNKNOWN"
+    else:
+        result["ok"] = True
 
-    # Pass through any extra top-level keys the librarian may return
     improvement = raw.get("improvement_candidates")
     if improvement is not None:
         result["improvement_candidates"] = improvement
@@ -95,13 +110,21 @@ _KA_LOCK = threading.Lock()
 _KA_POOL: Dict[str, HTTPConnection] = {}
 
 
+def _decode_json_body(data: bytes, status: int | None = None) -> Dict[str, Any]:
+    if status is not None and not (200 <= int(status) < 300):
+        raise HTTPError(
+            "http://adjudication", status, f"HTTP {status}", hdrs=None, fp=None  # type: ignore[arg-type]
+        )
+    return json.loads(data.decode("utf-8", errors="replace"))
+
+
 def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
     if not url.startswith("http://127.0.0.1:") and not url.startswith("http://localhost:"):
         req = request.Request(url, data=body,
                              headers={"Content-Type": "application/json"},
                              method="POST")
         with request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            return _decode_json_body(resp.read(), getattr(resp, "status", None))
     # Parse http://host:port/path
     rest = url[len("http://"):]
     host_port, _, _path = rest.partition("/")
@@ -121,6 +144,7 @@ def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
             resp = conn.getresponse()
             try:
                 data = resp.read()
+                status = int(resp.status)
             finally:
                 resp.close()
         except Exception:
@@ -133,11 +157,11 @@ def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
                                  headers={"Content-Type": "application/json"},
                                  method="POST")
             with request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8", errors="replace"))
+                return _decode_json_body(r.read(), getattr(r, "status", None))
         if resp.getheader("Connection", "").lower() == "close":
             try:
                 conn.close()
             except Exception:
                 pass
             _KA_POOL.pop(f"{host}:{port}", None)
-    return json.loads(data.decode("utf-8", errors="replace"))
+    return _decode_json_body(data, status)

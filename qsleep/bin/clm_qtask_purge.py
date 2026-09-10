@@ -9,6 +9,7 @@ from clm_qnight_common import (  # noqa: E402
     DEFAULT_DB,
     LEDGER,
     QNightJob,
+    QNightYielded,
     commit_warehouse_scan,
     other_job_running,
     plan_warehouse_scan,
@@ -165,17 +166,26 @@ def main():
         return
     job = QNightJob("purge", db=args.db)
     job.log("purge mode=%s" % args.mode)
+    yielded_to = None
     try:
         result = job.run_clusters(
             sorted(clusters.keys()),
             make_process_fn(clusters, args.mode, stale_cut, job),
             track_processed=False,
         )
+    except QNightYielded as y:
+        # Fix-Y 2026-08-21: nhuong luot sau khi claim. ok=False nen
+        # commit_warehouse_scan() bo qua -> cursor khong bi day, quet lai lan sau.
+        yielded_to = y.racer
+        result = {"ok": False, "skipped": "job_running:%s" % y.racer,
+                  "race_lost_after_claim": True, "incomplete": True,
+                  "flagged": 0, "candidates": 0, "mode": args.mode}
     finally:
         job.cleanup(release_after=args.release_after)
-    committed = commit_warehouse_scan(scan, result)
-    result["flagged"] = int(result.get("candidates", 0))
-    result["mode"] = args.mode
+    committed = False if yielded_to else commit_warehouse_scan(scan, result)
+    if not yielded_to:
+        result["flagged"] = int(result.get("candidates", 0))
+        result["mode"] = args.mode
     print(json.dumps(_finish_scan_result(result, scan, committed), ensure_ascii=False))
 
 

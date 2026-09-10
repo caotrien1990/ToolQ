@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import uuid
@@ -15,6 +16,7 @@ STALE_ABANDONED = "stale_abandoned"
 TERMINAL_STATUSES = {"completed", "failed", "paused", "stopped", STALE_ABANDONED}
 DEFAULT_STALE_SECONDS = 30 * 60
 PidAliveFn = Callable[[int], bool]
+PidImageFn = Callable[[int], str]
 
 
 def utc_now() -> str:
@@ -61,7 +63,8 @@ def state_envelope(run_id: str, phase: str, status: str, **fields: Any) -> Dict[
         "heartbeat_at": now,
         "updated_at": now,
     }
-    state.update(fields)
+    state = {**fields, **state}
+    state["running"] = status == "running"
     if status == "running":
         state.setdefault("started_at", now)
         state.setdefault("terminal_reason", None)
@@ -72,6 +75,8 @@ def state_envelope(run_id: str, phase: str, status: str, **fields: Any) -> Dict[
 
 
 def heartbeat_is_stale(state: Dict[str, Any], stale_seconds: int, now: Optional[float] = None) -> bool:
+    if state.get("status") in TERMINAL_STATUSES:
+        return False
     if state.get("status") != "running" and not state.get("running"):
         return False
     stamp = state.get("heartbeat_at") or state.get("updated_at") or state.get("set_at")
@@ -87,6 +92,8 @@ def heartbeat_is_stale(state: Dict[str, Any], stale_seconds: int, now: Optional[
             return True
     else:
         return True
+    if isinstance(stamp, bool) or not math.isfinite(ts):
+        return True
     return (now if now is not None else time.time()) - ts > stale_seconds
 
 
@@ -97,11 +104,13 @@ def worker_pid(state: Dict[str, Any]) -> Optional[int]:
         raw = cw.get("pid")
     elif state.get("pid") is not None:
         raw = state.get("pid")
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
         return None
     try:
         pid = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return pid if pid > 0 else None
 
@@ -133,18 +142,55 @@ def _default_pid_alive(pid: int) -> bool:
         return True
 
 
+def _default_pid_image(pid: int) -> str:
+    """Lower-cased image name of a PID, or '' when undeterminable."""
+    if pid <= 0:
+        return ""
+    if os.name != "nt":
+        return ""
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=10,
+        )
+        for row in (result.stdout or "").splitlines():
+            if row.startswith('"'):
+                return row.split('","')[0].strip('"').lower()
+    except Exception:
+        return ""
+    return ""
+
+
+def _foreign_image(image: str) -> bool:
+    """True only on positive Chrome/Adobe recycle evidence. Empty = False."""
+    blob = str(image or "").lower()
+    if not blob:
+        return False
+    return (
+        "chrome.exe" in blob
+        or "msedge.exe" in blob
+        or "firefox.exe" in blob
+        or "cephtmlengine" in blob
+        or blob.endswith(("photoshop.exe", "illustrator.exe", "afterfx.exe", "acrobat.exe"))
+    )
+
+
 def apply_derived(
     state: Optional[Dict[str, Any]],
     pid_alive_fn: Optional[PidAliveFn] = None,
     stale_seconds: Optional[int] = None,
     now: Optional[float] = None,
+    pid_image_fn: Optional[PidImageFn] = None,
 ) -> Dict[str, Any]:
     """Overlay derived running/status. NEVER returns the persisted running field as truth."""
     if not isinstance(state, dict):
         return {"running": False, "status": "stopped", "derive_reason": "missing"}
     out = dict(state)
     persisted_status = str(state.get("status") or "")
-    claimed = persisted_status == "running" or bool(state.get("running"))
+    claimed = persisted_status not in TERMINAL_STATUSES and (
+        persisted_status == "running" or bool(state.get("running"))
+    )
     if not claimed:
         out["running"] = False
         if persisted_status:
@@ -164,6 +210,25 @@ def apply_derived(
             out["status"] = STALE_ABANDONED
             out["derive_reason"] = "dead_pid"
             return out
+        # leftover-P1: a live PID wins over a stale heartbeat stamp.
+        # Watchdog used to update *_progress.json only; qnight_state.heartbeat_at
+        # could age past DEFAULT_STALE=1800 while the worker was still alive.
+        # ST10: except when the live PID is a known recycle host (Chrome/Adobe).
+        # Empty image / probe fail → fail-closed live (same as ST07/ST09).
+        image_fn = pid_image_fn or _default_pid_image
+        try:
+            image = str(image_fn(pid) or "")
+        except Exception:
+            image = ""
+        if _foreign_image(image):
+            out["running"] = False
+            out["status"] = STALE_ABANDONED
+            out["derive_reason"] = "pid_recycle"
+            return out
+        out["running"] = True
+        out["status"] = "running"
+        out["derive_reason"] = "live_pid"
+        return out
     if heartbeat_is_stale(state, threshold, now=now):
         out["running"] = False
         out["status"] = STALE_ABANDONED
@@ -180,9 +245,14 @@ def qnight_is_running(
     pid_alive_fn: Optional[PidAliveFn] = None,
     stale_seconds: Optional[int] = None,
     now: Optional[float] = None,
+    pid_image_fn: Optional[PidImageFn] = None,
 ) -> bool:
     return bool(apply_derived(
-        state, pid_alive_fn=pid_alive_fn, stale_seconds=stale_seconds, now=now,
+        state,
+        pid_alive_fn=pid_alive_fn,
+        stale_seconds=stale_seconds,
+        now=now,
+        pid_image_fn=pid_image_fn,
     ).get("running"))
 
 
@@ -191,7 +261,12 @@ def read_qnight_derived(
     pid_alive_fn: Optional[PidAliveFn] = None,
     stale_seconds: Optional[int] = None,
     now: Optional[float] = None,
+    pid_image_fn: Optional[PidImageFn] = None,
 ) -> Dict[str, Any]:
     return apply_derived(
-        read_json(path), pid_alive_fn=pid_alive_fn, stale_seconds=stale_seconds, now=now,
+        read_json(path),
+        pid_alive_fn=pid_alive_fn,
+        stale_seconds=stale_seconds,
+        now=now,
+        pid_image_fn=pid_image_fn,
     )

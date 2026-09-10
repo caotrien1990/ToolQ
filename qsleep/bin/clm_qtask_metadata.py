@@ -6,7 +6,9 @@ python clm_qtask_metadata.py [--limit N] [--db PATH] [--model-url URL] [--releas
 """
 import argparse
 import json
+import math
 import os
+from contextlib import closing
 import re
 import sqlite3
 import sys
@@ -95,169 +97,161 @@ def _post_chat(url, content, timeout):
                        "max_tokens": 2048, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     req = _u.Request(url, data=body, headers=_model_request(model, "local"), method="POST")
-    raw = _u.urlopen(req, timeout=timeout).read().decode("utf-8", errors="replace")
+    with _u.urlopen(req, timeout=timeout) as response:
+        data = response.read(4 * 1024 * 1024 + 1)
+    if len(data) > 4 * 1024 * 1024:
+        raise ValueError("metadata response exceeds 4 MiB")
+    raw = data.decode("utf-8", errors="strict")
     return json.loads(raw)["choices"][0]["message"]["content"]
 
 
 def _parse_enrich_json(txt):
-    """Extract the LAST balanced-brace JSON object from `txt` and validate it.
-
-    Returns {"_obj": <raw dict>, "subjects": <validated list>} on success, None
-    when the text cannot be reduced to a usable object (no balanced JSON, every
-    candidate failed to decode, decoded value is not a dict, or every subject
-    lands outside SUBJECTS).
-
-    FixQ-2807-B: mimo/deepseek emit a reasoning trace BEFORE the JSON, so we
-    walk every '{' and keep the LAST candidate that decodes — never a greedy
-    regex from the first brace. The returned "_obj" is the raw dict so the
-    caller can pull tags/aliases/confidence without re-parsing.
-    """
-    if not txt:
+    """Read complete JSON objects, respecting nested braces and quoted strings."""
+    if not isinstance(txt, str) or len(txt) > 1024 * 1024:
         return None
-    obj = None
-    for m in list(re.finditer(r"\{", txt)):
-        depth = 0
-        for i, ch in enumerate(txt[m.start():]):
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        obj = json.loads(txt[m.start():m.start() + i + 1])
-                    except Exception:
-                        pass
-                    break
-    if not isinstance(obj, dict):
-        return None
-    subs = [str(s) for s in (obj.get("subjects") or []) if str(s).strip()][:2]
-    # FixQ-2807-B: loại placeholder/ví dụ và giá trị ngoài Categories
-    subs = [s for s in subs if s in SUBJECTS]
-    if not subs:
-        return None
-    return {"_obj": obj, "subjects": subs}
-
-
-def _fetch_with_transient_retry(url, content, timeout, attempts):
-    """POST `content` with retry on transient gateway failures only.
-
-    Retryable: HTTP 401/429/5xx and URLError/Timeout/OSError. Non-retryable
-    (other 4xx, malformed response envelope) raises through unchanged.
-    Mirrors the QSleep distill dispatch. Returns the assistant text, or None
-    when attempts == 0 (defensive; never used with attempts<1 in practice).
-    """
-    txt = None
-    for _a in range(attempts):
-        try:
-            txt = _post_chat(url, content, timeout)
+    decoder = json.JSONDecoder()
+    result = None
+    cursor = 0
+    while cursor < len(txt):
+        start = txt.find("{", cursor)
+        if start < 0:
             break
-        except _ue.HTTPError as _e:
-            _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
-            if not _retryable or _a >= attempts - 1:
+        try:
+            obj, end = decoder.raw_decode(txt, start)
+        except ValueError:
+            cursor = start + 1
+            continue
+        cursor = end
+        if not isinstance(obj, dict) or not isinstance(obj.get("subjects"), list):
+            continue
+        subs = list(dict.fromkeys(s.strip() for s in obj["subjects"]
+                                  if isinstance(s, str) and s.strip() in SUBJECTS))[:2]
+        if subs:
+            result = {"_obj": obj, "subjects": subs}
+    return result
+
+
+def _fetch_with_transient_retry(url, content, timeout, attempts, deadline=None):
+    """Retry transient gateway errors inside one overall point deadline."""
+    deadline = deadline if deadline is not None else time.monotonic() + timeout
+    for attempt in range(max(1, min(10, attempts))):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("metadata enrichment deadline exceeded")
+        try:
+            return _post_chat(url, content, min(timeout, remaining))
+        except _ue.HTTPError as exc:
+            if exc.code not in (401, 429) and not 500 <= exc.code <= 599:
                 raise
-            _retry_after = _e.headers.get("Retry-After") if _e.headers else None
-            if _retry_after is not None:
-                try:
-                    _delay = min(60.0, max(0.0, float(_retry_after)))
-                except (TypeError, ValueError):
-                    _delay = min(12.0, 3.0 * (_a + 1))
-            else:
-                _delay = min(12.0, 3.0 * (_a + 1))
-            time.sleep(_delay)
+            if attempt >= attempts - 1:
+                raise
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                delay = float(retry_after or "")
+                if not math.isfinite(delay):
+                    raise ValueError("nonfinite Retry-After")
+                delay = min(60.0, max(0.0, delay))
+            except (TypeError, ValueError):
+                delay = min(12.0, 3.0 * (attempt + 1))
         except (_ue.URLError, TimeoutError, OSError):
-            if _a >= attempts - 1:
+            if attempt >= attempts - 1:
                 raise
-            time.sleep(min(12.0, 3.0 * (_a + 1)))
-    return txt
+            delay = min(12.0, 3.0 * (attempt + 1))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("metadata enrichment deadline exceeded")
+        time.sleep(min(delay, remaining))
+    raise TimeoutError("metadata enrichment retries exhausted")
 
 
-def enrich_one(url, subject, point, ev, tags, timeout=120, _depth=0):
-    """Enrich one point. Returns {subjects, tags, aliases, confidence} or None.
-
-    STAB_T3 (2026-08-05): previously a reply whose trailing JSON object could
-    not be parsed (deepseek reasoning trace cut by max_tokens, or subjects all
-    outside SUBJECTS) returned None on the FIRST attempt. With a whole cluster
-    of such points, line 215 then raised MODEL_REQUEST_FAILURES and failed the
-    entire cluster. Fix: bounded parse-retry (default 1 extra attempt, hard
-    cap 2 via QNIGHT_ENRICH_PARSE_RETRIES) with linear backoff and a stricter
-    raw-JSON-only prompt. Transport/transient failures still go through
-    _fetch_with_transient_retry (HTTP 401/429/5xx, URLError, Timeout). A final
-    parse failure returns None so the caller records "invalid_model_response"
-    for that ONE point — the retry loop is NEVER unbounded, and HTTP/
-    decode errors still raise to the caller unchanged.
-    """
+def enrich_one(url, subject, point, ev, tags, timeout=120, _depth=0, _deadline=None):
+    """Enrich one point with bounded transport and parse retries."""
+    try:
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("invalid timeout")
+    except (TypeError, ValueError):
+        timeout = 120.0
+    deadline = _deadline if _deadline is not None else time.monotonic() + timeout
     prompt_template = PROMPT if _depth == 0 else RETRY_PROMPT
     content = prompt_template.format(subject=subject or "", point=(point or "")[:1200],
                                      ev=(ev or "")[:400], tags=tags or "[]")
-    # Retry transient failure — the gateway returns 503 while its provider circuit is in
-    # cooldown, plus upstream 5xx / network timeouts — so a brief proxy blip does not fail
-    # an otherwise-good point (mirrors the QSleep distill dispatch). 4xx and JSON-parse
-    # errors are NOT retried at this layer. Enough backoff to ride out the auth-circuit cooldown.
-    _attempts = int(os.environ.get("QNIGHT_ENRICH_ATTEMPTS", "5") or 5)
-    txt = _fetch_with_transient_retry(url, content, timeout, _attempts)
-    if txt is None:
-        return None
+    try:
+        attempts = int(os.environ.get("QNIGHT_ENRICH_ATTEMPTS", "5") or 5)
+    except (TypeError, ValueError):
+        attempts = 5
+    attempts = max(1, min(10, attempts))
+    txt = _fetch_with_transient_retry(url, content, timeout, attempts, deadline=deadline)
     parsed = _parse_enrich_json(txt)
     if parsed is None:
-        # STAB_T3: bounded parse-retry with stricter prompt. Hard-capped at 2
-        # regardless of env so a misconfigured QNIGHT_ENRICH_PARSE_RETRIES
-        # cannot loop forever. Backoff is linear and short — the model has
-        # already spent max_tokens once.
         try:
-            _parse_retries = int(os.environ.get("QNIGHT_ENRICH_PARSE_RETRIES", "1") or 1)
+            parse_retries = int(os.environ.get("QNIGHT_ENRICH_PARSE_RETRIES", "1") or 1)
         except (TypeError, ValueError):
-            _parse_retries = 1
-        _parse_retries = max(0, min(2, _parse_retries))
-        if _depth < _parse_retries:
-            time.sleep(min(8.0, 1.5 * (_depth + 1)))
-            return enrich_one(url, subject, point, ev, tags,
-                              timeout=timeout, _depth=_depth + 1)
+            parse_retries = 1
+        if _depth < max(0, min(2, parse_retries)):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("metadata enrichment deadline exceeded")
+            time.sleep(min(1.5 * (_depth + 1), remaining))
+            return enrich_one(url, subject, point, ev, tags, timeout=int(timeout),
+                              _depth=_depth + 1, _deadline=deadline)
         return None
     obj = parsed["_obj"]
     subs = list(parsed["subjects"])
     if len(subs) == 1:
-        subs.append(subject or "general-session-memory")
-    tg = [str(t) for t in (obj.get("tags") or []) if str(t).strip()][:8]
-    al = [str(a) for a in (obj.get("aliases") or []) if str(a).strip()][:2]
-    _conf_raw = obj.get("confidence")
+        fallback = subject if subject in SUBJECTS and subject not in subs else "general-session-memory"
+        if fallback in subs:
+            fallback = next(s for s in SUBJECTS if s not in subs)
+        subs.append(fallback)
+
+    def strings(value, limit):
+        if not isinstance(value, list):
+            return []
+        return list(dict.fromkeys(t.strip()[:160] for t in value
+                                  if isinstance(t, str) and t.strip()))[:limit]
+
+    raw_conf = obj.get("confidence")
     try:
-        conf = float(_conf_raw) if _conf_raw is not None else 0.6
-    except Exception:
+        conf = float(raw_conf)
+        if isinstance(raw_conf, bool) or not math.isfinite(conf):
+            raise ValueError("invalid confidence")
+    except (TypeError, ValueError):
         conf = 0.6
-    return {"subjects": subs, "tags": tg, "aliases": al, "confidence": max(0.5, min(0.95, conf))}
+    return {"subjects": subs, "tags": strings(obj.get("tags"), 8),
+            "aliases": strings(obj.get("aliases"), 2),
+            "confidence": max(0.5, min(0.95, conf))}
+
+
+_METADATA_PENDING = (
+    "COALESCE(dp.deleted_at,'')='' "
+    "AND (dp.confidence < 0.9 OR COALESCE(dp.tags,'[]')='[]' "
+    "OR dp.subject IS NULL OR dp.subject='general') "
+    "AND NOT EXISTS (SELECT 1 FROM review_queue rq "
+    "WHERE rq.candidate_type='metadata_enrich' AND rq.status IN ('pending','applying','applied') "
+    "AND CASE WHEN json_valid(rq.payload_json) "
+    "THEN json_extract(rq.payload_json,'$.target_id') END = dp.id)"
+)
 
 
 def build_clusters(db, limit):
-    conn = sqlite3.connect(db, timeout=30)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        "SELECT id FROM distilled_points "
-        "WHERE COALESCE(deleted_at,'')='' "
-        "AND (confidence < 0.9 OR COALESCE(tags,'[]')='[]' OR subject IS NULL OR subject='general') "
-        "AND id NOT IN (SELECT json_extract(payload_json,'$.target_id') FROM review_queue "
-        "  WHERE candidate_type='metadata_enrich' AND status IN ('pending','applying','applied')) "
-        "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as conn:
+        rows = conn.execute(
+            "SELECT dp.id FROM distilled_points dp WHERE " + _METADATA_PENDING
+            + " ORDER BY dp.id DESC LIMIT ?", (limit,)).fetchall()
     clusters = {}
-    for r in rows:
-        clusters.setdefault("meta-b%d" % (int(r["id"]) // BUCKET), []).append(int(r["id"]))
+    for row in rows:
+        pid = int(row[0])
+        clusters.setdefault("meta-b%d" % (pid // BUCKET), []).append(pid)
     return clusters
 
 
 def count_metadata_remaining(db):
-    """Count live metadata candidates not already represented by an active/terminal queue item."""
-    conn = sqlite3.connect(db, timeout=30)
-    try:
+    """Count live candidates; invalid or NULL review payloads cannot poison SQL."""
+    with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as conn:
         row = conn.execute(
-            "SELECT COUNT(*) FROM distilled_points "
-            "WHERE COALESCE(deleted_at,'')='' "
-            "AND (confidence < 0.9 OR COALESCE(tags,'[]')='[]' OR subject IS NULL OR subject='general') "
-            "AND id NOT IN (SELECT json_extract(payload_json,'$.target_id') FROM review_queue "
-            "WHERE candidate_type='metadata_enrich' AND status IN ('pending','applying','applied'))"
+            "SELECT COUNT(*) FROM distilled_points dp WHERE " + _METADATA_PENDING
         ).fetchone()
         return int(row[0] or 0)
-    finally:
-        conn.close()
 def make_process_fn(url, clusters, job):
     def process(conn, cid):
         cands = []
@@ -297,8 +291,16 @@ def make_process_fn(url, clusters, job):
             attempted += 1
             failure = None
             try:
+                budget = 120.0
+                max_sec = getattr(job, "_max_sec", 0)
+                started = getattr(job, "_cap_started", None)
+                if max_sec and started is not None:
+                    budget = min(budget, max_sec - (time.time() - started))
+                    if budget <= 0:
+                        cap_stop = True
+                        break
                 res = enrich_one(url, row["subject"], row["point"],
-                                 row["evidence_snippet"], row["tags"])
+                                 row["evidence_snippet"], row["tags"], timeout=int(budget))
             except Exception as exc:
                 failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
                 job.log("enrich err id=%s %s" % (pid, failure))
@@ -313,7 +315,7 @@ def make_process_fn(url, clusters, job):
             if not res:
                 errors.append(failure or "invalid_model_response")
                 continue
-            qid = "metadata_enrich__dp_%s__%d" % (pid, int(time.time() * 1000))
+            qid = "metadata_enrich__dp_%s" % pid
             payload = {"target_table": "distilled_points", "target_id": pid,
                        "suggested_subjects": res["subjects"], "suggested_tags": res["tags"],
                        "suggested_aliases": res["aliases"], "suggested_confidence": res["confidence"],
@@ -341,7 +343,7 @@ def make_process_fn(url, clusters, job):
         # exception -> thoat CA job, 1 diem chet lam sap toan phase). Nay tra ve
         # cluster_failed trong stats: run_clusters ghi nhan roi DI TIEP cluster sau.
         cluster_failed = None
-        if errors and attempted and len(errors) >= attempted and not paused and not cap_stop:
+        if errors and attempted and not paused and not cap_stop:
             cluster_failed = ("MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
                               % (attempted, len(errors), errors[0]))
             job.log("cluster %s FAILED (di tiep): %s" % (cid, cluster_failed))
@@ -368,7 +370,7 @@ def _model_ready(url, timeout=8):
     url chat de khong doan sai endpoint.
     """
     try:
-        base = url.split("/v1/")[0] if "/v1/" in url else url.rstrip("/")
+        base = url.split("/v1/")[0] if "/v1/" in url else url.rstrip("/").removesuffix("/v1")
         probe = base.rstrip("/") + "/v1/models"
         with _u.urlopen(probe, timeout=timeout) as resp:
             if 200 <= getattr(resp, "status", 200) < 300:
@@ -428,6 +430,8 @@ def main():
     finally:
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))
+    if not res.get("ok", False):
+        return 1
 
 
 if __name__ == "__main__":

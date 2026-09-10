@@ -138,8 +138,9 @@ def closeout_all(ledger_dir: str) -> None:
     expired = mgr.scan_expired_leases()
     for lease in expired:
         cid = lease.get("cluster_id")
-        if cid:
-            mgr.rollback_pending(cid)
+        run_id = lease.get("run_id")
+        if cid and run_id and lease.get("status") not in {"corrupt", "io_error"}:
+            mgr.rollback_pending(cid, run_id=run_id, require_expired=True)
 
     # Surviving leases (still on disk) → rollback.
     # Convention: ledger_dir LA thu muc ledger (chua qsleep_state.json + cluster_leases),
@@ -148,7 +149,12 @@ def closeout_all(ledger_dir: str) -> None:
     if leases_dir.is_dir():
         for child in leases_dir.iterdir():
             if child.suffix == ".lease":
-                mgr.rollback_pending(child.stem)
+                try:
+                    observed = mgr._read_lease_unsafe(child.stem)
+                except OSError:
+                    continue
+                if observed is not None:
+                    mgr.rollback_pending(child.stem, run_id=observed["run_id"])
 
     # Preserve model provenance across teardown so shutdown remains auditable.
     state_path = ledger_root / "qsleep_state.json"
@@ -157,6 +163,8 @@ def closeout_all(ledger_dir: str) -> None:
     try:
         previous = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
+        previous = {}
+    if not isinstance(previous, dict):
         previous = {}
     shutdown_state = {
         "status": "shutdown",
@@ -175,14 +183,122 @@ def closeout_all(ledger_dir: str) -> None:
     lock_path.unlink(missing_ok=True)
 
 
+def _read_run_identity(child: Path) -> Optional[Dict[str, Any]]:
+    """Merge identity JSON from a run dir. Unreadable => {__unreadable__: True}."""
+    merged: Dict[str, Any] = {}
+    saw = False
+    for name in ("cluster_meta.json", "qsleep_state.json", "state.json"):
+        path = child / name
+        if not path.is_file():
+            continue
+        saw = True
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {"__unreadable__": True}
+        if not isinstance(data, dict):
+            return {"__unreadable__": True}
+        merged.update(data)
+    return merged if saw else None
+
+
+def _parse_ts(value: Any) -> Optional[float]:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+_LIVE_STATUSES = frozenset({
+    "running", "leased", "qdre1_running", "qdre2_running",
+    "qremer_running", "loading",
+})
+
+
+def _foreign_image(pid: int) -> bool:
+    """True when PID image is a known recycle host (Chrome/Adobe). Empty = False."""
+    try:
+        blob = str(_image_name(pid) or "").lower()
+    except Exception:
+        return False
+    if not blob:
+        return False
+    return (
+        "chrome.exe" in blob
+        or "msedge.exe" in blob
+        or "firefox.exe" in blob
+        or "cephtmlengine" in blob
+        or blob.endswith(("photoshop.exe", "illustrator.exe", "afterfx.exe", "acrobat.exe"))
+    )
+
+
+def run_dir_liveness(child: Path, now: Optional[float] = None,
+                     heartbeat_fresh: float = 3600.0) -> str:
+    """Classify a run dir as live / dead / unknown (fail-closed)."""
+    if now is None:
+        now = time.time()
+    ident = _read_run_identity(child)
+    if ident is None or ident.get("__unreadable__"):
+        return "unknown"
+    hb = ident.get("heartbeat_at") or ident.get("updated_at") or ident.get("set_at")
+    pid_raw = ident.get("pid")
+    pid = None
+    if pid_raw is not None and pid_raw != "":
+        try:
+            pid = int(pid_raw)
+        except (TypeError, ValueError):
+            return "unknown"
+        if pid <= 0:
+            pid = None
+    if hb is not None:
+        ts = _parse_ts(hb)
+        if ts is None:
+            return "unknown"
+        if (now - ts) < float(heartbeat_fresh):
+            if pid is None:
+                return "live"
+            try:
+                if _pid_alive(pid):
+                    if _foreign_image(pid):
+                        return "dead"
+                    return "live"
+            except Exception:
+                return "unknown"
+            return "dead"
+    if pid is not None:
+        try:
+            if _pid_alive(pid):
+                if _foreign_image(pid):
+                    return "dead"
+                return "live"
+        except Exception:
+            return "unknown"
+    gen = ident.get("lease_generation")
+    if gen is not None and str(gen).strip() != "" and hb is None and pid_raw in (None, ""):
+        return "unknown"
+    status = str(ident.get("status") or "").lower()
+    if ident.get("running") is True or status in _LIVE_STATUSES:
+        if hb is None and pid_raw in (None, ""):
+            return "unknown"
+    return "dead"
+
+
 def gc_orphan_runs(runs_dir: str, max_age_seconds: float = 3600.0,
                    marker: str = "audit_clean.marker") -> Dict[str, Any]:
-    """GC cac run dir DANG DO (thieu audit_clean.marker) da cu hon max_age_seconds.
+    """GC incomplete run dirs older than max_age_seconds.
 
-    An toan: run dang chay co mtime moi (dang ghi file) -> tuoi < nguong -> GIU.
-    Bo qua thu muc bat dau bang '_' (vd _stale). Xoa han (rmtree).
-
-    Returns {archived: [run_id...], removed: [], kept_recent: n, kept_complete: m}.
+    Fail-closed: keep if heartbeat/PID/lease generation says live or unknown.
+    Recheck identity immediately before any move. Tests must mock shutil.move.
     """
     runs = Path(runs_dir)
     archived: List[str] = []
@@ -196,19 +312,25 @@ def gc_orphan_runs(runs_dir: str, max_age_seconds: float = 3600.0,
             continue
         if (child / marker).is_file():
             kept_complete += 1
-            continue  # hoan chinh -> giu lam artifact
+            continue
         try:
             age = now - child.stat().st_mtime
         except OSError:
             continue
         if age < max_age_seconds:
-            kept_recent += 1  # qua moi -> co the dang chay -> giu
+            kept_recent += 1
+            continue
+        if run_dir_liveness(child, now, heartbeat_fresh=max_age_seconds) != "dead":
+            kept_recent += 1
             continue
         failed_root = runs / "_failed"
         failed_root.mkdir(exist_ok=True)
         dest = failed_root / child.name
         if dest.exists():
             dest = failed_root / ("%s-%d" % (child.name, int(now)))
+        if run_dir_liveness(child, time.time(), heartbeat_fresh=max_age_seconds) != "dead":
+            kept_recent += 1
+            continue
         try:
             shutil.move(str(child), str(dest))
             archived.append(dest.name)
@@ -222,14 +344,20 @@ def reclaim_expired_leases(ledger_dir: str) -> List[str]:
     """Rollback moi lease da het TTL -> pending (housekeeping luc khoi dong).
 
     KHONG dung lease con song (chua het TTL) -> an toan voi run dang chay.
+    Snapshot run_id + leased_at/ttl from scan; rollback only that owner.
+    A lease acquired between scan and rollback MUST survive.
     Returns list cluster_id da reclaim.
     """
     mgr = LeaseManager(ledger_dir)
     reclaimed: List[str] = []
     for lease in mgr.scan_expired_leases():
         cid = lease.get("cluster_id")
-        if cid:
-            mgr.rollback_pending(cid)
+        if not cid:
+            continue
+        snapshot_run = lease.get("run_id")
+        # Owner fence + TTL recheck: a new acquire on the same cid
+        # between scan and rollback keeps a different run_id / fresh TTL.
+        if mgr.rollback_pending(cid, run_id=snapshot_run, require_expired=True):
             reclaimed.append(cid)
     return reclaimed
 

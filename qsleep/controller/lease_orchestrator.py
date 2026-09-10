@@ -144,7 +144,7 @@ def process_cluster(
     _append_processed(ledger_dir, cluster_id, "done", run_id)
 
     # 5. Release only after durable completion publication.
-    mgr.release(cluster_id, status="done")
+    mgr.release(cluster_id, status="done", run_id=run_id)
 
     return {
         "cluster_id": cluster_id,
@@ -166,11 +166,13 @@ def recover_expired_leases(ledger_dir: str) -> List[Dict[str, Any]]:
     rolled: List[Dict[str, Any]] = []
     for lease in expired:
         cid = lease.get("cluster_id", "")
-        if not cid:
+        run_id = lease.get("run_id")
+        if not cid or not run_id or lease.get("status") in {"corrupt", "io_error"}:
             continue
-        mgr.rollback_pending(cid)
-        # Also remove from processed set so it can be retried
-        _append_processed(ledger_dir, cid, "pending_rollback")
+        if not mgr.rollback_pending(cid, run_id=run_id, require_expired=True):
+            continue
+        # Publish rollback only after the observed owner was actually reclaimed.
+        _append_processed(ledger_dir, cid, "pending_rollback", run_id)
         rolled.append({
             "cluster_id": cid,
             "previous_status": lease.get("status", "unknown"),

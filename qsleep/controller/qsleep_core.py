@@ -166,16 +166,35 @@ def check_lock(ledger_dir: str) -> Tuple[bool, str]:
 
 
 def write_lock(ledger_dir: str) -> None:
-    """Write current PID into qsleep.lock."""
+    """Create qsleep.lock exclusively with this PID. Raises if already present."""
     lock_path = Path(ledger_dir) / "qsleep.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w", encoding="utf-8") as f:
-        json.dump({"pid": os.getpid(), "written_at": time.time()}, f)
+    payload = json.dumps({"pid": os.getpid(), "written_at": time.time()}).encode("utf-8")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
 
 
-def remove_lock(ledger_dir: str) -> None:
-    """Remove qsleep.lock."""
-    (Path(ledger_dir) / "qsleep.lock").unlink(missing_ok=True)
+def remove_lock(ledger_dir: str, owner_pid: int | None = None) -> bool:
+    """Remove qsleep.lock only when it belongs to owner_pid (default: this PID)."""
+    lock_path = Path(ledger_dir) / "qsleep.lock"
+    if not lock_path.exists():
+        return False
+    expected = int(os.getpid() if owner_pid is None else owner_pid)
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(data.get("pid", -1))
+    except (json.JSONDecodeError, OSError, ValueError):
+        return False
+    if pid != expected:
+        return False
+    try:
+        lock_path.unlink()
+    except OSError:
+        return False
+    return True
 
 
 # ── VRAM gate (GPU era) ────────────────────────────────────────────────
@@ -227,3 +246,138 @@ def gate_all(ledger_dir: str) -> Dict[str, Any]:
         return {"gate": "blocked", "reason": reasons, "details": details}
 
     return {"gate": "ok", "details": details}
+
+
+# ── Citation + selection helpers (N31-safe; no DB delete) ──────────────
+
+_SELF_LOG_MARKERS = (
+    "\\qsleep\\ledger\\",
+    "/qsleep/ledger/",
+    "\\qsleep\\runs\\",
+    "/qsleep/runs/",
+    "\\qsleep\\queue\\",
+    "/qsleep/queue/",
+    "\\toolq\\logs\\",
+    "/toolq/logs/",
+    "\\21. toolq\\logs\\",
+    "/21. toolq/logs/",
+    "\\qsleep\\locks\\",
+    "/qsleep/locks/",
+    "\\qsleep\\backups\\",
+    "/qsleep/backups/",
+    "\\21. toolq\\backups\\",
+    "/21. toolq/backups/",
+    "\\21. toolq\\locks\\",
+    "/21. toolq/locks/",
+)
+_SELF_LOG_SUFFIXES = (".tmp.log",)
+_SELF_LOG_BASENAMES = {"runlock_audit.log", "qsleep.log"}
+
+
+def is_self_log_source_path(path: Any) -> bool:
+    """True for ToolQ self-log / ledger / lock / tmp.log paths.
+
+    Selection-only: does not delete raw_turns. Matches watcher skip dirs
+    plus locks/ and *.tmp.log leftover that watcher still ingested.
+    """
+    text = str(path or "").strip().lower().replace("/", "\\")
+    if not text:
+        return False
+    slash = text.replace("\\", "/")
+    base = slash.rsplit("/", 1)[-1]
+    if base in _SELF_LOG_BASENAMES:
+        return True
+    if any(slash.endswith(sfx) or text.endswith(sfx.replace("/", "\\")) for sfx in _SELF_LOG_SUFFIXES):
+        return True
+    return any(m.replace("/", "\\") in text for m in _SELF_LOG_MARKERS)
+
+
+def _catalog_raw_ids(machine_report: dict) -> set[str]:
+    ids: set[str] = set()
+    for sid in machine_report.get("raw_ids") or []:
+        try:
+            ids.add(str(int(sid)))
+        except (TypeError, ValueError):
+            continue
+    objects = machine_report.get("objects") or {}
+    rows = objects.get("raw_turns") if isinstance(objects, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rid = row.get("id")
+            if rid is None:
+                rid = row.get("raw_turn_id")
+            try:
+                ids.add(str(int(rid or 0)))
+            except (TypeError, ValueError):
+                continue
+    return ids
+
+
+def _typed_raw_ref(value: Any, raw_ids: set[str]) -> Any:
+    """Coerce a bare int/digit to raw:<id> only when that id is in catalog raw."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, float) and not value.is_integer():
+        return value
+    if isinstance(value, (int, float)):
+        sid = str(int(value))
+        return f"raw:{sid}" if sid in raw_ids else value
+    text = str(value).strip()
+    if not text:
+        return value
+    if text.startswith("{") or ":" in text:
+        return value
+    if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+        sid = str(int(text))
+        return f"raw:{sid}" if sid in raw_ids else value
+    return value
+
+
+def coerce_untyped_source_ids(candidate: dict, machine_report: dict) -> dict:
+    """Rewrite untyped numeric source_ids to raw:<id> when catalog-scoped.
+
+    Does not guess colliding point/chunk ids. Leaves already-typed refs and
+    out-of-catalog numbers untouched so N31 still fail-closes them.
+    """
+    raw_ids = _catalog_raw_ids(machine_report)
+    findings = candidate.get("findings")
+    if not isinstance(findings, list) or not raw_ids:
+        return candidate
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        src = finding.get("source_ids")
+        if src is None:
+            src = finding.get("source_refs")
+        if isinstance(src, list):
+            finding["source_ids"] = [_typed_raw_ref(v, raw_ids) for v in src]
+        elif src is not None:
+            finding["source_ids"] = [_typed_raw_ref(src, raw_ids)]
+    return candidate
+
+
+def self_log_raw_ids_from_report(machine_report: dict) -> list[str]:
+    """Return raw ids whose source_ref/source_path is a ToolQ self-log."""
+    hit: list[str] = []
+    objects = machine_report.get("objects") or {}
+    rows = objects.get("raw_turns") if isinstance(objects, dict) else None
+    if not isinstance(rows, list):
+        return hit
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        path = row.get("source_ref") or row.get("source_path") or ""
+        if not is_self_log_source_path(path):
+            continue
+        rid = row.get("id")
+        if rid is None:
+            rid = row.get("raw_turn_id")
+        try:
+            hit.append(str(int(rid or 0)))
+        except (TypeError, ValueError):
+            continue
+    return hit
