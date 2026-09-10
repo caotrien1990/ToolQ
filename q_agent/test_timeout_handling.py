@@ -64,3 +64,41 @@ class TestGenerateWithTimeout:
         err = QAgentError(PROVIDER_TIMEOUT, "timed out")
         assert err.retryable is True
         assert err.http_status == 504
+
+    def test_three_timeouts_leave_at_most_one_named_thread(self):
+        """Sequential timeouts must not stack leftover prov-gen threads.
+
+        ThreadPoolExecutor cannot hard-cancel a running future. The residual
+        fix reuses ONE class-level executor so leftover work is bounded to
+        1 named thread, not N.
+        """
+        import threading
+
+        release = threading.Event()
+
+        def slow_gen(*a, **kw):
+            release.wait(timeout=30)
+            return {"content": "never"}
+
+        prov = MagicMock()
+        prov.generate.side_effect = slow_gen
+        pipeline = DistillPipeline.__new__(DistillPipeline)
+        pipeline.provider = prov
+
+        def _named_leftover() -> list[threading.Thread]:
+            return [t for t in threading.enumerate()
+                    if t.is_alive() and t.name.startswith("prov-gen")]
+
+        with patch("q_agent.pipeline.PROVIDER_TIMEOUT_SEC", 0.05):
+            for _ in range(3):
+                with pytest.raises(QAgentError) as exc_info:
+                    pipeline._generate_with_timeout(
+                        [{"role": "user", "content": "test"}], max_tokens=100)
+                assert exc_info.value.code == PROVIDER_TIMEOUT
+
+        leftover = _named_leftover()
+        assert len(leftover) <= 1, (
+            f"expected <=1 leftover prov-gen thread, got {len(leftover)}: "
+            f"{[t.name for t in leftover]}"
+        )
+        release.set()

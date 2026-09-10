@@ -136,8 +136,12 @@ class LTNAIClient:
         self._sleep = sleep
 
     def _headers(self) -> dict[str, str]:
+        # Browser UA: Cloudflare Bot Fight 1010-blocks default Python-urllib.
         return {"Content-Type": "application/json",
-                "Authorization": f"Bearer {self._key}"}
+                "Authorization": f"Bearer {self._key}",
+                "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) "
+                               "Chrome/128.0.0.0 Safari/537.36")}
 
     def _classify(self, status: int, body: bytes = b"") -> str:
         if status in (401, 403):
@@ -269,16 +273,16 @@ class LTNAIClient:
             finish = (res.data.get("choices") or [{}])[0].get("finish_reason")
         except (AttributeError, IndexError, TypeError):
             msg, content, finish = {}, "", None
-        reasoning = ""
+        reasoning = (msg.get("reasoning_content") or "").strip()
         if not content:
-            reasoning = (msg.get("reasoning_content") or "").strip()
             content = reasoning
         if not content:
             return ProviderResult(False, "bad_output", res.status,
                                   error="empty completion content and reasoning")
         return ProviderResult(True, "ok", res.status,
                               data={"content": content,
-                                    "reasoning_only": bool(reasoning) and finish == "length",
+                                    "reasoning_content": reasoning,
+                                    "reasoning_only": bool(reasoning) and not (msg.get("content") or "").strip() and finish == "length",
                                     "finish_reason": finish,
                                     "raw_usage": res.data.get("usage")})
 
@@ -619,7 +623,10 @@ class ProviderService:
         self._record(res, target)
         res.raise_for_kind()
         return {"content": res.data["content"], "model": use_model,
-                "provider": "ltnai", "target": target or "default"}
+                "provider": "ltnai", "target": target or "default",
+                "reasoning_content": res.data.get("reasoning_content") or "",
+                "finish_reason": res.data.get("finish_reason"),
+                "usage": res.data.get("raw_usage")}
 
     def probe(self, target: str | None = None, *, base_url: str | None = None,
               model: str | None = None,

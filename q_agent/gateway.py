@@ -313,6 +313,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 content = commandcode_generate(clean_messages, model=primary,
                                                timeout=240.0)
                 model_id = "commandcode/" + primary
+                _reason = ""
+                _finish = "stop"
+                _usage = {"prompt_tokens": None, "completion_tokens": None,
+                          "total_tokens": None}
             else:
                 # Ask/Query set X-QGen-Reasoning=1 ? omit reasoning_effort.
                 # QNight/QSleep (no header) keep default "none".
@@ -324,6 +328,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     reasoning_effort=_re)
                 content = gen["content"]
                 model_id = gen.get("model", "")
+                _reason = gen.get("reasoning_content") or ""
+                _finish = gen.get("finish_reason") or "stop"
+                _usage = gen.get("usage") or {"prompt_tokens": None,
+                                             "completion_tokens": None,
+                                             "total_tokens": None}
+            _msg = {"role": "assistant", "content": content}
+            if _reason:
+                _msg["reasoning_content"] = _reason
             self._send(200, {
                 "id": "qgw-" + uuid.uuid4().hex[:24],
                 "object": "chat.completion",
@@ -331,11 +343,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "model": model_id,
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": content},
-                    "finish_reason": "stop",
+                    "message": _msg,
+                    "finish_reason": _finish,
                 }],
-                "usage": {"prompt_tokens": None, "completion_tokens": None,
-                          "total_tokens": None},
+                "usage": _usage,
                 "provider": "ltnai-via-q-agent",
             })
         except QAgentError as exc:

@@ -319,10 +319,11 @@ class TestSupervisorThreeStateLogic(unittest.TestCase):
         # or a start_* batch file.
         degraded_marker = "upstream_ok -eq $false"
         self.assertIn(degraded_marker, text)
-        # Find the branch and confirm it uses the anti-spam transition logger.
-        idx = text.index(degraded_marker)
-        # Slice the next few hundred chars after the marker must not contain restart.
-        body = text[idx: idx + 800]
+        # Inspect the complete degraded logging branch, independent of how much
+        # generation/state bookkeeping precedes it. Runtime AST coverage lives
+        # in tests/test_room_0309_supervisor.py.
+        idx = text.index("    if ($isDegraded) {")
+        body = text[idx:text.index("    } elseif ($wasPending)", idx)]
         self.assertIn("Write-TransitionOnly", body)
         self.assertNotIn("schtasks /run", body)
         self.assertNotIn("start_bge_m3", body)

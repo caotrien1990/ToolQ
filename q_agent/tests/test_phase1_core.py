@@ -239,6 +239,18 @@ class TestLTNAIClient(unittest.TestCase):
         self.assertEqual(captured["payload"]["max_tokens"], 777)
         self.assertEqual(captured["payload"]["temperature"], 0.0)
 
+    def test_chat_omits_reasoning_effort_when_none(self):
+        captured = {}
+
+        def transport(method, url, headers, body, timeout):
+            captured["payload"] = json.loads(body.decode("utf-8"))
+            return 200, {}, json.dumps(chat_body("ok")).encode("utf-8")
+
+        cli = self._client(transport, retries=0)
+        result = cli.chat("grok-4.6-build", [{"role": "user", "content": "hi"}],
+                          reasoning_effort=None)
+        self.assertTrue(result.ok)
+        self.assertNotIn("reasoning_effort", captured["payload"])
     def test_auth_retries_then_fails(self):
         # Load-induced 401/403 from the shared proxy are retried (a single blip must not
         # hard-open the circuit); a persistently-bad credential still fails every attempt
@@ -443,9 +455,52 @@ class TestJobs(TempHomeCase):
         self.assertIn(job["id"], recovered)
         self.assertEqual(js.get(job["id"])["status"], RETRY_WAIT)
 
+    def test_recover_crash_after_update_already_retry_wait(self):
+        """Crash after the atomic UPDATE commit, before the note pass.
+
+        Status MUST already be retry_wait with empty lease. The next startup
+        query requires lease_owner != '' so a leftover running+empty-lease
+        row would be stuck forever.
+        """
+        import sqlite3
+
+        js = JobStore(self.home)
+        job = js.submit(kind="distill", idempotency_key="k-crash", input_ids=[1],
+                        input_hash="h")
+        js.transition(job["id"], RUNNING)
+        js.acquire_lease(job["id"], "worker-a", ttl_sec=-1)
+
+        original_get = js.get
+
+        def _skip_note_pass(job_id):
+            # Simulate process death after UPDATE commit: second-pass note
+            # never runs. recover_expired_leases swallows this and returns.
+            raise RuntimeError("injected crash after atomic lease+status UPDATE")
+
+        js.get = _skip_note_pass  # type: ignore[method-assign]
+        recovered = js.recover_expired_leases()
+        js.get = original_get  # type: ignore[method-assign]
+        self.assertIn(job["id"], recovered)
+
+        # Read the committed row WITHOUT going through JobStore.get, matching
+        # a crash that dies before any second-pass write.
+        conn = sqlite3.connect(str(js.db_path))
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT status, lease_owner, lease_expires_utc "
+                           "FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        conn.close()
+        self.assertEqual(row["status"], RETRY_WAIT)
+        self.assertEqual(row["lease_owner"], "")
+        self.assertEqual(row["lease_expires_utc"], "")
+
+        # Next startup cannot see this row as an expired lease (owner empty),
+        # but the job is already retry_wait — not stuck running.
+        recovered2 = js.recover_expired_leases()
+        self.assertEqual(js.get(job["id"])["status"], RETRY_WAIT)
+        self.assertNotIn(job["id"], recovered2)
+
     def test_committing_recovery_path_is_legal(self):
         self.assertIn(RETRY_WAIT, TRANSITIONS[COMMITTING])
-
 
 class TestGuard(unittest.TestCase):
     def test_token_binding_single_use_and_stale_version(self):
