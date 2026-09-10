@@ -12,10 +12,12 @@ inside this split file would create a second copy of module state.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -40,11 +42,18 @@ def _active_api_module():
     raise RuntimeError("active clm_librarian_api module is not loaded")
 
 
+_API_BOUND_NAMES: set[str] = set()
+
+
 def _bind_api_globals():
     mod = _active_api_module()
-    for key, value in vars(mod).items():
-        if key not in {"__name__", "__loader__", "__package__", "__spec__"}:
-            globals()[key] = value
+    namespace = globals()
+    # Keep local implementations/identity; refresh only imported API bindings.
+    for key, value in dict(vars(mod)).items():
+        if key.startswith("__") or (key in namespace and key not in _API_BOUND_NAMES):
+            continue
+        namespace[key] = value
+        _API_BOUND_NAMES.add(key)
     return mod
 
 
@@ -153,46 +162,97 @@ def _insert_ingest_chunk(
 
 
 
+def _retire_stale_file_chunks(
+    conn: Any, *, writer: str, source_type: str, source_path: str,
+    zone: str, keep_hashes, now: str, keep_ids=None, retire=None,
+) -> int:
+    """Retire a complete file snapshot within its writer/path/zone transaction.
+
+    Exact ids also remove surplus occurrences of a retained content hash.
+    Legacy rows shared across zones lose only the replaced zone membership.
+    """
+    if source_type != "file":
+        return 0
+    keep = set(keep_hashes or ())
+    ids = None if keep_ids is None else set(keep_ids)
+    has_index = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zone_index'"
+    ).fetchone() is not None
+    scope = "COALESCE(r.zone,'Z3')=?"
+    params = [writer, source_path, zone]
+    if has_index:
+        scope += " OR EXISTS(SELECT 1 FROM zone_index z WHERE z.raw_turn_id=r.id AND z.zone=?)"
+        params.append(zone)
+    rows = conn.execute(
+        "SELECT r.id,r.prompt_sha256,r.zone FROM raw_turns r "
+        "WHERE r.writer=? AND r.source_type='file' AND r.source_path=? COLLATE NOCASE "
+        "AND r.deleted_at IS NULL AND (" + scope + ")", params,
+    ).fetchall()
+    stale = [(int(rid), primary) for rid, digest, primary in rows
+             if (int(rid) not in ids if ids is not None else digest not in keep)]
+    retire_ids = []
+    for rid, primary in stale:
+        others = []
+        if has_index:
+            others = [r[0] for r in conn.execute(
+                "SELECT zone FROM zone_index WHERE raw_turn_id=? AND zone<>? ORDER BY zone",
+                (rid, zone),
+            )]
+        if primary and primary != zone and primary not in others:
+            others.append(primary)
+        if others:
+            if has_index:
+                conn.execute("DELETE FROM zone_index WHERE raw_turn_id=? AND zone=?", (rid, zone))
+            if primary == zone:
+                conn.execute("UPDATE raw_turns SET zone=? WHERE id=?", (others[0], rid))
+        else:
+            retire_ids.append(rid)
+    if retire_ids:
+        (retire or soft_delete_subtree)(
+            conn, raw_turn_ids=retire_ids, actor=writer,
+            reason="ingest_path: chunk changed/removed", stamp=now,
+        )
+    return len(stale)
+
 def handle_filter_delete(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     start = time.perf_counter()
     actor = norm_actor(body.get("actor") or body.get("agent_id"))
     reason = clean_space(body.get("reason") or "")[:500]
     try:
-        with connect() as conn:
+        with closing(connect()) as conn, conn:
             ensure_filter_schema(conn)
+            _begin_immediate_with_retry(conn)
             targets, raw_ids, query = resolve_filter_targets(conn, body)
             total = sum(len(v) for v in targets.values())
             if total == 0:
                 return {"ok": True, "result": "no_match", "affected": 0, "query": query, "raw_turn_ids": raw_ids}
             now = utc_now()
-            soft_delete_subtree(conn, raw_turn_ids=raw_ids, point_ids=targets.get("distilled_points"), actor=actor, reason=reason)
-            for table, ids in targets.items():
-                if not ids:
-                    continue
-                ph = ",".join("?" * len(ids))
-                table_sql = quote_ident(table)
-                conn.execute(
-                    f"UPDATE {table_sql} SET deleted_at=?, deleted_by=?, deleted_reason=? "
-                    f"WHERE id IN ({ph}) AND deleted_at IS NULL",
-                    (now, actor, reason, *ids),
-                )
-            if raw_ids:
-                ph = ",".join("?" * len(raw_ids))
-                conn.execute(
-                    f"DELETE FROM zone_index WHERE raw_turn_id IN ({ph})",
-                    raw_ids,
-                )
             event_id = uuid.uuid4().hex
-            affected_json = json.dumps(targets, ensure_ascii=False)
-            match_json = json.dumps({"raw_turn_ids": raw_ids}, ensure_ascii=False)
+            # utc_now may only have second precision. A unique tombstone owner
+            # prevents same-actor, same-second events from undoing each other.
+            delete_owner = f"filter:{event_id}"
+            zone_snapshot = [list(r) for r in conn.execute(
+                "SELECT raw_turn_id,zone,subzone,ingested_at FROM zone_index"
+                " WHERE raw_turn_id IN (SELECT value FROM json_each(?))", [json.dumps(raw_ids)])]
+            affected: dict[str, list[int]] = {}
+            soft_delete_subtree(
+                conn, raw_turn_ids=raw_ids, point_ids=targets.get("distilled_points"),
+                chunk_ids=targets.get("rag_chunks"), actor=delete_owner, reason=reason,
+                stamp=now, affected=affected,
+            )
+            total = sum(len(ids) for ids in affected.values())
+            affected_json = json.dumps(affected, ensure_ascii=False)
+            deleted_raw = set(affected.get("raw_turns") or [])
+            match_json = json.dumps({"raw_turn_ids": raw_ids, "delete_owner": delete_owner,
+                                     "zone_index": [r for r in zone_snapshot if r[0] in deleted_raw]}, ensure_ascii=False)
             conn.execute(
                 "INSERT INTO filter_events(event_id, action, actor, reason, query, match_json, "
                 "affected_json, affected_count, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (event_id, "delete", actor, reason, query, match_json, affected_json, total, now),
             )
             conn.commit()
-        counts = {t: len(v) for t, v in targets.items()}
+        counts = {t: len(v) for t, v in affected.items()}
         log_event({"kind": "filter_delete", "event_id": event_id, "actor": actor, "total": total, "counts": counts})
         return {
             "ok": True,
@@ -217,10 +277,11 @@ def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
     if not event_id:
         return {"ok": False, "result": "error", "error": "missing required field: event_id"}
     try:
-        with connect() as conn:
+        with closing(connect()) as conn, conn:
             ensure_filter_schema(conn)
+            _begin_immediate_with_retry(conn)
             row = conn.execute(
-                "SELECT event_id, action, affected_json, undone_at FROM filter_events "
+                "SELECT event_id, action, affected_json, undone_at, created_at, actor, reason, match_json FROM filter_events "
                 "WHERE event_id=? AND action='delete'",
                 (event_id,),
             ).fetchone()
@@ -229,40 +290,104 @@ def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
             if row["undone_at"]:
                 return {"ok": False, "result": "already_undone", "event_id": event_id, "undone_at": row["undone_at"]}
             affected = json.loads(row["affected_json"] or "{}")
+            match = json.loads(row["match_json"] or "{}")
+            delete_owner = match.get("delete_owner")
+            if not delete_owner:
+                return {"ok": False, "result": "legacy_event_requires_review", "event_id": event_id,
+                        "error": "legacy delete event has no reliable tombstone ownership; no rows restored"}
+            if match.get("purged_at"):
+                return {"ok": False, "result": "already_purged", "event_id": event_id,
+                        "error": "this event has been purged; its complete data cannot be restored"}
             restored: dict[str, int] = {}
-            for table, ids in affected.items():
-                if table not in FILTER_TABLES or not ids:
+            restored_ids: dict[str, list[int]] = {}
+            # Parent rows must be live before children can re-enter retrieval.
+            tables = ("raw_turns", "distilled_points", "rag_chunks",
+                      "vector_chunks", "vector_chunks_v2", "vector_chunks_semantic")
+            # Covers global/external purge too, without guessing that zero rows
+            # restored means success. Partial loss requires explicit review.
+            recorded, missing = 0, 0
+            for table in tables:
+                ids = sorted(set(affected.get(table) or []))
+                recorded += len(ids)
+                present = conn.execute(
+                    f"SELECT count(*) FROM {quote_ident(table)} WHERE id IN (SELECT value FROM json_each(?))",
+                    [json.dumps(ids)]).fetchone()[0]
+                missing += len(ids) - present
+            if missing:
+                return {"ok": False, "result": "already_purged" if missing == recorded else "partially_purged",
+                        "event_id": event_id, "missing_rows": missing, "total": 0}
+            for table in tables:
+                ids = affected.get(table) or []
+                if not ids:
                     continue
-                ph = ",".join("?" * len(ids))
+                ph = "SELECT value FROM json_each(?)"
                 table_sql = quote_ident(table)
-                cur = conn.execute(
+                live_parent = ""
+                if table == "distilled_points":
+                    live_parent = " AND EXISTS(SELECT 1 FROM raw_turns r WHERE r.id=distilled_points.raw_turn_id AND r.deleted_at IS NULL)"
+                elif table == "rag_chunks":
+                    live_parent = (
+                        " AND EXISTS(SELECT 1 FROM raw_turns r WHERE r.id=rag_chunks.raw_turn_id AND r.deleted_at IS NULL)"
+                        " AND (point_id IS NULL OR EXISTS(SELECT 1 FROM distilled_points p WHERE p.id=rag_chunks.point_id"
+                        " AND p.raw_turn_id=rag_chunks.raw_turn_id AND p.deleted_at IS NULL))")
+                elif table.startswith("vector_chunks"):
+                    live_parent = (
+                        f" AND EXISTS(SELECT 1 FROM rag_chunks c JOIN raw_turns r ON r.id=c.raw_turn_id"
+                        f" WHERE c.id={table_sql}.chunk_id AND c.deleted_at IS NULL AND r.deleted_at IS NULL"
+                        " AND (c.point_id IS NULL OR EXISTS(SELECT 1 FROM distilled_points p"
+                        " WHERE p.id=c.point_id AND p.raw_turn_id=c.raw_turn_id AND p.deleted_at IS NULL)))")
+                changed = conn.execute(
                     f"UPDATE {table_sql} SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                    f"WHERE id IN ({ph})",
-                    list(ids),
-                )
-                restored[table] = cur.rowcount
+                    f"WHERE id IN ({ph}) AND deleted_at=? AND deleted_by IS ? AND deleted_reason IS ?"
+                    + live_parent + " RETURNING id",
+                    [json.dumps(ids), row["created_at"], delete_owner, row["reason"]],
+                ).fetchall()
+                restored_ids[table] = [int(item[0]) for item in changed]
+                restored[table] = len(changed)
+            chunk_ids = restored_ids.get("rag_chunks") or []
+            if chunk_ids:
+                ph = "SELECT value FROM json_each(?)"
+                try:
+                    conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN ({ph})", [json.dumps(chunk_ids)])
+                    conn.execute(
+                        "INSERT INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags)"
+                        " SELECT id,chunk_text,subject,COALESCE(subtopic,''),"
+                        " COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') FROM rag_chunks"
+                        f" WHERE id IN ({ph}) AND deleted_at IS NULL", [json.dumps(chunk_ids)])
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).lower():
+                        raise
+                conn.execute(
+                    "UPDATE distilled_points SET rag_indexed=1 WHERE deleted_at IS NULL"
+                    f" AND id IN (SELECT point_id FROM rag_chunks WHERE id IN ({ph}) AND deleted_at IS NULL)",
+                    [json.dumps(chunk_ids)])
             now = utc_now()
-            raw_ids = [int(value) for value in affected.get("raw_turns", [])]
+            raw_ids = restored_ids.get("raw_turns") or []
             if raw_ids:
-                ph = ",".join("?" * len(raw_ids))
+                ph = "SELECT value FROM json_each(?)"
                 raw_rows = conn.execute(
                     f"SELECT r.id, r.zone, r.writer, r.created_at "
-                    f"FROM raw_turns r LEFT JOIN zones z ON z.name=r.zone "
+                    f"FROM raw_turns r LEFT JOIN zones z ON z.name=COALESCE(NULLIF(TRIM(r.zone),''),'Z3') "
                     f"WHERE r.id IN ({ph}) AND COALESCE(r.deleted_at,'')='' "
                     "AND z.name IS NULL",
-                    raw_ids,
+                    [json.dumps(raw_ids)],
                 ).fetchall()
                 if raw_rows:
                     invalid = ",".join(str(item[0]) for item in raw_rows)
                     raise RuntimeError(f"cannot restore zone_index: unknown zone for raw_turn_ids {invalid}")
                 indexed_rows = conn.execute(
-                    f"SELECT r.id, r.zone, r.writer, r.created_at FROM raw_turns r "
+                    f"SELECT r.id, COALESCE(NULLIF(TRIM(r.zone),''),'Z3'), r.writer, r.created_at FROM raw_turns r "
                     f"WHERE r.id IN ({ph}) AND COALESCE(r.deleted_at,'')=''",
-                    raw_ids,
+                    [json.dumps(raw_ids)],
                 ).fetchall()
                 for raw_id, zone, writer, created_at in indexed_rows:
                     subzone = writer if zone == "Z1" and writer in {"claude", "codex", "zcode"} else None
-                    _upsert_zone_index(conn, raw_id, zone, subzone, created_at or now)
+                    original = next((r for r in match.get("zone_index", [])
+                                     if isinstance(r, list) and len(r) == 4 and r[0] == raw_id and r[1] == zone), None)
+                    if original is not None:
+                        subzone = original[2]
+                    _upsert_zone_index(conn, raw_id, zone, subzone,
+                                       (original[3] if original else None) or created_at or now)
             conn.execute(
                 "UPDATE filter_events SET undone_at=?, undone_by=? WHERE event_id=?",
                 (now, actor, event_id),
@@ -271,7 +396,7 @@ def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
                 "INSERT INTO filter_events(event_id, action, actor, reason, query, match_json, "
                 "affected_json, affected_count, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (uuid.uuid4().hex, "undo", actor, f"undo {event_id}", "", json.dumps({"undo_of": event_id}),
-                 row["affected_json"], sum(restored.values()), now),
+                 json.dumps(restored_ids), sum(restored.values()), now),
             )
             conn.commit()
         log_event({"kind": "filter_undo", "event_id": event_id, "restored": restored})
@@ -298,17 +423,28 @@ def handle_filter_purge(body: dict[str, Any]) -> dict[str, Any]:
     if not event_id and confirm != "PURGE_ALL":
         return {"ok": False, "result": "confirm_required", "error": "global purge requires confirm='PURGE_ALL'"}
     try:
-        with connect() as conn:
+        with closing(connect()) as conn, conn:
             ensure_filter_schema(conn)
+            _begin_immediate_with_retry(conn)
             target_ids: dict[str, list[int]] = {}
+            row: Any = None
+            delete_owner: str | None = None
+            delete_match: dict[str, Any] = {}
             if event_id:
                 row = conn.execute(
-                    "SELECT affected_json FROM filter_events WHERE event_id=? AND action='delete'",
+                    "SELECT affected_json, created_at, actor, reason, match_json, undone_at FROM filter_events WHERE event_id=? AND action='delete'",
                     (event_id,),
                 ).fetchone()
                 if not row:
                     return {"ok": False, "result": "not_found", "error": f"no delete event {event_id}"}
+                if row["undone_at"]:
+                    return {"ok": False, "result": "already_undone", "event_id": event_id, "total": 0}
                 target_ids = json.loads(row["affected_json"] or "{}")
+                delete_match = json.loads(row["match_json"] or "{}")
+                delete_owner = delete_match.get("delete_owner")
+                if not delete_owner:
+                    return {"ok": False, "result": "legacy_event_requires_review", "event_id": event_id,
+                            "error": "legacy event has no reliable tombstone ownership; no rows purged"}
             purged: dict[str, int] = {}
             purge_detail: dict[str, dict[str, Any]] = {}
             available_tables = {
@@ -317,89 +453,61 @@ def handle_filter_purge(body: dict[str, Any]) -> dict[str, Any]:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
-            if event_id:
-                chunk_ids = [int(v) for v in target_ids.get("rag_chunks", [])]
-            else:
-                chunk_ids = [
-                    int(r[0])
-                    for r in conn.execute(
-                        "SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL"
-                    ).fetchall()
-                ]
-
-            # These vector namespaces reference rag_chunks by chunk_id but do
-            # not have soft-delete columns. Remove them before parent chunks.
-            for table in ("vector_chunks_v2", "vector_chunks_semantic"):
+            # Canonical schema has tombstones on all vector namespaces. Never
+            # infer event ownership from chunk_id: chunks can have been revived.
+            order = ("vector_chunks_semantic", "vector_chunks_v2", "vector_chunks",
+                     "rag_chunks", "distilled_points", "raw_turns")
+            for table in order:
                 if table not in available_tables:
                     purged[table] = 0
-                    purge_detail[table] = {
-                        "requested": 0,
-                        "purged": 0,
-                        "status": "table_missing",
-                    }
+                    purge_detail[table] = {"requested": 0, "purged": 0, "status": "table_missing"}
                     continue
-                deleted = 0
-                for offset in range(0, len(chunk_ids), 500):
-                    batch = chunk_ids[offset:offset + 500]
-                    ph = ",".join("?" * len(batch))
-                    deleted += conn.execute(
-                        f"DELETE FROM {quote_ident(table)} "
-                        f"WHERE chunk_id IN ({ph})",
-                        batch,
-                    ).rowcount
-                purged[table] = deleted
-                purge_detail[table] = {
-                    "requested": len(chunk_ids),
-                    "purged": deleted,
-                    "status": "purged" if deleted else "no_targets_or_missing",
-                }
-
-            # Child-to-parent order keeps FK-enabled connections valid.
-            for table in ("vector_chunks", "rag_chunks", "distilled_points", "raw_turns"):
+                table_sql = quote_ident(table)
+                where, params = "deleted_at IS NOT NULL", []
+                requested = None
                 if event_id:
                     ids = [int(v) for v in target_ids.get(table, [])]
                     requested = len(ids)
-                    if not ids:
-                        purged[table] = 0
-                        purge_detail[table] = {
-                            "requested": 0,
-                            "purged": 0,
-                            "status": "no_targets",
-                        }
-                        continue
-                    deleted = 0
-                    for offset in range(0, len(ids), 500):
-                        batch = ids[offset:offset + 500]
-                        ph = ",".join("?" * len(batch))
-                        deleted += conn.execute(
-                            f"DELETE FROM {quote_ident(table)} "
-                            f"WHERE deleted_at IS NOT NULL AND id IN ({ph})",
-                            batch,
-                        ).rowcount
-                    purged[table] = deleted
-                    status = (
-                        "purged" if deleted == requested
-                        else "already_purged_or_missing" if deleted == 0
-                        else "partial"
-                    )
-                    purge_detail[table] = {
-                        "requested": requested,
-                        "purged": deleted,
-                        "status": status,
-                    }
-                else:
-                    cur = conn.execute(
-                        f"DELETE FROM {quote_ident(table)} "
-                        f"WHERE deleted_at IS NOT NULL"
-                    )
-                    purged[table] = cur.rowcount
-                    purge_detail[table] = {
-                        "requested": None,
-                        "purged": cur.rowcount,
-                        "status": "purged_all_soft_deleted",
-                    }
+                    where += " AND id IN (SELECT value FROM json_each(?)) AND deleted_at=? AND deleted_by IS ? AND deleted_reason IS ?"
+                    params = [json.dumps(ids), row["created_at"], delete_owner, row["reason"]]
+                # If a child belongs to another event, retain its parent too.
+                # This also prevents orphans when undo/ingestion revived a child.
+                if table == "rag_chunks":
+                    for child in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                        if child in available_tables:
+                            where += f" AND NOT EXISTS(SELECT 1 FROM {quote_ident(child)} v WHERE v.chunk_id=rag_chunks.id)"
+                elif table == "distilled_points":
+                    where += " AND NOT EXISTS(SELECT 1 FROM rag_chunks c WHERE c.point_id=distilled_points.id)"
+                    for child in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                        if child in available_tables and "point_id" in {r[1] for r in conn.execute(f"PRAGMA table_info({quote_ident(child)})")}:
+                            where += f" AND NOT EXISTS(SELECT 1 FROM {quote_ident(child)} v WHERE v.point_id=distilled_points.id)"
+                elif table == "raw_turns":
+                    where += (
+                        " AND NOT EXISTS(SELECT 1 FROM distilled_points p WHERE p.raw_turn_id=raw_turns.id)"
+                        " AND NOT EXISTS(SELECT 1 FROM rag_chunks c WHERE c.raw_turn_id=raw_turns.id)")
+                    for child in ("vector_chunks", "vector_chunks_v2"):
+                        if child in available_tables and "raw_turn_id" in {r[1] for r in conn.execute(f"PRAGMA table_info({quote_ident(child)})")}:
+                            where += f" AND NOT EXISTS(SELECT 1 FROM {quote_ident(child)} v WHERE v.raw_turn_id=raw_turns.id)"
+                removed = [int(r[0]) for r in conn.execute(
+                    f"DELETE FROM {table_sql} WHERE {where} RETURNING id", params).fetchall()]
+                if removed and table == "distilled_points" and "memory_tags" in available_tables:
+                    conn.execute("DELETE FROM memory_tags WHERE point_id IN (SELECT value FROM json_each(?))", [json.dumps(removed)])
+                if removed and table == "raw_turns":
+                    conn.execute("DELETE FROM zone_index WHERE raw_turn_id IN (SELECT value FROM json_each(?))", [json.dumps(removed)])
+                deleted = len(removed)
+                purged[table] = deleted
+                purge_detail[table] = {
+                    "requested": requested, "purged": deleted,
+                    "status": "purged_all_soft_deleted" if not event_id else
+                              "purged" if deleted == requested else "partial_or_not_owned",
+                }
             _rebuild_rag_fts(conn)
             now = utc_now()
+            if event_id and sum(purged.values()):
+                delete_match["purged_at"] = now
+                delete_match["purged_count"] = sum(purged.values())
+                conn.execute("UPDATE filter_events SET match_json=? WHERE event_id=?",
+                             (json.dumps(delete_match), event_id))
             conn.execute(
                 "INSERT INTO filter_events(event_id, action, actor, reason, query, match_json, "
                 "affected_json, affected_count, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -408,11 +516,12 @@ def handle_filter_purge(body: dict[str, Any]) -> dict[str, Any]:
                  json.dumps(purged, ensure_ascii=False), sum(purged.values()), now),
             )
             conn.commit()
-            # STT-7: explicit WAL checkpoint after destructive purge so freed
-            # pages are reclaimed promptly; failure must not break the response.
+            # Passive checkpoint avoids waiting on unrelated active writers.
             wal_checkpoint = "ok"
             try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                if result and result[0]:
+                    wal_checkpoint = "busy"
             except Exception as cp_exc:
                 wal_checkpoint = f"skipped: {type(cp_exc).__name__}"
                 log_event({"kind": "filter_purge_checkpoint_error", "error": str(cp_exc)[:300]})
@@ -438,8 +547,10 @@ def handle_qwen_feedback(body: dict[str, Any]) -> dict[str, Any]:
         ensure_bin_path()
         import clm_qwen_feedback as qwen_feedback
 
-        point_id = int(body.get("point_id") or body.get("distilled_point_id") or 0)
-        if point_id <= 0:
+        point_id = body.get("point_id", body.get("distilled_point_id"))
+        if isinstance(point_id, str) and point_id.strip().isascii() and point_id.strip().isdigit():
+            point_id = int(point_id.strip())
+        if isinstance(point_id, bool) or not isinstance(point_id, int) or not 0 < point_id <= 9223372036854775807:
             return {
                 "ok": False,
                 "error_name": "BAD_POINT_ID",
@@ -458,7 +569,7 @@ def handle_qwen_feedback(body: dict[str, Any]) -> dict[str, Any]:
             agent_session_id = "api"
         query = clean_space(body.get("query") or body.get("q") or "")
         note = clean_space(body.get("note") or body.get("reason") or "")
-        with connect() as conn:
+        with closing(connect()) as conn, conn:
             conn.row_factory = sqlite3.Row
             return qwen_feedback.record_feedback(
                 conn,
@@ -540,6 +651,7 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     project = body.get("project")
     inserted = []
     skipped = 0
+    skipped_deleted = 0
     conn = connect()
     try:
         # Schema migrations run once at service startup; capture only inserts.
@@ -574,12 +686,14 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
                 inserted.append(raw_id)
             else:
                 existing = conn.execute(
-                    "SELECT id FROM raw_turns WHERE content_hash=? "
-                    "AND COALESCE(deleted_at,'')=''",
+                    "SELECT id, deleted_at FROM raw_turns WHERE content_hash=?",
                     (ch,),
                 ).fetchone()
                 if not existing:
-                    raise RuntimeError("capture identity conflict without active row")
+                    raise RuntimeError("capture identity conflict without matching row")
+                if existing[1]:
+                    skipped_deleted += 1
+                    continue
                 raw_id = int(existing[0])
                 skipped += 1
             created_at = conn.execute(
@@ -591,7 +705,8 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     finally:
         conn.close()
     return {"ok": True, "result": "capture", "writer": writer, "session_id": session_id,
-            "inserted_ids": inserted, "inserted": len(inserted), "skipped_dup": skipped}
+            "inserted_ids": inserted, "inserted": len(inserted), "skipped_dup": skipped,
+            "skipped_deleted": skipped_deleted}
 
 def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
@@ -753,6 +868,7 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 sp = file_check["source_path"]
                 chunks = _chunk_text_for_ingest(content)
                 file_now = utc_now()
+                keep_hashes, keep_ids = set(), set()
                 for idx, chunk in enumerate(chunks):
                     chunk_text = chunk["content"]
                     redacted_chunk, was_redacted = _redact_secrets(chunk_text.strip())
@@ -776,6 +892,8 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                         subzone=subzone,
                         redacted=1 if was_redacted else 0,
                     )
+                    keep_hashes.add(chunk_hash)
+                    keep_ids.add(_row_id)
                     if inserted:
                         inserted_count += 1
                         total_chunks += 1
@@ -785,6 +903,9 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                             "error": "duplicate",
                             "error_name": "DuplicateContent",
                         })
+                _retire_stale_file_chunks(conn, writer=writer, source_type="file",
+                                          source_path=sp, zone=zone, keep_hashes=keep_hashes,
+                                          keep_ids=keep_ids, now=file_now)
                 # One file is one transaction: never expose partial chunks.
                 conn.commit()
             now = utc_now()
@@ -851,6 +972,7 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
         skipped_dup = 0
         last_row_id: int | None = None
         now = utc_now()
+        keep_hashes, keep_ids = set(), set()
         for idx, chunk in enumerate(chunks):
             chunk_text = chunk["content"]
             redacted_chunk, was_redacted = _redact_secrets(chunk_text.strip())
@@ -874,11 +996,16 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 subzone=subzone,
                 redacted=1 if was_redacted else 0,
             )
+            keep_hashes.add(chunk_hash)
+            keep_ids.add(row_id)
             if inserted:
                 last_row_id = row_id
                 inserted_count += 1
             else:
                 skipped_dup += 1
+        _retire_stale_file_chunks(conn, writer=writer, source_type="file",
+                                  source_path=source_path, zone=zone, keep_hashes=keep_hashes,
+                                  keep_ids=keep_ids, now=now)
         conn.commit()
     finally:
         conn.close()
@@ -903,56 +1030,309 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
         "chunks": len(chunks),
     }
 
+
+def _parse_apply_source_ref(value: Any) -> dict[str, Any] | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dict):
+        kind = str(value.get("kind") or value.get("type") or "").strip().lower()
+        aliases = {
+            "raw_turn": "raw", "raw_turns": "raw", "raw_turn_id": "raw",
+            "distilled_point": "point", "distilled_points": "point", "point_id": "point",
+            "rag_chunk": "chunk", "rag_chunks": "chunk", "chunk_id": "chunk",
+            "vector_chunk": "vector", "vector_chunks": "vector",
+        }
+        kind = aliases.get(kind, kind)
+        raw_id = value.get("id")
+        if raw_id is None:
+            if kind == "raw":
+                raw_id = value.get("raw_turn_id")
+            elif kind == "point":
+                raw_id = value.get("point_id")
+            elif kind in {"chunk", "vector"}:
+                raw_id = value.get("chunk_id")
+        if raw_id is None:
+            return None
+        sid = str(raw_id).strip()
+        if not sid:
+            return None
+        out: dict[str, Any] = {"kind": kind, "id": sid, "untyped": kind not in {"raw", "point", "chunk", "vector"}}
+        if value.get("raw_turn_id") not in (None, ""):
+            try:
+                out["raw_turn_id"] = int(value["raw_turn_id"])
+            except (TypeError, ValueError):
+                return None
+        return out
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        return {"kind": "", "id": str(int(value)), "untyped": True}
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            loaded = json.loads(text)
+        except Exception:
+            loaded = None
+        if isinstance(loaded, dict):
+            return _parse_apply_source_ref(loaded)
+    if ":" in text:
+        parts = text.split(":")
+        head = parts[0].strip().lower()
+        aliases = {
+            "raw_turn": "raw", "raw_turns": "raw",
+            "distilled_point": "point", "rag_chunk": "chunk", "vector_chunk": "vector",
+        }
+        head = aliases.get(head, head)
+        if head in {"raw", "point", "chunk", "vector"} and len(parts) >= 2 and str(parts[1]).strip():
+            out = {"kind": head, "id": str(parts[1]).strip(), "untyped": False}
+            for extra in parts[2:]:
+                if extra.startswith("raw_turn_id="):
+                    try:
+                        out["raw_turn_id"] = int(extra.split("=", 1)[1])
+                    except (TypeError, ValueError):
+                        return None
+            return out
+        if head == "cluster":
+            return {"kind": "cluster", "id": text.split(":", 1)[1], "untyped": False}
+    if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+        return {"kind": "", "id": str(int(text)), "untyped": True}
+    return None
+
+
+def _int_ref_id(value: Any) -> int | None:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _live_raw_id(conn: Any, raw_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT id FROM raw_turns WHERE id=? AND COALESCE(deleted_at,'')=''",
+        (raw_id,),
+    ).fetchone()
+    return int(row[0]) if row else None
+
+
+def _resolve_typed_raw_anchor(conn: Any, parsed: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Resolve one typed/untyped ref to a live raw_turns.id inside the apply txn.
+
+    Untyped numeric refs are accepted only when they uniquely identify a live raw
+    turn and do not collide with a live point/chunk of the same integer id.
+    """
+    kind = parsed.get("kind") or ""
+    sid = _int_ref_id(parsed.get("id"))
+    claimed_raw = parsed.get("raw_turn_id")
+    if claimed_raw is not None:
+        try:
+            claimed_raw = int(claimed_raw)
+        except (TypeError, ValueError):
+            return None, "AMBIGUOUS_SOURCE_REF"
+
+    if kind == "raw":
+        if sid is None:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        live = _live_raw_id(conn, sid)
+        if live is None:
+            return None, "NO_RAW_ANCHOR"
+        if claimed_raw is not None and claimed_raw != live:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        return live, None
+
+    if kind == "point":
+        if sid is None:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        row = conn.execute(
+            "SELECT raw_turn_id FROM distilled_points WHERE id=? AND COALESCE(deleted_at,'')=''",
+            (sid,),
+        ).fetchone()
+        if not row:
+            return None, "NO_RAW_ANCHOR"
+        parent = int(row[0])
+        if claimed_raw is not None and claimed_raw != parent:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        live = _live_raw_id(conn, parent)
+        return (live, None) if live is not None else (None, "NO_RAW_ANCHOR")
+
+    if kind in {"chunk", "vector"}:
+        if sid is None:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        row = conn.execute(
+            "SELECT raw_turn_id FROM rag_chunks WHERE id=? AND COALESCE(deleted_at,'')=''",
+            (sid,),
+        ).fetchone()
+        if not row:
+            return None, "NO_RAW_ANCHOR"
+        parent = int(row[0])
+        if claimed_raw is not None and claimed_raw != parent:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        live = _live_raw_id(conn, parent)
+        return (live, None) if live is not None else (None, "NO_RAW_ANCHOR")
+
+    if parsed.get("untyped") and sid is not None:
+        live_raw = _live_raw_id(conn, sid)
+        point_row = conn.execute(
+            "SELECT raw_turn_id FROM distilled_points WHERE id=? AND COALESCE(deleted_at,'')=''",
+            (sid,),
+        ).fetchone()
+        chunk_row = conn.execute(
+            "SELECT raw_turn_id FROM rag_chunks WHERE id=? AND COALESCE(deleted_at,'')=''",
+            (sid,),
+        ).fetchone()
+        foreign = False
+        if point_row is not None and int(point_row[0]) != sid:
+            foreign = True
+        if chunk_row is not None and int(chunk_row[0]) != sid:
+            foreign = True
+        if live_raw is not None and foreign:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        if live_raw is not None:
+            return live_raw, None
+        if point_row is not None or chunk_row is not None:
+            return None, "AMBIGUOUS_SOURCE_REF"
+        return None, "NO_RAW_ANCHOR"
+    return None, "AMBIGUOUS_SOURCE_REF"
+
+
+def _resolve_apply_anchor(conn: Any, refs: Any) -> tuple[int | None, str | None]:
+    if not isinstance(refs, list) or not refs:
+        return None, "NO_RAW_ANCHOR"
+    last_err = "NO_RAW_ANCHOR"
+    for raw in refs:
+        parsed = _parse_apply_source_ref(raw)
+        if parsed is None:
+            last_err = "AMBIGUOUS_SOURCE_REF"
+            continue
+        if parsed.get("kind") == "cluster":
+            last_err = "AMBIGUOUS_SOURCE_REF"
+            continue
+        anchor, err = _resolve_typed_raw_anchor(conn, parsed)
+        if anchor is not None:
+            return anchor, None
+        last_err = err or last_err
+    return None, last_err
 def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
+    """Import published candidate-queue.1 records, atomically per source file."""
     _bind_api_globals()
-    """P3b bridge: nap qsleep/queue/*.jsonl (candidate-queue.1) -> review_queue (pending).
-    Dedup queue_id. Doc tu file + ghi review_queue; KHONG dung distilled_points."""
-    import glob as _glob
-    qdir = _default_queue_dir()
-    _req = (body.get("queue_dir") if isinstance(body, dict) else None)
-    if _req:
-        # VERIFY-FIX (path-traversal): chi nhan queue_dir nam duoi HOME
-        _abs = os.path.abspath(str(_req))
-        if _abs == os.path.abspath(str(HOME)) or _abs.startswith(os.path.abspath(str(HOME)) + os.sep):
-            qdir = _abs
-    ingested = 0
-    skipped = 0
-    files = 0
+    import glob
+    from datetime import datetime, timezone
+
+    requested = body.get("queue_dir")
+    try:
+        root = os.path.normcase(os.path.realpath(str(HOME)))
+        if requested is not None and (not isinstance(requested, str) or not requested.strip()):
+            raise ValueError("queue_dir must be a nonempty path")
+        qdir = os.path.realpath(requested if requested is not None else _default_queue_dir())
+        if os.path.commonpath([root, os.path.normcase(qdir)]) != root:
+            raise ValueError("queue_dir must stay inside HOME")
+        if requested is not None and not os.path.isdir(qdir):
+            raise ValueError("queue_dir does not exist")
+    except (OSError, ValueError, TypeError) as exc:
+        return {"ok": False, "error_name": "INVALID_QUEUE_DIR", "error": str(exc)}
+    ingested = skipped_dup = skipped_invalid = files = error_count = 0
+    errors, invalid_samples = [], []
+    max_line_bytes, max_file_bytes = 4 * 1024 * 1024, 32 * 1024 * 1024
+
+    def record_error(path, exc):
+        nonlocal error_count
+        error_count += 1
+        if len(errors) < 20:
+            errors.append({"file": path, "error_name": type(exc).__name__, "error": str(exc)[:200]})
+
+    def reject_constant(value):
+        raise ValueError("nonfinite JSON number")
+
     conn = connect()
     try:
         _ensure_review_table(conn)
-        for fp in _glob.glob(os.path.join(qdir, "*.jsonl")):
+        for fp in glob.iglob(os.path.join(qdir, "*.jsonl")):
             files += 1
+            pending = []
             try:
-                for line in open(fp, encoding="utf-8"):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        it = json.loads(line)
-                    except Exception:
-                        continue
-                    qid = str(it.get("queue_id") or "")
-                    if not qid:
-                        continue
-                    cur = conn.execute(
-                        "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
-                        "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
-                        (qid, str(it.get("cluster_id") or ""), str(it.get("candidate_type") or ""),
-                         json.dumps(it.get("payload"), ensure_ascii=False),
-                         json.dumps(it.get("source_refs"), ensure_ascii=False),
-                         datetime.now(timezone.utc).isoformat()))
-                    if cur.rowcount:
-                        ingested += 1
-                    else:
-                        skipped += 1
-            except Exception:
+                real_file = os.path.normcase(os.path.realpath(fp))
+                if os.path.commonpath([root, real_file]) != root:
+                    raise ValueError("queue file escapes HOME")
+                # Read and validate outside the writer transaction. A late I/O
+                # error or over-budget file cannot leave a half-imported file.
+                with open(fp, "rb") as fh:
+                    if os.fstat(fh.fileno()).st_size > max_file_bytes:
+                        raise ValueError("queue file exceeds 32 MiB; split into smaller files")
+                    total_bytes = line_number = 0
+                    while True:
+                        line = fh.readline(max_line_bytes + 1)
+                        if not line:
+                            break
+                        total_bytes += len(line)
+                        line_number += 1
+                        if len(line) > max_line_bytes or total_bytes > max_file_bytes:
+                            raise ValueError("queue read budget exceeded")
+                        if not line.strip():
+                            continue
+                        try:
+                            text = line.decode("utf-8-sig" if line_number == 1 else "utf-8")
+                            it = json.loads(text, parse_constant=reject_constant)
+                            if not isinstance(it, dict) or it.get("queue_version") != "candidate-queue.1":
+                                raise ValueError("expected candidate-queue.1 object")
+                            qid, cluster, kind = it.get("queue_id"), it.get("cluster_id", ""), it.get("candidate_type")
+                            if not isinstance(qid, str) or not qid.strip() or len(qid) > 512:
+                                raise ValueError("queue_id must be a nonempty string of at most 512 characters")
+                            if not isinstance(cluster, str) or not isinstance(kind, str) or not kind.strip():
+                                raise ValueError("cluster_id and candidate_type must be strings")
+                            payload, refs = it.get("payload"), it.get("source_refs")
+                            if not isinstance(payload, dict) or not isinstance(refs, list):
+                                raise ValueError("payload must be an object and source_refs a list")
+                            # allow_nan=False also rejects exponent overflow (1e999)
+                            # nested inside either object, without replacing UTF-8.
+                            pending.append((qid, cluster, kind,
+                                json.dumps(payload, ensure_ascii=False, allow_nan=False),
+                                json.dumps(refs, ensure_ascii=False, allow_nan=False)))
+                        except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+                            skipped_invalid += 1
+                            if len(invalid_samples) < 20:
+                                invalid_samples.append({"file": fp, "line": line_number, "error": str(exc)[:160]})
+            except (OSError, ValueError) as exc:
+                record_error(fp, exc)
                 continue
-        conn.commit()
+            if not pending:
+                continue
+            inserted = duplicates = 0
+            try:
+                _begin_immediate_with_retry(conn)
+                stamp = datetime.now(timezone.utc).isoformat()
+                for qid, cluster, kind, payload, refs in pending:
+                    prior = conn.execute(
+                        "SELECT cluster_id,candidate_type,payload_json,source_refs_json FROM review_queue WHERE queue_id=?",
+                        (qid,)).fetchone()
+                    if prior is not None:
+                        def canonical(value):
+                            return json.dumps(json.loads(value), sort_keys=True, ensure_ascii=False, allow_nan=False)
+                        if (prior[0] or "") != cluster or prior[1] != kind or canonical(prior[2]) != canonical(payload) or canonical(prior[3]) != canonical(refs):
+                            raise ValueError("QUEUE_ID_CONFLICT: existing candidate has different content")
+                        duplicates += 1
+                        continue
+                    conn.execute(
+                        "INSERT INTO review_queue(queue_id,cluster_id,candidate_type,payload_json,source_refs_json,status,ingested_at)"
+                        " VALUES(?,?,?,?,?,'pending',?)", (qid, cluster, kind, payload, refs, stamp))
+                    inserted += 1
+                conn.commit()
+                ingested += inserted
+                skipped_dup += duplicates
+            except (sqlite3.Error, ValueError, TypeError, RecursionError) as exc:
+                conn.rollback()
+                record_error(fp, exc)
+                # DB errors are operational failures, never swallowed as invalid
+                # input. Already committed files are counted; retry deduplicates.
+                break
+    except (sqlite3.Error, OSError) as exc:
+        conn.rollback()
+        record_error(qdir, exc)
     finally:
         conn.close()
-    return {"ok": True, "result": "review_ingest", "queue_dir": qdir, "files": files,
-            "ingested": ingested, "skipped_dup": skipped}
+    return {"ok": error_count == 0, "result": "review_ingest", "queue_dir": qdir, "files": files,
+            "ingested": ingested, "skipped_dup": skipped_dup, "skipped_invalid": skipped_invalid,
+            "invalid_samples": invalid_samples, "error_count": error_count, "errors": errors}
 
 def _begin_immediate_with_retry(conn: Any, attempts: int = 3) -> None:
     """Acquire SQLite's single-writer slot before mutation, with bounded backoff."""
@@ -992,6 +1372,12 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                         "applied_point_id": applied[0] if applied else None,
                         "replayed": True, "status": "applied"}
             return {"ok": False, "result": "error", "error_name": "ALREADY_DECIDED", "status": row[5]}
+        for key, actual in (("expected_candidate_type", row[2]),
+                            ("expected_payload_json", row[3]),
+                            ("expected_source_refs_json", row[4])):
+            if key in body and body[key] != actual:
+                return {"ok": False, "result": "error", "error_name": "CANDIDATE_CHANGED",
+                        "error": "candidate changed after selection/scoring; retry from current snapshot"}
         # VERIFY-FIX (race): atomic claim pending->applying; chi 1 caller di tiep
         _now = datetime.now(timezone.utc).isoformat()
         claim = conn.execute(
@@ -1001,7 +1387,55 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             conn.commit()
             return {"ok": False, "result": "error", "error_name": "ALREADY_DECIDED",
                     "status": "claimed_by_another"}
-        payload = json.loads(row[3] or "{}")
+        try:
+            import math
+            payload = json.loads(row[3] or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("candidate payload must be an object")
+            for key in ("confidence", "suggested_confidence"):
+                value = payload.get(key)
+                if value is not None:
+                    if isinstance(value, bool):
+                        raise ValueError(key + " must be a number in [0,1]")
+                    number = float(value)
+                    if not math.isfinite(number) or not 0 <= number <= 1:
+                        raise ValueError(key + " must be a number in [0,1]")
+                    payload[key] = number
+            for key in ("suggested_subjects", "suggested_tags", "suggested_aliases"):
+                value = payload.get(key)
+                if value is not None and (not isinstance(value, list) or any(not isinstance(v, str) for v in value)):
+                    raise ValueError(key + " must be a list of strings")
+            if row[2] == "dedup_merge":
+                for key in ("survivor_id", "merged_observation_count"):
+                    value = payload.get(key)
+                    if key == "merged_observation_count" and value is None:
+                        continue
+                    if isinstance(value, str) and value.isascii() and value.isdigit():
+                        value = int(value)
+                    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 9223372036854775807:
+                        raise ValueError(key + " must be a positive integer")
+                    payload[key] = value
+                values = payload.get("duplicate_ids")
+                if not isinstance(values, list):
+                    raise ValueError("duplicate_ids must be a list")
+                normalized = set()
+                for value in values:
+                    if isinstance(value, str) and value.isascii() and value.isdigit():
+                        value = int(value)
+                    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 9223372036854775807:
+                        raise ValueError("duplicate_ids must contain positive integers")
+                    normalized.add(value)
+                payload["duplicate_ids"] = sorted(normalized - {payload["survivor_id"]})
+            elif row[2] in {"metadata_enrich", "purge_candidate"}:
+                value = payload.get("target_id")
+                if isinstance(value, str) and value.isascii() and value.isdigit():
+                    value = int(value)
+                if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 9223372036854775807:
+                    raise ValueError("target_id must be a positive integer")
+                payload["target_id"] = value
+        except (TypeError, ValueError, OverflowError) as exc:
+            conn.rollback()
+            return {"ok": False, "result": "error", "error_name": "INVALID_PAYLOAD", "error": str(exc)[:200]}
         # --- P1 metadata_enrich: UPDATE existing point + propagate rag_chunks + FTS (bypass raw-turn anchor) ---
         if row[2] == "metadata_enrich":
             tid = payload.get("target_id")
@@ -1021,18 +1455,13 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 return {'ok': False, 'result': 'error', 'error_name': 'TARGET_NOT_FOUND',
                         'error': 'metadata target_id missing/deleted', 'terminal': True,
                         'status': 'rejected'}
-            try:
-                conn.execute("ALTER TABLE distilled_points ADD COLUMN suggested_subjects TEXT")
-            except Exception:
-                pass
-            try:
-                conn.execute("ALTER TABLE distilled_points ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]'")
-            except Exception:
-                pass
-            try:
-                conn.execute("ALTER TABLE rag_chunks ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'")
-            except Exception:
-                pass
+            required = {"distilled_points": {"suggested_subjects", "aliases"},
+                        "rag_chunks": {"aliases_json"}}
+            if any(not columns.issubset({r[1] for r in conn.execute(f"PRAGMA table_info({table})")})
+                   for table, columns in required.items()):
+                conn.rollback()
+                return {"ok": False, "result": "error", "error_name": "SCHEMA_OUTDATED",
+                        "error": "required metadata columns are missing"}
             new_subject = str(subs[0]) if subs else None
             tags_js = json.dumps(tags, ensure_ascii=False) if tags else None
             aliases_js = json.dumps(aliases, ensure_ascii=False) if aliases else None
@@ -1076,7 +1505,10 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     "verify_status": "metadata_reviewed"}
         if row[2] == "dedup_merge":
             sid = payload.get("survivor_id")
-            dups = [int(x) for x in (payload.get("duplicate_ids") or [])]
+            dups = [int(r[0]) for r in conn.execute(
+                "SELECT p.id FROM distilled_points p JOIN raw_turns r ON r.id=p.raw_turn_id"
+                " WHERE p.id IN (SELECT value FROM json_each(?)) AND p.deleted_at IS NULL AND r.deleted_at IS NULL",
+                [json.dumps(payload["duplicate_ids"])])]
             merged_oc = payload.get("merged_observation_count")
             ok_sur = bool(sid) and conn.execute(
                 "SELECT 1 FROM distilled_points WHERE id=? AND COALESCE(deleted_at,'')=''", (sid,)).fetchone()
@@ -1087,8 +1519,8 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                         'error': 'survivor missing/deleted or no duplicates', 'terminal': True,
                         'status': 'rejected'}
             rag_ids = [int(rr[0]) for rr in conn.execute(
-                "SELECT id FROM rag_chunks WHERE point_id IN (%s) AND deleted_at IS NULL" %
-                ",".join("?" * len(dups)), dups).fetchall()]
+                "SELECT id FROM rag_chunks WHERE point_id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL",
+                [json.dumps(dups)]).fetchall()]
             soft_delete_subtree(conn, point_ids=dups, actor=actor, reason="dedup_parent_removed")
             if merged_oc is not None:
                 conn.execute("UPDATE distilled_points SET observation_count=? WHERE id=?", (int(merged_oc), sid))
@@ -1116,28 +1548,25 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     "mode": "purge_candidate", "rag_chunks_removed": len(rag_ids),
                     "reversible": "set deleted_at=NULL to restore"}
         refs = json.loads(row[4] or "[]")
-        anchor = None
-        for r in (refs if isinstance(refs, list) else []):
-            try:
-                rid = int(r)
-            except Exception:
-                continue
-            if conn.execute("SELECT 1 FROM raw_turns WHERE id=?", (rid,)).fetchone():
-                anchor = rid
-                break
+        anchor, resolve_err = _resolve_apply_anchor(conn, refs)
         if anchor is None:
+            err_name = resolve_err or "NO_RAW_ANCHOR"
             conn.execute("UPDATE review_queue SET status='pending', decided_at=NULL, decided_by=NULL "
                          "WHERE queue_id=?", (qid,))
             conn.commit()
-            return {"ok": False, "result": "error", "error_name": "NO_RAW_ANCHOR",
+            return {"ok": False, "result": "error", "error_name": err_name,
                     "error": "no source_ref maps to an existing raw_turns.id"}
         point = str(payload.get("point") or payload.get("evidence_excerpt")
                     or payload.get("suggested_action") or "(redistill candidate)").strip()
         existing_point = conn.execute(
-            "SELECT id FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
+            "SELECT id, deleted_at FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
             (anchor, str(point)[:2000]),
         ).fetchone()
         if existing_point:
+            if existing_point[1]:
+                conn.rollback()
+                return {"ok": False, "result": "error", "error_name": "TARGET_TOMBSTONED",
+                        "error": "use the original delete event to restore this point explicitly"}
             pid = int(existing_point[0])
             conn.execute(
                 "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
@@ -1164,7 +1593,7 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             else:
                 conn.execute(
                     "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                    "WHERE point_id=?", (pid,))
+                    "WHERE point_id=? AND deleted_at IS NULL", (pid,))
                 conn.execute(
                     "INSERT OR REPLACE INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
                     "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
@@ -1200,7 +1629,7 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     "qwen_verify_status,vector_eligible,verify_source,qwen_score,qwen_scored_at,migration_batch_id) "
                     "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?, NULL, 1, ?, NULL, NULL, 'predevine_v0')",
                     (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
-                     float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
+                     (0.5 if payload.get("confidence") is None else payload["confidence"]), str(payload.get("evidence_excerpt") or "")[:1000],
                      _vstatus, datetime.now(timezone.utc).isoformat(), _vsource))
             else:
                 cur = conn.execute(
@@ -1208,7 +1637,7 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     "evidence_snippet,verify_status,rag_indexed,created_at) "
                     "VALUES(?,?,?,?,?, ?, ?, ?, 0, ?)",
                     (anchor, str(row[2] or "redistill"), str(row[1] or ""), str(point)[:2000], _ptype,
-                     float(payload.get("confidence") or 0.5), str(payload.get("evidence_excerpt") or "")[:1000],
+                     (0.5 if payload.get("confidence") is None else payload["confidence"]), str(payload.get("evidence_excerpt") or "")[:1000],
                      _vstatus, datetime.now(timezone.utc).isoformat()))
             pid = int(cur.lastrowid)
             reuse = False
@@ -1217,10 +1646,10 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             if "distilled_points" not in constraint and "idx_distilled_points_unique" not in constraint:
                 raise
             raced = conn.execute(
-                "SELECT id FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
+                "SELECT id, deleted_at FROM distilled_points WHERE raw_turn_id=? AND point=? LIMIT 1",
                 (anchor, str(point)[:2000]),
             ).fetchone()
-            if not raced:
+            if not raced or raced[1]:
                 raise
             pid = int(raced[0])
             reuse = True
@@ -1250,7 +1679,7 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             _rcid = int(live_chunk[0])
             conn.execute(
                 "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                "WHERE point_id=?", (pid,))
+                "WHERE point_id=? AND deleted_at IS NULL", (pid,))
             conn.execute(
                 "INSERT OR REPLACE INTO rag_chunks_fts(rowid,chunk_text,subject,subtopic,tags) "
                 "SELECT id,COALESCE(chunk_text,''),COALESCE(subject,''),COALESCE(subtopic,''),"
@@ -1528,13 +1957,23 @@ def handle_qjobs_run_qnight(body):
 
 def handle_qjobs_pause(body):
     _bind_api_globals()
-    """Combo-3: nhan optional 'source'. Auto-pause tu [A] (a_council_auto) KHONG ghi de
-    pause dang co cua nguon khac â€” manual pause phai thang auto. Manual (khong source)
-    van ghi de nhu cu."""
+    """Require allowlisted source. Empty/default qjobs_pause used to latch
+    forever (12:50 2026-09-05). InteractiveHold never writes this file.
+    a_council_auto does not overwrite a manual/ops source."""
     try:
-        src = "qjobs_pause"
-        if isinstance(body, dict) and body.get("source"):
-            src = str(body.get("source")).strip()[:40] or "qjobs_pause"
+        raw_src = ""
+        if isinstance(body, dict) and body.get("source") is not None:
+            raw_src = str(body.get("source")).strip()[:40]
+        if not raw_src:
+            return {"ok": False, "result": "error", "error_name": "SOURCE_REQUIRED",
+                    "error": "POST /qjobs/pause requires source in {ui_pause,a_council_auto}"}
+        if raw_src in {"qjobs_pause", "ask", "query", "pre_search"}:
+            return {"ok": False, "result": "error", "error_name": "SOURCE_NOT_ALLOWED",
+                    "error": f"source={raw_src} is not an allowed pause latch writer"}
+        if raw_src not in {"ui_pause", "a_council_auto"}:
+            return {"ok": False, "result": "error", "error_name": "SOURCE_NOT_ALLOWED",
+                    "error": f"source={raw_src} not in allowlist ui_pause|a_council_auto"}
+        src = raw_src
         p = HOME / "qsleep" / "ledger" / "qnight_pause.json"
         if src == "a_council_auto" and p.exists():
             try:
@@ -1543,12 +1982,13 @@ def handle_qjobs_pause(body):
                 cur = ""
             if cur and cur != "a_council_auto":
                 return {"ok": True, "result": "qpause_signal", "paused": True,
-                        "kept_source": cur, "note": "pause nguon khac dang co â€” giu nguyen"}
+                        "kept_source": cur, "note": "pause nguon khac dang co — giu nguyen"}
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"paused_at": datetime.now(timezone.utc).isoformat(),
                                  "source": src}), encoding="utf-8")
         return {"ok": True, "result": "qpause_signal", "paused": True, "source": src}
     except Exception as exc:
-        return {"ok": False, "result": "error", "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_qjobs_resume(body):
     _bind_api_globals()
@@ -1574,6 +2014,67 @@ def handle_qjobs_resume(body):
     except Exception as exc:
         return {"ok": False, "result": "error", "error": str(exc)[:160]}
 
+def _qnight_pause_path():
+    home = globals().get("HOME") or os.environ.get("CLAUDE_MEM_HOME")
+    if not home or not Path(home).is_absolute():
+        raise RuntimeError("absolute ToolQ HOME is required for pause checks")
+    return Path(home) / "qsleep" / "ledger" / "qnight_pause.json"
+
+
+def _qpause_requested():
+    """True when qnight_pause.json exists (any source, including a_council_auto)."""
+    try:
+        return _qnight_pause_path().exists()
+    except Exception:
+        return True  # Unreadable pause state must never authorize an apply.
+
+
+def live_server_generation():
+    """Process-local generation fence. Tests may monkeypatch this."""
+    live = globals().get("SERVER_GENERATION")
+    if live not in (None, ""):
+        return str(live)
+    return str(os.getpid())
+
+
+def _apply_all_generation_mismatch(body):
+    if not isinstance(body, dict):
+        return None
+    offered = body.get("generation", body.get("server_generation"))
+    if offered in (None, ""):
+        live = live_server_generation()
+        return {
+            "ok": False,
+            "result": "error",
+            "error_name": "GENERATION_MISSING",
+            "skipped": "generation_missing",
+            "generation": str(live),
+            "applied": 0,
+            "rejected": 0,
+            "gated_out": 0,
+            "failed": 0,
+            "total": 0,
+            "error": "apply_all requires generation (or server_generation)",
+        }
+    live = live_server_generation()
+    if str(offered) == str(live):
+        return None
+    return {
+        "ok": False,
+        "result": "error",
+        "error_name": "GENERATION_MISMATCH",
+        "skipped": "generation_mismatch",
+        "generation": str(live),
+        "offered_generation": str(offered),
+        "applied": 0,
+        "rejected": 0,
+        "gated_out": 0,
+        "failed": 0,
+        "total": 0,
+        "error": "body/server generation does not match live generation",
+    }
+
+
 def handle_qjobs_apply_all(body):
     _bind_api_globals()
     """Bulk-apply pending candidates of one type via handle_review_apply (reversible,
@@ -1585,6 +2086,22 @@ def handle_qjobs_apply_all(body):
     Deadlock-safe: the scoring reads and the auto-reject writes each finish and CLOSE
     their connection BEFORE any handle_review_apply write runs, so two write
     connections to the SQLite file are never open at the same time."""
+    if _qpause_requested():
+        return {
+            "ok": False,
+            "result": "skipped",
+            "skipped": "paused",
+            "error_name": "QNIGHT_PAUSED",
+            "applied": 0,
+            "rejected": 0,
+            "gated_out": 0,
+            "failed": 0,
+            "total": 0,
+            "error": "qnight_pause.json present; apply_all refused",
+        }
+    gen_block = _apply_all_generation_mismatch(body)
+    if gen_block is not None:
+        return gen_block
     ct = str(body.get("candidate_type") or "").strip() if isinstance(body, dict) else ""
     if ct not in ("metadata_enrich", "dedup_merge", "purge_candidate", "redistill_candidate"):
         return {"ok": False, "result": "error", "error_name": "BAD_TYPE",
@@ -1605,26 +2122,32 @@ def handle_qjobs_apply_all(body):
         conn.close()
     total = len(rows)
     gated_out = 0
+    scoring_failed = 0
+    snapshots = {row[0]: row for row in rows}
     if gated:
         _scorer = None
         try:
             from clm_lib.auto_adjudicate import score_redistill_candidate as _scorer
         except Exception:
             _scorer = None
+        if not callable(_scorer):
+            return {"ok": False, "result": "error", "error_name": "SCORER_UNAVAILABLE",
+                    "applied": 0, "rejected": 0, "gated_out": 0, "failed": total, "total": total}
         to_apply = []
         rejects = []
         sconn = connect()
         try:
             for row in rows:
                 qid = row[0]
-                if _scorer is None:
-                    rejects.append((qid, "no_scorer"))
-                    continue
                 try:
                     pl = json.loads(row[1] or "{}")
-                except Exception:
-                    pl = {}
-                content = pl.get("evidence_excerpt") or pl.get("point") or ""
+                except (TypeError, ValueError):
+                    pl = None
+                if not isinstance(pl, dict):
+                    scoring_failed += 1
+                    continue
+                # DS-04: score the canonical point that apply will write, not excerpt.
+                content = pl.get("point") or pl.get("evidence_excerpt") or ""
                 sids = pl.get("source_ids")
                 if not sids:
                     try:
@@ -1634,24 +2157,57 @@ def handle_qjobs_apply_all(body):
                 try:
                     verdict = _scorer(sconn, content, sids, pl.get("confidence", 0), None)
                 except Exception as _ge:
-                    verdict = {"approve": False, "reason": "gate_error:%s" % type(_ge).__name__}
-                if verdict.get("approve"):
+                    verdict = {"approve": False, "retryable": True, "reason": "gate_error:%s" % type(_ge).__name__}
+                if (not isinstance(verdict, dict) or not isinstance(verdict.get("approve"), bool)
+                        or verdict.get("retryable") is True
+                        or str(verdict.get("reason") or "") in ("no_reranker", "reranker_unavailable", "invalid_reranker_response")
+                        or str(verdict.get("reason") or "").startswith("gate_error:")):
+                    scoring_failed += 1
+                    continue
+                if verdict["approve"] is True:
                     to_apply.append(qid)
                 else:
                     rejects.append((qid, "%s/faith=%s" % (verdict.get("reason"), verdict.get("faithfulness"))))
         finally:
             sconn.close()
-        gated_out = len(rejects)
+        gated_out = 0
         if rejects:
+            if _qpause_requested():
+                return {
+                    'ok': False,
+                    'result': 'skipped',
+                    'skipped': 'paused',
+                    'error_name': 'QNIGHT_PAUSED',
+                    'applied': 0,
+                    'rejected': 0,
+                    'gated_out': 0,
+                    'failed': 0,
+                    'total': total,
+                    'error': 'qnight_pause.json present before auto_reject write; rejects left pending',
+                }
+            gen_rej = _apply_all_generation_mismatch(body)
+            if gen_rej is not None:
+                gen_rej['applied'] = 0
+                gen_rej['rejected'] = 0
+                gen_rej['gated_out'] = 0
+                gen_rej['failed'] = 0
+                gen_rej['total'] = total
+                return gen_rej
             rconn = connect()
             try:
                 _begin_immediate_with_retry(rconn)
                 for qid, reason in rejects:
-                    rconn.execute(
+                    original = snapshots[qid]
+                    updated = rconn.execute(
                         "UPDATE review_queue SET status='auto_rejected', decided_at=?, "
-                        "decided_by='self_adjudicate' WHERE queue_id=? AND status='pending'",
-                        (datetime.now(timezone.utc).isoformat(), qid))
-                    _apply_log('GATED_OUT %s %s' % (qid, reason))
+                        "decided_by='self_adjudicate' WHERE queue_id=? AND status='pending' "
+                        "AND candidate_type=? AND payload_json IS ? AND source_refs_json IS ?",
+                        (datetime.now(timezone.utc).isoformat(), qid, ct, original[1], original[2]))
+                    if updated.rowcount == 1:
+                        gated_out += 1
+                        _apply_log('GATED_OUT %s %s' % (qid, reason))
+                    else:
+                        scoring_failed += 1
                 rconn.commit()
             except Exception:
                 rconn.rollback()
@@ -1660,13 +2216,44 @@ def handle_qjobs_apply_all(body):
                 rconn.close()
     else:
         to_apply = [row[0] for row in rows]
-    applied = rejected = failed = 0
+    applied = rejected = 0
+    failed = scoring_failed
     _apply_log('apply_all START type=%s total=%d gated_out=%d to_apply=%d'
                % (ct, total, gated_out, len(to_apply)))
     _actor = 'self_adjudicate' if gated else 'apply_all'
     for qid in to_apply:
-        res = handle_review_apply({'queue_id': qid, 'actor': _actor})
-        if res.get('ok'):
+        if _qpause_requested():
+            return {
+                'ok': False,
+                'result': 'skipped',
+                'skipped': 'paused',
+                'error_name': 'QNIGHT_PAUSED',
+                'applied': applied,
+                'rejected': rejected,
+                'gated_out': gated_out,
+                'failed': failed,
+                'total': total,
+                'error': 'qnight_pause.json present mid-batch; remaining not applied',
+            }
+        gen_mid = _apply_all_generation_mismatch(body)
+        if gen_mid is not None:
+            gen_mid['applied'] = applied
+            gen_mid['rejected'] = rejected
+            gen_mid['gated_out'] = gated_out
+            gen_mid['failed'] = failed
+            gen_mid['total'] = total
+            return gen_mid
+        original = snapshots[qid]
+        try:
+            res = handle_review_apply({'queue_id': qid, 'actor': _actor,
+                                      'expected_candidate_type': ct,
+                                      'expected_payload_json': original[1],
+                                      'expected_source_refs_json': original[2]})
+        except Exception as exc:
+            res = {'ok': False, 'error_name': type(exc).__name__}
+        if not isinstance(res, dict):
+            res = {'ok': False, 'error_name': 'INVALID_APPLY_RESPONSE'}
+        if res.get('ok') is True:
             applied += 1
             _apply_log('APPLIED %s point=%s mode=%s' % (qid, res.get('applied_point_id'), res.get('mode')))
         elif res.get('terminal') and res.get('status') == 'rejected':
@@ -1685,7 +2272,6 @@ def handle_qjobs_apply_all(body):
         result.update({'error_name': 'APPLY_ALL_FAILED',
                        'error': 'one or more candidates remain retryable failures'})
     return result
-
 def handle_zone_create(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     name = clean_space(body.get("name") or "").upper()
@@ -1745,8 +2331,11 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
     name = clean_space(body.get("name") or "").upper()
     if not name:
         return {"ok": False, "error": "name required", "error_name": "MissingField"}
-    purge_data = bool(body.get("purge_data"))
-    force = bool(body.get("force"))
+    for field in ("purge_data", "force"):
+        if not isinstance(body.get(field, False), bool):
+            return {"ok": False, "error_name": "InvalidBoolean", "error": f"{field} must be a boolean"}
+    purge_data = body.get("purge_data", False)
+    force = body.get("force", False)
     if name in BUILTIN_ZONES and not force:
         return {"ok": False, "error_name": "BuiltinZoneProtected", "error": f"cannot delete built-in zone {name} without force=true"}
     conn = connect()
@@ -1911,46 +2500,84 @@ def handle_zone_unwatch(body: dict[str, Any]) -> dict[str, Any]:
 
 def handle_clear_zone(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
+    import math
+
     zone = clean_space(body.get("zone") or "").upper()
     if not zone:
         return {"ok": False, "error": "zone required"}
-    purge = bool(body.get("purge"))
+    purge = body.get("purge", False)
+    if not isinstance(purge, bool):
+        return {"ok": False, "error_name": "InvalidBoolean", "error": "purge must be a boolean"}
     older_than_hours = body.get("older_than_hours")
     older_cond = ""
     params: list = [zone]
     if older_than_hours is not None:
-        # handle both ISO-format and epoch-ms-int created_at (legacy rows use epoch ms)
+        try:
+            if isinstance(older_than_hours, bool):
+                raise ValueError
+            hours = float(older_than_hours)
+            if not math.isfinite(hours) or hours < 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            return {"ok": False, "error_name": "InvalidAge", "error": "older_than_hours must be a finite nonnegative number"}
+        # TEXT affinity also stores legacy epoch values as strings. Normalize
+        # both those values and ISO timestamps before comparing; malformed dates
+        # become NULL and cannot accidentally select a row for deletion.
         older_cond = (
-            f" AND (created_at < datetime('now', '-{int(older_than_hours)} hours') "
-            f"OR (typeof(created_at)='integer' AND created_at < (strftime('%s','now') - {int(older_than_hours)*3600}) * 1000))"
+            " AND (CASE WHEN typeof(created_at) IN ('integer','real')"
+            " OR (length(created_at) >= 10 AND created_at NOT GLOB '*[^0-9]*')"
+            " THEN julianday(CAST(created_at AS REAL) /"
+            " CASE WHEN abs(CAST(created_at AS REAL)) >= 100000000000 THEN 1000.0 ELSE 1.0 END, 'unixepoch')"
+            " ELSE julianday(created_at) END) < julianday('now') - ? / 24.0"
         )
+        params.append(hours)
     conn = connect()
     try:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         rt_ids = [r[0] for r in conn.execute(
             f"SELECT id FROM raw_turns WHERE zone=? AND deleted_at IS NULL{older_cond}", params).fetchall()]
         if not rt_ids:
             conn.commit()
             return {"ok": True, "zone": zone, "cleared": 0, "message": "no matching rows"}
-        placeholders = ",".join("?" * len(rt_ids))
         reason = f"zone {zone} cleared"
         soft_delete_subtree(conn, raw_turn_ids=rt_ids, actor="clear_zone", reason=reason)
         cleared = len(rt_ids)
         if purge:
-            # hard-delete the soft-deleted rows we just created.
-            # 2026-07-11 fix: vector tables MUST be purged before their parents
-            # (rag_chunks/distilled_points/raw_turns) â€” the old order left
-            # orphan vector rows behind (96 in vector_chunks, 24 in v2 found
-            # during the Q scan) and breaks once PRAGMA foreign_keys=ON.
-            conn.execute(f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN (SELECT id FROM rag_chunks WHERE raw_turn_id IN ({placeholders}))", rt_ids)
-            for vc_tbl in ("vector_chunks", "vector_chunks_v2"):
-                conn.execute(f"DELETE FROM {vc_tbl} WHERE raw_turn_id IN ({placeholders})", rt_ids)
-            conn.execute(f"DELETE FROM rag_chunks WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL", rt_ids)
-            conn.execute(f"DELETE FROM distilled_points WHERE raw_turn_id IN ({placeholders}) AND deleted_at IS NOT NULL", rt_ids)
-            conn.execute(f"DELETE FROM raw_turns WHERE id IN ({placeholders})", rt_ids)
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # Keep the explicit selected root set, using one bound JSON parameter
+            # so large zones stay within SQLite's variable limit.
+            ph = "SELECT value FROM json_each(?)"
+            root_ids = json.dumps(rt_ids)
+            point_ids = json.dumps([r[0] for r in conn.execute(
+                f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({ph})", (root_ids,))])
+            chunk_ids = json.dumps([r[0] for r in conn.execute(
+                f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({ph}) OR point_id IN ({ph})",
+                (root_ids, point_ids))])
+            conn.execute(f"DELETE FROM vector_chunks_semantic WHERE chunk_id IN ({ph}) OR point_id IN ({ph})",
+                         (chunk_ids, point_ids))
+            for table in ("vector_chunks", "vector_chunks_v2"):
+                columns = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})")}
+                clauses, values = [], []
+                for column, ids in (("raw_turn_id", root_ids), ("point_id", point_ids), ("chunk_id", chunk_ids)):
+                    if column in columns:
+                        clauses.append(f"{column} IN ({ph})")
+                        values.append(ids)
+                if clauses:
+                    conn.execute(f"DELETE FROM {table} WHERE " + " OR ".join(clauses), values)
+            conn.execute(f"DELETE FROM memory_tags WHERE raw_turn_id IN ({ph}) OR point_id IN ({ph})", (root_ids, point_ids))
+            conn.execute(f"DELETE FROM rag_chunks WHERE id IN ({ph})", (chunk_ids,))
+            conn.execute(f"DELETE FROM distilled_points WHERE id IN ({ph})", (point_ids,))
+            conn.execute(f"DELETE FROM raw_turns WHERE id IN ({ph})", (root_ids,))
         conn.commit()
-        return {"ok": True, "zone": zone, "cleared": cleared, "purged": purge}
+        # Checkpoint is maintenance after the durable commit, never inside the
+        # write transaction. Its failure must not turn a committed purge into an
+        # apparent failure that a caller might retry.
+        result = {"ok": True, "zone": zone, "cleared": cleared, "purged": purge}
+        if purge:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            except sqlite3.Error as exc:
+                result["checkpoint_warning"] = type(exc).__name__
+        return result
     except Exception as exc:
         try: conn.rollback()
         except Exception: pass
@@ -2018,7 +2645,8 @@ def handle_qagent_probe(body):
 
 
 def handle_qagent_mode(body):
-    mode = (body.get("mode") or "").strip().lower()
+    _bind_api_globals()
+    mode = str(body.get("mode") or "").strip().lower()
     if mode == "cloud":
         try:
             ensure_bin_path()
@@ -2045,8 +2673,8 @@ def handle_qagent_mode(body):
         # still switch by removing that flag.
         try:
             _cloud_only = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
-        except Exception:
-            _cloud_only = False
+        except Exception as exc:
+            return {"ok": False, "error_name": "MODE_GUARD_UNAVAILABLE", "error": str(exc)[:160]}
         if _cloud_only:
             return {
                 "ok": False,

@@ -67,8 +67,14 @@ VISION_PDF_DPI = 150
 # "watcher chay den khi xong" thanh "watcher chay 30 phut roi nha lock", con lai
 # de cycle sau (task ClaudeMemLibrarianFolderWatch chay moi 10 phut).
 # 1800s: du cho ~11 anh/run va nho hon 2h yield-max cua Fix-O mot bac ro rang.
-RUN_MAX_SEC = float(os.environ.get("CLM_WATCHER_RUN_MAX_SEC") or 1800)
+try:
+    RUN_MAX_SEC = float(os.environ.get("CLM_WATCHER_RUN_MAX_SEC") or 1800)
+    if not (-float("inf") < RUN_MAX_SEC < float("inf")):
+        RUN_MAX_SEC = 1800.0
+except (TypeError, ValueError, OverflowError):
+    RUN_MAX_SEC = 1800.0
 _RUN_T0 = time.time()
+_VISION_FAILURES = 0
 
 
 def _budget_exhausted() -> bool:
@@ -193,6 +199,10 @@ _TOOLQ_ROOT_FOR_LOGS = _HERE.parent
 _SELF_LOG_DIRS = (
     _TOOLQ_ROOT_FOR_LOGS / "logs",
     _TOOLQ_ROOT_FOR_LOGS / "qsleep" / "ledger",
+    _TOOLQ_ROOT_FOR_LOGS / "qsleep" / "locks",
+    _TOOLQ_ROOT_FOR_LOGS / "qsleep" / "backups",
+    _TOOLQ_ROOT_FOR_LOGS / "backups",
+    _TOOLQ_ROOT_FOR_LOGS / "locks",
 )
 
 
@@ -423,11 +433,13 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -
     Best-effort: any failure (vision off, server down, no mmproj) returns None so
     the caller skips the file — never blocks the folder scan.
     """
-    if not VISION_INGEST_ENABLED:
+    global _VISION_FAILURES
+    if not VISION_INGEST_ENABLED or _budget_exhausted() or _VISION_FAILURES >= 3:
         return None
     try:
         import base64 as _b64
         import urllib.request as _ur
+        from urllib.error import HTTPError
         b64 = _b64.b64encode(image_bytes).decode("ascii")
         payload = {
             "model": "qwen-local",
@@ -440,11 +452,23 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -
         }
         req = _ur.Request(VISION_URL, data=json.dumps(payload).encode("utf-8"),
                           headers={"Content-Type": "application/json"}, method="POST")
-        resp = json.loads(_ur.urlopen(req, timeout=300).read().decode("utf-8"))
+        timeout = min(300.0, max(0.001, RUN_MAX_SEC - (time.time() - _RUN_T0))) if RUN_MAX_SEC > 0 else 300.0
+        try:
+            with _ur.urlopen(req, timeout=timeout) as response:
+                raw = response.read(4 * 1024 * 1024 + 1)
+        except HTTPError as exc:
+            exc.close()
+            raise
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("vision response too large")
+        resp = json.loads(raw.decode("utf-8"))
         msg = ((resp.get("choices") or [{}])[0]).get("message") or {}
-        text = (msg.get("content") or "").strip()
-        return text or None
+        text = msg.get("content")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("vision response lacks text")
+        return text.strip()
     except Exception:
+        _VISION_FAILURES += 1
         return None
 
 
@@ -453,9 +477,8 @@ def _read_pdf_text(path: str) -> str | None:
 
     Text-layer pages use pypdf. Pages with no text layer (scanned/image) are
     rendered to PNG (pymupdf) and described by the Qwen-VL vision model when
-    CLM_VISION_INGEST=1; otherwise they are skipped. Returns None only when no
-    page yields any text at all, so a pure-scan PDF with vision OFF is skipped
-    cleanly (no empty rows).
+    CLM_VISION_INGEST=1; otherwise they are skipped. A decode failure or budget
+    exhaustion returns None for the whole file, preserving its last complete copy.
     """
     try:
         import importlib
@@ -478,62 +501,79 @@ def _read_pdf_text(path: str) -> str | None:
         except Exception:
             return None
 
-    # Pre-scan the text layer once (pypdf only, no vision cost) so both the loop
-    # below and the 'auto' augment decision share it. page_texts[i] is page i+1.
-    page_texts: list[str] = []
-    for page in reader.pages:
-        try:
-            page_texts.append((page.extract_text() or "").strip())
-        except Exception:
-            page_texts.append("")
-
-    # Decide augmentation for THIS file. 'on' always augments short pages; 'auto'
-    # only does so when the PDF is graphic-heavy — the fraction of short-text
-    # pages (that still have SOME text, i.e. not full-scan) meets the ratio. A
-    # text-heavy book therefore skips vision entirely; a design deck opts in.
-    augment_this_file = False
-    if VISION_INGEST_ENABLED and VISION_PDF_AUGMENT_MODE == "on":
-        augment_this_file = True
-    elif VISION_INGEST_ENABLED and VISION_PDF_AUGMENT_MODE == "auto" and page_texts:
-        _short = sum(1 for t in page_texts if 0 < len(t) < VISION_PDF_AUGMENT_MAX_CHARS)
-        _with_text = sum(1 for t in page_texts if t)
-        if _with_text:
-            augment_this_file = (_short / _with_text) >= VISION_PDF_AUGMENT_AUTO_RATIO
-
-    for i, txt in enumerate(page_texts, 1):
-        if txt:
-            parts.append("[trang %d]\n%s" % (i, txt))
-            # Vision-augment: a text page that is graphic-heavy (little extracted
-            # text) also gets a vision description so logo/colour/photo content is
-            # not lost. Rich-text pages are skipped — vision adds little there.
-            if augment_this_file and len(txt) < VISION_PDF_AUGMENT_MAX_CHARS:
-                png = _render(i - 1)
-                if png is not None:
-                    desc = _vision_describe(
-                        png,
-                        "Đây là một trang trong tài liệu thiết kế/cẩm nang. Phần chữ "
-                        "đã được trích riêng, hãy TẬP TRUNG mô tả phần đồ họa: hình "
-                        "ảnh, logo, biểu đồ, bố cục, màu sắc — bằng tiếng Việt, ngắn gọn.",
-                    )
-                    if desc:
+    try:
+        # Pre-scan the text layer once (pypdf only, no vision cost) so both the loop
+        # below and the 'auto' augment decision share it. page_texts[i] is page i+1.
+        page_texts: list[str] = []
+        for page in reader.pages:
+            if _budget_exhausted():
+                return None
+            try:
+                page_texts.append((page.extract_text() or "").strip())
+            except Exception:
+                page_texts.append("")
+        # Decide augmentation for THIS file. 'on' always augments short pages; 'auto'
+        # only does so when the PDF is graphic-heavy — the fraction of short-text
+        # pages (that still have SOME text, i.e. not full-scan) meets the ratio. A
+        # text-heavy book therefore skips vision entirely; a design deck opts in.
+        augment_this_file = False
+        if VISION_INGEST_ENABLED and VISION_PDF_AUGMENT_MODE == "on":
+            augment_this_file = True
+        elif VISION_INGEST_ENABLED and VISION_PDF_AUGMENT_MODE == "auto" and page_texts:
+            _short = sum(1 for t in page_texts if 0 < len(t) < VISION_PDF_AUGMENT_MAX_CHARS)
+            _with_text = sum(1 for t in page_texts if t)
+            if _with_text:
+                augment_this_file = (_short / _with_text) >= VISION_PDF_AUGMENT_AUTO_RATIO
+        for i, txt in enumerate(page_texts, 1):
+            if _budget_exhausted():
+                return None
+            if txt:
+                parts.append("[trang %d]\n%s" % (i, txt))
+                # Vision-augment: a text page that is graphic-heavy (little extracted
+                # text) also gets a vision description so logo/colour/photo content is
+                # not lost. Rich-text pages are skipped — vision adds little there.
+                if augment_this_file and len(txt) < VISION_PDF_AUGMENT_MAX_CHARS:
+                    png = _render(i - 1)
+                    if png is None:
+                        return None
+                    if png is not None:
+                        desc = _vision_describe(
+                            png,
+                            "Đây là một trang trong tài liệu thiết kế/cẩm nang. Phần chữ "
+                            "đã được trích riêng, hãy TẬP TRUNG mô tả phần đồ họa: hình "
+                            "ảnh, logo, biểu đồ, bố cục, màu sắc — bằng tiếng Việt, ngắn gọn.",
+                        )
+                        if not desc or _budget_exhausted():
+                            return None
                         parts.append("[trang %d · vision]\n%s" % (i, desc))
-            continue
-        # No text layer on this page -> vision (only if enabled).
-        if not VISION_INGEST_ENABLED:
-            continue
-        png = _render(i - 1)
-        if png is None:
-            continue
-        desc = _vision_describe(
-            png,
-            "Đây là một trang tài liệu dạng ảnh/scan. Trích xuất toàn bộ chữ đọc được "
-            "và mô tả ngắn gọn hình ảnh/bố cục bằng tiếng Việt.",
-        )
-        if desc:
+                continue
+            # No text layer on this page -> vision (only if enabled).
+            if not VISION_INGEST_ENABLED:
+                continue
+            png = _render(i - 1)
+            if png is None:
+                return None
+            desc = _vision_describe(
+                png,
+                "Đây là một trang tài liệu dạng ảnh/scan. Trích xuất toàn bộ chữ đọc được "
+                "và mô tả ngắn gọn hình ảnh/bố cục bằng tiếng Việt.",
+            )
+            if not desc or _budget_exhausted():
+                return None
             parts.append("[trang %d]\n%s" % (i, desc))
-    if not parts:
+        if not parts:
+            return None
+        return "\n\n".join(parts)
+    except Exception:
         return None
-    return "\n\n".join(parts)
+    finally:
+        for resource in (_doc, reader):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
 
 def _read_image_file(path: str) -> str | None:
@@ -714,6 +754,27 @@ def record_source_signature(conn: sqlite3.Connection, path: str, zone: str | Non
         return
 
 
+def _watch_file_identity(conn, writer, path, digest, idx, zone, used_ids=()):
+    """Share API identity for new rows; reuse legacy rows only in this exact scope."""
+    from clm_lib.routes_write import _ingest_identity_hash
+    rows = conn.execute(
+        "SELECT id,content_hash FROM raw_turns WHERE writer=? AND source_type='file' "
+        "AND source_path=? COLLATE NOCASE AND COALESCE(zone,'Z3')=? "
+        "AND prompt_sha256=? AND turn_index=? ORDER BY deleted_at IS NOT NULL,id",
+        (writer, path, zone, digest, idx),
+    ).fetchall()
+    for rid, old_hash in rows:
+        if rid not in used_ids:
+            return old_hash
+    identity = _ingest_identity_hash(writer, "file", path, digest, idx, zone)
+    # A moved occurrence may still own its old index-derived hash.
+    while True:
+        owner = conn.execute("SELECT id FROM raw_turns WHERE content_hash=?", (identity,)).fetchone()
+        if not owner or owner[0] not in used_ids:
+            return identity
+        identity = hashlib.sha256((identity + "|moved:" + str(owner[0])).encode()).hexdigest()
+
+
 def ingest_file(
     conn: sqlite3.Connection,
     path: str,
@@ -740,9 +801,7 @@ def ingest_file(
     inserted = 0
     for idx, (chunk, ls, le) in enumerate(chunks):
         prompt_sha = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
-        ch = hashlib.sha256(
-            "|".join([writer, session_id, "file", path, prompt_sha, str(idx)]).encode("utf-8")
-        ).hexdigest()
+        ch = _watch_file_identity(conn, writer, path, prompt_sha, idx, zone)
         cur = conn.execute(
             "INSERT OR IGNORE INTO raw_turns(writer,session_id,project,source_path,"
             "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
@@ -752,6 +811,7 @@ def ingest_file(
             (writer, session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ch, ts, zone, "file"),
         )
         row_id = cur.lastrowid if cur.rowcount > 0 else None
+        row_changed = row_id is not None
         if row_id is None:
             existing = conn.execute(
                 "SELECT id, deleted_at FROM raw_turns WHERE content_hash=?",
@@ -773,16 +833,20 @@ def ingest_file(
                 # them back instead of leaving the raw turn live with no knowledge
                 # attached and making QNight pay to distil the same text again.
                 revive_derived(conn, row_id)
+                row_changed = True
+            if existing:
+                row_id = existing[0]
         if row_id is not None:
             try:
-                conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (row_id,))
                 conn.execute(
-                    "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+                    "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
+                    "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
                     (row_id, zone, subzone, ts),
                 )
             except sqlite3.OperationalError:
                 pass
-            inserted += 1
+            inserted += int(row_changed)
     return inserted
 
 
@@ -1482,6 +1546,7 @@ def replace_file_atomic(
       - chunk moi (prompt_sha chua co) -> INSERT (se duoc distill sau).
       - chunk cu khong con trong ban moi -> soft-delete (cascade distilled/rag).
     Tat ca trong 1 savepoint. Returns so chunk moi insert."""
+    from clm_lib.routes_write import _retire_stale_file_chunks
     conn.execute("SAVEPOINT folder_watcher_replace")
     try:
         # D1 code-dump gate: neu ban moi la code-dump, giu nguyen hanh vi cu (khong doi).
@@ -1497,10 +1562,10 @@ def replace_file_atomic(
         new_by_sha = {}
         for idx, (chunk, ls, le) in enumerate(new_chunks):
             psha = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
-            new_by_sha.setdefault(psha, (chunk, ls, le, idx))
+            new_by_sha[(psha, idx)] = (chunk, ls, le, idx)
         # Cac raw_turns LIVE cua source nay: prompt_sha256 -> (id, idx).
-        where = "source_path=? AND deleted_at IS NULL"
-        params = [path]
+        where = "writer=? AND source_path=? COLLATE NOCASE AND deleted_at IS NULL"
+        params = ["A", path]
         try:
             if _has_column(conn, "raw_turns", "source_type"):
                 where += " AND source_type='file'"
@@ -1515,35 +1580,32 @@ def replace_file_atomic(
         for rid, psha, tidx in conn.execute(
             "SELECT id, prompt_sha256, turn_index FROM raw_turns WHERE " + where, params
         ).fetchall():
-            live[psha] = (int(rid), tidx)
-        # 1) Chunk cu khong con -> soft-delete (cascade downstream).
-        stale_ids = [rid for psha, (rid, _t) in live.items() if psha not in new_by_sha]
-        if stale_ids:
-            soft_delete_subtree(conn, raw_turn_ids=stale_ids, actor="folder_watcher",
-                                reason="folder_watcher: chunk changed/removed (incremental)")
+            live.setdefault(psha, []).append((int(rid), tidx))
+        # Retire only after the complete replacement has been assembled.
+        keep_ids = set()
         inserted = 0
         # 2) Duyet chunk moi theo thu tu.
-        for psha, (chunk, ls, le, idx) in new_by_sha.items():
-            if psha in live:
+        for (psha, _ordinal), (chunk, ls, le, idx) in new_by_sha.items():
+            if live.get(psha):
                 # Chunk noi dung khong doi -> giu row + distilled; chi cap nhat vi tri.
-                rid = live[psha][0]
+                rid = live[psha].pop(0)[0]
+                keep_ids.add(rid)
                 conn.execute(
                     "UPDATE raw_turns SET turn_index=?, source_line_start=?, source_line_end=? WHERE id=?",
                     (idx, ls, le, rid),
                 )
                 try:
-                    conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (rid,))
                     conn.execute(
-                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
+                        "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
+                        "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
                         (rid, zone, subzone, ts),
                     )
                 except sqlite3.OperationalError:
                     pass
                 continue
             # 3) Chunk moi that su -> insert (co the revive neu tung ton tai va bi xoa).
-            ch = hashlib.sha256(
-                "|".join(["A", session_id, "file", path, psha, str(idx)]).encode("utf-8")
-            ).hexdigest()
+            ch = _watch_file_identity(conn, "A", path, psha, idx, zone, keep_ids)
             cur = conn.execute(
                 "INSERT OR IGNORE INTO raw_turns(writer,session_id,project,source_path,"
                 "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
@@ -1553,6 +1615,7 @@ def replace_file_atomic(
                 ("A", session_id, project, path, ls, le, idx, ts, chunk, psha, ch, ts, zone, "file"),
             )
             row_id = cur.lastrowid if cur.rowcount > 0 else None
+            row_changed = row_id is not None
             if row_id is None:
                 existing = conn.execute(
                     "SELECT id, deleted_at FROM raw_turns WHERE content_hash=?", (ch,)
@@ -1568,16 +1631,24 @@ def replace_file_atomic(
                         (session_id, project, path, ls, le, idx, ts, chunk, psha, ts, zone, row_id),
                     )
                     revive_derived(conn, row_id)
+                    row_changed = True
+                if existing:
+                    row_id = existing[0]
             if row_id is not None:
+                keep_ids.add(row_id)
                 try:
-                    conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (row_id,))
                     conn.execute(
-                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
+                        "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
+                        "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
                         (row_id, zone, subzone, ts),
                     )
                 except sqlite3.OperationalError:
                     pass
-                inserted += 1
+                inserted += int(row_changed)
+        _retire_stale_file_chunks(conn, writer="A", source_type="file",
+                                  source_path=path, zone=zone, keep_hashes=set(),
+                                  keep_ids=keep_ids, now=ts, retire=soft_delete_subtree)
         conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
         return inserted
     except Exception:
@@ -1612,15 +1683,21 @@ def apply_ttl(
         "ELSE datetime(created_at) < datetime('now', ?) END)",
         (zone, root_path, root_prefix + "%", cutoff_ms, f"-{int(ttl_hours)} hours"),
     ).fetchall()
-    present = current_files if current_files is not None else None
-    ids = [
-        int(row[0])
-        for row in rows
-        if not (
-            str(row[1]) in present if present is not None
-            else Path(str(row[1])).exists()
-        )
-    ]
+    present = {Path(source).resolve() for source in current_files} if current_files is not None else None
+    ids = []
+    selected_root = Path(root_path)
+    for row_id, source in rows:
+        try:
+            source_path = Path(str(source)).resolve()
+        except (OSError, ValueError):
+            continue
+        # LIKE is only a prefilter: '_' and '%' in a literal folder name
+        # must never expand the set of sources eligible for retirement.
+        if source_path != selected_root and not source_path.is_relative_to(selected_root):
+            continue
+        if source_path in present if present is not None else source_path.exists():
+            continue
+        ids.append(int(row_id))
     if not ids:
         return 0
     reason = f"folder_watcher: TTL {ttl_hours}h expired and source missing"
@@ -1859,7 +1936,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         db_path = fallback
 
     try:
-        folder_db = sqlite3.connect(str(db_path), timeout=30)
+        mode = "ro" if dry_run else "rw"
+        folder_db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30)
         folder_db.execute("PRAGMA busy_timeout=30000")  # F021 standardized
         folder_db.execute("PRAGMA foreign_keys=ON")  # F026
     except Exception as e:
@@ -1867,13 +1945,24 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         return stats
 
     try:
-        ensure_schema(folder_db)
+        if not dry_run:
+            ensure_schema(folder_db)
+            folder_db.commit()  # schema_versions INSERT must not lock the inventory/vision pass
+        else:
+            folder_db.execute("PRAGMA query_only=ON")
 
         project = os.path.basename(path)
         recursive_bool = bool(recursive)
 
         # current DB state for this zone/path only; avoids cross-folder deletes.
         db_state = get_db_file_state(folder_db, zone=zone, root=path)
+        outside_scan_scope: set[str] = set()
+        if not recursive_bool:
+            root_path = Path(path).resolve()
+            outside_scan_scope = {source for source in db_state
+                                  if Path(source).resolve().parent != root_path}
+            db_state = {source: digest for source, digest in db_state.items()
+                        if source not in outside_scan_scope}
         # A complete inventory is required before any absence-driven mutation.
         # Permission/share/stat errors are not evidence that a source was removed.
         scan_errors: list[str] = []
@@ -1973,7 +2062,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             _ext = os.path.splitext(fp)[1].lower()
             if _sig_on and _ext in VISION_EXT:
                 _sig = sig_state.get(fp)
-                if _source_unchanged(_sig, fp_size, fp_mtime):
+                if fp in db_state and _source_unchanged(_sig, fp_size, fp_mtime):
                     stats["vision_skipped_unchanged"] += 1
                     continue
                 if _sig is None and fp in db_state:
@@ -2039,8 +2128,18 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         #
         # filtered_files = con tren dia nhung bi policy loai. Giu nguyen row.
         if not scan_errors:
+            present = set()
+            for key in current_files:
+                try:
+                    present.add(str(Path(key).resolve()))
+                except Exception:
+                    present.add(key)
             for fp in list(db_state.keys()):
-                if fp in current_files or dry_run:
+                try:
+                    resolved_fp = str(Path(fp).resolve())
+                except Exception:
+                    resolved_fp = fp
+                if resolved_fp in present or fp in current_files or dry_run:
                     continue
                 if fp in filtered_files:
                     stats["filtered_kept"] += 1
@@ -2051,7 +2150,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # TTL cleanup is also absence-driven and must not run on partial scans.
         if ttl and not dry_run and not scan_errors:
             stats["ttl_purged"] = apply_ttl(
-                folder_db, zone, path, int(ttl), set(current_files)
+                folder_db, zone, path, int(ttl),
+                set(current_files) | filtered_files | outside_scan_scope
             )
 
         # FixQ-2607: sweep derived rows that outlived their raw turn. The per-source
@@ -2146,10 +2246,32 @@ def main() -> int:
     from clm_lib.runlock import (_lock_path, acquire_singleton_lock,
                                  foreign_writer_running)
 
+    if not args.dry_run:
+        # I1: nhuong Ask/query/pre_search. Watcher cycle 10 phut -- thoat sach
+        # khi gate active, khong ghi librarian.db trong luc interactive.
+        try:
+            from clm_lib.interactive_hold import active as _hold_active
+            if _hold_active():
+                print(json.dumps({"ok": True, "yielded": True,
+                                  "blocked_by": "interactive_hold",
+                                  "runner": "folder_watcher",
+                                  "info": "ask/query/pre_search dang giu gate - nhuong cycle sau"},
+                                 ensure_ascii=False))
+                return 0
+        except Exception:
+            pass
+
     if not args.dry_run and not args.repair_missing_sources:
         purge_stats = None
         _plock = acquire_singleton_lock("folder_watcher_purge")
         if _plock is not None:
+            # Check after claiming the purge slot, before opening a DB writer.
+            # Singleton cleanup releases this process's lock on CLI exit.
+            _purge_busy = foreign_writer_running("folder_watcher_purge")
+            if _purge_busy is not None:
+                print(json.dumps({"ok": True, "yielded": True, "runner": "folder_watcher",
+                                  "blocked_by": _purge_busy, "stage": "maintenance_purges"}))
+                return 0
             purge_conn = sqlite3.connect(args.db, timeout=30)
             purge_conn.row_factory = sqlite3.Row
             purge_conn.execute("PRAGMA busy_timeout=30000")
@@ -2237,7 +2359,14 @@ def main() -> int:
             except OSError:
                 pass
 
-    conn = sqlite3.connect(args.db, timeout=30)
+    mode = "ro" if args.dry_run else "rw"
+    try:
+        conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30)
+    except sqlite3.Error as exc:
+        print(json.dumps({"ok": False, "error_name": "WATCHER_DB_OPEN_FAILED", "error": str(exc)}))
+        return 1
+    if args.dry_run:
+        conn.execute("PRAGMA query_only=ON")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
@@ -2274,7 +2403,8 @@ def main() -> int:
     # ta - no khong doi schema. Neu that su chua co schema thi cac truy van sau se
     # bao loi ro rang o dung cho, chu khong phai o day.
     try:
-        ensure_schema(conn)
+        if not args.dry_run:
+            ensure_schema(conn)
         # FixQ-2607b: ensure_schema() ends on an uncommitted INSERT (schema_versions),
         # so the main conn held the WAL single-writer lock across the whole folder loop,
         # blocking every per-folder folder_db write for 30s -> "database is locked".
@@ -2293,7 +2423,8 @@ def main() -> int:
     # doc is the only place ToolQ can learn the current total. Best-effort: a
     # failure (script missing, A down) must never block the folder scan.
     try:
-        _refresh_tool_surface_doc()
+        if not args.dry_run:
+            _refresh_tool_surface_doc()
     except Exception as _tsd_exc:
         print(json.dumps({"tool_surface_doc": "skip", "error": str(_tsd_exc)[:120]}))
 
@@ -2311,7 +2442,7 @@ def main() -> int:
         # Fix-AAD 2026-08-23 (Bug #12): het budget thi dung GIUA cac folder, khong
         # bo do giua mot folder (ingest_file da commit theo lo 8 nen khong mat gi).
         if _budget_exhausted():
-            results.append({"path": row[0], "zone": row[1], "inserted": 0,
+            results.append({"path": row[0], "zone": row[2], "inserted": 0,
                             "deleted": 0, "ttl_purged": 0,
                             "errors": ["run budget %ds het - hoan sang cycle sau"
                                        % int(RUN_MAX_SEC)]})
@@ -2340,7 +2471,8 @@ def main() -> int:
     # F021 (Cozo verify 11-07): passive auto-checkpoint loses to concurrent
     # readers -> WAL regrew to 150MB. TRUNCATE once per scheduled run.
     try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if not args.dry_run:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
     except sqlite3.OperationalError:
         pass
     conn.close()
