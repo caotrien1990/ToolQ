@@ -195,6 +195,45 @@ def test_retrieval_feedback_empty_hits_is_noop():
     _record_retrieval_feedback(None, "no hits")  # type: ignore[arg-type]
 
 
+def test_feedback_busy_timeout_ms_clamps(monkeypatch):
+    from clm_lib.routes_read import _feedback_busy_timeout_ms
+    monkeypatch.delenv("CLM_FEEDBACK_BUSY_MS", raising=False)
+    assert _feedback_busy_timeout_ms() == 1500
+    monkeypatch.setenv("CLM_FEEDBACK_BUSY_MS", "50")
+    assert _feedback_busy_timeout_ms() == 200
+    monkeypatch.setenv("CLM_FEEDBACK_BUSY_MS", "99999")
+    assert _feedback_busy_timeout_ms() == 8000
+    monkeypatch.setenv("CLM_FEEDBACK_BUSY_MS", "nope")
+    assert _feedback_busy_timeout_ms() == 1500
+
+
+def test_schedule_retrieval_feedback_does_not_block():
+    import time
+    from clm_lib import store as store_mod
+    from clm_lib.routes_read import _schedule_retrieval_feedback
+
+    def _slow():
+        time.sleep(2.0)
+        raise RuntimeError("should stay off request thread")
+
+    with mock.patch.object(store_mod, "connect", _slow):
+        t0 = time.perf_counter()
+        _schedule_retrieval_feedback([{"id": 1, "rank": 1}], "sched")
+        elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"schedule blocked {elapsed:.3f}s"
+
+
+def test_record_retrieval_feedback_busy_is_fail_open():
+    from clm_lib import store as store_mod
+    from clm_lib.routes_read import _record_retrieval_feedback
+
+    def _busy():
+        raise sqlite3.OperationalError("database is locked")
+
+    with mock.patch.object(store_mod, "connect", _busy):
+        _record_retrieval_feedback([{"id": 1, "rank": 1}], "busy")
+
+
 if __name__ == "__main__":
     test_retrieval_feedback_empty_hits_is_noop()
     test_retrieval_feedback_increments_hits_and_logs()

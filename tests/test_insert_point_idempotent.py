@@ -113,6 +113,8 @@ def test_insert_point_integrityerror_reuses_without_select_hit():
 def test_index_chunk_second_call_does_not_duplicate():
     conn, distill, turn, point = _seed()
     pid = distill.insert_point(conn, turn, point)
+    # Indexing requires an explicit verification decision, not heuristic confidence.
+    conn.execute("UPDATE distilled_points SET verify_status='ok' WHERE id=?", (pid,))
     assert distill.index_chunk(conn, turn, pid, point) is True
     assert distill.index_chunk(conn, turn, pid, point) is True
     n = conn.execute(
@@ -130,6 +132,8 @@ def test_index_chunk_second_call_does_not_duplicate():
 def test_index_chunk_undeletes_soft_deleted_chunk():
     conn, distill, turn, point = _seed()
     pid = distill.insert_point(conn, turn, point)
+    # Indexing requires an explicit verification decision, not heuristic confidence.
+    conn.execute("UPDATE distilled_points SET verify_status='ok' WHERE id=?", (pid,))
     assert distill.index_chunk(conn, turn, pid, point) is True
     conn.execute(
         "UPDATE rag_chunks SET deleted_at=?, deleted_by=?, deleted_reason=? WHERE point_id=?",

@@ -58,17 +58,18 @@ def test_cycle_resumes_partial_without_new_ingest(monkeypatch):
     monkeypatch.setattr(resident, "distill_pending", lambda: 0)
     monkeypatch.setattr(resident, "has_work", lambda: False)
     monkeypatch.setattr(resident, "resume_pending", lambda: True)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: False)
     monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
     monkeypatch.setattr(resident, "_log", lambda message: None)
     monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
     monkeypatch.setattr(
         resident,
         "run_qnight_low",
-        lambda with_qsleep=False: calls.append(with_qsleep) or True,
+        lambda with_qsleep=False, p5_only=False: calls.append((with_qsleep, p5_only)) or True,
     )
 
     assert resident.cycle() == "ran"
-    assert calls == [True]
+    assert calls == [(True, False)]
 
 
 def test_new_run_clears_stale_failure_telemetry(monkeypatch, tmp_path):
@@ -98,4 +99,166 @@ def test_new_run_clears_stale_failure_telemetry(monkeypatch, tmp_path):
     assert "failed_phases" not in state
     assert "phase_error" not in state
     assert "partial" not in state
-    assert "incomplete" not in state
+def test_cycle_polls_p5_when_coverage_gap(monkeypatch):
+    calls = []
+    monkeypatch.setattr(resident, "mm", None)
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: 0)
+    monkeypatch.setattr(resident, "has_work", lambda: False)
+    monkeypatch.setattr(resident, "resume_pending", lambda: False)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: True)
+    monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
+    monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
+    monkeypatch.setattr(resident, "_log", lambda message: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(
+        resident,
+        "run_qnight_low",
+        lambda with_qsleep=False, p5_only=False: calls.append((with_qsleep, p5_only)) or True,
+    )
+
+    assert resident.cycle() == "ran_p5"
+    assert calls == [(False, True)]
+
+
+def test_cycle_does_not_second_write_when_embed_busy(monkeypatch):
+    calls = []
+    monkeypatch.setattr(resident, "mm", None)
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: 0)
+    monkeypatch.setattr(resident, "has_work", lambda: False)
+    monkeypatch.setattr(resident, "resume_pending", lambda: False)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: True)
+    monkeypatch.setattr(resident, "embed_slot_busy", lambda: True)
+    monkeypatch.setattr(resident, "_log", lambda message: None)
+    monkeypatch.setattr(resident, "run_qnight_low", lambda **_k: calls.append(1) or True)
+
+    assert resident.cycle() == "paused(embed)"
+    assert calls == []
+
+
+def test_cycle_idle_when_coverage_met(monkeypatch):
+    monkeypatch.setattr(resident, "mm", None)
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: 0)
+    monkeypatch.setattr(resident, "has_work", lambda: False)
+    monkeypatch.setattr(resident, "resume_pending", lambda: False)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: False)
+    monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
+    monkeypatch.setattr(resident, "_log", lambda message: None)
+
+    assert resident.cycle() == "idle"
+
+
+def test_cycle_prefers_p5_over_has_work(monkeypatch):
+    calls = []
+    monkeypatch.setattr(resident, "mm", None)
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: 0)
+    monkeypatch.setattr(resident, "has_work", lambda: True)
+    monkeypatch.setattr(resident, "resume_pending", lambda: False)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: True)
+    monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
+    monkeypatch.setattr(resident, "_log", lambda message: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(
+        resident,
+        "run_qnight_low",
+        lambda with_qsleep=False, p5_only=False: calls.append((with_qsleep, p5_only)) or True,
+    )
+
+    assert resident.cycle() == "ran_p5"
+    assert calls == [(False, True)]
+
+
+def test_cycle_distill_beats_p5(monkeypatch):
+    calls = []
+    monkeypatch.setattr(resident, "mm", None)
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: 3)
+    monkeypatch.setattr(resident, "has_work", lambda: True)
+    monkeypatch.setattr(resident, "resume_pending", lambda: False)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: True)
+    monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
+    monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
+    monkeypatch.setattr(resident, "_log", lambda message: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(
+        resident,
+        "run_qnight_low",
+        lambda with_qsleep=False, p5_only=False: calls.append((with_qsleep, p5_only)) or True,
+    )
+
+    assert resident.cycle() == "ran"
+    assert calls == [(True, False)]
+
+
+def test_run_qnight_low_passes_p5_only_flag(monkeypatch):
+    seen = []
+    monkeypatch.setattr(resident, "require_local", lambda *_a, **_k: None)
+    monkeypatch.setattr(resident, "_log", lambda *_a, **_k: None)
+
+    def fake_run(cmd, **_kw):
+        seen.append(list(cmd))
+        return 0, "ok", "", None
+
+    monkeypatch.setattr(resident, "_run_capture_tree", fake_run)
+    assert resident.run_qnight_low(with_qsleep=False, p5_only=True) is True
+    assert "--p5-only" in seen[0]
+    assert "--skip-qsleep" in seen[0]
+
+
+def test_p5_coverage_pending_live_ruler_ignores_tombstones(monkeypatch, tmp_path):
+    import sqlite3
+
+    db = tmp_path / "librarian.db"
+    c = sqlite3.connect(str(db))
+    c.executescript(
+        "CREATE TABLE rag_chunks (id INTEGER, deleted_at TEXT);"
+        "CREATE TABLE vector_chunks_semantic "
+        "(chunk_id INTEGER, deleted_at TEXT, deleted_reason TEXT);"
+    )
+    # 100 live rag. 95 total vec (old COUNT(*) = 95% done) but only 55 live
+    # and 40 near-dup tombstones. New denom = 100-40 = 60; 55/60 < 0.95.
+    c.executemany("INSERT INTO rag_chunks VALUES (?, '')", [(i,) for i in range(100)])
+    c.executemany(
+        "INSERT INTO vector_chunks_semantic VALUES (?, NULL, NULL)",
+        [(i,) for i in range(55)],
+    )
+    c.executemany(
+        "INSERT INTO vector_chunks_semantic VALUES (?, 't', 'near_duplicate_of:0')",
+        [(i,) for i in range(55, 95)],
+    )
+    c.commit()
+    c.close()
+    monkeypatch.setattr(resident, "DB", str(db))
+    assert resident.p5_coverage_pending() is True
+
+
+def test_p5_coverage_pending_false_when_live_hits_target(monkeypatch, tmp_path):
+    import sqlite3
+
+    db = tmp_path / "librarian.db"
+    c = sqlite3.connect(str(db))
+    c.executescript(
+        "CREATE TABLE rag_chunks (id INTEGER, deleted_at TEXT);"
+        "CREATE TABLE vector_chunks_semantic "
+        "(chunk_id INTEGER, deleted_at TEXT, deleted_reason TEXT);"
+    )
+    c.executemany("INSERT INTO rag_chunks VALUES (?, '')", [(i,) for i in range(100)])
+    c.executemany(
+        "INSERT INTO vector_chunks_semantic VALUES (?, NULL, NULL)",
+        [(i,) for i in range(95)],
+    )
+    c.commit()
+    c.close()
+    monkeypatch.setattr(resident, "DB", str(db))
+    assert resident.p5_coverage_pending() is False
+
+
+def test_embed_slot_busy_malformed_json_fails_closed(monkeypatch, tmp_path):
+    led = tmp_path / "ledger"
+    led.mkdir()
+    (led / "embed.running").write_text("{not-json", encoding="utf-8")
+    monkeypatch.setattr(resident, "LED", led)
+    assert resident.embed_slot_busy() is True

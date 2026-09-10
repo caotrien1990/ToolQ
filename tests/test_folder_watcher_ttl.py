@@ -55,6 +55,7 @@ def ttl_db(tmp_path: Path):
         CREATE TABLE rag_chunks (
             id INTEGER PRIMARY KEY,
             raw_turn_id INTEGER,
+            point_id INTEGER, -- canonical lineage column, also present on migrated databases
             deleted_at TEXT,
             deleted_by TEXT,
             deleted_reason TEXT

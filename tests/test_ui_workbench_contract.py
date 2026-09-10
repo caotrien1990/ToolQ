@@ -1,4 +1,27 @@
+"""DA GO 2026-08-21 (Fix-ZB) - thay the boi tests/test_ui_v7_contract.py.
+
+11 test duoi day canh bo UI workbench cu: bin/toolq_ui/{tokens.css,workbench.css,
+workbench.js} cong _BROWSE_HTML nhung trong bin/clm_librarian_api.py va route
+/dashboard. Bo do da duoc go CO CHU DICH ngay 2026-08-19: UI duy nhat cua ToolQ
+bay gio la toolQ_UI/Qwen_html_*.html, serve qua Handler._serve_ui_v7() tai /,
+/ui, /ui/v7 (xem clm_librarian_api.py, comment tai dong 2232).
+
+Vi vay ca 11 do 100%: chung canh file khong con ton tai (path.is_file(),
+CSS.read_text(), 'id="askTarget"' in source...) - canh mot bo da go, khong phai
+canh loi thuc. Gan het assert cu la grep chuoi trong source, dung kieu tung pass
+25/25 tren code tra 'no such column' (feedback-verify-behavior-not-strings).
+
+Skip ca module thay vi xoa: giu nguyen lich su + doi chieu duoc neu bo workbench
+duoc dung lai. Ban thay the kiem HANH VI - goi that vao _serve_ui_v7()/do_GET()
+va so voi asset that dang serve.
+"""
 from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skip(
+    reason="UI workbench cu (bin/toolq_ui + /dashboard) da go 2026-08-19; "
+           "contract hien hanh o tests/test_ui_v7_contract.py")
 
 ROOT = Path(__file__).resolve().parents[1]
 API = ROOT / "bin" / "clm_librarian_api.py"

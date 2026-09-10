@@ -252,7 +252,7 @@ def _install_fake_rerank_module(monkeypatch, rerank_fn, last_error):
     # sys.modules is a synthetic types.ModuleType created two lines above, so
     # attribute assignment is legal at runtime; pyright types ModuleType as
     # having no "rerank" member.
-    sys.modules["clm_lib"].rerank = fake_rerank_mod  # type: ignore[reportAttributeAccessIssue]
+    monkeypatch.setattr(sys.modules["clm_lib"], "rerank", fake_rerank_mod, raising=False)
     return fake_rerank_mod
 
 

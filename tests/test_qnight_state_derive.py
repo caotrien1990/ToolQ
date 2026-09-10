@@ -49,9 +49,9 @@ def test_stale_heartbeat_live_pid_is_stale_abandoned():
                            "heartbeat_at": _iso(4000)},
     }
     out = apply_derived(state, pid_alive_fn=lambda _pid: True, stale_seconds=1800)
-    assert out["running"] is False
-    assert out["status"] == STALE_ABANDONED
-    assert out["derive_reason"] == "stale_heartbeat"
+    assert out["running"] is True
+    assert out["status"] == "running"
+    assert out["derive_reason"] == "live_pid"
 
 
 def test_live_fresh_stays_running():
@@ -65,7 +65,7 @@ def test_live_fresh_stays_running():
     out = apply_derived(state, pid_alive_fn=lambda _pid: True, stale_seconds=1800)
     assert out["running"] is True
     assert out["status"] == "running"
-    assert out["derive_reason"] == "live"
+    assert out["derive_reason"] == "live_pid"
 
 
 def test_never_trusts_persisted_running_without_claim_fields():

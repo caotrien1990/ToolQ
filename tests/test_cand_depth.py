@@ -99,8 +99,7 @@ def test_cand_depth_respects_200_cap_and_configured_base(monkeypatch):
 
 
 def test_cand_depth_does_not_change_scoped_search(monkeypatch):
-    """Scoped (zone/subzone) search bounds to the live chunk count and is NOT
-    affected by CLM_CAND_DEPTH; only the unscoped candidate pool deepens."""
+    """P2#7 shares the bounded candidate pool across scopes without a COUNT."""
     mod = _routes()
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, deleted_at TEXT)")
@@ -109,7 +108,7 @@ def test_cand_depth_does_not_change_scoped_search(monkeypatch):
         [(idx,) for idx in range(1, 21)],
     )
     monkeypatch.setenv("CLM_CAND_DEPTH", "1")
-    assert mod._scoped_candidate_limit(conn, 3, ["Z1"], []) == 20
+    assert mod._scoped_candidate_limit(conn, 3, ["Z1"], []) == 100
 
 
 # --- B_rrf_cut behaviour via _hybrid_retrieve -------------------------------

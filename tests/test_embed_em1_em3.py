@@ -121,3 +121,34 @@ def test_index_locked_commit_is_not_ok(monkeypatch, tmp_path) -> None:
     assert stats["ok"] is False
     assert stats["drained"] is False
     inner.close()
+
+
+def test_commit_index_batch_retries_four_times_then_counts_once(monkeypatch) -> None:
+    semantic = _load()
+    monkeypatch.setattr(semantic.time, "sleep", lambda s: None)
+    class Boom:
+        n = 0
+        def commit(self) -> None:
+            self.n += 1
+            raise sqlite3.OperationalError("database is locked")
+    boom = Boom()
+    stats: dict = {"commit_failures": 0}
+    semantic._commit_index_batch(boom, stats)
+    assert boom.n == 4
+    assert stats["commit_failures"] == 1
+
+
+def test_commit_index_batch_retries_then_succeeds(monkeypatch) -> None:
+    semantic = _load()
+    sleeps: list[float] = []
+    monkeypatch.setattr(semantic.time, "sleep", lambda s: sleeps.append(s))
+    class Flaky:
+        n = 0
+        def commit(self) -> None:
+            self.n += 1
+            if self.n < 3:
+                raise sqlite3.OperationalError("database is locked")
+    stats: dict = {"commit_failures": 0}
+    semantic._commit_index_batch(Flaky(), stats)
+    assert stats["commit_failures"] == 0
+    assert sleeps == [0.25, 0.5]

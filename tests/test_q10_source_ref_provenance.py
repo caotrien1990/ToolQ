@@ -196,13 +196,15 @@ def test_legacy_ask_static_check():
     """Static guard: handle_ask's sources-builder loop must read source_ref
     from each hit and attach it to the emitted sources entry. If somebody
     later strips it, this fails loud before runtime catches it."""
-    src = (ROOT / "bin" / "clm_lib" / "routes_read.py").read_text(encoding="utf-8")
-    # Find the per-hit source-building block (between the ctx_lines loop and
-    # sys_prompt definition). The Q-10 fix attaches source_ref to each entry.
-    assert '"source_ref": src_ref' in src, (
-        "routes_read.handle_ask must thread source_ref into every emitted "
+    src_ask = (ROOT / "bin" / "clm_lib" / "ask_planner.py").read_text(encoding="utf-8")
+    src_routes = (ROOT / "bin" / "clm_lib" / "routes_read.py").read_text(encoding="utf-8")
+    # handle_ask now delegates sources to ask_planner.build_ask_context.
+    assert '"source_ref": src_ref' in src_ask, (
+        "ask_planner.build_ask_context must thread source_ref into every emitted "
         "sources entry (Q-10 fix)."
     )
+    assert "run_planned_retrieval" in src_routes
+    assert "from clm_lib.ask_planner import run_planned_retrieval" in src_routes
 
 
 # ---------------------------------------------------------------------------

@@ -56,6 +56,7 @@ def _call_resolve_distill_env(tmp_ledger, monkeypatch, env_overrides=None):
     sys.path.insert(0, str(ROOT / "qsleep" / "bin"))
     import clm_qnight_runner as qnr
 
+    monkeypatch.setattr(qnr, "LEDGER", tmp_ledger)
     monkeypatch.setattr(qnr, "_read_pipeline_config", _counting_read)
     monkeypatch.setattr(qnr, "_resolve_local_model_provenance", _counting_probe)
 

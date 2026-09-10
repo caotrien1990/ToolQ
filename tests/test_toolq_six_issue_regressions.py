@@ -63,6 +63,12 @@ def test_distill_keeps_raw_captured_when_chunk_index_fails(monkeypatch):
 
 def test_distill_commits_raw_point_chunk_as_one_turn(monkeypatch):
     conn, turn, point, args = _distill_fixture()
+    insert = distill.insert_point
+    def insert_verified(conn, turn, point):
+        point_id = insert(conn, turn, point)
+        conn.execute("UPDATE distilled_points SET verify_status='ok' WHERE id=?", (point_id,))
+        return point_id
+    monkeypatch.setattr(distill, "insert_point", insert_verified)
     monkeypatch.setattr(distill, "load_raw_turns", lambda *_: [turn])
     monkeypatch.setattr(distill, "distill_turn", lambda *_: [point])
 

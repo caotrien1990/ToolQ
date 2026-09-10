@@ -31,6 +31,8 @@ BIN = ROOT / "qsleep" / "bin"
 
 
 def _load(name, path):
+    if str(BIN) not in sys.path:
+        sys.path.insert(0, str(BIN))
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

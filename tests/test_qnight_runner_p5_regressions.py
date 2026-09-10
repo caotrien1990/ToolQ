@@ -401,7 +401,7 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
     class FakeConnection:
         row_factory = None
 
-        def execute(self, statement):
+        def execute(self, statement, parameters=()):
             calls.setdefault("statements", []).append(statement)
             return self
 
@@ -413,12 +413,15 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
         return FakeConnection()
 
     args = SimpleNamespace(
-        db=":memory:", search=None, index=False, apply=False, limit=10,
+        db=":memory:", search=None, index=True, apply=True, limit=10,
         model_url="unused", max_seconds=None, force=False
     )
     monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
     monkeypatch.setattr(semantic.sqlite3, "connect", fake_connect)
     monkeypatch.setattr(semantic, "ensure_table", lambda conn: None)
+    monkeypatch.setattr(semantic, "_acquire_embed_slot", lambda **kwargs: ("owned", ""))
+    monkeypatch.setattr(semantic, "_release_embed_slot", lambda slot: None)
+    monkeypatch.setattr(semantic, "index", lambda *args, **kwargs: {"ok": True})
 
     assert semantic.main([]) == 0
     assert calls["connect"] == (":memory:", 30.0)
@@ -435,8 +438,8 @@ def test_runner_orders_cleanup_and_redistill_before_p5():
     source = inspect.getsource(runner.main)
     sequence_line = next(line for line in source.splitlines() if line.strip().startswith("seq ="))
 
-    assert sequence_line.index('("maintenance", None)') < sequence_line.index('("qsleep", None)')
-    assert sequence_line.index('("qsleep", None)') < sequence_line.index('("p5_embed", None)')
+    assert sequence_line.index('("maintenance", None)') < sequence_line.index('("p5_embed", None)')
+    assert sequence_line.index('("p5_embed", None)') < sequence_line.index('("qsleep", None)')
 
 
 def _prepare_runner_main(monkeypatch, tmp_path, p1_result):
@@ -450,6 +453,7 @@ def _prepare_runner_main(monkeypatch, tmp_path, p1_result):
         qsleep_hermes_timeout_sec=10,
         gpu_mode="low",
         no_auto_apply=False,
+        p5_only=False,
     )
     states = []
     apply_calls = []
@@ -515,7 +519,8 @@ def test_runner_applies_p1_before_returning_partial(monkeypatch, tmp_path, capsy
     printed = json.loads(capsys.readouterr().out)
 
     # Bat bien goc: apply cua p1 xay ra, va xay ra TRUOC cac apply sau no.
-    assert apply_calls[0] == {"candidate_type": "metadata_enrich", "limit": 5000}
+    assert apply_calls[0]["candidate_type"] == "metadata_enrich"
+    assert apply_calls[0]["limit"] == 5000
     # Fix-AAC: pass khong dung o p1 nua -> khong con stopped_before, khong con return None.
     assert result == 0
     assert printed["ok"] is True
