@@ -19,8 +19,7 @@
 # LOOP, never the service processes - so there is nothing to gate here. When everything
 # is healthy this no-ops in well under a second (three fast /health probes).
 #
-# :8082 is restarted through the sanctioned HighIL kill+relaunch task. That task also
-# cycles the gateway ports (8088/8090/8092); :8088 is recovered here via start_qwen.bat.
+# :8082 is recovered through its isolated API runner; :8088 uses start_qwen.bat.
 # :8090 is observed (pid/model/generation/last_success_ts) but NOT auto-restarted:
 # upstream LTNAI degrade must not recycle the local gateway process.
 #
@@ -153,11 +152,17 @@ function Get-GwHealth([int]$Port) {
     $result.local_up = $true; $result.state = "ready"; $result.reason = "READY"
     try {
       $body = $raw | ConvertFrom-Json
-      if ($body.PSObject.Properties.Name -contains 'upstream_ok') {
-        if ($null -ne $body.upstream_ok) { $result.upstream_ok = [bool]$body.upstream_ok }
+      $validPayload = ($null -ne $body -and $body -is [pscustomobject])
+      foreach ($field in 'upstream_ok','upstream_stale','degraded') {
+        if ($null -ne $body.$field -and $body.$field -isnot [bool]) { $validPayload = $false }
       }
-      $result.upstream_stale = [bool]$body.upstream_stale
-      $result.degraded = [bool]$body.degraded
+      if (-not $validPayload) {
+        $result.error = "payload_schema_invalid"
+        return [pscustomobject]$result
+      }
+      $result.upstream_ok = $body.upstream_ok
+      $result.upstream_stale = ($body.upstream_stale -eq $true)
+      $result.degraded = ($body.degraded -eq $true)
       if ($body.upstream_error_class) { $result.upstream_error_class = "$($body.upstream_error_class)" }
       if ($body.model) { $result.model = [string]$body.model }
       if ($body.upstream_last_error) {
@@ -177,7 +182,10 @@ function Get-GwHealth([int]$Port) {
   return [pscustomobject]$result
 }
 
-# The legacy high-IL task stops :8088/:8090 as collateral; API recovery must stay isolated.
+# Isolated recovery: quote -File because MemHome has spaces. This script is a
+# 15-minute one-shot (ToolQ_QnightResident piggyback), NOT a resident loop.
+# Between ticks a killed :8082 stays down. An isolated runner start is visible
+# to Test-Up on the next tick (true -> no-op); supervisor does not reparent it.
 if (-not (Test-Up 8082)) {
   $apiRunner = Join-Path $MemHome "bin\clm_librarian_api_runner.ps1"
   Write-Sup "DOWN :8082 librarian-api -> clm_librarian_api_runner.ps1"
@@ -233,7 +241,7 @@ function New-SupervisorState([int]$Port) {
     process_start_utc = ""; model = ""; first_seen_utc = ""; last_seen_utc = ""
     recovery_attempted = $false; recovery_attempted_utc = ""; cooldown_until_utc = ""
     pending = $false; pid_before = $null; generation_before = ""
-    last_logged_key = ""; updated_utc = ""; last_success_ts = ""
+    last_logged_key = ""; updated_utc = ""; last_success_ts = ""; recovery_blocked = $false
   }
 }
 
@@ -245,31 +253,46 @@ function Get-SupervisorState([int]$Port) {
     if ($null -eq $state -or [int]$state.schema -ne 1 -or [int]$state.port -ne $Port) {
       throw "invalid supervisor state schema"
     }
-    # ConvertFrom-Json PSCustomObject is closed. Existing on-disk JSON
-    # predates last_success_ts; Add-Member so the ready-path assignment
-    # does not throw SetValueInvocationException.
-    if (-not ($state.PSObject.Properties.Name -contains 'last_success_ts')) {
-      $state | Add-Member -NotePropertyName last_success_ts -NotePropertyValue ''
+    # Older state files receive every new field before any branch mutates them.
+    $defaults = New-SupervisorState $Port
+    foreach ($property in $defaults.PSObject.Properties) {
+      if ($state.PSObject.Properties.Name -notcontains $property.Name) {
+        $state | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value
+      }
+    }
+    foreach ($field in 'pending','recovery_attempted','recovery_blocked') {
+      if ($state.$field -isnot [bool]) { throw "invalid state boolean: $field" }
     }
     return $state
   } catch {
     $state = New-SupervisorState $Port
     $state.state = "unknown"
     $state.last_logged_key = "state_corrupt"
+    $state.recovery_blocked = $true
     Write-Sup ("STATE :{0} unreadable -> fail closed ({1})" -f $Port, $_.Exception.Message)
     return $state
   }
 }
 
 function Save-SupervisorState([int]$Port, $State) {
+  $tempPath = $null
   try {
-    New-Item -ItemType Directory -Force $RestartStateDir | Out-Null
+    New-Item -ItemType Directory -Force $RestartStateDir -ErrorAction Stop | Out-Null
     $State.updated_utc = (Get-Date).ToUniversalTime().ToString("o")
-    $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Get-SupervisorStatePath $Port) -Encoding utf8
+    $path = Get-SupervisorStatePath $Port
+    $tempPath = $path + "." + [guid]::NewGuid().ToString("N") + ".tmp"
+    $json = $State | ConvertTo-Json -Depth 4 -ErrorAction Stop
+    [IO.File]::WriteAllText($tempPath, $json, [Text.UTF8Encoding]::new($false))
+    if ([IO.File]::Exists($path)) { [IO.File]::Replace($tempPath, $path, [System.Management.Automation.Language.NullString]::Value) }
+    else { [IO.File]::Move($tempPath, $path) }
     return $true
   } catch {
     Write-Sup ("STATE :{0} write FAILED: {1}" -f $Port, $_.Exception.Message)
     return $false
+  } finally {
+    if ($tempPath -and [IO.File]::Exists($tempPath)) {
+      try { [IO.File]::Delete($tempPath) } catch { Write-Sup "STATE temporary cleanup failed: $tempPath" }
+    }
   }
 }
 
@@ -280,8 +303,14 @@ function Write-TransitionOnly([int]$Port, $State, [string]$Key, [string]$Message
   }
 }
 
-function Reset-LoadingGeneration([int]$Port, $Identity, [datetime]$NowUtc) {
+function Reset-LoadingGeneration([int]$Port, $Identity, [datetime]$NowUtc, $PreviousState = $null) {
   $state = New-SupervisorState $Port
+  if ($PreviousState) {
+    # Cooldown belongs to the port; a new process does not reset the restart rate.
+    $state.cooldown_until_utc = $PreviousState.cooldown_until_utc
+    $state.last_success_ts = $PreviousState.last_success_ts
+    $state.recovery_blocked = $PreviousState.recovery_blocked
+  }
   $state.state = "loading"
   $state.generation = [string]$Identity.generation
   $state.pid = $Identity.pid
@@ -293,6 +322,7 @@ function Reset-LoadingGeneration([int]$Port, $Identity, [datetime]$NowUtc) {
 }
 
 function Get-LoadingRecoveryDecision($State, $Identity, [datetime]$NowUtc) {
+  if ($State.recovery_blocked) { return "state_invalid" }
   if (-not (Test-QwenOwnerCompatible $Identity)) { return "owner_refused" }
   if ([string]$State.generation -ne [string]$Identity.generation) { return "new_generation" }
   if ([bool]$State.recovery_attempted) { return "exhausted" }
@@ -318,11 +348,8 @@ function Test-RestartAllowed([int]$Port) {
       $age = (Get-Date) - (Get-Item -LiteralPath $stamp).LastWriteTime
       if ($age.TotalSeconds -lt $RestartBackoffSec) { return $false }
     }
-  } catch { }
-  try {
-    New-Item -ItemType Directory -Force $RestartStateDir | Out-Null
-    Set-Content -LiteralPath $stamp -Value (Get-Date -Format "s") -Encoding utf8
-  } catch { }
+  } catch { return $false }
+  # Read-only compatibility gate. Durable JSON cooldown is reserved before dispatch.
   return $true
 }
 
@@ -396,13 +423,9 @@ if (Test-Path -LiteralPath $CapChecker) {
       Write-Sup "UNCAPPED :$capPort nhung chua the xu ly (check rc=${rc}: 2=DOWN 3=BUSY 4=FOREIGN)"
       continue
     }
-    if (-not (Test-RestartAllowed $capPort)) {
-      Write-Sup "UNCAPPED :$capPort - con trong backoff, bo qua vong nay"
-      continue
-    }
-    Write-Sup "UNCAPPED :$capPort -> ap tran lai qua $($CapPorts[$capPort])"
-    try { & (Join-Path $MemHome $CapPorts[$capPort]) | Out-Null }
-    catch { Write-Sup "recap $capPort FAILED: $($_.Exception.Message)" }
+    # A check-only result cannot prove a live process was recapped. The idempotent
+    # launcher would leave that process unchanged. Report the actionable condition.
+    Write-Sup "UNCAPPED :$capPort detected; current process unchanged (explicit capped recovery required)"
   }
 }
 
@@ -411,6 +434,10 @@ foreach ($gwPort in 8088, 8090) {
   $gw = Get-GwHealth $gwPort
   $spec = $PortOwners[$gwPort]
   $state = Get-SupervisorState $gwPort
+  if ($state.recovery_blocked) {
+    Write-Sup ("STATE :{0} recovery blocked; repair unreadable state before retry" -f $gwPort)
+    continue
+  }
   $loadingRecovery = $false
   $expectedIdentity = $null
 
@@ -429,7 +456,7 @@ foreach ($gwPort in 8088, 8090) {
       continue
     }
     if ([string]$state.generation -ne [string]$identity.generation) {
-      $state = Reset-LoadingGeneration $gwPort $identity $nowUtc
+      $state = Reset-LoadingGeneration $gwPort $identity $nowUtc $state
     } else {
       $state.state = "loading"; $state.last_seen_utc = $nowUtc.ToString("o")
       $state.pid = $identity.pid; $state.process_start_utc = $identity.process_start_utc
@@ -481,7 +508,11 @@ foreach ($gwPort in 8088, 8090) {
     $readyIdentity = Get-PortOwnerIdentity $gwPort
     $readyGeneration = if ($readyIdentity -and $readyIdentity.known) { [string]$readyIdentity.generation } else { "http-ready" }
     $wasPending = [bool]$state.pending
-    $state.state = if ($gw.upstream_ok -eq $false) { "degraded" } else { "ready" }
+    if ($readyIdentity -and $readyIdentity.known -and [string]$state.generation -cne $readyGeneration) {
+      $state = Reset-LoadingGeneration $gwPort $readyIdentity $nowUtc $state
+    }
+    $isDegraded = ($gw.upstream_ok -eq $false -or $gw.degraded -eq $true -or $gw.upstream_stale -eq $true)
+    $state.state = if ($isDegraded) { "degraded" } else { "ready" }
     $state.last_seen_utc = $nowUtc.ToString("o")
     if ($readyIdentity -and $readyIdentity.known) {
       $state.generation = $readyIdentity.generation; $state.pid = $readyIdentity.pid
@@ -491,7 +522,7 @@ foreach ($gwPort in 8088, 8090) {
     if (-not [string]$state.model -and $gw.model) { $state.model = [string]$gw.model }
     if ($state.state -eq "ready") { $state.last_success_ts = $nowUtc.ToString("o") }
     $state.pending = $false
-    if ($gw.upstream_ok -eq $false) {
+    if ($isDegraded) {
       $errSnippet = if ($gw.error) { $gw.error } else { '?' }
       $errClass = if ($gw.upstream_error_class) { $gw.upstream_error_class } else { 'unknown' }
       Write-TransitionOnly $gwPort $state ("degraded|{0}|{1}" -f $readyGeneration, $errClass) ("DEGRADED :{0} upstream=LTNAI_DOWN class={1} err={2} (local alive)" -f $gwPort, $errClass, $errSnippet)
@@ -514,6 +545,18 @@ foreach ($gwPort in 8088, 8090) {
 
     $pidBefore = Get-PortOwnerPid $gwPort
     if (-not $loadingRecovery) {
+      if ($state.cooldown_until_utc) {
+        try {
+          if ($nowUtc -lt [datetime]::Parse([string]$state.cooldown_until_utc).ToUniversalTime()) {
+            Write-Sup ("DOWN :{0} restart suppressed by port cooldown until {1}" -f $gwPort, $state.cooldown_until_utc)
+            continue
+          }
+        } catch { Write-Sup ("STATE :{0} invalid cooldown -> fail closed" -f $gwPort); continue }
+      }
+      if (-not (Test-RestartAllowed $gwPort)) {
+        Write-Sup ("DOWN :{0} legacy restart backoff active" -f $gwPort)
+        continue
+      }
       $ownerBefore = Get-PortOwnerIdentity $gwPort
       if ($pidBefore -ne "none" -and -not (Test-QwenOwnerCompatible $ownerBefore)) {
         $state.state = if ($ownerBefore.known) { "foreign" } else { "unknown" }
@@ -523,9 +566,7 @@ foreach ($gwPort in 8088, 8090) {
       }
       if ($pidBefore -ne "none") {
         if ([string]$state.generation -ne [string]$ownerBefore.generation) {
-          $state = New-SupervisorState $gwPort
-          $state.generation = $ownerBefore.generation; $state.pid = $ownerBefore.pid
-          $state.process_start_utc = $ownerBefore.process_start_utc; $state.model = $ownerBefore.model
+          $state = Reset-LoadingGeneration $gwPort $ownerBefore $nowUtc $state
         } elseif ([bool]$state.recovery_attempted) {
           Write-TransitionOnly $gwPort $state ("down_exhausted|{0}" -f $state.generation) ("DOWN :{0} recovery already attempted for generation={1} -> no loop" -f $gwPort, $state.generation)
           [void](Save-SupervisorState $gwPort $state)
@@ -535,11 +576,8 @@ foreach ($gwPort in 8088, 8090) {
         $state.recovery_attempted = $true
         $state.recovery_attempted_utc = $nowUtc.ToString("o")
         $state.cooldown_until_utc = $nowUtc.AddSeconds($RestartBackoffSec).ToString("o")
-      } elseif (-not (Test-RestartAllowed $gwPort)) {
-        Write-TransitionOnly $gwPort $state ("down_backoff|none") ("DOWN :{0} restart suppressed by {1}s backoff" -f $gwPort, $RestartBackoffSec)
-        [void](Save-SupervisorState $gwPort $state)
-        continue
       }
+      $state.cooldown_until_utc = $nowUtc.AddSeconds($RestartBackoffSec).ToString("o")
       $state.state = "recovering"; $state.pending = $true
       $state.pid_before = if ($pidBefore -eq "none") { $null } else { [int]$pidBefore }
       $state.generation_before = if ($expectedIdentity) { $expectedIdentity.generation } else { "" }
@@ -549,6 +587,8 @@ foreach ($gwPort in 8088, 8090) {
 
     $launcher = Join-Path $MemHome $spec.launcher
     if (-not (Test-Path -LiteralPath $launcher)) {
+      $state.pending = $false; $state.recovery_attempted = $false
+      $state.state = "dispatch_failed"; $state.cooldown_until_utc = $nowUtc.AddSeconds(60).ToString("o")
       Write-TransitionOnly $gwPort $state ("launcher_missing|{0}" -f $spec.launcher) ("restart {0} FAILED: launcher missing {1}" -f $gwPort, $launcher)
       [void](Save-SupervisorState $gwPort $state)
       continue
@@ -557,7 +597,7 @@ foreach ($gwPort in 8088, 8090) {
       $immediate = Get-PortOwnerIdentity $gwPort
       if (-not (Test-SameGeneration $expectedIdentity $immediate)) {
         Write-TransitionOnly $gwPort $state ("generation_changed_before_dispatch|{0}|{1}" -f $expectedIdentity.generation, $immediate.generation) ("restart {0} REFUSED: PID/generation changed before dispatch" -f $gwPort)
-        $state.pending = $false
+        $state.pending = $false; $state.recovery_attempted = $false
         [void](Save-SupervisorState $gwPort $state)
         continue
       }
@@ -569,11 +609,13 @@ foreach ($gwPort in 8088, 8090) {
       } else {
         $launchCommand = $quote + $launcher + $quote
       }
-      $spawn = Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", $launchCommand) -WindowStyle Hidden -PassThru
+      $spawn = Start-Process -FilePath "cmd.exe" -ArgumentList @("/d", "/s", "/c", ($quote + $launchCommand + $quote)) -WindowStyle Hidden -PassThru -ErrorAction Stop
       Write-TransitionOnly $gwPort $state ("dispatched|{0}" -f $state.generation_before) ("restart {0} dispatched launcher_pid={1} pid_before={2} generation={3}" -f $gwPort, $spawn.Id, $pidBefore, $state.generation_before)
       [void](Save-SupervisorState $gwPort $state)
     } catch {
-      Write-TransitionOnly $gwPort $state ("dispatch_failed|{0}" -f $state.generation_before) ("restart {0} FAILED: {1}" -f $gwPort, $_.Exception.Message)
+      $state.pending = $false; $state.recovery_attempted = $false
+      $state.state = "dispatch_failed"; $state.cooldown_until_utc = $nowUtc.AddSeconds(60).ToString("o")
+      Write-TransitionOnly $gwPort $state ("dispatch_failed|{0}" -f $state.generation_before)
       [void](Save-SupervisorState $gwPort $state)
     }
   }
@@ -581,6 +623,6 @@ foreach ($gwPort in 8088, 8090) {
 
 # Bounded log: never let this audit file grow without limit.
 try {
-  $lines = @(Get-Content -LiteralPath $Log -ErrorAction SilentlyContinue)
+  $lines = @(Get-Content -LiteralPath $Log -Tail 1201 -Encoding utf8 -ErrorAction SilentlyContinue)
   if ($lines.Count -gt 1200) { $lines[($lines.Count - 800)..($lines.Count - 1)] | Set-Content -LiteralPath $Log -Encoding utf8 }
 } catch { }

@@ -135,30 +135,38 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 def _ids(values: Iterable[int] | None) -> list[int]:
     return sorted({int(value) for value in (values or ())})
 
-def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | None = None, point_ids: Iterable[int] | None = None, *, actor: str, reason: str) -> dict[str, int]:
+def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | None = None, point_ids: Iterable[int] | None = None, *, actor: str, reason: str, chunk_ids: Iterable[int] | None = None, stamp: str | None = None, affected: dict[str, list[int]] | None = None) -> dict[str, int]:
+    import json
+
     raw_ids = _ids(raw_turn_ids)
     points = set(_ids(point_ids))
     if raw_ids:
-        ph = ",".join("?" for _ in raw_ids)
-        points.update(int(row[0]) for row in conn.execute(f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({ph})", raw_ids))
+        ph = "SELECT value FROM json_each(?)"
+        points.update(int(row[0]) for row in conn.execute(f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({ph})", [json.dumps(raw_ids)]))
     point_list = sorted(points)
-    chunks = []
+    chunks = set(_ids(chunk_ids))
     if raw_ids:
-        ph = ",".join("?" for _ in raw_ids)
-        chunks = [int(row[0]) for row in conn.execute(f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({ph})", raw_ids)]
-    elif point_list:
-        ph = ",".join("?" for _ in point_list)
-        chunks = [int(row[0]) for row in conn.execute(f"SELECT id FROM rag_chunks WHERE point_id IN ({ph})", point_list)]
-    now = datetime.now(timezone.utc).isoformat()
+        ph = "SELECT value FROM json_each(?)"
+        chunks.update(int(row[0]) for row in conn.execute(f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({ph})", [json.dumps(raw_ids)]))
+    if point_list:
+        ph = "SELECT value FROM json_each(?)"
+        chunks.update(int(row[0]) for row in conn.execute(f"SELECT id FROM rag_chunks WHERE point_id IN ({ph})", [json.dumps(point_list)]))
+    chunks = sorted(chunks)
+    now = stamp or datetime.now(timezone.utc).isoformat()
     counts = {}
     def tombstone(table, where, params):
-        cur = conn.execute(f"UPDATE {table} SET deleted_at=?, deleted_by=?, deleted_reason=? WHERE deleted_at IS NULL AND {where}", [now, actor, reason, *params])
-        counts[table] = max(0, int(cur.rowcount or 0))
+        changed = conn.execute(
+            f"UPDATE {table} SET deleted_at=?, deleted_by=?, deleted_reason=? "
+            f"WHERE deleted_at IS NULL AND ({where}) RETURNING id",
+            [now, actor, reason, *params]).fetchall()
+        counts[table] = len(changed)
+        if affected is not None and changed:
+            affected.setdefault(table, []).extend(int(row[0]) for row in changed)
     if raw_ids:
-        ph = ",".join("?" for _ in raw_ids); tombstone("raw_turns", f"id IN ({ph})", raw_ids)
+        ph = "SELECT value FROM json_each(?)"; tombstone("raw_turns", f"id IN ({ph})", [json.dumps(raw_ids)])
     if point_list:
-        ph = ",".join("?" for _ in point_list)
-        tombstone("distilled_points", f"id IN ({ph})", point_list)
+        ph = "SELECT value FROM json_each(?)"
+        tombstone("distilled_points", f"id IN ({ph})", [json.dumps(point_list)])
         # rag_indexed drift guard: when we tombstone a distilled_point, reset its
         # rag_indexed flag in the SAME transaction. The coverage gate
         # (clm_distill_rag_coverage.py) treats `rag_indexed=1 + live dp + no live
@@ -170,26 +178,41 @@ def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | 
         # re-set to 1 only after a fresh chunk is written.
         conn.execute(
             f"UPDATE distilled_points SET rag_indexed=0 WHERE id IN ({ph}) AND rag_indexed != 0",
-            point_list,
+            [json.dumps(point_list)],
         )
     if chunks:
-        ph = ",".join("?" for _ in chunks)
-        tombstone("rag_chunks", f"id IN ({ph})", chunks)
-        for table in ("vector_chunks", "vector_chunks_v2"):
-            table_cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
-            if raw_ids and "raw_turn_id" in table_cols:
-                raw_ph = ",".join("?" for _ in raw_ids)
-                if "chunk_id" in table_cols:
-                    tombstone(table, f"chunk_id IN ({ph}) OR raw_turn_id IN ({raw_ph})", [*chunks, *raw_ids])
-                else:
-                    tombstone(table, f"raw_turn_id IN ({raw_ph})", raw_ids)
-            elif "chunk_id" in table_cols:
-                tombstone(table, f"chunk_id IN ({ph})", chunks)
-        tombstone("vector_chunks_semantic", f"chunk_id IN ({ph})", chunks)
-        try: conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN ({ph})", chunks)
-        except sqlite3.OperationalError: pass
+        ph = "SELECT value FROM json_each(?)"
+        tombstone("rag_chunks", f"id IN ({ph})", [json.dumps(chunks)])
+        # Chunk-only deletion leaves its point live: clear the flag only when
+        # no other live chunk remains for that point.
+        conn.execute(
+            "UPDATE distilled_points SET rag_indexed=0 WHERE deleted_at IS NULL"
+            f" AND id IN (SELECT point_id FROM rag_chunks WHERE id IN ({ph}))"
+            " AND NOT EXISTS(SELECT 1 FROM rag_chunks c WHERE c.point_id=distilled_points.id AND c.deleted_at IS NULL)",
+            [json.dumps(chunks)],
+        )
+    for table in ("vector_chunks", "vector_chunks_v2"):
+        table_cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "deleted_at" not in table_cols:
+            continue
+        clauses, values = [], []
+        if raw_ids and "raw_turn_id" in table_cols:
+            clauses.append("raw_turn_id IN (" + "SELECT value FROM json_each(?)" + ")")
+            values.append(json.dumps(raw_ids))
+        if chunks and "chunk_id" in table_cols:
+            clauses.append("chunk_id IN (" + "SELECT value FROM json_each(?)" + ")")
+            values.append(json.dumps(chunks))
+        if clauses:
+            tombstone(table, " OR ".join(clauses), values)
+    if chunks:
+        ph = "SELECT value FROM json_each(?)"
+        tombstone("vector_chunks_semantic", f"chunk_id IN ({ph})", [json.dumps(chunks)])
+        try: conn.execute(f"DELETE FROM rag_chunks_fts WHERE rowid IN ({ph})", [json.dumps(chunks)])
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
     if raw_ids:
-        ph = ",".join("?" for _ in raw_ids); conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({ph})", raw_ids)
+        ph = "SELECT value FROM json_each(?)"; conn.execute(f"DELETE FROM zone_index WHERE raw_turn_id IN ({ph})", [json.dumps(raw_ids)])
     counts["total"] = sum(counts.values())
     if int(counts.get("total") or 0) > 0:
         try:

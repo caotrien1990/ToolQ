@@ -1,16 +1,47 @@
-# clm_folder_watcher_runner.ps1 — scheduled task runner for folder watcher
+# clm_folder_watcher_runner.ps1 - scheduled task runner for folder watcher
 # Runs every 10 min via Windows Task Scheduler "ClaudeMemLibrarianFolderWatch"
 $ErrorActionPreference = "Stop"
 $BIN = Split-Path -Parent $MyInvocation.MyCommand.Definition
-$PY = "D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\8. ToolA\project-orchestrator\venv312\Scripts\python.exe"
-$DB = "D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ\librarian.db"
-$LOG = "$BIN\clm_folder_watcher.log"
+$PY = "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\8. ToolA\\project-orchestrator\\venv312\\Scripts\\python.exe"
+$DB = "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db"
+$LOG = "$BIN\\clm_folder_watcher.log"
+
+# Fix-H 2026-08-20: GHI LOG KHONG DUOC PHEP GIET WATCHER.
+# Su co that: tu 09:38 den 11:30 (2 tieng, 11 lan schedule) watcher KHONG chay lan
+# nao. Log chi co '[09:38:02] folder_watcher start' roi im. Nguyen nhan: mot tien
+# trinh khac dang DOC clm_folder_watcher.log (access=Read, share=ReadWrite - do
+# duoc bang [System.IO.File]::Open). Add-Content lai mo voi share hep hon nen nem
+# IOException 'being used by another process'; dong Add-Content dau tien nam NGOAI
+# try/catch va $ErrorActionPreference='Stop' nen ca runner chet TRUOC KHI goi
+# clm_folder_watcher.py. Ket qua: khong ingest, khong hard_purge, khong mot dong
+# loi nao de lan ra. Nay: Write-Log mo FileStream voi FileShare::ReadWrite (chung
+# song voi reader), retry 5 lan, va MOI that bai deu bi nuot - log la phu, watcher
+# moi la chinh.
+function Write-Log([string]$Text) {
+    if ($null -eq $Text) { return }
+    for ($i = 0; $i -lt 5; $i++) {
+        try {
+            $fs = New-Object System.IO.FileStream($LOG, [System.IO.FileMode]::Append,
+                                                  [System.IO.FileAccess]::Write,
+                                                  [System.IO.FileShare]::ReadWrite)
+            try {
+                $sw = New-Object System.IO.StreamWriter($fs, [System.Text.Encoding]::UTF8)
+                try { $sw.WriteLine($Text) } finally { $sw.Flush(); $sw.Dispose() }
+            } finally { $fs.Dispose() }
+            return
+        } catch {
+            Start-Sleep -Milliseconds (200 * ($i + 1))
+        }
+    }
+}
+
 $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-Add-Content -Path $LOG -Value "[$ts] folder_watcher start"
+Write-Log "[$ts] folder_watcher start"
+# Watcher chay trong try RIENG: loi ghi log o tren khong con lan xuong day nua.
 try {
-    $output = & $PY "$BIN\clm_folder_watcher.py" --db "$DB" 2>&1
-    Add-Content -Path $LOG -Value $output
-    Add-Content -Path $LOG -Value "[$ts] folder_watcher done OK"
+    $output = & $PY "$BIN\\clm_folder_watcher.py" --db "$DB" 2>&1
+    Write-Log ($output | Out-String)
+    Write-Log "[$ts] folder_watcher done OK"
 } catch {
-    Add-Content -Path $LOG -Value "[$ts] folder_watcher ERROR: $_"
+    Write-Log "[$ts] folder_watcher ERROR: $_"
 }

@@ -9,7 +9,6 @@ distilled_points, then mirrors those points into an FTS5-backed rag_chunks index
 
 from __future__ import annotations
 
-import io
 import argparse
 import json
 import math
@@ -50,7 +49,7 @@ def _force_utf8_stdout() -> None:
     except Exception:
         return
     try:
-        sys.stdout = io.TextIOWrapper(out.buffer, encoding="utf-8", errors="replace")
+        out.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
@@ -82,7 +81,7 @@ except (TypeError, ValueError):
 # Do tren mau that: duong Windows 7->2 manh, POSIX 4->2, va 0 regression tren
 # 'Version 2. Ban ke tiep.' / 'Buoc 1. Buoc 2.' / 'Gia 10.5 USD.' (so thu tu va
 # so thap phan van tach dung, vi guard chi an khi co dau phan cach duong dan).
-SENTENCE_SPLIT_RE = re.compile(r"(?<![\\/]\d\.)(?<![\\/]\d\d\.)(?<=[.!?;ã€‚ï¼Žï¼ï¼Ÿï¼›â€¦])\s+")
+SENTENCE_SPLIT_RE = re.compile(r"(?<![\\/]\d\.)(?<![\\/]\d\d\.)(?<=[.!?;\u3002\uff0e\uff01\uff1f\uff1b\u2026])\s+")
 
 # STT-44: align distill's FTS query tokenizer EXACTLY with the API's fts_query /
 # important_query_terms charset (clm_librarian_api: r"[\w./:+@#%\\-]+") so a query
@@ -552,7 +551,7 @@ _NOISE_CODE_KEYWORDS = frozenset({
     "for", "while", "async", "await", "true", "false", "null", "none",
 })
 # fence markdown / duong ke bang / duong ngang
-_NOISE_FENCE_RE = re.compile(r"^(```|~~~|\|[\s\-:|]*\||[-=_*]{3,})$")
+_NOISE_FENCE_RE = re.compile(r"^(`{3,}[^`]*|~{3,}[^~]*|\|[\s\-:|]*\||[-=_*]{3,})$")
 # cap khoa-gia tri JSON tro: '"turn_index": 101,'  '"writer": "claude",'
 _NOISE_JSON_KV_RE = re.compile(r'^"[\w.\-]+"\s*:\s*.{0,40}?,?$')
 # gan gia tri rong: 'detail = ""'  'items = []'  'count = 0'
@@ -601,22 +600,16 @@ def candidate_lines(response: str) -> list[str]:
     for raw_line in response.splitlines():
         if raw_line.strip() == "---":
             continue  # stray frontmatter fence (inline skill blocks in session content)
-        # Fix-AAG (f): lstrip cho tien to, KHONG strip hai dau. strip() cat
-        # chu so o CA hai dau nen so o cuoi dong bi xoa - do tren 2826
-        # raw_turn that: 4024/50877 point (7.9%) mat chu so cuoi, gom dung
-        # loai chi tiet Anh can: "- Hotline tu van: 0899 099 799" thanh
-        # "Hotline tu van:", "CMYK : C.97 M.81 Y.0 K.51" thanh "... K",
-        # "Web : #052460" thanh "Web : #". Y dinh ban dau chi la bo bullet /
-        # so thu tu o DAU dong ("1. ", "- ", "* ", "[2] ") nen tien to dung
-        # lstrip, con duoi dong chi cat khoang trang.
-        line = raw_line.lstrip(" \t-*0123456789.)[]").rstrip(" \t")
+        # Remove only complete list markers; dates, ports, signs and [A] are data.
+        line = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|\[\d+\]\s+)", "", raw_line).strip()
         line = clean_space(line)
         if 1 <= len(line) <= MAX_POINT_CHARS and not is_structural_noise(line):
             lines.append(line)
     if lines:
         return lines
 
-    sentences = SENTENCE_SPLIT_RE.split(clean_space(response))
+    prose = "\n".join(line for line in response.splitlines() if not is_structural_noise(line))
+    sentences = SENTENCE_SPLIT_RE.split(clean_space(prose))
     return [
         sentence
         for sentence in sentences
@@ -702,7 +695,9 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
     # da vao ca rag_chunks lan rag_chunks_fts. Mot point khong co noi dung thi
     # khong tra loi duoc truy van nao; bo qua turn nay.
     if not points:
-        line = compact(body or turn.assistant_response or turn.user_prompt, MAX_POINT_CHARS)
+        fallback = _strip_frontmatter(body or turn.assistant_response or turn.user_prompt)
+        prose = "\n".join(line for line in fallback.splitlines() if not is_structural_noise(line))
+        line = compact(prose, MAX_POINT_CHARS)
         if line.strip():
             points.append(
                 Point(
@@ -745,7 +740,10 @@ def _reuse_existing_point(
 
 
 def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int | None:
-    verify_status = "ok" if point.confidence >= 0.58 else "suspect"
+    # RC-C 2026-09-03: never stamp verify_status=ok on heuristic confidence.
+    # Schema default is pending; Qwen later promotes to ok. Confidence still
+    # distinguishes low-score rows as suspect.
+    verify_status = "suspect" if point.confidence < 0.58 else "pending"
     tags_json = json.dumps(point.tags, ensure_ascii=False)
     session_ids = json.dumps([turn.session_id], ensure_ascii=False)
     mood = "angry" if "mood:angry" in point.tags else "neutral"
@@ -967,10 +965,15 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
         ).fetchone()
     if not status:
         return False
-    if qwen_gate:
-        if status[1] in {"rejected", "quarantine"}:
-            return False
-    elif status[0] != "ok":
+    verify_status = status[0]
+    qwen_status = status[1] if qwen_gate else None
+    if verify_status in {"rejected", "quarantine"} or qwen_status in {"rejected", "quarantine"}:
+        return False
+    # Pending/suspect are accepted for later verification on either schema.
+    # A true return means no transient failure; it does not promise an index write.
+    if verify_status in {"pending", "suspect"}:
+        return True
+    if verify_status != "ok":
         return False
     try:
         chunk_text = build_chunk_text(turn, point)
@@ -1043,9 +1046,11 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
         "chunks_indexed": 0,
         "skipped": 0,
         "retryable_turns": 0,
+        "points_deferred": 0,
+        "points_rejected": 0,
     }
-    # A raw turn may become distilled only when its complete extracted point set
-    # and every corresponding live rag chunk commit together.
+    qwen_gate = has_qwen_gate_columns(conn)
+    # Commit each complete turn together with its lifecycle status.
     for turn in raw_turns:
         is_dump, dump_reason = _turn_is_code_dump(turn)
         if is_dump:
@@ -1057,6 +1062,7 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                     (turn.id,),
                 )
                 _record_code_dump_skip(conn, turn, dump_reason)
+                conn.commit()
             continue
 
         points = distill_turn(turn, args.max_points_per_turn)
@@ -1067,16 +1073,20 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                     "UPDATE raw_turns SET status = 'skipped' WHERE id = ?",
                     (turn.id,),
                 )
+                conn.commit()
             continue
         if args.dry_run:
             stats["points_created"] += len(points)
-            stats["chunks_indexed"] += len(points)
+            stats["points_deferred"] += len(points)
             continue
 
         savepoint = "distill_turn_%d" % int(turn.id)
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         conn.execute("SAVEPOINT %s" % savepoint)
         created = 0
         indexed = 0
+        rejected = 0
         transient_fail = False
         permanent_skip = 0
         try:
@@ -1099,11 +1109,24 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                     permanent_skip += 1
                     continue
                 point_id = insert_point(conn, turn, point)
-                if point_id is None or not index_chunk(conn, turn, point_id, point):
+                if point_id is None:
+                    transient_fail = True
+                    break
+                if not index_chunk(conn, turn, point_id, point):
+                    columns = "verify_status, qwen_verify_status" if qwen_gate else "verify_status"
+                    status = conn.execute(
+                        "SELECT " + columns + " FROM distilled_points WHERE id=?",
+                        (point_id,),
+                    ).fetchone()
+                    if status and any(s in {"rejected", "quarantine"} for s in status):
+                        rejected += 1
+                        continue
                     transient_fail = True
                     break
                 created += 1
-                indexed += 1
+                indexed += int(bool(conn.execute(
+                    "SELECT rag_indexed FROM distilled_points WHERE id=?", (point_id,)
+                ).fetchone()[0]))
             if transient_fail:
                 conn.execute("ROLLBACK TO %s" % savepoint)
             conn.execute("RELEASE %s" % savepoint)
@@ -1120,9 +1143,11 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                 "UPDATE raw_turns SET status = 'captured' WHERE id = ?",
                 (turn.id,),
             )
-        elif created and indexed == created:
+        elif created:
             stats["points_created"] += created
             stats["chunks_indexed"] += indexed
+            stats["points_deferred"] += created - indexed
+            stats["points_rejected"] += rejected
             if permanent_skip:
                 stats["points_unindexable"] = (
                     stats.get("points_unindexable", 0) + permanent_skip
@@ -1132,8 +1157,13 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                 "UPDATE raw_turns SET status = 'distilled' WHERE id = ?",
                 (turn.id,),
             )
+        elif rejected and not permanent_skip:
+            stats["skipped"] += 1
+            stats["points_rejected"] += rejected
+            conn.execute("UPDATE raw_turns SET status='skipped' WHERE id=?", (turn.id,))
         else:
-            # MOI point deu hong vinh vien -> status terminal, khong retry nua.
+            stats["points_rejected"] += rejected
+            # Every point is permanently rejected/unindexable; do not retry.
             stats["skipped"] += 1
             stats["points_unindexable"] = (
                 stats.get("points_unindexable", 0) + permanent_skip
@@ -1144,6 +1174,7 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                 (turn.id,),
             )
             _record_unindexable_skip(conn, turn, permanent_skip)
+        conn.commit()
 
     if not args.dry_run:
         conn.commit()
@@ -1194,6 +1225,11 @@ def search(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, o
         FROM rag_chunks_fts
         JOIN rag_chunks r ON r.id = rag_chunks_fts.rowid
         WHERE rag_chunks_fts MATCH ?
+          AND COALESCE(r.deleted_at, '') = ''
+          AND NOT EXISTS (SELECT 1 FROM raw_turns rt WHERE rt.id=r.raw_turn_id
+                          AND COALESCE(rt.deleted_at, '') <> '')
+          AND NOT EXISTS (SELECT 1 FROM distilled_points dp WHERE dp.id=r.point_id
+                          AND COALESCE(dp.deleted_at, '') <> '')
         ORDER BY rank
         LIMIT ?
         """,
@@ -1244,15 +1280,17 @@ def main() -> int:
             print(json.dumps({"ok": True, "skipped_overlap": True,
                               "runner": "distill", "busy": _busy}))
             return 0
-    conn = sqlite3.connect(str(args.db), timeout=30)
-    # F021/F026: standardized writer settings
-    conn.execute("PRAGMA busy_timeout=30000")
-    # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
-    # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    init_db(conn)
+    readonly = bool(args.search or args.dry_run)
+    target = args.db.resolve().as_uri() + "?mode=ro" if readonly else str(args.db)
+    conn = sqlite3.connect(target, uri=readonly, timeout=1.5 if readonly else 30)
     try:
+        if readonly:
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            init_db(conn)
         if args.search:
             result = {"db": str(args.db), "query": args.search, "results": search(conn, args.search, args.search_limit)}
         else:
@@ -1260,12 +1298,11 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     finally:
-        # F021 (Cozo verify 11-07): passive auto-checkpoint loses to concurrent
-        # readers -> WAL regrew to 150MB. TRUNCATE once per scheduled run.
-        try:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass
+        if not readonly:
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.OperationalError:
+                pass
         conn.close()
 
 

@@ -54,8 +54,12 @@ _GATEKEEPER_CIRCUIT_LOCK = threading.Lock()
 _GATEKEEPER_CIRCUIT_FAILURES = 0
 _GATEKEEPER_CIRCUIT_OPENED_UNTIL = 0.0
 _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = False
-if not str(getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "").startswith("utf8"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+_GATEKEEPER_CIRCUIT_GENERATION = 0
+try:
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+except (OSError, ValueError):
+    pass
 
 
 from clm_lib.config import (
@@ -365,46 +369,57 @@ def split_query_chunks(text: str, limit: int = MAX_QUERY_CHARS) -> list[str]:
 def load_settings() -> dict[str, Any]:
     settings_path = HOME / "settings.json"
     try:
-        return json.loads(settings_path.read_text(encoding="utf-8"))
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        return settings if isinstance(settings, dict) else {}
     except Exception:
         return {}
 
 
-def _gatekeeper_circuit_enter() -> tuple[bool, str]:
-    global _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+def _gatekeeper_circuit_enter(threshold: int | None = None) -> tuple[bool, str, int]:
+    global _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+    threshold = threshold or _gatekeeper_breaker_threshold()
     now = time.monotonic()
     with _GATEKEEPER_CIRCUIT_LOCK:
+        generation = _GATEKEEPER_CIRCUIT_GENERATION
         if now < _GATEKEEPER_CIRCUIT_OPENED_UNTIL:
-            return False, "gatekeeper_circuit_open"
-        if _GATEKEEPER_CIRCUIT_FAILURES >= GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD:
-            if not _GATEKEEPER_CIRCUIT_OPENED_UNTIL:
-                return False, "gatekeeper_circuit_open"
-            if _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT:
-                return False, "gatekeeper_circuit_half_open"
+            return False, "gatekeeper_circuit_open", generation
+        # An existing probe remains exclusive even if env raises the threshold.
+        if _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT:
+            return False, "gatekeeper_circuit_half_open", generation
+        if _GATEKEEPER_CIRCUIT_OPENED_UNTIL or _GATEKEEPER_CIRCUIT_FAILURES >= threshold:
             _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = True
-            return True, "half_open_probe"
-        return True, "closed"
+            return True, "half_open_probe", generation
+        return True, "closed", generation
 
 
-def _gatekeeper_circuit_succeed() -> None:
-    global _GATEKEEPER_CIRCUIT_FAILURES, _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+def _gatekeeper_circuit_succeed(generation: int) -> None:
+    global _GATEKEEPER_CIRCUIT_FAILURES, _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT, _GATEKEEPER_CIRCUIT_GENERATION
     with _GATEKEEPER_CIRCUIT_LOCK:
+        if generation != _GATEKEEPER_CIRCUIT_GENERATION:
+            return
+        if _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT:
+            _GATEKEEPER_CIRCUIT_GENERATION += 1
         _GATEKEEPER_CIRCUIT_FAILURES = 0
         _GATEKEEPER_CIRCUIT_OPENED_UNTIL = 0.0
         _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = False
 
 
-def _gatekeeper_circuit_fail() -> None:
-    global _GATEKEEPER_CIRCUIT_FAILURES, _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
+def _gatekeeper_circuit_fail(generation: int, threshold: int, open_sec: float) -> None:
+    global _GATEKEEPER_CIRCUIT_FAILURES, _GATEKEEPER_CIRCUIT_OPENED_UNTIL, _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT, _GATEKEEPER_CIRCUIT_GENERATION
     with _GATEKEEPER_CIRCUIT_LOCK:
+        if generation != _GATEKEEPER_CIRCUIT_GENERATION:
+            return
+        was_probe = _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT
         _GATEKEEPER_CIRCUIT_FAILURES += 1
         _GATEKEEPER_CIRCUIT_PROBE_IN_FLIGHT = False
-        if _GATEKEEPER_CIRCUIT_FAILURES >= GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD:
-            _GATEKEEPER_CIRCUIT_OPENED_UNTIL = time.monotonic() + GATEKEEPER_CIRCUIT_OPEN_SEC
+        if was_probe or _GATEKEEPER_CIRCUIT_FAILURES >= threshold:
+            _GATEKEEPER_CIRCUIT_OPENED_UNTIL = time.monotonic() + open_sec
+            _GATEKEEPER_CIRCUIT_GENERATION += 1
 
 
 def _gatekeeper_timeout_s() -> float:
-    return max(0.1, _env_float("CLM_LIBRARIAN_GATEKEEPER_TIMEOUT_SEC", GATEKEEPER_TIMEOUT_SEC))
+    value = _env_float("CLM_LIBRARIAN_GATEKEEPER_TIMEOUT_SEC", GATEKEEPER_TIMEOUT_SEC)
+    return min(120.0, max(0.1, value)) if math.isfinite(value) else GATEKEEPER_TIMEOUT_SEC
 
 
 def _gatekeeper_breaker_threshold() -> int:
@@ -415,10 +430,12 @@ def _gatekeeper_breaker_threshold() -> int:
 
 
 def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
-    global GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD, GATEKEEPER_CIRCUIT_OPEN_SEC
-    GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD = _gatekeeper_breaker_threshold()
-    GATEKEEPER_CIRCUIT_OPEN_SEC = max(0.1, _env_float("CLM_LIBRARIAN_GATEKEEPER_CIRCUIT_OPEN_SEC", 30.0))
+    threshold = _gatekeeper_breaker_threshold()
+    open_sec = _env_float("CLM_LIBRARIAN_GATEKEEPER_CIRCUIT_OPEN_SEC", GATEKEEPER_CIRCUIT_OPEN_SEC)
+    open_sec = min(3600.0, max(0.1, open_sec)) if math.isfinite(open_sec) else GATEKEEPER_CIRCUIT_OPEN_SEC
     settings = load_settings()
+    if not isinstance(settings, dict):
+        settings = {}
     api_key = (
         os.environ.get("CLM_LIBRARIAN_GATEKEEPER_API_KEY")
         or os.environ.get("CLM_LIBRARIAN_OPENROUTER_API_KEY")
@@ -434,59 +451,76 @@ def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
     if not api_key:
         return {"available": False, "mode": "fallback", "decision": "", "reason": "missing_openrouter_api_key"}
 
-    task_text = clean_space(gate_text)[:GATEKEEPER_MAX_CHARS]
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are the local clau-mem librarian gatekeeper. "
-                    "Decide whether the user/agent action needs searching old memory, sessions, logs, files, history, "
-                    "project rules, council context, prior decisions, or any local/external data before answering. "
-                    "Return ONLY compact JSON with keys: decision ('search' or 'no'), query, reason. "
-                    "Use 'search' for Vietnamese or English requests like find/tim/kiem/tra cuu/xem/doc/list/check latest session/response/history/rule/context. "
-                    "Use 'no' for simple greetings, pure generation, or tasks answerable without prior data."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Action/prompt:\n{task_text}\n\nDefault query:\n{clean_space(memory_query)[:1000]}",
-            },
-        ],
-        "temperature": 0,
-        "max_tokens": 120,
-        "response_format": {"type": "json_object"},
-    }
-    _gk_base = os.environ.get("CLM_LIBRARIAN_GATEKEEPER_API_BASE", "").strip().rstrip("/")
-    _gk_url = (_gk_base + ("/chat/completions" if _gk_base.endswith("/v1") else "/v1/chat/completions")) if _gk_base else "https://openrouter.ai/api/v1/chat/completions"
-    req = urlrequest.Request(
-        _gk_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": settings.get("CLAUDE_MEM_OPENROUTER_SITE_URL") or "http://127.0.0.1:8082",
-            "X-Title": settings.get("CLAUDE_MEM_OPENROUTER_APP_NAME") or "claude-mem",
-        },
-        method="POST",
-    )
-    allowed, circuit_state = _gatekeeper_circuit_enter()
+    allowed, circuit_state, generation = _gatekeeper_circuit_enter(threshold)
     if not allowed:
         return {"available": False, "mode": "fallback", "decision": "", "reason": circuit_state}
+    transport_ok = False
+    settled = False
     try:
+        task_text = clean_space(gate_text)[:GATEKEEPER_MAX_CHARS]
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the local clau-mem librarian gatekeeper. "
+                        "Decide whether the user/agent action needs searching old memory, sessions, logs, files, history, "
+                        "project rules, council context, prior decisions, or any local/external data before answering. "
+                        "Return ONLY compact JSON with keys: decision ('search' or 'no'), query, reason. "
+                        "Use 'search' for Vietnamese or English requests like find/tim/kiem/tra cuu/xem/doc/list/check latest session/response/history/rule/context. "
+                        "Use 'no' for simple greetings, pure generation, or tasks answerable without prior data."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Action/prompt:\n{task_text}\n\nDefault query:\n{clean_space(memory_query)[:1000]}",
+                },
+            ],
+            "temperature": 0,
+            "max_tokens": 256,
+            "response_format": {"type": "json_object"},
+        }
+        _gk_base = os.environ.get("CLM_LIBRARIAN_GATEKEEPER_API_BASE", "").strip().rstrip("/")
+        _gk_url = (_gk_base + ("/chat/completions" if _gk_base.endswith("/v1") else "/v1/chat/completions")) if _gk_base else "https://openrouter.ai/api/v1/chat/completions"
+        req = urlrequest.Request(
+            _gk_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": settings.get("CLAUDE_MEM_OPENROUTER_SITE_URL") or "http://127.0.0.1:8082",
+                "X-Title": settings.get("CLAUDE_MEM_OPENROUTER_APP_NAME") or "claude-mem",
+            },
+            method="POST",
+        )
         with urlrequest.urlopen(req, timeout=_gatekeeper_timeout_s()) as response:
-            data = json.loads(response.read().decode("utf-8", errors="replace"))
-        content = data.get("choices", [{}])[0].get("message", {}).get("content")
+            if getattr(response, "status", 200) != 200:
+                raise OSError("gatekeeper unexpected HTTP status")
+            raw = response.read(1048577)
+            if len(raw) > 1048576:
+                raise ValueError("gatekeeper response exceeds 1 MiB")
+        transport_ok = True
+        data = json.loads(raw.decode("utf-8"))
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("gatekeeper invalid choices")
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ValueError("openrouter_gatekeeper_empty_content")
         parsed = json.loads(content)
+        if not isinstance(parsed, dict) or any(
+            key in parsed and not isinstance(parsed[key], str) for key in ("decision", "query", "reason")
+        ):
+            raise ValueError("gatekeeper invalid decision object")
         decision = clean_space(parsed.get("decision", "")).casefold()
         if decision not in {"search", "no"}:
-            decision = "search" if SEARCH_ACTION_RE.search(gate_text) else "no"
+            raise ValueError("gatekeeper invalid decision")
         query = clean_space(parsed.get("query") or memory_query)[:MAX_QUERY_CHARS]
         reason = clean_space(parsed.get("reason") or "llm_gatekeeper")
-        _gatekeeper_circuit_succeed()
+        _gatekeeper_circuit_succeed(generation)
+        settled = True
         return {
             "available": True,
             "mode": "openrouter",
@@ -495,10 +529,21 @@ def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
             "query": query,
             "reason": reason[:240],
         }
-    except (urlerror.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        _gatekeeper_circuit_fail()
+    except Exception as exc:
+        if isinstance(exc, urlerror.HTTPError):
+            exc.close()
+        # A model formatting failure is not a transport outage.
+        if transport_ok:
+            _gatekeeper_circuit_succeed(generation)
+        else:
+            _gatekeeper_circuit_fail(generation, threshold, open_sec)
+        settled = True
         log_event({"kind": "gatekeeper_error", "mode": "openrouter", "model": model, "circuit_state": circuit_state, "error": str(exc)[:500]})
         return {"available": False, "mode": "fallback", "decision": "", "reason": f"gatekeeper_error: {type(exc).__name__}"}
+    finally:
+        # Cancellation/BaseException must never strand a half-open probe.
+        if not settled:
+            _gatekeeper_circuit_fail(generation, threshold, open_sec)
 
 
 def local_librarian_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
@@ -617,16 +662,17 @@ def ensure_filter_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 def _int_list(values: Any) -> list[int]:
-    out: list[int] = []
     if values is None:
-        return out
-    items = values if isinstance(values, (list, tuple, set)) else [values]
-    for v in items:
-        try:
-            out.append(int(v))
-        except Exception:
-            continue
-    return out
+        return []
+    items = values.split(",") if isinstance(values, str) else values if isinstance(values, (list, tuple, set)) else [values]
+    out: set[int] = set()
+    for value in items:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+            value = int(value.strip())
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 9223372036854775807:
+            raise ValueError("filter selectors must contain positive integer IDs")
+        out.add(value)
+    return sorted(out)
 
 
 def resolve_filter_targets(conn: sqlite3.Connection, body: dict[str, Any]) -> tuple[dict[str, list[int]], list[int], str]:
@@ -638,52 +684,56 @@ def resolve_filter_targets(conn: sqlite3.Connection, body: dict[str, Any]) -> tu
     explicit_chunk_ids.update(_int_list(body.get("id")))
     query = clean_space(body.get("query") or body.get("q") or "")
     if query:
-        like = f"%{query}%"
+        literal = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        like = f"%{literal}%"
         for r in conn.execute(
             "SELECT id FROM raw_turns WHERE deleted_at IS NULL "
-            "AND (user_prompt LIKE ? OR assistant_response LIKE ?)",
+            "AND (user_prompt LIKE ? ESCAPE '!' OR assistant_response LIKE ? ESCAPE '!')",
             (like, like),
         ):
             raw_turn_ids.add(int(r[0]))
         for r in conn.execute(
             "SELECT raw_turn_id FROM rag_chunks WHERE deleted_at IS NULL AND raw_turn_id IS NOT NULL "
-            "AND (subject LIKE ? OR subtopic LIKE ? OR chunk_text LIKE ?)",
+            "AND (subject LIKE ? ESCAPE '!' OR subtopic LIKE ? ESCAPE '!' OR chunk_text LIKE ? ESCAPE '!')",
             (like, like, like),
         ):
             raw_turn_ids.add(int(r[0]))
         for r in conn.execute(
             "SELECT raw_turn_id FROM distilled_points WHERE deleted_at IS NULL AND raw_turn_id IS NOT NULL "
-            "AND (subject LIKE ? OR subtopic LIKE ? OR point LIKE ? OR evidence_snippet LIKE ?)",
+            "AND (subject LIKE ? ESCAPE '!' OR subtopic LIKE ? ESCAPE '!' OR point LIKE ? ESCAPE '!' OR evidence_snippet LIKE ? ESCAPE '!')",
             (like, like, like, like),
         ):
             raw_turn_ids.add(int(r[0]))
 
-    targets: dict[str, set[int]] = {t: set() for t in FILTER_TABLES}
-    if raw_turn_ids:
-        ids = list(raw_turn_ids)
-        ph = ",".join("?" * len(ids))
-        for r in conn.execute(f"SELECT id FROM raw_turns WHERE deleted_at IS NULL AND id IN ({ph})", ids):
-            targets["raw_turns"].add(int(r[0]))
-        for r in conn.execute(f"SELECT id FROM distilled_points WHERE deleted_at IS NULL AND raw_turn_id IN ({ph})", ids):
-            targets["distilled_points"].add(int(r[0]))
-        for r in conn.execute(f"SELECT id FROM rag_chunks WHERE deleted_at IS NULL AND raw_turn_id IN ({ph})", ids):
-            targets["rag_chunks"].add(int(r[0]))
-        for r in conn.execute(f"SELECT id FROM vector_chunks WHERE deleted_at IS NULL AND raw_turn_id IN ({ph})", ids):
-            targets["vector_chunks"].add(int(r[0]))
-    if explicit_chunk_ids:
-        ids = list(explicit_chunk_ids)
-        ph = ",".join("?" * len(ids))
-        for r in conn.execute(f"SELECT id FROM rag_chunks WHERE deleted_at IS NULL AND id IN ({ph})", ids):
-            targets["rag_chunks"].add(int(r[0]))
-        for r in conn.execute(f"SELECT id FROM vector_chunks WHERE deleted_at IS NULL AND chunk_id IN ({ph})", ids):
-            targets["vector_chunks"].add(int(r[0]))
-    # cascade vector_chunks linked by chunk_id to any targeted rag_chunks
-    if targets["rag_chunks"]:
-        ids = list(targets["rag_chunks"])
-        ph = ",".join("?" * len(ids))
-        for r in conn.execute(f"SELECT id FROM vector_chunks WHERE deleted_at IS NULL AND chunk_id IN ({ph})", ids):
-            targets["vector_chunks"].add(int(r[0]))
-
+    # Match the complete soft_delete_subtree lineage, including children of
+    # already tombstoned parents. Preview must cover every table delete touches.
+    tables = ("raw_turns", "distilled_points", "rag_chunks", "vector_chunks",
+              "vector_chunks_v2", "vector_chunks_semantic")
+    targets: dict[str, set[int]] = {t: set() for t in tables}
+    ph = "SELECT value FROM json_each(?)"
+    roots = json.dumps(sorted(raw_turn_ids))
+    point_ids = [int(r[0]) for r in conn.execute(
+        f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({ph})", (roots,))]
+    points = json.dumps(point_ids)
+    chunk_ids = set(explicit_chunk_ids)
+    chunk_ids.update(int(r[0]) for r in conn.execute(
+        f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({ph}) OR point_id IN ({ph})", (roots, points)))
+    chunks = json.dumps(sorted(chunk_ids))
+    for table, ids in (("raw_turns", roots), ("distilled_points", points), ("rag_chunks", chunks)):
+        targets[table].update(int(r[0]) for r in conn.execute(
+            f"SELECT id FROM {table} WHERE deleted_at IS NULL AND id IN ({ph})", (ids,)))
+    for table in tables[3:]:
+        columns = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})")}
+        if "deleted_at" not in columns:
+            continue
+        clauses, values = [], []
+        for column, ids in (("raw_turn_id", roots), ("chunk_id", chunks)):
+            if column in columns:
+                clauses.append(f"{column} IN ({ph})")
+                values.append(ids)
+        if clauses:
+            targets[table].update(int(r[0]) for r in conn.execute(
+                f"SELECT id FROM {table} WHERE deleted_at IS NULL AND (" + " OR ".join(clauses) + ")", values))
     resolved = {t: sorted(v) for t, v in targets.items()}
     return resolved, sorted(raw_turn_ids), query
 
@@ -699,7 +749,6 @@ def filter_preview_field_hint() -> dict[str, str]:
 
 def filter_preview_no_match_hint() -> str:
     return "No match: use raw_turn_id/raw_turn_ids for raw_turn ids; id/chunk_ids target rag_chunks.id."
-
 
 def _preview_samples(conn: sqlite3.Connection, targets: dict[str, list[int]], limit: int) -> list[dict[str, Any]]:
     samples: list[dict[str, Any]] = []
@@ -1828,9 +1877,11 @@ def add_zone_metadata(conn: sqlite3.Connection, hits: list[dict[str, Any]]) -> l
             hit["subzone"] = subzone
     return hits
 def _upsert_zone_index(conn: sqlite3.Connection, raw_turn_id: int, zone: str, subzone: str | None, ingested_at: str) -> None:
-    conn.execute("DELETE FROM zone_index WHERE raw_turn_id=?", (int(raw_turn_id),))
+    # Zone membership is additive; only this composite-key row may change.
     conn.execute(
-        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?)",
+        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
+        "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
         (int(raw_turn_id), zone, subzone, ingested_at),
     )
 
@@ -2090,6 +2141,11 @@ def _walk_allowed_files(
         allowlist = _TEXT_EXT_ALLOWLIST
     if exclude is None:
         exclude = _EXCLUDE_SUFFIXES
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 0:
+        raise ValueError("max_files must be a nonnegative integer")
+    for value in (max_file_mb, max_total_mb):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError("file size budgets must be finite nonnegative numbers")
     max_bytes = int(max_file_mb * 1024 * 1024)
     max_total_bytes = int(max_total_mb * 1024 * 1024)
     accepted: list[Path] = []
@@ -2105,6 +2161,8 @@ def _walk_allowed_files(
             fpath = Path(dirpath) / fname
             if fpath.is_symlink():
                 skipped.append({"path": str(fpath), "error": "symlink skipped", "error_name": "SymlinkSkipped"})
+                continue
+            if not fpath.is_file():
                 continue
             suffix = fpath.suffix.lower()
             if suffix in exclude or suffix not in allowlist:
@@ -2128,7 +2186,7 @@ def _walk_allowed_files(
                 continue
             if len(accepted) >= max_files:
                 skipped.append({"path": str(fpath), "error": "max_files limit reached", "error_name": "MaxFilesReached"})
-                continue
+                return accepted, skipped
             accepted.append(fpath)
             total_bytes += size
     return accepted, skipped
@@ -2145,8 +2203,14 @@ def _chunk_text_for_ingest(
     Otherwise splits into chunks of ~*chunk_chars* chars preferring
     paragraph (double-newline) boundaries.
     """
+    if not isinstance(text, str):
+        raise ValueError("text must be a string")
+    if any(isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in (max_chars, chunk_chars)):
+        raise ValueError("max_chars and chunk_chars must be positive integers")
+    if not text:
+        return []
     if len(text) <= max_chars:
-        lines = text.count("\n") + 1
+        lines = text[:-1].count("\n") + 1
         return [{"content": text, "line_start": 1, "line_end": lines}]
     chunks: list[dict[str, Any]] = []
     pos = 0
@@ -2160,9 +2224,9 @@ def _chunk_text_for_ingest(
         chunk_text = text[pos:end]
         chunk_lines = chunk_text.count("\n")
         line_start = current_line
-        line_end = current_line + chunk_lines
+        line_end = current_line + chunk_text[:-1].count("\n")
         chunks.append({"content": chunk_text, "line_start": line_start, "line_end": line_end})
-        current_line = line_end + 1
+        current_line += chunk_lines
         pos = end
     return chunks
 
@@ -2362,22 +2426,39 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _read_json(self, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any]:
-        # STT-15: if a Content-Type is declared it must be JSON-ish. Absent
-        # header stays lenient (legacy clients), but a wrong type fails clearly.
-        ctype = clean_space(self.headers.get("Content-Type") or "").casefold()
-        if ctype and "json" not in ctype:
+        # Only restore keep-alive once the complete, valid body is consumed.
+        was_closing = getattr(self, "close_connection", True)
+        self.close_connection = True
+        ctype = clean_space(self.headers.get("Content-Type") or "").casefold().split(";", 1)[0].strip()
+        if ctype and not (ctype == "application/json" or (ctype.startswith("application/") and ctype.endswith("+json"))):
             raise UnsupportedMediaTypeError(f"unsupported Content-Type {ctype!r}; expected application/json")
-        length = int(self.headers.get("Content-Length") or "0")
-        # Vision query-time (2026-08-18): /ask passes the larger MAX_ASK_BODY_BYTES
-        # so base64 images fit; every other route keeps the tight 256 KiB text cap.
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("Transfer-Encoding is not supported; send Content-Length")
+        lengths = self.headers.get_all("Content-Length") if hasattr(self.headers, "get_all") else [self.headers.get("Content-Length")]
+        if not lengths or len(lengths) != 1:
+            raise ValueError("exactly one Content-Length is required")
+        length_text = str(lengths[0] or "").strip()
+        if not length_text or not length_text.isascii() or not length_text.isdigit():
+            raise ValueError("Content-Length must be a positive integer")
+        length = int(length_text)
         if length > max_bytes:
             raise PayloadTooLargeError("request body too large")
         if length <= 0:
             raise ValueError("missing JSON body")
         raw = self.rfile.read(length)
-        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        if len(raw) != length:
+            raise ValueError("incomplete request body")
+        def finite_float(value):
+            number = float(value)
+            if not __import__("math").isfinite(number):
+                raise ValueError("JSON numbers must be finite")
+            return number
+        def invalid_constant(value):
+            raise ValueError("invalid JSON numeric constant: " + value)
+        parsed = json.loads(raw.decode("utf-8"), parse_constant=invalid_constant, parse_float=finite_float)
         if not isinstance(parsed, dict):
             raise ValueError(f"JSON body must be an object, got {type(parsed).__name__}")
+        self.close_connection = was_closing
         return parsed
 
     _HOST_ALLOWED = {"127.0.0.1", "localhost", "::1"}
@@ -2647,67 +2728,81 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        if not self._host_ok():
-            self._send(403, {
-                "ok": False,
-                "error": "forbidden host (loopback only)",
-                "error_name": "HOST_NOT_ALLOWED",
-            })
-            return
-        if path in ("/", "/ui", "/ui/v7"):
-            self._serve_ui_v7()
-            return
-        if path in ("/ask_pref", "/api/ask_pref"):
-            self._send(200, handle_ask_pref({}))
-            return
-        if path in ("/zones", "/ui/zones_page"):
-            self._write_response(302, b"", "text/plain; charset=utf-8", {"Location": "/"})
-            return
-        if path == "/ui/zones":
-            self._send(200, handle_ui_zones())
-            return
-        if path == "/ui/watched":
-            self._send(200, handle_ui_watched())
-            return
-        if path == "/health":
-            payload = handle_health()
-            self._send(200 if payload.get("ok") else 503, payload)
-            return
-        if path == "/service_health":
-            self._send(200, self._service_health())
-            return
-        if path == "/help":
-            self._send(200, handle_help())
-            return
-        if path in ("/ingest_status", "/api/ingest_status"):
-            from urllib.parse import parse_qs
-            qs = parse_qs(urlparse(self.path).query)
-            body = {"job_id": (qs.get("job_id", [""])[0]).strip()}
-            self._send(200, handle_ingest_status(body))
-            return
-        if path in ("/zone/list", "/api/zone/list"):
-            self._send(200, handle_zone_list({}))
-            return
-        if path in ("/ops_progress", "/api/ops_progress"):
-            self._send(200, handle_ops_progress({}))
-            return
-        self._send(404, {"ok": False, "error": "not_found"})
+        try:
+            if not self._host_ok():
+                self._send(403, {
+                    "ok": False,
+                    "error": "forbidden host (loopback only)",
+                    "error_name": "HOST_NOT_ALLOWED",
+                })
+                return
+            if path in ("/", "/ui", "/ui/v7"):
+                self._serve_ui_v7()
+                return
+            if path in ("/ask_pref", "/api/ask_pref"):
+                self._send(200, handle_ask_pref({}))
+                return
+            if path in ("/zones", "/ui/zones_page"):
+                self._write_response(302, b"", "text/plain; charset=utf-8", {"Location": "/"})
+                return
+            if path == "/ui/zones":
+                self._send(200, handle_ui_zones())
+                return
+            if path == "/ui/watched":
+                self._send(200, handle_ui_watched())
+                return
+            if path == "/health":
+                payload = handle_health()
+                self._send(200 if payload.get("ok") else 503, payload)
+                return
+            if path == "/service_health":
+                self._send(200, self._service_health())
+                return
+            if path == "/help":
+                self._send(200, handle_help())
+                return
+            if path in ("/ingest_status", "/api/ingest_status"):
+                from urllib.parse import parse_qs
+                qs = parse_qs(urlparse(self.path).query)
+                body = {"job_id": (qs.get("job_id", [""])[0]).strip()}
+                self._send(200, handle_ingest_status(body))
+                return
+            if path in ("/zone/list", "/api/zone/list"):
+                self._send(200, handle_zone_list({}))
+                return
+            if path in ("/ops_progress", "/api/ops_progress"):
+                self._send(200, handle_ops_progress({}))
+                return
+            self._send(404, {"ok": False, "error": "not_found"})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            self.close_connection = True
+            self._log_client_disconnect(exc)
+        except Exception as exc:
+            self.close_connection = True
+            log_event(exception_event("request_error", exc, path=path, method="GET"))
+            self._send(500, {"ok": False, "result": "error", "error": "internal_server_error",
+                             "error_name": type(exc).__name__})
 
     def _ask_stream_local(self, body) -> None:
-        """Ask backend=local qua SSE: stream reasoning+content theo token,
-        idle-watchdog (huủy khi im lặng > CLM_ASK_LOCAL_IDLE_SEC giîy, mặc định 120).
-        urlopen(timeout=idle) đặt socket timeout cho MỔI lần read -> token mới reset đồng hồ."""
+        """Stream local Ask with bounded reads, explicit completion and cleanup."""
         import json as _json
+        import math as _math
         import os as _os
         import socket as _sock
+        import threading as _threading
         import time as _t
+        import urllib.error as _ue
         import urllib.request as _ur
-        from clm_lib.routes_read import ask_prepare
+        from clm_lib.routes_read import ask_prepare, _ASK_MAX_IMAGES
+        from clm_lib.admission import AdmissionRejected, get_pool
+
         prep = ask_prepare(body)
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         def _emit(ev, data):
@@ -2718,119 +2813,178 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return False
 
-        if not prep.get("ok"):
-            _emit("error", {"error_name": prep.get("error_name"), "error": prep.get("error")})
-            _emit("done", {"ok": False})
-            return
-        if prep.get("result") == "no_context":
-            _emit("sources", {"sources": []})
-            _emit("done", {"ok": True, "result": "no_context", "note": prep.get("note")})
-            return
-        _emit("sources", {"sources": prep.get("sources") or []})
-        from clm_lib.admission import AdmissionRejected, get_pool
+        _ticket = None
+        resp = None
+        deadline_timer = None
+        deadline_expired = _threading.Event()
+        error_name = "ASK_STREAM_ERROR"
         try:
+            if not isinstance(prep, dict) or not prep.get("ok"):
+                _emit("error", {"error_name": prep.get("error_name") if isinstance(prep, dict) else "INVALID_PREPARATION",
+                                "error": prep.get("error") if isinstance(prep, dict) else "invalid preparation"})
+                _emit("done", {"ok": False})
+                return
+            if prep.get("result") == "no_context":
+                if _emit("sources", {"sources": []}):
+                    _emit("done", {"ok": True, "result": "no_context", "note": prep.get("note")})
+                return
+            if not _emit("sources", {"sources": prep.get("sources") or []}):
+                return
             _ticket = get_pool().acquire("ask_stream")
-        except AdmissionRejected as _adm:
-            _emit("error", {"error_name": _adm.error_name, "error": str(_adm),
-                            "admission": _adm.as_dict()})
-            _emit("done", {"ok": False, "error_name": _adm.error_name})
-            return
-        try:
             try:
-                idle_sec = int(_os.environ.get("CLM_ASK_LOCAL_IDLE_SEC") or 120)
-            except Exception:
+                idle_sec = min(600, max(1, int(_os.environ.get("CLM_ASK_LOCAL_IDLE_SEC") or 120)))
+            except (TypeError, ValueError):
                 idle_sec = 120
             try:
-                # Thinking model an nhieu token vao reasoning -> noi budget de con cho tra loi.
-                max_tokens = int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)
-            except Exception:
+                max_tokens = min(32768, max(1, int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)))
+            except (TypeError, ValueError):
                 max_tokens = 3072
-            # Build multimodal user content — forward images from body (#2)
-            _image_urls = body.get("images") or []
+
+            def _remaining():
+                remaining = float(_ticket.remaining())
+                if not _math.isfinite(remaining) or remaining <= 0 or deadline_expired.is_set():
+                    raise TimeoutError("ASK_LOCAL_BUDGET_EXCEEDED")
+                return remaining
+
+            # Match the existing /ask image contract, including HTTP(S) URLs.
+            _image_urls = body.get("images") or body.get("image_urls") or []
+            if isinstance(_image_urls, str):
+                _image_urls = [_image_urls]
+            if not isinstance(_image_urls, list):
+                raise ValueError("images must be a list or URL string")
+            _images = [u.strip() for u in _image_urls[:_ASK_MAX_IMAGES] if isinstance(u, str)
+                       and u.strip().startswith(("data:image/", "http://", "https://"))
+                       and (not u.strip().startswith("data:image/") or len(u.strip()) <= 1_500_000)]
             _uc = prep["user_prompt"]
-            if _image_urls:
-                _parts = [{"type": "text", "text": prep["user_prompt"]}]
-                for _k, _u in enumerate(_image_urls, 1):
+            if _images:
+                _parts = [{"type": "text", "text": _uc}]
+                for _k, _u in enumerate(_images, 1):
                     _parts.append({"type": "text", "text": "[anh %d]" % _k})
                     _parts.append({"type": "image_url", "image_url": {"url": _u}})
                 _uc = _parts
             payload = {"model": "qwen-local",
                        "messages": [{"role": "system", "content": prep["sys_prompt"]},
-                                     {"role": "user", "content": _uc}],
+                                    {"role": "user", "content": _uc}],
                        "temperature": 0.3, "max_tokens": max_tokens, "stream": True,
                        "chat_template_kwargs": {"enable_thinking": True}}
             req = _ur.Request("http://127.0.0.1:8088/v1/chat/completions",
-                               data=_json.dumps(payload).encode("utf-8"),
-                               headers={"Content-Type": "application/json"}, method="POST")
+                              data=_json.dumps(payload).encode("utf-8"),
+                              headers={"Content-Type": "application/json"}, method="POST")
             start = _t.perf_counter()
-            answer_chars = 0
-            reason_buf = []
-            try:
-                _idle = min(idle_sec, max(1, int(_ticket.remaining())))
-                resp = _ur.urlopen(req, timeout=_idle)
-            except Exception as exc:
-                _emit("error", {"error_name": "QWEN_UNAVAILABLE",
-                                "error": "%s: %s" % (type(exc).__name__, exc),
-                                "hint": "Qwen :8088 chua chay hoac dang ban - bat GPU mode roi thu lai."})
-                _emit("done", {"ok": False})
-                return
-            try:
-                _timed_out = False
-                while True:
+            error_name = "QWEN_UNAVAILABLE"
+            resp = _ur.urlopen(req, timeout=min(idle_sec, _remaining()))
+            error_name = "ASK_STREAM_ERROR"
+            if getattr(resp, "status", 200) != 200:
+                raise ValueError("upstream returned an unsuccessful HTTP status")
+            upstream_socket = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+            if upstream_socket is not None:
+                # Interrupt a peer trickling bytes without a complete SSE line.
+                # Keep descriptor ownership with resp until the timer is joined.
+                def _expire():
+                    deadline_expired.set()
                     try:
-                        line = resp.readline()
-                    except _sock.timeout:
-                        _timed_out = True
-                        _emit("error", {"error_name": "ASK_LOCAL_IDLE_TIMEOUT",
-                                    "error": "khong co token moi trong %ds - coi nhu treo, da huy." % idle_sec})
-                        break
-                    if not line:
-                        break
-                    s = line.decode("utf-8", "replace").strip()
-                    if not s or not s.startswith("data:"):
-                        continue
-                    data = s[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        obj = _json.loads(data)
-                    except Exception:
-                        continue
-                    delta = ((obj.get("choices") or [{}])[0]).get("delta") or {}
-                    rc = delta.get("reasoning_content")
-                    ct = delta.get("content")
-                    if rc:
-                        reason_buf.append(rc)
-                        if not _emit("reasoning", {"t": rc}):
-                            break
-                    if ct:
-                        answer_chars += len(ct)
-                        if not _emit("answer", {"t": ct}):
-                            break
-            finally:
+                        upstream_socket.shutdown(_sock.SHUT_RDWR)
+                    except OSError:
+                        pass
+                deadline_timer = _threading.Timer(_remaining(), _expire)
+                deadline_timer.daemon = True
+                deadline_timer.start()
+            answer_chars, wire_bytes, output_chars = 0, 0, 0
+            reason_tail = ""
+            completed = False
+            while True:
+                remaining = _remaining()
+                if upstream_socket is not None:
+                    upstream_socket.settimeout(min(idle_sec, remaining))
+                line = resp.readline(262145)
+                _remaining()
+                wire_bytes += len(line)
+                if len(line) > 262144 or wire_bytes > 8 * 1024 * 1024:
+                    raise ValueError("upstream stream exceeds size budget")
+                if not line:
+                    break
+                text = line.decode("utf-8").strip()
+                if not text or not text.startswith("data:"):
+                    continue
+                data = text[5:].strip()
+                if data == "[DONE]":
+                    completed = True
+                    break
+                obj = _json.loads(data)
+                if not isinstance(obj, dict) or obj.get("error"):
+                    raise ValueError("invalid upstream stream object or error")
+                choices = obj.get("choices")
+                if choices == [] and isinstance(obj.get("usage"), dict):
+                    continue
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise ValueError("invalid upstream choices")
+                delta = choices[0].get("delta") or {}
+                if not isinstance(delta, dict):
+                    raise ValueError("invalid upstream delta")
+                rc, ct = delta.get("reasoning_content"), delta.get("content")
+                if any(value is not None and not isinstance(value, str) for value in (rc, ct)):
+                    raise ValueError("upstream tokens must be text")
+                output_chars += len(rc or "") + len(ct or "")
+                if output_chars > 4 * 1024 * 1024:
+                    raise ValueError("upstream output exceeds size budget")
+                if rc:
+                    reason_tail = (reason_tail + rc)[-1500:]
+                    if not _emit("reasoning", {"t": rc}):
+                        return
+                if ct:
+                    answer_chars += len(ct)
+                    if not _emit("answer", {"t": ct}):
+                        return
+                finish = choices[0].get("finish_reason")
+                if finish is not None:
+                    if finish != "stop":
+                        raise ValueError("upstream incomplete finish: " + str(finish)[:80])
+                    completed = True
+                    break
+            if not completed:
+                raise ValueError("upstream ended without completion")
+            _akind = "final"
+            if answer_chars == 0 and reason_tail.strip():
+                fallback = "(model chua chot cau tra loi cuoi - phan suy luan):\n" + reason_tail.strip()
+                if not _emit("answer", {"t": fallback, "answer_kind": "reasoning_fallback"}):
+                    return
+                answer_chars = len(fallback)
+                _akind = "reasoning_fallback"
+            if not answer_chars:
+                raise ValueError("upstream completed without answer")
+            _emit("done", {"ok": True, "result": "answer", "backend": "local",
+                           "model": "qwen-local", "answer_chars": answer_chars, "answer_kind": _akind,
+                           "elapsed_ms": int((_t.perf_counter() - start) * 1000)})
+        except Exception as exc:
+            if isinstance(exc, _ue.HTTPError):
+                exc.close()
+            if isinstance(exc, AdmissionRejected):
+                error_name = exc.error_name
+            elif deadline_expired.is_set():
+                error_name = "ASK_LOCAL_BUDGET_EXCEEDED"
+            elif isinstance(exc, _sock.timeout):
+                error_name = "ASK_LOCAL_BUDGET_EXCEEDED" if deadline_expired.is_set() or str(exc) == "ASK_LOCAL_BUDGET_EXCEEDED" else "ASK_LOCAL_IDLE_TIMEOUT"
+            _emit("error", {"error_name": error_name, "error": str(exc)[:500]})
+            _emit("done", {"ok": False, "result": "error", "error_name": error_name})
+        finally:
+            if deadline_timer is not None:
+                deadline_timer.cancel()
+                deadline_timer.join(1)
+            if resp is not None:
                 try:
                     resp.close()
                 except Exception:
                     pass
-            _akind = "final"
-            if answer_chars == 0 and reason_buf:
-                _rc = "".join(reason_buf).strip()
-                if _rc:
-                    _fb = "(model chua chot cau tra loi cuoi - phan suy luan):\n" + _rc[-1500:]
-                    _emit("answer", {"t": _fb, "answer_kind": "reasoning_fallback"})
-                    answer_chars = len(_fb)
-                    _akind = "reasoning_fallback"
-            # done.ok=False when timeout or error (#3)
-            _emit("done", {"ok": not _timed_out, "result": "answer", "backend": "local",
-                           "model": "qwen-local", "answer_chars": answer_chars,
-                           "answer_kind": _akind,
-                           "elapsed_ms": int((_t.perf_counter() - start) * 1000)})
-        finally:
-            _ticket.release()
+            if _ticket is not None:
+                try:
+                    _ticket.release()
+                except Exception:
+                    pass
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         if not self._host_ok():
+            self.close_connection = True
             self._send(403, {"ok": False, "error": "forbidden host (loopback only)",
                              "error_name": "HOST_NOT_ALLOWED"})
             return
@@ -2971,7 +3125,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_qjobs_run_qnight(body))
                 return
             if path in ("/qjobs/pause", "/api/qjobs/pause"):
-                self._send(200, handle_qjobs_pause(body))
+                out = handle_qjobs_pause(body)
+                status = 400 if (isinstance(out, dict) and not out.get("ok")
+                                 and out.get("error_name") in {"SOURCE_REQUIRED", "SOURCE_NOT_ALLOWED"}) else 200
+                self._send(status, out)
                 return
             if path in ("/qjobs/resume", "/api/qjobs/resume"):
                 self._send(200, handle_qjobs_resume(body))
@@ -3021,7 +3178,7 @@ class Handler(BaseHTTPRequestHandler):
             elif isinstance(exc, UnsupportedMediaTypeError):
                 status = 415
                 public_error = str(exc)
-            elif isinstance(exc, (ValueError, KeyError, TypeError)):
+            elif isinstance(exc, ValueError):
                 status = 400
                 public_error = str(exc)
             else:
@@ -3047,7 +3204,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, error_packet)
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        log_event({"kind": "access", "client": self.client_address[0], "message": fmt % args})
+        ua = (self.headers.get("User-Agent") or "")[:160]
+        cl = self.headers.get("Content-Length") or "0"
+        log_event({"kind": "access", "client": self.client_address[0],
+                   "user_agent": ua, "content_length": cl, "message": fmt % args})
 
 
 def _api_schema_ready(conn: sqlite3.Connection) -> bool:

@@ -6,7 +6,18 @@ $LogDir = Join-Path $ClaudeMemHome "logs"
 $LogPath = Join-Path $LogDir "librarian-api-service.log"
 $CrashPath = Join-Path $LogDir "librarian-api-crash.log"
 
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+function Test-ApiHealthy([int]$ExpectedPid = 0) {
+  try {
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:8082/health" -TimeoutSec 2 -ErrorAction Stop
+    if ($health.ok -isnot [bool] -or -not $health.ok -or $health.service -cne "clm-librarian-api") { return $false }
+    $sourceRoot = [IO.Path]::GetFullPath($ClaudeMemHome).TrimEnd('\') + '\'
+    if (-not ([string]$health.source_path).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ($ExpectedPid -gt 0 -and [string]$health.generation -cne [string]$ExpectedPid) { return $false }
+    return $true
+  } catch { return $false }
+}
+
+$launchLock = $null
 
 function Write-Log {
   param([string]$Message)
@@ -25,6 +36,23 @@ function Write-Crash {
 }
 
 try {
+  New-Item -ItemType Directory -Force -Path $LogDir -ErrorAction Stop | Out-Null
+  # Kernel-owned file handle serializes starts and is released even after a crash.
+  try {
+    $launchLock = [IO.File]::Open((Join-Path $LogDir "librarian-api-launch.lock"), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  } catch {
+    Write-Crash "api launch already in progress or lock unavailable: $($_.Exception.Message)"
+    exit 4
+  }
+  if (Test-ApiHealthy) {
+    Write-Log "api already healthy; no new process"
+    exit 0
+  }
+  $listener = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue)
+  if ($listener.Count -gt 0) {
+    Write-Crash "port 8082 occupied without matching healthy API; no new process"
+    exit 4
+  }
   if (-not (Test-Path -LiteralPath $ScriptPath)) {
     Write-Crash "FATAL missing script: $ScriptPath"
     exit 2
@@ -36,7 +64,7 @@ try {
   # Python310 -> API chết. Fix: dùng base cpython-3.11 uv TRỰC TIẾP (interpreter mà
   # clm_lib + deps của API được cài) như QnightResidentRunner/IdleWatcherRunner. Chỉ
   # fallback PATH khi uv vắng.
-  $Python = "C:\Users\ADMIN\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe"
+  $Python = Join-Path $env:APPDATA "uv\python\cpython-3.11-windows-x86_64-none\python.exe"
   if (-not (Test-Path -LiteralPath $Python)) {
     $pyCmd = Get-Command python -ErrorAction SilentlyContinue
     if (-not $pyCmd) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue }
@@ -49,6 +77,7 @@ try {
 
   $env:PYTHONIOENCODING = "utf-8"
   $env:PYTHONUTF8 = "1"
+  $env:PYTHONUNBUFFERED = "1"
   $env:CLM_LIBRARIAN_API_PORT = "8082"
   $env:CLAUDE_MEM_HOME = $ClaudeMemHome
   # --- CD (code-distill) activation 2026-08-13 (Anh): anchor_symbol + retrieval_class
@@ -86,13 +115,13 @@ try {
   # quality. Default OFF; set CLM_RERANK_DISABLED=0 to re-enable once :8093 is
   # given a non-serial / GPU backend. The kill-switch also lets ops shed the
   # reranker instantly if it wedges again, without a code change.
-  $env:CLM_RERANK_DISABLED = "1"
+  if (-not $env:CLM_RERANK_DISABLED) { $env:CLM_RERANK_DISABLED = "0" }
   # 2026-09-04: staged retrieve wall = pre_search_s + rerank_s (S0=15/S1=8/S2=5).
   $env:CLM_STAGE_BUDGET = "1"
 
-  $StdOut = Join-Path $LogDir "librarian-api-service.stdout.tmp.log"
-  $StdErr = Join-Path $LogDir "librarian-api-service.stderr.tmp.log"
-  Remove-Item -LiteralPath $StdOut,$StdErr -Force -ErrorAction SilentlyContinue
+  $launchId = [guid]::NewGuid().ToString("N")
+  $StdOut = Join-Path $LogDir ("librarian-api-service." + $launchId + ".stdout.log")
+  $StdErr = Join-Path $LogDir ("librarian-api-service." + $launchId + ".stderr.log")
 
   $quotedScript = '"' + ($ScriptPath -replace '"','\"') + '"'
   $proc = Start-Process -FilePath $Python `
@@ -105,25 +134,33 @@ try {
 
   Write-Log "api process launched pid=$($proc.Id) home=$ClaudeMemHome script=$ScriptPath"
 
-  # STT-6: short start verification. Fire-and-forget previously always exited 0,
-  # masking an immediate launch/crash failure. Wait briefly (non-blocking for the
-  # Q_S.bat 30x600ms health loop) and fail fast ONLY if the child already died.
-  Start-Sleep -Milliseconds 1500
-  if ($proc.HasExited) {
-    $childCode = [int]$proc.ExitCode
-    $errTail = ""
-    try {
-      if (Test-Path -LiteralPath $StdErr) {
-        $errTail = (Get-Content -LiteralPath $StdErr -Tail 20 -ErrorAction SilentlyContinue) -join " | "
-      }
-    } catch {}
-    Write-Crash "api process exited immediately pid=$($proc.Id) exitcode=$childCode stderr_tail=$errTail"
-    if ($childCode -ne 0) { exit $childCode } else { exit 1 }
-  }
-  Write-Log "api process start-verified alive pid=$($proc.Id) after 1500ms"
-  exit 0
+  # Confirm the child's health identity; being alive is not readiness.
+  $deadline = (Get-Date).ToUniversalTime().AddSeconds(25)
+  do {
+    if ($proc.HasExited) {
+      $childCode = [int]$proc.ExitCode
+      $errTail = ""
+      try {
+        if (Test-Path -LiteralPath $StdErr) {
+          $errTail = (Get-Content -LiteralPath $StdErr -Tail 20 -Encoding utf8 -ErrorAction Stop) -join " | "
+        }
+      } catch {}
+      Write-Crash "api process exited pid=$($proc.Id) exitcode=$childCode stderr_tail=$errTail"
+      if ($childCode -ne 0) { exit $childCode } else { exit 1 }
+    }
+    if (Test-ApiHealthy $proc.Id) {
+      Write-Log "api process health-verified pid=$($proc.Id)"
+      exit 0
+    }
+    Start-Sleep -Milliseconds 500
+  } while ((Get-Date).ToUniversalTime() -lt $deadline)
+  Write-Crash "api startup health timeout pid=$($proc.Id); process retained for diagnosis"
+  exit 5
 }
 catch {
   Write-Crash ("FATAL launcher exception: " + $_.Exception.Message)
   exit 1
+}
+finally {
+  if ($launchLock) { $launchLock.Dispose() }
 }

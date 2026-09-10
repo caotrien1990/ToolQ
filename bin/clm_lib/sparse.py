@@ -175,6 +175,11 @@ def sparse_query(conn,query,top_k,trace=None):
    hits.append({"id":cid,"raw_turn_id":int(r["raw_turn_id"]),"score":float(score),"source":"sparse","writer":r["writer"],"project":r["project"],"subject":r["subject"],"subtopic":_clean(r["subtopic"],180),"snippet":_clean(r["chunk_text"],700),"source_ref":f"{r['source_path']}:{r['source_line_start']}","mood":r["mood"],"priority":int(r["priority"] or 1)})
    if len(hits)>=top_k:return hits,None
  return hits,None
+def warm_index():
+ # FIX277-E: public prewarm hook for server startup. Same fail-open contract
+ # as sparse_query: returns (index_or_None, error_code_or_None, telemetry).
+ # Building at startup keeps the ~7s full-scan rebuild off the first request.
+ return _get_index()
 def _reset_for_tests():
  global BUILDING,INDEX,FP,BAD_FP,TELEMETRY,CB_FAIL,CB_UNTIL,CB_PROBE
  with CV: BUILDING=False; INDEX=FP=BAD_FP=None; TELEMETRY={}; CV.notify_all()

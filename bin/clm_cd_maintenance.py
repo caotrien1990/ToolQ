@@ -56,42 +56,50 @@ LEDGER = HOME / "qsleep" / "ledger"
 
 
 def regenerate_dto(dto_out: str) -> dict:
-    """Regenerate the cbm.graph/v1 DTO from ToolA's LIVE graph.db so anchoring
-    tracks the current codebase instead of a frozen snapshot. Runs ToolA's uv
-    cpython-3.12 (which carries the orchestrator.graph deps) in a subprocess,
-    read-only on graph.db. Fully fail-open: on any problem the previous DTO is
-    left in place and re-anchor simply uses whatever DTO exists."""
-    import glob
+    """Validate a fresh snapshot and atomically publish it; preserve the prior DTO on error."""
     if not os.path.isdir(TOOLA_PROJECT):
         return {"skipped": "no_toola_project"}
-    cands = glob.glob(
-        r"C:\Users\*\AppData\Roaming\uv\python\cpython-3.12-*\python.exe"
-    )
-    pyexe = next((c for c in cands if os.path.exists(c)), None)
+    configured = os.environ.get("CODE_MEMORY_TOOLA_PYTHON")
+    candidates = [configured, str(Path(TOOLA_PROJECT) / ".venv" / "Scripts" / "python.exe"),
+                  sys.executable]
+    pyexe = next((p for p in candidates if p and os.path.isfile(p)), None)
     if not pyexe:
-        return {"skipped": "no_uv_python312"}
-    graph_dir = os.path.join(TOOLA_PROJECT, ".orchestrator_cache")
+        return {"error": "no_python_interpreter"}
+    target = str(Path(dto_out).resolve())
+    # repr is sufficient: prefixing repr with r doubled Windows separators.
     code = (
-        "import json\n"
+        "import json,os,tempfile,sys\n"
+        f"sys.path.insert(0, {str(BIN)!r})\n"
+        "from clm_lib.graph_adapter import validate_dto\n"
         "from orchestrator.graph.dto import normalize_graph_dto\n"
-        "d = normalize_graph_dto(r%r, include_disabled=True)\n"
-        "json.dump(d, open(r%r, 'w', encoding='utf-8'), ensure_ascii=False)\n"
-        "print(len(d.get('symbols', [])))\n" % (TOOLA_PROJECT, dto_out)
+        f"d=normalize_graph_dto({TOOLA_PROJECT!r}, include_disabled=True)\n"
+        "errors=validate_dto(d)\n"
+        "if errors or not d.get('symbols') or d.get('provenance',{}).get('error'):\n"
+        " raise ValueError('invalid or empty graph snapshot: '+str(errors[:3]))\n"
+        f"target={target!r}\n"
+        "os.makedirs(os.path.dirname(target),exist_ok=True)\n"
+        "with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',"
+        "dir=os.path.dirname(target),prefix='.dto-',suffix='.tmp',delete=False) as f:\n"
+        " json.dump(d,f,ensure_ascii=False)\n"
+        " f.flush();os.fsync(f.fileno())\n"
+        " staged=f.name\n"
+        "os.replace(staged,target)\n"
+        "print(json.dumps({'symbols':len(d['symbols']),'dto':target}))\n"
     )
-    env = dict(os.environ)
-    env["GRAPH_ENABLED"] = "1"
-    env["GRAPH_DB_DIR"] = graph_dir
-    os.makedirs(os.path.dirname(dto_out), exist_ok=True)
+    env = dict(os.environ, GRAPH_ENABLED="1", PYTHONIOENCODING="utf-8")
+    env["GRAPH_DB_DIR"] = os.path.join(TOOLA_PROJECT, ".orchestrator_cache")
     try:
-        out = subprocess.run(
-            [pyexe, "-c", code], cwd=TOOLA_PROJECT, env=env,
-            capture_output=True, text=True, timeout=900,
-        )
+        out = subprocess.run([pyexe, "-c", code], cwd=TOOLA_PROJECT, env=env,
+                             capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=900)
+        if out.returncode:
+            return {"exit": out.returncode, "error": (out.stderr or "DTO generation failed")[-300:]}
+        report = json.loads((out.stdout or "").strip().splitlines()[-1])
+        if not isinstance(report, dict) or not isinstance(report.get("symbols"), int):
+            return {"error": "invalid regeneration report"}
+        return report
     except Exception as exc:
-        return {"error": str(exc)[:160]}
-    if out.returncode == 0 and os.path.exists(dto_out):
-        return {"symbols": (out.stdout or "").strip()[:12]}
-    return {"exit": out.returncode, "error": (out.stderr or "")[-160:]}
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
 def reindex_graph() -> dict:
@@ -111,7 +119,11 @@ def reindex_graph() -> dict:
         )
         with urllib.request.urlopen(req, timeout=300) as resp:
             d = json.loads(resp.read().decode("utf-8"))
-        r = d.get("result", {}) if isinstance(d, dict) else {}
+        if not isinstance(d, dict) or d.get("ok") is False or d.get("error"):
+            return {"error": str(d)[:300]}
+        r = d.get("result", d)
+        if not isinstance(r, dict):
+            return {"error": "invalid reindex result"}
         return {"reindexed": r.get("reindexed"), "deleted": r.get("deleted"),
                 "status": r.get("status")}
     except Exception as exc:
@@ -121,7 +133,7 @@ def reindex_graph() -> dict:
 def reclassify_legacy(db: str) -> int:
     """Classify live points whose retrieval_class is NULL/'legacy'. Returns count."""
     from clm_lib.code_classifier import classify_record, classify_retrieval_class
-    con = sqlite3.connect(db, timeout=60)
+    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=rw", uri=True, timeout=1.5)
     con.execute("PRAGMA busy_timeout=60000")
     try:
         rows = con.execute(
@@ -142,7 +154,8 @@ def reclassify_legacy(db: str) -> int:
         if ups:
             con.execute("BEGIN IMMEDIATE")
             con.executemany(
-                "UPDATE distilled_points SET retrieval_class=? WHERE id=?", ups
+                "UPDATE distilled_points SET retrieval_class=? WHERE id=? "
+                "AND deleted_at IS NULL AND (retrieval_class IS NULL OR retrieval_class=\'legacy\')", ups
             )
             con.commit()
         return len(ups)
@@ -151,33 +164,45 @@ def reclassify_legacy(db: str) -> int:
 
 
 def reanchor_missing(db: str, dto: str) -> dict:
-    """Anchor live code points that lack anchor_symbol, via clm_p4_anchor_backfill."""
-    if not dto or not os.path.exists(dto):
+    """Preserve complete, nested backfill evidence and report failures to the caller."""
+    if not dto or not os.path.isfile(dto):
         return {"skipped": "no_dto", "dto": dto}
     backfill = BIN / "clm_p4_anchor_backfill.py"
     if not backfill.exists():
         return {"skipped": "no_backfill_script"}
     out = subprocess.run(
         [sys.executable, str(backfill), "--db", db, "--dto", dto, "--apply"],
-        capture_output=True, text=True, timeout=1800,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
+        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
     )
-    rep = {}
-    txt = (out.stdout or "").strip()
-    if txt:
+    text = (out.stdout or "").strip()
+    report = None
+    decoder = json.JSONDecoder()
+    # A progress preamble may precede the final indented JSON object.
+    for start, char in enumerate(text):
+        if char != "{":
+            continue
         try:
-            rep = json.loads(txt)
-        except Exception:
-            # report is a single JSON object printed last; try the last brace block
-            try:
-                rep = json.loads(txt[txt.rfind("{"):])
-            except Exception:
-                rep = {"parse_error": txt[-160:]}
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and not text[end:].strip():
+            report = value
+            break
+    if report is None:
+        return {"exit": out.returncode, "error": "invalid backfill report",
+                "detail": text[-300:]}
+    error = report.get("error") or report.get("errors")
+    if not error and (out.returncode or report.get("complete") is False):
+        error = (out.stderr or "backfill incomplete")[-300:]
     return {
-        "exit": out.returncode,
-        "anchored_new": rep.get("anchored_new"),
-        "already_same": rep.get("anchored_already_same"),
-        "ok_total": (rep.get("reason_histogram") or {}).get("ok"),
-        "error": (out.stderr or "")[-160:] or None,
+        "exit": out.returncode, "applied": report.get("applied", 0),
+        "complete": report.get("complete", not bool(out.returncode)),
+        "partial_applied": report.get("partial_applied", False),
+        "anchored_new": report.get("anchored_new"),
+        "already_same": report.get("anchored_already_same"),
+        "ok_total": (report.get("reason_histogram") or {}).get("ok"),
+        "error": error or None,
     }
 
 
@@ -209,7 +234,7 @@ def main() -> int:
             except Exception as exc:
                 res["reindex_graph"] = {"error": str(exc)[:160]}
             try:
-                res["regen_dto"] = regenerate_dto(str(DEFAULT_DTO))
+                res["regen_dto"] = regenerate_dto(args.dto)
             except Exception as exc:
                 res["regen_dto"] = {"error": str(exc)[:160]}
         dto = args.dto
@@ -220,7 +245,7 @@ def main() -> int:
         except Exception as exc:
             res["reanchor_error"] = str(exc)[:200]
 
-    line = json.dumps(res, ensure_ascii=False)
+    line = json.dumps(res, ensure_ascii=True)
     print(line)
     try:
         LEDGER.mkdir(parents=True, exist_ok=True)
@@ -228,7 +253,9 @@ def main() -> int:
             fh.write(line + "\n")
     except Exception:
         pass
-    return 0
+    failed = any(key.endswith("_error") or (isinstance(value, dict) and value.get("error"))
+                 for key, value in res.items())
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

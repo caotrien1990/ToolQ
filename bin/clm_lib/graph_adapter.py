@@ -95,48 +95,48 @@ _REQUIRED_PROVENANCE_FIELDS = ("index_tool", "commit_or_mtime", "counts")
 
 
 def validate_dto(payload: dict) -> list[str]:
-    """Validate a cbm.graph/v1 payload. Returns a list of violations (empty = valid).
-
-    This is a structural check only — it does not verify content correctness.
-    """
+    """Validate the frozen DTO shape and bounded, usable field types."""
     errors: list[str] = []
     if not isinstance(payload, dict):
         return ["payload is not a dict"]
     if payload.get("dto") != DTO_VERSION:
-        errors.append(f"dto field must be {DTO_VERSION!r}, got {payload.get('dto')!r}")
-    if "symbols" not in payload:
-        errors.append("missing 'symbols' key")
-    elif not isinstance(payload["symbols"], list):
-        errors.append("'symbols' must be a list")
-    else:
-        for i, sym in enumerate(payload["symbols"]):
-            if not isinstance(sym, dict):
-                errors.append(f"symbols[{i}] is not a dict")
+        errors.append(f"dto field must be {DTO_VERSION!r}")
+    for key, required in (("symbols", _REQUIRED_SYMBOL_FIELDS),
+                          ("edges", _REQUIRED_EDGE_FIELDS)):
+        records = payload.get(key)
+        if not isinstance(records, list):
+            errors.append(f"'{key}' must be a list")
+            continue
+        for i, record in enumerate(records):
+            if len(errors) >= 64:
+                return errors[:64] + ["further violations omitted"]
+            if not isinstance(record, dict):
+                errors.append(f"{key}[{i}] is not a dict")
                 continue
-            for f in _REQUIRED_SYMBOL_FIELDS:
-                if f not in sym:
-                    errors.append(f"symbols[{i}] missing field {f!r}")
-    if "edges" not in payload:
-        errors.append("missing 'edges' key")
-    elif not isinstance(payload["edges"], list):
-        errors.append("'edges' must be a list")
-    else:
-        for i, edge in enumerate(payload["edges"]):
-            if not isinstance(edge, dict):
-                errors.append(f"edges[{i}] is not a dict")
-                continue
-            for f in _REQUIRED_EDGE_FIELDS:
-                if f not in edge:
-                    errors.append(f"edges[{i}] missing field {f!r}")
-    if "provenance" not in payload:
-        errors.append("missing 'provenance' key")
-    elif not isinstance(payload["provenance"], dict):
+            for field in required:
+                if field not in record:
+                    errors.append(f"{key}[{i}] missing field {field!r}")
+                    continue
+                value = record[field]
+                if field in ("line_start", "line_end"):
+                    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                        errors.append(f"{key}[{i}].{field} must be a positive integer")
+                elif not isinstance(value, str) or not value.strip():
+                    errors.append(f"{key}[{i}].{field} must be a non-empty string")
+            if key == "symbols":
+                start, end = record.get("line_start"), record.get("line_end")
+                if isinstance(start, int) and isinstance(end, int) and end < start:
+                    errors.append(f"symbols[{i}] has reversed line bounds")
+    provenance = payload.get("provenance")
+    if not isinstance(provenance, dict):
         errors.append("'provenance' must be a dict")
     else:
-        for f in _REQUIRED_PROVENANCE_FIELDS:
-            if f not in payload["provenance"]:
-                errors.append(f"provenance missing field {f!r}")
-    return errors
+        for field in _REQUIRED_PROVENANCE_FIELDS:
+            if field not in provenance:
+                errors.append(f"provenance missing field {field!r}")
+        if not isinstance(provenance.get("counts"), dict):
+            errors.append("provenance.counts must be a dict")
+    return errors[:64] + (["further violations omitted"] if len(errors) > 64 else [])
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +179,7 @@ def _project_edges(edges: list[dict]) -> list[dict]:
 # Public API
 # ---------------------------------------------------------------------------
 
-def load_dto(source: str | dict | None = None) -> dict:
+def load_dto(source: str | os.PathLike[str] | dict | None = None) -> dict:
     """Load and validate a cbm.graph/v1 payload.
 
     Parameters:
@@ -202,7 +202,7 @@ def load_dto(source: str | dict | None = None) -> dict:
     payload: dict | None = None
     if isinstance(source, dict):
         payload = source
-    elif isinstance(source, str):
+    elif isinstance(source, (str, os.PathLike)):
         try:
             st = os.stat(source)
         except Exception as exc:
@@ -222,8 +222,14 @@ def load_dto(source: str | dict | None = None) -> dict:
                     "provenance": {},
                     "error": err}
         try:
-            with open(source, "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
+            with open(source, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                if not stat.S_ISREG(opened.st_mode):
+                    raise ValueError("not a regular file")
+                raw = fh.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError(f"file too large: exceeds {max_bytes} bytes")
+                payload = json.loads(raw.decode("utf-8-sig"))
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             if max_bytes_warning:
@@ -243,7 +249,9 @@ def load_dto(source: str | dict | None = None) -> dict:
     violations = validate_dto(payload)
     if violations:
         return {"graph_state": "offline", "symbols": [], "edges": [],
-                "provenance": payload.get("provenance", {}),
+                "provenance": (payload.get("provenance", {})
+                               if isinstance(payload, dict)
+                               and isinstance(payload.get("provenance"), dict) else {}),
                 "error": f"DTO validation failed: {'; '.join(violations)}"}
 
     return payload
@@ -265,9 +273,11 @@ def project_graph(payload: dict) -> dict:
         return {"graph_state": "null", "symbols": [], "edges": [],
                 "provenance": {}, "error": None}
 
-    if not isinstance(payload, dict) or payload.get("graph_state") == "offline":
-        return {"graph_state": "offline", "symbols": [], "edges": [],
-                "provenance": payload.get("provenance", {}) if isinstance(payload, dict) else {},
+    if not isinstance(payload, dict) or payload.get("graph_state") in ("null", "offline"):
+        state = payload.get("graph_state", "offline") if isinstance(payload, dict) else "offline"
+        prov = payload.get("provenance") if isinstance(payload, dict) else None
+        return {"graph_state": state, "symbols": [], "edges": [],
+                "provenance": prov if isinstance(prov, dict) else {},
                 "error": payload.get("error") if isinstance(payload, dict) else "invalid payload"}
 
     dto = load_dto(payload)
@@ -289,18 +299,19 @@ def query_symbols(projected: dict, *, name: str = "", kind: str = "",
 
     Fail-open: returns [] when the projection is not online or flag=0.
     """
-    if not graph_enabled():
+    if not graph_enabled() or not isinstance(projected, dict):
         return []
     if projected.get("graph_state") != "online":
         return []
-    symbols = projected.get("symbols", [])
+    raw = projected.get("symbols")
+    symbols = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
     if name:
         symbols = [s for s in symbols if s.get("name") == name]
     if kind:
         symbols = [s for s in symbols if s.get("kind") == kind]
     if file_contains:
-        symbols = [s for s in symbols
-                   if file_contains in s.get("file", "")]
+        symbols = [s for s in symbols if isinstance(s.get("file"), str)
+                   and isinstance(file_contains, str) and file_contains in s["file"]]
     return symbols
 
 
@@ -310,19 +321,20 @@ def query_edges(projected: dict, *, kind: str = "",
 
     Fail-open: returns [] when the projection is not online or flag=0.
     """
-    if not graph_enabled():
+    if not graph_enabled() or not isinstance(projected, dict):
         return []
     if projected.get("graph_state") != "online":
         return []
-    edges = projected.get("edges", [])
+    raw = projected.get("edges")
+    edges = [e for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
     if kind:
         edges = [e for e in edges if e.get("kind") == kind]
     if source_contains:
-        edges = [e for e in edges
-                 if source_contains in e.get("source", "")]
+        edges = [e for e in edges if isinstance(e.get("source"), str)
+                 and isinstance(source_contains, str) and source_contains in e["source"]]
     if target_contains:
-        edges = [e for e in edges
-                 if target_contains in e.get("target", "")]
+        edges = [e for e in edges if isinstance(e.get("target"), str)
+                 and isinstance(target_contains, str) and target_contains in e["target"]]
     return edges
 
 

@@ -115,45 +115,57 @@ def _pick_line(row: sqlite3.Row) -> int:
 
 
 def _iter_candidates(conn: sqlite3.Connection, *, limit: int,
-                     overwrite: bool):
-    """Yield candidate rows joining distilled_points to raw_turns."""
-    sql = """
-        SELECT dp.id            AS point_id,
-               dp.anchor_symbol AS cur_anchor,
-               dp.anchor_provenance AS cur_prov,
-               rt.source_path   AS source_path,
-               rt.source_line_start AS source_line_start,
-               rt.source_line_end   AS source_line_end
-        FROM distilled_points dp
-        JOIN raw_turns rt ON rt.id = dp.raw_turn_id
-        WHERE dp.deleted_at IS NULL
-          AND rt.deleted_at IS NULL
-          AND rt.source_path IS NOT NULL
-        ORDER BY dp.id
-    """
-    if limit and limit > 0:
-        sql = sql + f" LIMIT {int(limit)}"
+                     overwrite: bool, after_id: int = 0):
+    """Keyset pages close each SELECT before the caller commits a write batch."""
     conn.row_factory = sqlite3.Row
-    cur = conn.execute(sql)
-    for row in cur:
-        if not _is_code_path(row["source_path"] or ""):
-            continue
-        if not overwrite and row["cur_anchor"]:
-            # Already anchored: don't overwrite unless --overwrite
-            pass  # still yield so the caller can decide same/different
-        yield row
+    emitted = 0
+    cursor_id = after_id
+    while True:
+        predicates = [
+            "dp.deleted_at IS NULL", "rt.deleted_at IS NULL",
+            "rt.source_path IS NOT NULL", "dp.id > ?",
+        ]
+        params = [cursor_id]
+        if limit > 0 and not overwrite:
+            predicates.append("(dp.anchor_symbol IS NULL OR TRIM(dp.anchor_symbol)='')")
+        sql = """
+            SELECT dp.id AS point_id, dp.anchor_symbol AS cur_anchor,
+                   dp.anchor_provenance AS cur_prov, rt.source_path,
+                   rt.source_line_start, rt.source_line_end
+            FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id
+            WHERE """ + " AND ".join(predicates) + " ORDER BY dp.id LIMIT ?"
+        params.append(500)
+        cursor = conn.execute(sql, params)
+        try:
+            page = cursor.fetchall()
+        finally:
+            cursor.close()
+        if not page:
+            return
+        for row in page:
+            cursor_id = row["point_id"]
+            if not _is_code_path(row["source_path"] or ""):
+                continue
+            if limit > 0 and _pick_line(row) <= 0:
+                continue
+            yield row
+            emitted += 1
+            if limit > 0 and emitted >= limit:
+                return
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="CD-P4 anchor backfill")
     ap.add_argument("--db", required=True, help="Path to librarian.db")
     ap.add_argument("--dto", required=True, help="Path to cbm.graph/v1 DTO JSON")
-    ap.add_argument("--apply", action="store_true",
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true",
                     help="Apply writes (default is --dry-run)")
-    ap.add_argument("--dry-run", action="store_true",
+    mode.add_argument("--dry-run", action="store_true",
                     help="Explicit dry-run (default behaviour when --apply absent)")
     ap.add_argument("--limit", type=int, default=0,
-                    help="Bound the number of joined rows scanned (debug)")
+                    help="Bound eligible candidates; filled rows do not consume the limit")
+    ap.add_argument("--after-id", type=int, default=0, help="Resume after a reported point ID")
     ap.add_argument("--overwrite", action="store_true",
                     help="Allow overwriting existing anchor_symbol values")
     ap.add_argument("--report", default="",
@@ -202,8 +214,14 @@ def main() -> int:
             _msg = f"{_msg} ({_max_warn})"
         return _fail_load(_msg)
     try:
-        with open(dto_path, "r", encoding="utf-8") as fh:
-            dto_payload = json.load(fh)
+        with open(dto_path, "rb") as fh:
+            opened = os.fstat(fh.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise ValueError("not a regular DTO file")
+            raw = fh.read(_max_bytes + 1)
+            if len(raw) > _max_bytes:
+                raise ValueError("DTO file too large")
+            dto_payload = json.loads(raw.decode("utf-8-sig"))
     except Exception as exc:
         _msg = f"DTO load failed: {type(exc).__name__}: {exc}"
         if _max_warn:
@@ -239,8 +257,9 @@ def main() -> int:
         return _fail_load(
             f"DB file not found (refusing to create): {db_path}")
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=rw", uri=True,
-                               timeout=60.0)
+        mode = "ro" if dry_run else "rw"
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + f"?mode={mode}",
+                               uri=True, timeout=1.5)
     except Exception as exc:
         return _fail_load(
             f"DB open failed (mode=rw, no-create): "
@@ -282,12 +301,14 @@ def main() -> int:
         # Production safety: single-writer semantics. BEGIN IMMEDIATE grabs the
         # RESERVED lock up-front so we never upgrade mid-batch (WAL writers
         # serialise cleanly). Long busy_timeout rides out transient readers.
-        conn.execute("PRAGMA busy_timeout=60000")
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=1500")
 
     report = {
         "dry_run": int(dry_run),
         "applied": 0,
+        "race_skipped": 0,
+        "anchored_existing_different": 0,
+        "next_after_id": args.after_id,
         "db": args.db,
         "dto": dto_path,
         "dto_symbols": len(symbols),
@@ -316,9 +337,9 @@ def main() -> int:
     # Bounded batch size for commits to keep the write window small. Against a
     # live :8082 writer the busy window can be many seconds — backoff rides it.
     BATCH = 25
-    MAX_RETRIES = 12
+    MAX_RETRIES = 5
     RETRY_BASE_SEC = 1.0
-    pending: list[tuple[str, str, int]] = []
+    pending: list[tuple] = []
 
     def _flush() -> None:
         """Commit pending batch with bounded BEGIN IMMEDIATE retry. Mirrors the
@@ -330,13 +351,17 @@ def main() -> int:
         while attempt < MAX_RETRIES:
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.executemany(
-                    "UPDATE distilled_points "
-                    "SET anchor_symbol=?, anchor_provenance=? WHERE id=?",
+                updated = conn.executemany(
+                    "UPDATE distilled_points SET anchor_symbol=?, anchor_provenance=? "
+                    "WHERE id=? AND deleted_at IS NULL "
+                    "AND anchor_symbol IS ? AND anchor_provenance IS ? "
+                    "AND EXISTS (SELECT 1 FROM raw_turns rt "
+                    "WHERE rt.id=distilled_points.raw_turn_id AND rt.deleted_at IS NULL)",
                     pending,
-                )
+                ).rowcount
                 conn.commit()
-                report["applied"] += len(pending)
+                report["applied"] += updated
+                report["race_skipped"] += len(pending) - updated
                 pending.clear()
                 return
             except sqlite3.OperationalError as exc:
@@ -352,7 +377,8 @@ def main() -> int:
 
     try:
         for row in _iter_candidates(conn, limit=args.limit,
-                                    overwrite=args.overwrite):
+                                    overwrite=args.overwrite, after_id=args.after_id):
+            report["next_after_id"] = row["point_id"]
             report["total_rows_scanned"] += 1
             sp = row["source_path"] or ""
             line = _pick_line(row)
@@ -387,8 +413,8 @@ def main() -> int:
                 continue
 
             if cur_anchor and not args.overwrite:
-                # Skip: a different anchor already exists and --overwrite not set.
-                report["anchored_already_same"] += 1
+                # Preserve the existing anchor; it is not an idempotent equality.
+                report["anchored_existing_different"] += 1
                 continue
 
             if cur_anchor and args.overwrite:
@@ -396,7 +422,9 @@ def main() -> int:
             else:
                 report["anchored_new"] += 1
 
-            pending.append((anchor, prov, int(row["point_id"])))
+            if not dry_run:
+                pending.append((anchor, prov, int(row["point_id"]),
+                                row["cur_anchor"], row["cur_prov"]))
             if not dry_run and len(pending) >= BATCH:
                 _flush()
 
@@ -421,7 +449,7 @@ def main() -> int:
     # earlier batches committed before a later failure.
     report["complete"] = not report["errors"]
     report["partial_applied"] = bool(report["errors"]) and report["applied"] > 0
-    out = json.dumps(report, ensure_ascii=False, indent=2)
+    out = json.dumps(report, ensure_ascii=True, indent=2)
     print(out)
     if args.report:
         Path(args.report).parent.mkdir(parents=True, exist_ok=True)

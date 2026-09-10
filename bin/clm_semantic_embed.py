@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Iterable
 
 from clm_lib.schema import ensure_schema
 
@@ -68,7 +71,17 @@ def ensure_table(conn: sqlite3.Connection, *, attempts: int = 6) -> None:
             return
         except sqlite3.OperationalError as exc:
             try:
-                conn.rollback()
+                rb_delay = 0.25
+                for _rb_i in range(4):
+                    try:
+                        conn.rollback()
+                        break
+                    except Exception as rb_exc:
+                        if not _is_sqlite_busy(rb_exc) or _rb_i == 3:
+                            break
+                        _yield_if_interactive_hold()
+                        time.sleep(rb_delay)
+                        rb_delay = min(2.0, rb_delay * 2)
             except Exception:
                 pass
             if "locked" not in str(exc).casefold() or attempt == attempts - 1:
@@ -85,27 +98,130 @@ def _embed_commit_every() -> int:
     return max(1, n)
 
 
-def _commit_index_batch(conn: sqlite3.Connection, stats: dict[str, object]) -> None:
-    """Persist a 200-row slice. A locked commit is not success."""
+def _is_sqlite_busy(exc: BaseException) -> bool:
+    msg = str(exc).casefold()
+    return "locked" in msg or "busy" in msg
+
+
+def _exec_busy(conn: sqlite3.Connection, sql: str, params: object = ()) -> sqlite3.Cursor:
+    delay = 0.25
+    for i in range(4):
+        try:
+            return conn.execute(sql, params)
+        except Exception as exc:
+            if not _is_sqlite_busy(exc) or i == 3:
+                raise
+            _yield_if_interactive_hold()
+            time.sleep(delay)
+            delay = min(2.0, delay * 2)
+    raise RuntimeError("unreachable")
+
+
+def _yield_if_interactive_hold() -> None:
     try:
-        conn.commit()
-    except sqlite3.OperationalError as exc:
-        stats["commit_failures"] = int(stats.get("commit_failures") or 0) + 1
-        print(f"[WARN] index commit locked: {exc}", file=sys.stderr)
+        from clm_lib.interactive_hold import active, wait_clear
+        if active():
+            wait_clear()
+    except Exception:
+        pass
 
 
+def _park_if_interactive_hold(conn: sqlite3.Connection, stats: dict[str, object], apply: bool) -> bool:
+    """If Ask holds: drop WAL (commit/rollback), stamp yield-ack, wait. No new writes."""
+    try:
+        from clm_lib.interactive_hold import (
+            active,
+            clear_writer_idle,
+            mark_writer_idle,
+            wait_clear,
+        )
+        if not active():
+            return False
+        if apply:
+            try:
+                delay = 0.25
+                for i in range(4):
+                    try:
+                        conn.commit()
+                        break
+                    except Exception as exc:
+                        if not _is_sqlite_busy(exc) or i == 3:
+                            raise
+                        _yield_if_interactive_hold()
+                        time.sleep(delay)
+                        delay = min(2.0, delay * 2)
+            except Exception:
+                rb_delay = 0.25
+                for _rb_i in range(4):
+                    try:
+                        conn.rollback()
+                        break
+                    except Exception as rb_exc:
+                        if not _is_sqlite_busy(rb_exc) or _rb_i == 3:
+                            break
+                        _yield_if_interactive_hold()
+                        time.sleep(rb_delay)
+                        rb_delay = min(2.0, rb_delay * 2)
+                stats["commit_failures"] = int(stats.get("commit_failures") or 0) + 1
+            try:
+                mark_writer_idle()
+            except Exception:
+                pass
+        try:
+            wait_clear()
+        finally:
+            try:
+                clear_writer_idle()
+            except Exception:
+                pass
+        return True
+    except Exception:
+        return False
+
+
+def _commit_index_batch(conn: sqlite3.Connection, stats: dict[str, object]) -> None:
+    """Persist a 200-row slice. A locked commit is not success.
+
+    2026-09-03: if InteractiveHold is already up, commit once to drop the WAL
+    lock, ack, then wait. Do not start a new write while Ask is live.
+    """
+    if _park_if_interactive_hold(conn, stats, apply=True):
+        return
+    attempts = 4
+    delay = 0.25
+    last_exc: BaseException | None = None
+    for i in range(attempts):
+        try:
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            if not _is_sqlite_busy(exc) or i == attempts - 1:
+                break
+            _yield_if_interactive_hold()
+            time.sleep(delay)
+            delay = min(2.0, delay * 2)
+    stats["commit_failures"] = int(stats.get("commit_failures") or 0) + 1
+    print(f"[WARN] index commit locked: {last_exc}", file=sys.stderr)
+    rb_delay = 0.25
+    for _rb_i in range(4):
+        try:
+            conn.rollback()
+            break
+        except Exception as rb_exc:
+            if not _is_sqlite_busy(rb_exc) or _rb_i == 3:
+                break
+            _yield_if_interactive_hold()
+            time.sleep(rb_delay)
+            rb_delay = min(2.0, rb_delay * 2)
 def _connect_embed_db(db_path: str | Path) -> sqlite3.Connection:
     """CLI/file writer PRAGMAs. Do not import dirty clm_lib.store."""
     conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError as exc:
-        if "lock" not in str(exc).casefold() and "busy" not in str(exc).casefold():
-            raise
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+    _exec_busy(conn, "PRAGMA busy_timeout=30000")
+    _exec_busy(conn, "PRAGMA journal_mode=WAL")
+    _exec_busy(conn, "PRAGMA synchronous=NORMAL")
+    _exec_busy(conn, "PRAGMA foreign_keys=ON")
     return conn
 
 
@@ -124,34 +240,50 @@ def _connect_embed_db(db_path: str | Path) -> sqlite3.Connection:
 _MAX_EMBED_CHARS = 500  # ~238 tokens Vietnamese / ~250 English / safe for regex-dense code
 
 
+class _EmbeddingInputTooLong(RuntimeError):
+    """The server explicitly rejected input size; only this permits re-splitting."""
+
+
 def _embed_segment(text: str, model_url: str) -> np.ndarray:
     _require_numpy()
     payload = json.dumps({"input": text, "model": "bge-m3"}).encode("utf-8")
-    req = urllib.request.Request(
-        model_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    # FixQ-2628 (ISSUE-10): a hardcoded 30 s here outlived the whole-query
-    # deadline (12 s), so one slow embedding call could push a /query past the
-    # caller's client timeout even though every other stage was bounded.
-    # Offline batch embedding can raise this again via CLM_EMBED_TIMEOUT_SEC.
+    req = urllib.request.Request(model_url, data=payload, headers={"Content-Type": "application/json"})
     try:
-        _timeout = float(os.environ.get("CLM_EMBED_TIMEOUT_SEC") or 8.0)
-    except (TypeError, ValueError):
-        _timeout = 8.0
-    _timeout = max(1.0, min(60.0, _timeout))
-    with urllib.request.urlopen(req, timeout=_timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    vec = np.array(data["data"][0]["embedding"], dtype=np.float32)
-    if vec.shape[0] != DIM:
-        raise RuntimeError(f"dim mismatch: expected {DIM}, got {vec.shape[0]}")
+        timeout = float(os.environ.get("CLM_EMBED_TIMEOUT_SEC") or 8.0)
+    except (TypeError, ValueError, OverflowError):
+        timeout = 8.0
+    timeout = max(1.0, min(60.0, timeout)) if math.isfinite(timeout) else 8.0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise RuntimeError("embedding response exceeds 1 MiB")
+            data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read(4096).decode("utf-8", errors="replace").casefold()
+        finally:
+            exc.close()
+        if exc.code == 413 or (exc.code in (400, 422, 500) and
+                ("too large" in detail or "too many tokens" in detail or
+                 ("exceed" in detail and ("token" in detail or "context" in detail)))):
+            raise _EmbeddingInputTooLong("embedding input exceeds server limit") from exc
+        raise
+    rows = data.get("data") if isinstance(data, dict) else None
+    embedding = rows[0].get("embedding") if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
+    if (not isinstance(embedding, list) or len(embedding) != DIM or
+            any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in embedding)):
+        raise RuntimeError("invalid embedding response: expected a numeric 1024-D vector")
+    vec = _as_unit_vec(embedding)
+    if vec is None or vec.shape != (DIM,):
+        raise RuntimeError("invalid embedding response: non-finite, zero, or wrong dimension")
     return vec
-
 
 def embed_text(text: str, model_url: str = DEFAULT_MODEL_URL) -> np.ndarray:
     _require_numpy()
-    # Split over-long text into segments under the server's 512-token batch cap.
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("embedding text must be nonempty")
+    # Split over-long text
     # Split on sentence/clause boundaries when possible to keep semantic units.
     if len(text) <= _MAX_EMBED_CHARS:
         segments = [text]
@@ -185,24 +317,25 @@ def embed_text(text: str, model_url: str = DEFAULT_MODEL_URL) -> np.ndarray:
         if buf:
             segments.append(buf)
 
+    # Word-boundary splitting may leave a single very long code token.
+    segments = [seg[i:i + _MAX_EMBED_CHARS] for seg in segments
+                for i in range(0, len(seg), _MAX_EMBED_CHARS)]
     last_err: Exception | None = None
-    for attempt in range(2):  # 1 retry per segment batch
+    for attempt in range(2):
         try:
             vecs = [_embed_segment(seg, model_url) for seg in segments]
             if len(vecs) == 1:
                 return vecs[0]
-            pooled = np.mean(np.stack(vecs), axis=0)
-            norm = np.linalg.norm(pooled)
-            if norm:
-                pooled = pooled / norm
-            return pooled.astype(np.float32)
+            pooled = _as_unit_vec(np.mean(np.stack(vecs), axis=0))
+            if pooled is None:
+                raise RuntimeError("pooled embedding has zero or non-finite norm")
+            return pooled
         except Exception as exc:
             last_err = exc
-            if attempt == 0:
-                # Hard-truncate fallback: if a segment still exceeds the server's
-                # token cap (regex-dense content tokenizes denser than prose),
-                # re-split every segment to 300 chars and retry once.
-                segments = [seg[i:i + 300] for seg in segments for i in range(0, len(seg), 300)]
+            if attempt == 0 and isinstance(exc, (_EmbeddingInputTooLong, OSError)):
+                if isinstance(exc, _EmbeddingInputTooLong):
+                    segments = [seg[i:i + 300] for seg in segments for i in range(0, len(seg), 300)]
+                # Transport failures retry the same semantic units.
                 continue
             raise RuntimeError(f"embed_text failed after retry: {last_err}") from last_err
     raise RuntimeError(f"embed_text unreachable: {last_err}")  # pragma: no cover
@@ -278,7 +411,7 @@ def detect_potential_contradiction(
     seen: set[int] = set()
     for point_id, cand in candidate_vecs:
         b = _as_unit_vec(cand)
-        if b is None:
+        if b is None or b.shape != a.shape:
             continue
         score = float(np.dot(a, b))
         if sim_low <= score < sim_high:
@@ -314,7 +447,8 @@ def flag_for_adjudication(
     if not ids:
         return {"flagged": 0, "skipped": 0, "ids": []}
     ph = ",".join("?" for _ in ids)
-    live_rows = conn.execute(
+    live_rows = _exec_busy(
+        conn,
         f"SELECT id FROM distilled_points "
         f"WHERE id IN ({ph}) AND COALESCE(deleted_at,'') = ''",
         ids,
@@ -324,7 +458,8 @@ def flag_for_adjudication(
         return {"flagged": 0, "skipped": len(ids), "ids": []}
     ph2 = ",".join("?" for _ in live_ids)
     now = utc_now()
-    conn.execute(
+    _exec_busy(
+        conn,
         f"UPDATE distilled_points "
         f"SET verify_status='needs_adjudication' "
         f"WHERE id IN ({ph2}) AND COALESCE(deleted_at,'') = ''",
@@ -362,36 +497,32 @@ def find_near_duplicate(
         return None
     for point_id, cand in candidate_vecs:
         b = _as_unit_vec(cand)
-        if b is None:
+        if b is None or b.shape != a.shape:
             continue
         score = float(np.dot(a, b))
         if score >= threshold:
             return int(point_id)
     return None
 
-
 def _as_unit_vec(v: Any) -> np.ndarray | None:
-    """Coerce *v* to a 1-D float32 L2-normalized numpy array. Returns None when
-    the input has zero norm (caller decides whether to skip). Accepts numpy
-    arrays, bytes (raw float32 LE blob), and any iterable of numbers.
-    """
+    """Return a finite, nonzero 1-D float32 unit vector, or None for bad data."""
     _require_numpy()
     if v is None:
         return None
-    if isinstance(v, (bytes, bytearray, memoryview)):
-        arr = np.frombuffer(bytes(v), dtype=np.float32)
-    else:
-        try:
+    try:
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            arr = np.frombuffer(bytes(v), dtype=np.float32)
+        else:
             arr = np.asarray(v, dtype=np.float32)
-        except (TypeError, ValueError):
-            return None
-    if arr.ndim != 1 or arr.size == 0:
+    except (TypeError, ValueError, OverflowError):
         return None
-    norm = float(np.linalg.norm(arr))
-    if norm == 0.0:
+    if arr.ndim != 1 or arr.size == 0 or not np.isfinite(arr).all():
         return None
-    return arr / norm
-
+    # Accumulate norm in float64 so large finite float32 values cannot overflow.
+    norm = float(np.linalg.norm(arr.astype(np.float64)))
+    if not math.isfinite(norm) or norm <= 0:
+        return None
+    return (arr / norm).astype(np.float32)
 
 def merge_into_existing(
     conn: sqlite3.Connection,
@@ -412,7 +543,8 @@ def merge_into_existing(
     single conn.commit() at the end of the run).
     """
     now = utc_now()
-    row = conn.execute(
+    row = _exec_busy(
+        conn,
         "SELECT observation_count, deleted_at FROM distilled_points WHERE id=?",
         (int(point_id),),
     ).fetchone()
@@ -420,14 +552,18 @@ def merge_into_existing(
         return {"point_id": int(point_id), "merged": False, "reason": "missing"}
     if row["deleted_at"]:
         return {"point_id": int(point_id), "merged": False, "reason": "tombstoned"}
-    conn.execute(
+    updated = _exec_busy(
+        conn,
         "UPDATE distilled_points "
         "SET observation_count = COALESCE(observation_count, 1) + 1, last_seen = ? "
         "WHERE id = ? AND COALESCE(deleted_at, '') = ''",
         (now, int(point_id)),
     )
+    if updated.rowcount != 1:
+        return {"point_id": int(point_id), "merged": False, "reason": "changed"}
     new_oc = int(
-        conn.execute(
+        _exec_busy(
+            conn,
             "SELECT observation_count FROM distilled_points WHERE id=?",
             (int(point_id),),
         ).fetchone()[0]
@@ -452,17 +588,21 @@ def select_live_point_vectors(
     where_extra = ""
     params: list[Any] = [model_version]
     point_columns = {
-        str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")
+        str(row[1]) for row in _exec_busy(conn, "PRAGMA table_info(distilled_points)")
     }
     maintenance_filter = (
         "AND COALESCE(dp.vector_eligible, 0) = 1"
         if "vector_eligible" in point_columns else ""
     )
+    for column in ("verify_status", "qwen_verify_status"):
+        if column in point_columns:
+            maintenance_filter += f" AND COALESCE(dp.{column}, '') NOT IN ('rejected', 'quarantine')"
     if ids:
         ph = ",".join("?" for _ in ids)
         where_extra = f" AND dp.id IN ({ph})"
         params.extend(ids)
-    return conn.execute(
+    return _exec_busy(
+        conn,
         f"""
         SELECT vcs.point_id AS point_id, vcs.embedding AS embedding
         FROM vector_chunks_semantic vcs
@@ -487,7 +627,7 @@ def select_live_point_vectors(
 
 def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION) -> list[sqlite3.Row]:
     point_columns = {
-        str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")
+        str(row[1]) for row in _exec_busy(conn, "PRAGMA table_info(distilled_points)")
     }
     eligible_expr = (
         "COALESCE(dp.vector_eligible, 0)"
@@ -529,7 +669,7 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
           )
         ORDER BY r.id ASC
     """
-    return conn.execute(sql, (model_version, model_version)).fetchall()
+    return _exec_busy(conn, sql, (model_version, model_version)).fetchall()
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +684,12 @@ def index(
     model_version: str = MODEL_VERSION,
     max_seconds: float = 0.0,
 ) -> dict[str, object]:
-    ensure_table(conn)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be a nonnegative integer")
+    if isinstance(max_seconds, bool) or not math.isfinite(max_seconds) or max_seconds < 0:
+        raise ValueError("max_seconds must be finite and nonnegative")
+    if apply:
+        ensure_table(conn)
     all_pending = select_pending(conn, model_version)
     pending_total = len(all_pending)
     pending = all_pending[:limit] if limit else all_pending
@@ -578,47 +723,118 @@ def index(
         if _deadline is not None and time.monotonic() >= _deadline:
             stats["stopped_on_budget"] = True
             break
+        if _park_if_interactive_hold(conn, stats, apply):
+            try:
+                from clm_lib.interactive_hold import active
+                if active():
+                    continue
+            except Exception:
+                pass
         stats["attempted"] = int(stats["attempted"]) + 1
         savepoint_open = False
         try:
             vec = embed_text(row["chunk_text"], model_url)
             blob = vec.tobytes()
-            assert len(blob) == DIM * 4, f"blob size mismatch: {len(blob)}"
+            if len(blob) != DIM * 4:
+                raise RuntimeError(f"blob size mismatch: {len(blob)}")
             stats["encoded"] = int(stats["encoded"]) + 1
             if apply:
-                conn.execute("SAVEPOINT semantic_index_row")
-                savepoint_open = True
-                maintenance_eligible = bool(int(row["vector_eligible"] or 0))
+                if _park_if_interactive_hold(conn, stats, apply):
+                    try:
+                        from clm_lib.interactive_hold import active
+                        if active():
+                            continue
+                    except Exception:
+                        pass  # Preserve the existing fail-open park policy.
+                if _deadline is not None and time.monotonic() >= _deadline:
+                    stats["stopped_on_budget"] = True
+                    break
+                try:
+                    from clm_lib.interactive_hold import mark_writer_busy
+                    mark_writer_busy()
+                except Exception:
+                    pass
+                savepoint_delay = 0.25
+                for _sp_i in range(4):
+                    try:
+                        conn.execute("SAVEPOINT semantic_index_row")
+                        savepoint_open = True
+                        break
+                    except Exception as exc:
+                        if not _is_sqlite_busy(exc) or _sp_i == 3:
+                            raise
+                        _yield_if_interactive_hold()
+                        time.sleep(savepoint_delay)
+                        savepoint_delay = min(2.0, savepoint_delay * 2)
+                # HTTP runs outside the write transaction. Recheck the selected
+                # source and live chain after it, before any maintenance effect.
+                fresh = _exec_busy(
+                    conn,
+                    """SELECT rc.point_id, rc.chunk_text, dp.vector_eligible,
+                              dp.verify_status, dp.qwen_verify_status
+                       FROM rag_chunks rc JOIN distilled_points dp ON dp.id=rc.point_id
+                       JOIN raw_turns rt ON rt.id=rc.raw_turn_id
+                       WHERE rc.id=? AND rc.deleted_at IS NULL
+                         AND dp.deleted_at IS NULL AND rt.deleted_at IS NULL""",
+                    (row["chunk_id"],),
+                ).fetchone()
+                resolved = _exec_busy(
+                    conn,
+                    """SELECT 1 FROM vector_chunks_semantic WHERE chunk_id=? AND model_version=?
+                       AND (deleted_at IS NULL OR deleted_reason LIKE 'near_duplicate%')""",
+                    (row["chunk_id"], model_version),
+                ).fetchone()
+                if (fresh is None or resolved or fresh["point_id"] != row["point_id"]
+                        or fresh["chunk_text"] != row["chunk_text"]
+                        or fresh["verify_status"] in ("rejected", "quarantine")
+                        or fresh["qwen_verify_status"] in ("rejected", "quarantine")):
+                    _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
+                    savepoint_open = False
+                    stats["stale_skipped"] = int(stats.get("stale_skipped", 0)) + 1
+                    continue
+                maintenance_eligible = bool(int(fresh["vector_eligible"] or 0))
+                row_delta = {"inserted": 0, "retrieval_only_indexed": 0, "contradictions_flagged": 0}
                 if maintenance_eligible:
-                    dup_pid = find_near_duplicate(vec, candidate_vecs)
-                    if dup_pid is not None and int(dup_pid) != int(row["point_id"]):
+                    others = [(pid, data) for pid, data in candidate_vecs if pid != int(row["point_id"])]
+                    dup_pid = find_near_duplicate(vec, others)
+                    if dup_pid is not None and select_live_point_vectors(conn, [dup_pid], model_version):
                         disposed_at = utc_now()
-                        cur = conn.execute(
+                        cur = _exec_busy(
+                            conn,
                             """
-                            INSERT OR IGNORE INTO vector_chunks_semantic
+                            INSERT INTO vector_chunks_semantic
                                 (chunk_id, point_id, embedding, dim, model_version, created_at,
                                  deleted_at, deleted_by, deleted_reason)
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(chunk_id, model_version) DO UPDATE SET
+                                point_id=excluded.point_id, embedding=excluded.embedding,
+                                dim=excluded.dim, created_at=excluded.created_at,
+                                deleted_at=excluded.deleted_at, deleted_by=excluded.deleted_by,
+                                deleted_reason=excluded.deleted_reason
+                            WHERE vector_chunks_semantic.deleted_at IS NOT NULL
+                              AND COALESCE(vector_chunks_semantic.deleted_reason, '') NOT LIKE 'near_duplicate%'
                             """,
                             (row["chunk_id"], row["point_id"], blob, DIM, model_version,
                              disposed_at, disposed_at, "q7_near_dup_merge",
                              "near_duplicate_of:%s" % int(dup_pid)),
                         )
-                        if int(cur.rowcount > 0):
-                            merge_into_existing(conn, int(dup_pid), actor="q7_near_dup_merge")
-                            stats["merged"] = int(stats["merged"]) + 1
-                            invalidate_live_rows_cache()
-                        conn.execute("RELEASE SAVEPOINT semantic_index_row")
+                        merged_now = int(cur.rowcount > 0)
+                        if merged_now and not merge_into_existing(conn, int(dup_pid), actor="q7_near_dup_merge").get("merged"):
+                            raise RuntimeError("near-duplicate survivor changed")
+                        _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
                         savepoint_open = False
+                        stats["merged"] = int(stats["merged"]) + merged_now
+                        invalidate_live_rows_cache()
                         continue
 
-                    suspect_ids = detect_potential_contradiction(vec, candidate_vecs)
+                    suspect_ids = detect_potential_contradiction(vec, others)
                     suspect_ids = [int(s) for s in suspect_ids if int(s) != int(row["point_id"])]
                     if suspect_ids:
                         all_ids = sorted(set(suspect_ids + [int(row["point_id"])]))
-                        flag_for_adjudication(conn, all_ids, actor="q9_contradiction_flag")
-                        stats["contradictions_flagged"] = int(stats["contradictions_flagged"]) + len(all_ids)
-                cur = conn.execute(
+                        flagged = flag_for_adjudication(conn, all_ids, actor="q9_contradiction_flag")
+                        row_delta["contradictions_flagged"] = int(flagged["flagged"])
+                cur = _exec_busy(
+                    conn,
                     """
                     INSERT INTO vector_chunks_semantic
                         (chunk_id, point_id, embedding, dim, model_version, created_at)
@@ -635,32 +851,43 @@ def index(
                     (row["chunk_id"], row["point_id"], blob, DIM, model_version, utc_now()),
                 )
                 inserted_now = int(cur.rowcount > 0)
-                stats["inserted"] = int(stats["inserted"]) + inserted_now
+                row_delta["inserted"] = inserted_now
+                if inserted_now and not maintenance_eligible:
+                    row_delta["retrieval_only_indexed"] = 1
+                _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
+                savepoint_open = False
+                for key, value in row_delta.items():
+                    stats[key] = int(stats[key]) + value
                 if inserted_now and maintenance_eligible:
                     candidate_vecs.append((int(row["point_id"]), blob))
-                elif inserted_now:
-                    stats["retrieval_only_indexed"] = int(stats["retrieval_only_indexed"]) + 1
-                conn.execute("RELEASE SAVEPOINT semantic_index_row")
-                savepoint_open = False
+                invalidate_live_rows_cache()
         except Exception as exc:
             if savepoint_open:
                 try:
-                    conn.execute("ROLLBACK TO SAVEPOINT semantic_index_row")
-                    conn.execute("RELEASE SAVEPOINT semantic_index_row")
+                    _exec_busy(conn, "ROLLBACK TO SAVEPOINT semantic_index_row")
+                    _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
                 except Exception:
-                    conn.rollback()
+                    rb_delay = 0.25
+                    for _rb_i in range(4):
+                        try:
+                            conn.rollback()
+                            break
+                        except Exception as rb_exc:
+                            if not _is_sqlite_busy(rb_exc) or _rb_i == 3:
+                                raise
+                            _yield_if_interactive_hold()
+                            time.sleep(rb_delay)
+                            rb_delay = min(2.0, rb_delay * 2)
+            if _is_sqlite_busy(exc):
+                _yield_if_interactive_hold()
+                time.sleep(0.35)
             stats["errors"] = int(stats["errors"]) + 1
             print(f"[WARN] chunk_id={row['chunk_id']} error: {exc}", file=sys.stderr)
             continue
 
-        # Fix-M 2026-08-20 (Anh: 'Q chay 24/24 nen khong can nhanh, can on dinh'):
-        # commit theo LO. Truoc day ca ham chi co MOT conn.commit() o cuoi, nen neu
-        # tien trinh bi kill giua duong - dung luc _embed_pending het timeout la
-        # truong hop that, qnight_state.json tung ghi 'embed timeout 1800s' - thi
-        # TOAN BO cong da embed bi rollback. Nang --limit 5000->10000 lam thiet hai
-        # cua mot lan kill to gap doi, nen phai chot dan. 200 dong/lan: du tha de
-        # khong bam WAL lien tuc, du chat de mat nhieu nhat 200 chunk thay vi 10000.
-        # E-M1: locked commit is counted, not swallowed as success.
+        # Releasing the outer row savepoint commits that row immediately.
+        # Keep periodic/final commit checks for caller compatibility; do not
+        # introduce an outer transaction that holds a write lock across HTTP.
         if apply and int(stats['attempted']) % _embed_commit_every() == 0:
             _commit_index_batch(conn, stats)
 
@@ -686,9 +913,76 @@ def index(
 # EVERY pre_search/ask; on a busy HDD each scan takes tens of seconds and
 # concurrent requests pile up. Rows only change on ingest/delete, so a short
 # TTL collapses request bursts into at most one scan per window.
-_LIVE_ROWS_CACHE: dict = {"key": None, "ts": 0.0, "rows": ()}
+_LIVE_ROWS_CACHE: dict = {"key": None, "ts": 0.0, "rows": (), "snapshot": None}
 _LIVE_ROWS_LOCK = threading.Lock()
 _LIVE_ROWS_EPOCH = 0
+# Per-call snapshot handoff; captured locally before any callback/network work.
+_LIVE_ROWS_TLS = threading.local()
+
+# Vectorized scoring matrix keyed by immutable rows snapshot identity.
+# per-row Python loop (_as_unit_vec + np.dot over every live row) costs ~13s
+# per query at 501k rows x 1024d on this machine; one pre-normalized
+# (N, DIM) float32 matrix turns scoring into a single BLAS matvec (~0.1-0.5s).
+# Bounded by CLM_SEM_MATRIX_MAX_ROWS (default 800_000; above that the row loop
+# stands in). RAM at the bound: ~3.2 GB float32.
+_SEM_MATRIX_CACHE: dict = {"key": None, "ids": None, "pids": None, "mat": None}
+_SEM_MATRIX_LOCK = threading.Lock()
+
+
+def _sem_matrix_max_rows() -> int:
+    try:
+        return max(0, int(os.environ.get("CLM_SEM_MATRIX_MAX_ROWS", "800000")))
+    except (TypeError, ValueError):
+        return 800000
+
+
+def _build_sem_matrix(rows):
+    """Bulk-build a unit-normalized (N, DIM) float32 matrix from raw blobs.
+
+    Malformed rows (wrong blob size, non-finite or zero norm) are skipped,
+    matching _as_unit_vec semantics. Returns (ids, pids, mat, skipped).
+    """
+    _require_numpy()
+    expect = DIM * 4
+    ids = []
+    pids = []
+    blobs = []
+    skipped = 0
+    for row in rows:
+        try:
+            b = bytes(row["embedding"])
+        except (TypeError, ValueError):
+            skipped += 1
+            continue
+        if len(b) != expect:
+            skipped += 1
+            continue
+        ids.append(row["chunk_id"])
+        pids.append(row["point_id"])
+        blobs.append(b)
+    if not blobs:
+        return None, None, None, skipped
+    try:
+        mat = np.frombuffer(
+            b"".join(blobs), dtype=np.float32
+        ).reshape(len(blobs), DIM).copy()
+    except (ValueError, TypeError):
+        return None, None, None, skipped + len(blobs)
+    norms = np.linalg.norm(mat.astype(np.float64), axis=1)
+    good = np.isfinite(mat).all(axis=1) & np.isfinite(norms) & (norms > 0)
+    if not bool(good.all()):
+        bad = int((~good).sum())
+        skipped += bad
+        keep = [i for i, g in enumerate(good.tolist()) if g]
+        ids = [ids[i] for i in keep]
+        pids = [pids[i] for i in keep]
+        mat = mat[good]
+        norms = norms[good]
+    if mat.shape[0] == 0:
+        return None, None, None, skipped
+    mat /= norms.reshape(-1, 1).astype(np.float32)
+    mat.setflags(write=False)
+    return tuple(ids), tuple(pids), mat, skipped
 
 
 def invalidate_live_rows_cache() -> None:
@@ -699,6 +993,13 @@ def invalidate_live_rows_cache() -> None:
         _LIVE_ROWS_CACHE["key"] = None
         _LIVE_ROWS_CACHE["ts"] = 0.0
         _LIVE_ROWS_CACHE["rows"] = ()
+        _LIVE_ROWS_CACHE["snapshot"] = None
+    # Free the matrix with its rows. In-flight readers retain local references.
+    with _SEM_MATRIX_LOCK:
+        _SEM_MATRIX_CACHE["key"] = None
+        _SEM_MATRIX_CACHE["ids"] = None
+        _SEM_MATRIX_CACHE["pids"] = None
+        _SEM_MATRIX_CACHE["mat"] = None
 
 
 def _live_rows_ttl_sec() -> int:
@@ -711,7 +1012,7 @@ def _live_rows_ttl_sec() -> int:
 def _live_rows_db_identity(conn: sqlite3.Connection) -> str:
     """Stable per-file identity so two DBs cannot share one in-process cache."""
     try:
-        row = conn.execute("PRAGMA database_list").fetchone()
+        row = _exec_busy(conn, "PRAGMA database_list").fetchone()
     except sqlite3.Error:
         return ":unknown:"
     if row is None:
@@ -735,15 +1036,75 @@ def _live_rows_db_identity(conn: sqlite3.Connection) -> str:
 def _live_rows_data_version(conn: sqlite3.Connection) -> tuple[int, int]:
     """SQLite change counters — bump on any write, including another process."""
     try:
-        data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        data_version = int(_exec_busy(conn, "PRAGMA data_version").fetchone()[0])
     except (sqlite3.Error, TypeError, ValueError, IndexError):
         data_version = -1
     try:
-        schema_cookie = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        schema_cookie = int(_exec_busy(conn, "PRAGMA schema_version").fetchone()[0])
     except (sqlite3.Error, TypeError, ValueError, IndexError):
         schema_cookie = -1
     return data_version, schema_cookie
 
+
+
+# One observer per module, not one per request. It holds no read transaction.
+_LIVE_ROWS_OBSERVER_LOCK = threading.Lock()
+_LIVE_ROWS_OBSERVER = {"identity": None, "conn": None, "generation": 0}
+
+
+def _close_live_rows_observer():
+    with _LIVE_ROWS_OBSERVER_LOCK:
+        observer = _LIVE_ROWS_OBSERVER.get("conn")
+        if observer is not None:
+            observer.close()
+        _LIVE_ROWS_OBSERVER.update(identity=None, conn=None)
+
+
+def _live_rows_revision(db_id):
+    """data_version is comparable only on the SAME observer connection."""
+    if db_id.startswith(":"):
+        return None  # Private/unknown databases cannot share request caches.
+    with _LIVE_ROWS_OBSERVER_LOCK:
+        try:
+            stat = os.stat(db_id)
+            identity = (db_id, stat.st_dev, stat.st_ino,
+                        getattr(stat, "st_birthtime_ns", None))
+            if _LIVE_ROWS_OBSERVER["identity"] != identity:
+                old = _LIVE_ROWS_OBSERVER["conn"]
+                if old is not None:
+                    old.close()
+                _LIVE_ROWS_OBSERVER.update(identity=None, conn=None)
+                observer = sqlite3.connect(Path(db_id).as_uri() + "?mode=ro",
+                                           uri=True, timeout=0.05, check_same_thread=False)
+                _LIVE_ROWS_OBSERVER.update(identity=identity, conn=observer,
+                    generation=_LIVE_ROWS_OBSERVER["generation"] + 1)
+            observer = _LIVE_ROWS_OBSERVER["conn"]
+            data, schema = _live_rows_data_version(observer)
+            if data < 0 or schema < 0:
+                return None
+            return (_LIVE_ROWS_OBSERVER["generation"], data, schema)
+        except (OSError, sqlite3.Error, ValueError):
+            return None
+
+
+def _semantic_rows_digest(rows):
+    import hashlib
+    digest = hashlib.sha256()
+    for row in rows:
+        metadata = repr((row["chunk_id"], row["point_id"])).encode()
+        try:
+            blob = bytes(row["embedding"])
+        except (ValueError, TypeError):
+            blob = repr(row["embedding"]).encode()
+        digest.update(len(metadata).to_bytes(8, "little"))
+        digest.update(metadata)
+        digest.update(len(blob).to_bytes(8, "little"))
+        digest.update(blob)
+    return digest.digest()
+
+
+import atexit as _cache_atexit
+_cache_atexit.register(_close_live_rows_observer)
 
 def select_live_semantic_rows(
     conn: sqlite3.Connection,
@@ -756,28 +1117,34 @@ def select_live_semantic_rows(
     never let a tombstoned chunk/point/turn surface in retrieval. This is the
     single source of truth for liveness on the vector read path.
 
-    Q-PERF (2026-08-25): results are cached in-process for
-    CLM_SEMANTIC_ROWS_TTL seconds (default 120; 0 disables). New ingests become
-    visible to semantic retrieval at most one TTL window late. Cache key is
-    (model_version, db identity, data_version, schema_version, _LIVE_ROWS_EPOCH).
-    Writers that tombstone must still call invalidate_live_rows_cache(); the
-    data_version half also refuses a stale payload after an out-of-process
-    write. A post-query re-check drops the write if epoch/version moved.
+    A persistent read-only observer supplies comparable commit generations
+    across request connections. Transactional reads remain private. Refetched
+    rows reuse their matrix only when their content digest and epoch agree.
+    A search scores the rows selected at its read boundary; commits concurrent
+    with scoring become visible on the next read, not midway through scoring.
     """
     if force_refresh:
         invalidate_live_rows_cache()
-    ttl = _live_rows_ttl_sec()
-    now = time.time()
+    # Transactions retain SQLite snapshot semantics and never publish TTL rows.
+    ttl = 0 if conn.in_transaction else _live_rows_ttl_sec()
+    own_changes = conn.total_changes
+    now = time.monotonic()
     db_id = _live_rows_db_identity(conn)
     data_ver, schema_ver = _live_rows_data_version(conn)
     epoch = _LIVE_ROWS_EPOCH
-    cache_key = (model_version, db_id, data_ver, schema_ver, epoch)
+    revision = _live_rows_revision(db_id) if ttl > 0 else None
+    cache_key = (model_version, db_id, revision, schema_ver, epoch)
+    if data_ver < 0 or schema_ver < 0 or revision is None:
+        ttl = 0  # Unknown provenance cannot authorize a cache hit or publication.
+    _LIVE_ROWS_TLS.last_key = None
     if ttl > 0:
         with _LIVE_ROWS_LOCK:
             cached_key = _LIVE_ROWS_CACHE["key"]
             if cached_key == cache_key and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
+                _LIVE_ROWS_TLS.last_key = _LIVE_ROWS_CACHE["snapshot"]
                 return list(_LIVE_ROWS_CACHE["rows"])
-    rows = conn.execute(
+    rows = _exec_busy(
+        conn,
         """
         SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
         FROM vector_chunks_semantic vcs
@@ -794,17 +1161,23 @@ def select_live_semantic_rows(
     ).fetchall()
     if ttl > 0:
         post_data, post_schema = _live_rows_data_version(conn)
+        post_revision = _live_rows_revision(db_id)
+        row_key = (model_version, db_id, epoch, _semantic_rows_digest(rows))
         with _LIVE_ROWS_LOCK:
             if (
                 _LIVE_ROWS_EPOCH == epoch
+                and post_revision == revision
                 and post_data == data_ver
                 and post_schema == schema_ver
+                and conn.total_changes == own_changes
+                and not conn.in_transaction
             ):
-                _LIVE_ROWS_CACHE["key"] = (
-                    model_version, db_id, post_data, post_schema, epoch
-                )
-                _LIVE_ROWS_CACHE["ts"] = time.time()
-                _LIVE_ROWS_CACHE["rows"] = rows
+                snapshot = (_LIVE_ROWS_CACHE.get("snapshot")
+                            if _LIVE_ROWS_CACHE.get("row_key") == row_key else object())
+                _LIVE_ROWS_CACHE.update(
+                    key=cache_key, ts=time.monotonic(), rows=tuple(rows),
+                    snapshot=snapshot, row_key=row_key)
+                _LIVE_ROWS_TLS.last_key = snapshot
     return rows
 
 
@@ -816,16 +1189,68 @@ def semantic_search(
     model_version: str = MODEL_VERSION,
 ) -> list[dict[str, object]]:
     _require_numpy()
-    qvec = embed_text(query, model_url)
-
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+        raise ValueError("top_k must be a nonnegative integer")
+    if top_k == 0:
+        return []
     rows = select_live_semantic_rows(conn, model_version)
-
+    # Capture before embed_text: a nested search can replace thread-local state.
+    _mat_key = getattr(_LIVE_ROWS_TLS, "last_key", None)
+    if not rows:
+        return []
+    qvec = _as_unit_vec(embed_text(query, model_url))
+    if qvec is None or qvec.shape != (DIM,):
+        raise RuntimeError("invalid query embedding")
+    # FIX277-A2: matrix fast path. Only when the rows came from (or were just
+    # stored in) the shared TTL cache — a request-private fresh fetch under
+    # contention has no stable key, and the row loop below remains the
+    # fallback for oversized corpora (CLM_SEM_MATRIX_MAX_ROWS) or numpy-less
+    # environments.
+    if _mat_key is not None and np is not None and 0 < len(rows) <= _sem_matrix_max_rows():
+        with _SEM_MATRIX_LOCK:
+            if (
+                _SEM_MATRIX_CACHE["key"] is _mat_key
+                and _SEM_MATRIX_CACHE["mat"] is not None
+            ):
+                _ids = _SEM_MATRIX_CACHE["ids"]
+                _pids = _SEM_MATRIX_CACHE["pids"]
+                _mat = _SEM_MATRIX_CACHE["mat"]
+            else:
+                _ids, _pids, _mat, _mskip = _build_sem_matrix(rows)
+                # Build belongs to this request's rows. Publish only if that
+                # snapshot is still current; invalidation may occur during build.
+                with _LIVE_ROWS_LOCK:
+                    if _LIVE_ROWS_CACHE.get("snapshot") is _mat_key:
+                        _SEM_MATRIX_CACHE.update(
+                            key=_mat_key, ids=_ids, pids=_pids, mat=_mat)
+                if _mskip:
+                    print(f"[WARN] semantic matrix skipped {_mskip} malformed vectors", file=sys.stderr)
+        if _mat is not None and _ids is not None and _mat.shape[0] == len(_ids):
+            scores = _mat @ qvec.astype(np.float32)
+            np.clip(scores, -1.0, 1.0, out=scores)
+            n_take = min(len(_ids), max(int(top_k), 1))
+            if len(_ids) > n_take:
+                part = np.argpartition(-scores, n_take - 1)[:n_take]
+            else:
+                part = np.arange(len(_ids))
+            order = part[np.argsort(-scores[part], kind="stable")]
+            return [
+                {"id": _ids[i], "chunk_id": _ids[i], "point_id": _pids[i],  # type: ignore[index]
+                 "score": round(float(scores[i]), 4)}
+                for i in order[:top_k]
+            ]  # type: ignore[index]
     results: list[dict[str, object]] = []
+    skipped = 0
     for row in rows:
-        stored = np.frombuffer(row["embedding"], dtype=np.float32)
-        score = float(np.dot(qvec, stored))
-        results.append({"chunk_id": row["chunk_id"], "point_id": row["point_id"], "score": round(score, 4)})
-
+        stored = _as_unit_vec(row["embedding"])
+        if stored is None or stored.shape != qvec.shape:
+            skipped += 1
+            continue
+        score = max(-1.0, min(1.0, float(np.dot(qvec, stored))))
+        results.append({"id": row["chunk_id"], "chunk_id": row["chunk_id"],
+                        "point_id": row["point_id"], "score": round(score, 4)})
+    if skipped:
+        print(f"[WARN] semantic_search skipped {skipped} malformed vectors", file=sys.stderr)
     results.sort(key=lambda r: r["score"], reverse=True)
     return results[:top_k]
 
@@ -1018,14 +1443,15 @@ def _acquire_embed_slot(force: bool = False):
             owner = _qc._flag_pid(flag)
         except Exception:
             owner = None
-        if owner is None or _qc._proc_alive(owner):
+        _owner_alive = getattr(_qc, "_embed_owner_alive", _qc._proc_alive)
+        if owner is None or _owner_alive(owner):
             return None, "fail_closed: embed.running already exists (exclusive create)"
         dead_owner = owner
         try:
             owner2 = _qc._flag_pid(flag)
         except Exception:
             owner2 = None
-        if owner2 != dead_owner or owner2 is None or _qc._proc_alive(owner2):
+        if owner2 != dead_owner or owner2 is None or _owner_alive(owner2):
             return None, "fail_closed: embed.running already exists (exclusive create)"
         try:
             flag.unlink()
@@ -1092,7 +1518,7 @@ def main(argv: list[str] | None = None) -> int:
         slot, reason = _acquire_embed_slot(force=bool(args.force and seq))
         if slot is None:
             fail_closed = str(reason or "").startswith("fail_closed")
-            print(json.dumps({
+            payload = {
                 "ok": not fail_closed,
                 "yielded": not fail_closed,
                 "blocked_by": reason,
@@ -1100,13 +1526,30 @@ def main(argv: list[str] | None = None) -> int:
                 "remaining": None, "incomplete": True, "drained": False,
                 "info": ("fail-closed: refuse unmarked writer" if fail_closed
                          else "phase khac dang chay - nhuong luot theo thiet ke tuan tu"),
-            }, ensure_ascii=False))
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            # RC-B 2026-09-03: Hidden Start-Process swallows stdout. Mirror the
+            # same JSON to ledger so a 4s public-spawn death is diagnosable.
+            try:
+                _qc = _load_qnight_common()
+                block = Path(_qc.LEDGER) / "embed_last_block.json"
+                tmp = block.with_suffix(".json.tmp")
+                payload["pid"] = os.getpid()
+                payload["written_at"] = time.time()
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(block)
+            except Exception:
+                pass
             return 1 if fail_closed else 0
     # Fix-S + E-M3: WAL/FK/sync NORMAL - khong scoop dirty store.py.
-    conn = _connect_embed_db(args.db)
+    conn = None
     exit_code = 0
     try:
-        ensure_table(conn)
+        if args.index and args.apply and not args.search:
+            conn = _connect_embed_db(args.db)
+        else:
+            conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
         if args.search:
             results = semantic_search(conn, args.search, model_url=args.model_url)
             print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -1119,9 +1562,15 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = 1
         else:
             print(json.dumps({"info": "use --index or --search", "db": args.db}))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": "SEMANTIC_EMBED_FAILED", "detail": str(exc)}))
+        exit_code = 1
     finally:
-        conn.close()
-        _release_embed_slot(slot)
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            _release_embed_slot(slot)
     return exit_code
 
 

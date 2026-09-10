@@ -128,7 +128,7 @@ def _symbol_sort_key(sym: dict) -> tuple:
     span = max(0, le - ls)
     kind = str(sym.get("kind", "") or "").lower()
     specificity = -_KIND_SPECIFICITY.get(kind, 0)
-    qname = str(sym.get("qualified_name", "") or "")
+    qname = str(sym.get("qualified_name") or sym.get("anchor") or "").strip()
     return (span, specificity, qname)
 
 
@@ -153,36 +153,39 @@ def anchor_point_to_symbol(
     Returns:
         ``(qualified_name_or_None, reason)``. NEVER raises.
     """
-    if not point_source_path or not str(point_source_path).strip():
-        return None, "no_input"
     try:
+        path = _normalise_path(point_source_path or "")
         line = int(point_line) if point_line is not None else 0
     except (TypeError, ValueError, OverflowError):
-        line = 0
-    # Reject non-finite coercions (inf/nan) — an unusable line is "no_input".
-    if line <= 0 or line == float("inf") or line != line:
         return None, "no_input"
-    if not dto_symbols:
+    if not path or line <= 0:
+        return None, "no_input"
+    if dto_symbols is None or isinstance(dto_symbols, (str, bytes, dict)):
         return None, "no_symbols"
-    # dto_symbols must be a safe iterable container of symbol dicts. A scalar,
-    # str/bytes, or other non-iterable truthy value must never raise — treat it
-    # as "no symbols supplied". list/tuple are accepted directly (the DTO
-    # production path); anything else is probed via iter() inside a guard.
-    if isinstance(dto_symbols, (str, bytes)):
+    # Consume an iterator once; an incomplete snapshot must never stamp an anchor.
+    try:
+        symbols = list(dto_symbols)
+    except Exception:
         return None, "no_symbols"
-    if not isinstance(dto_symbols, (list, tuple)):
-        try:
-            iter(dto_symbols)
-        except TypeError:
-            return None, "no_symbols"
+    if not symbols:
+        return None, "no_symbols"
 
     # File filter — only symbols in the same file as the point.
     file_matched: list[dict] = []
-    for sym in dto_symbols:
+    exact: list[dict] = []
+    for sym in symbols:
         if not isinstance(sym, dict):
             continue
-        if _path_matches(str(sym.get("file", "") or ""), str(point_source_path)):
+        symbol_file = _normalise_path(sym.get("file") or "")
+        if symbol_file == path:
+            exact.append(sym)
+        elif _path_matches(symbol_file, path):
             file_matched.append(sym)
+    if exact:
+        file_matched = exact
+    elif len({_normalise_path(s.get("file") or "") for s in file_matched}) > 1:
+        # A basename shared by multiple DTO files is not a unique source.
+        return None, "no_matching_file"
     if not file_matched:
         return None, "no_matching_file"
 
@@ -201,7 +204,8 @@ def anchor_point_to_symbol(
         except (TypeError, ValueError, OverflowError):
             continue
         # A degenerate symbol (line_end < line_start) cannot contain anything.
-        if le < ls:
+        qname = sym.get("qualified_name") or sym.get("anchor")
+        if ls <= 0 or le < ls or not isinstance(qname, str) or not qname.strip():
             continue
         if ls <= line <= le:
             containing.append(sym)
@@ -211,7 +215,7 @@ def anchor_point_to_symbol(
     # Smallest enclosing symbol wins; ties broken by kind specificity then name.
     containing.sort(key=_symbol_sort_key)
     best = containing[0]
-    qname = str(best.get("qualified_name", "") or best.get("anchor", "") or "")
+    qname = str(best.get("qualified_name") or best.get("anchor") or "").strip()
     if not qname:
         # Defensive: a "symbol" with no qualified_name is not anchorable.
         return None, "no_symbol_contains_line"

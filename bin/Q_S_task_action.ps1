@@ -76,17 +76,27 @@ try {
       Log "kill PID $ownerPid failed: $($_.Exception.Message)"
     }
   }
-  Start-Sleep -Milliseconds 600
-
-  $remaining = New-Object System.Collections.Generic.List[int]
-  foreach ($port in $restartPorts) {
-    Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
-      Select-Object -ExpandProperty OwningProcess |
-      ForEach-Object { if ($_ -and $_ -ne 0) { $remaining.Add([int]$_) } }
+  # Race-fix (2026-08-19): server 35B dang generate co the cham release port sau kill.
+  # Poll + re-kill nhieu vong thay vi kill 1 lan roi FATAL ngay (loi cu: sleep 600ms).
+  $leftover = @()
+  for ($attempt = 1; $attempt -le 15; $attempt++) {
+    Start-Sleep -Milliseconds 800
+    $remaining = New-Object System.Collections.Generic.List[int]
+    foreach ($port in $restartPorts) {
+      Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess |
+        ForEach-Object { if ($_ -and $_ -ne 0) { $remaining.Add([int]$_) } }
+    }
+    $leftover = @($remaining | Sort-Object -Unique)
+    if ($leftover.Count -eq 0) { break }
+    # con listener -> kill lai (force) roi cho vong sau
+    foreach ($ownerPid in $leftover) {
+      try { Stop-Process -Id $ownerPid -Force -ErrorAction Stop; Log "re-killed PID $ownerPid (attempt $attempt)" }
+      catch { Log "re-kill PID $ownerPid failed (attempt $attempt): $($_.Exception.Message)" }
+    }
   }
-  $leftover = @($remaining | Sort-Object -Unique)
   if ($leftover.Count -gt 0) {
-    Log "FATAL restart ports still owned after kill: $($leftover -join ', ')"
+    Log "FATAL restart ports still owned after 15 retries: $($leftover -join ', ')"
     exit 4
   }
 
