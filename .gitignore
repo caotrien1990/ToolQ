@@ -48,7 +48,10 @@ Thumbs.db
 # Everything below is runtime state, not source. Without these rules the first
 # baseline commit dragged in 48 MB (a 22 MB clusters manifest, a 14.8 MB zone-repair
 # baseline, rotated logs), which is what kept the repo unreviewable.
-qsleep/ledger/
+qsleep/ledger/*
+# N31-06: un-ignore only lease_manager.py. Leader tracks this one file later.
+# Do NOT un-ignore the rest of qsleep/ledger/ (runtime state).
+!qsleep/ledger/lease_manager.py
 *.log
 *.jsonl
 *.jsonl.gz

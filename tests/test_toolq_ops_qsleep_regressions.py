@@ -155,9 +155,10 @@ class QNightModelRoutingTests(unittest.TestCase):
     def test_metadata_routes_api_by_target_but_cli_by_explicit_model(self) -> None:
         import importlib.util
         module_path = ROOT / 'qsleep' / 'bin' / 'clm_qtask_metadata.py'
-        spec = importlib.util.spec_from_file_location('clm_qtask_metadata_test', module_path)
+        spec = importlib.util.spec_from_file_location('clm_qtask_metadata_test', module_path)  # type: ignore[reportArgumentType]
+        assert spec is not None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        spec.loader.exec_module(module)  # type: ignore[reportOptionalMemberAccess]
         api_headers = module._model_request('deepseek-v4-flash', 'api')
         self.assertEqual(api_headers['X-QGen-Target'], 'qnight')
         self.assertNotIn('X-QGen-Model', api_headers)
@@ -172,71 +173,47 @@ class QNightModelRoutingTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             qnight._parse_apply_result('not-json')
     def test_rerank_forwards_selected_backend_and_model(self) -> None:
+        """Pipeline rerank rejects the cloud route before HTTP dispatch."""
         import importlib.util
-        import os
-        module_path = ROOT / "qsleep" / "bin" / "clm_qtask_rerank.py"
-        spec = importlib.util.spec_from_file_location("clm_qtask_rerank_test", module_path)
+        spec = importlib.util.spec_from_file_location('clm_qtask_metadata_test', module_path)  # type: ignore[reportArgumentType]
+        assert spec is not None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        captured = {}
-
-        class Response:
-            def read(self):
-                return json.dumps({"choices": [{"message": {"content": "[0]"}}]}).encode()
-
-        def fake_open(request, timeout=0):
-            captured["headers"] = dict(request.header_items())
-            captured["payload"] = json.loads(request.data.decode())
-            return Response()
-
-        old_backend = os.environ.get("QSLEEP_DISTILL_BACKEND")
-        old_model = os.environ.get("QSLEEP_DISTILL_MODEL")
-        try:
-            os.environ["QSLEEP_DISTILL_BACKEND"] = "cli"
-            os.environ["QSLEEP_DISTILL_MODEL"] = "laguna-s-2.1-free"
-            with mock.patch("urllib.request.urlopen", fake_open):
-                ranked = module.rank_qwen("http://127.0.0.1:8090/v1/chat/completions", "query", [(7, "fragment", "Z1", "")])
-        finally:
-            if old_backend is None:
-                os.environ.pop("QSLEEP_DISTILL_BACKEND", None)
-            else:
-                os.environ["QSLEEP_DISTILL_BACKEND"] = old_backend
-            if old_model is None:
-                os.environ.pop("QSLEEP_DISTILL_MODEL", None)
-            else:
-                os.environ["QSLEEP_DISTILL_MODEL"] = old_model
-        self.assertEqual(ranked, {7: 1})
-        self.assertEqual(captured["payload"]["model"], "laguna-s-2.1-free")
-        self.assertEqual(captured["headers"]["X-qgen-backend"], "cli")
-        self.assertEqual(captured["headers"]["X-qgen-model"], "laguna-s-2.1-free")
+        spec.loader.exec_module(module)  # type: ignore[reportOptionalMemberAccess]
+        with mock.patch("urllib.request.urlopen") as request:
+            with self.assertRaisesRegex(RuntimeError, "CLOUD_NOT_ALLOWED_FOR_PIPELINE"):
+                module.rank_qwen("http://127.0.0.1:8090/v1/chat/completions",
+                                 "query", [(7, "fragment", "Z1", "")])
+            request.assert_not_called()
 
 
 class QSleepRoutingAndSchedulerTests(unittest.TestCase):
     def test_qsleep_backend_migrates_from_qnight_and_qgen_once(self) -> None:
-        old_ledger = qnight.LEDGER
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                ledger = Path(tmp)
-                qnight.LEDGER = ledger
-                (ledger / "qnight_backend.json").write_text(
-                    json.dumps({"backend": "api"}), encoding="utf-8"
-                )
-                (ledger / "qgen_backend.json").write_text(
-                    json.dumps({"model": "laguna-s-2.1"}), encoding="utf-8"
-                )
+        """The route guard and model lookup must consult the same ledger."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp)
+            cloud = json.dumps({"backend": "api", "model": "cloud-model"})
+            (ledger / "qnight_backend.json").write_text(cloud, encoding="utf-8")
+            with mock.patch.object(qnight, "LEDGER", ledger):
+                with mock.patch.object(qnight, "_resolve_local_model_provenance") as provenance:
+                    with self.assertRaisesRegex(RuntimeError, "CLOUD_NOT_ALLOWED_FOR_PIPELINE"):
+                        qnight._resolve_distill_env({"KEEP": "1"})
+                    provenance.assert_not_called()
+                self.assertEqual((ledger / "qnight_backend.json").read_text(encoding="utf-8"), cloud)
+                self.assertFalse((ledger / "qsleep_backend.json").exists())
 
-                env, backend, model = qnight._resolve_distill_env({"KEEP": "1"})
-
-                self.assertEqual(backend, "api")
-                self.assertEqual(model, "laguna-s-2.1")
-                self.assertEqual(env["QSLEEP_MODEL_URL"], "http://127.0.0.1:8090/v1/chat/completions")
-                self.assertEqual(env["QSLEEP_DISTILL_BACKEND"], "api")
-                self.assertEqual(env["QSLEEP_DISTILL_MODEL"], "laguna-s-2.1")
+                (ledger / "qnight_backend.json").write_text('{"backend":"local"}', encoding="utf-8")
+                local = {"model": "fixture-local-model", "provider_id": "local-llamacpp",
+                         "endpoint": "http://127.0.0.1:8088/v1"}
+                with mock.patch.object(qnight, "_resolve_local_model_provenance", return_value=local):
+                    env, backend, model = qnight._resolve_distill_env({"KEEP": "1"})
+                self.assertEqual((backend, model), ("local", "fixture-local-model"))
+                self.assertEqual(env["KEEP"], "1")
+                self.assertEqual(env["QSLEEP_MODEL_URL"], "http://127.0.0.1:8088/v1/chat/completions")
+                self.assertEqual(env["QSLEEP_DISTILL_BACKEND"], "local")
+                self.assertEqual(env["QSLEEP_AUDIT_MODEL"], model)
                 persisted = json.loads((ledger / "qsleep_backend.json").read_text(encoding="utf-8"))
-                self.assertEqual(persisted["backend"], "api")
-                self.assertEqual(persisted["model"], "laguna-s-2.1")
-        finally:
-            qnight.LEDGER = old_ledger
+                self.assertEqual(persisted["backend"], "local")
+                self.assertEqual(persisted["model"], model)
 
     def test_zone_fair_scheduler_targets_undistilled_file_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

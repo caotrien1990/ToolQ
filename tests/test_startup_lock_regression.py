@@ -26,6 +26,7 @@ class FakeConnection:
     def __init__(self) -> None:
         self.statements: list[str] = []
         self.rolled_back = False
+        self.closed = False
 
     def __enter__(self):
         return self
@@ -39,6 +40,9 @@ class FakeConnection:
 
     def rollback(self) -> None:
         self.rolled_back = True
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def test_startup_defers_locked_refresh_when_schema_is_ready(monkeypatch) -> None:
@@ -59,6 +63,7 @@ def test_startup_defers_locked_refresh_when_schema_is_ready(monkeypatch) -> None
 
     assert status == "migration_deferred"
     assert conn.rolled_back is True
+    assert conn.closed is True
     assert "PRAGMA busy_timeout=30000" in conn.statements
     assert "PRAGMA busy_timeout=3000" not in conn.statements
     assert taxonomy_calls == [True]
@@ -138,9 +143,9 @@ def test_http_server_backlog_handles_normal_short_bursts() -> None:
     assert API.ToolQHTTPServer.allow_reuse_address is True
 
 
-def _reset_graph_circuit() -> None:
-    GRAPH._CIRCUIT_OPEN_UNTIL = 0.0
-    GRAPH._PROBE_ACTIVE = False
+def _reset_graph_circuit() -> None:  # type: ignore[reportAttributeAccessIssue]
+    GRAPH._CIRCUIT_OPEN_UNTIL = 0.0  # type: ignore[reportAttributeAccessIssue]
+    GRAPH._PROBE_ACTIVE = False  # type: ignore[reportAttributeAccessIssue]
 
 
 def test_graph_bridge_circuit_blocks_repeated_timeouts(monkeypatch, capsys) -> None:
@@ -162,6 +167,8 @@ def test_graph_bridge_circuit_blocks_repeated_timeouts(monkeypatch, capsys) -> N
 
 def test_graph_bridge_single_flight_rejects_parallel_probe(monkeypatch) -> None:
     _reset_graph_circuit()
+    # Recovery probes are single-flight; healthy requests may overlap.
+    monkeypatch.setattr(GRAPH, "_CIRCUIT_OPEN_UNTIL", 1.0)
     started = threading.Event()
     release = threading.Event()
     calls: list[bool] = []
@@ -200,7 +207,7 @@ def test_graph_bridge_success_closes_circuit(monkeypatch) -> None:
         def __exit__(self, *_args):
             return False
 
-        def read(self):
+        def read(self, *_args):
             return b'{"results": []}'
 
     monkeypatch.setattr(GRAPH.urllib.request, "urlopen", lambda *_a, **_k: Response())

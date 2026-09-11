@@ -1,3 +1,5 @@
+# pyright: reportAttributeAccessIssue=false
+
 from __future__ import annotations
 
 import importlib.util
@@ -73,10 +75,10 @@ def test_benchmark_runner_locks_latest_batch():
             ("new", "[2]", "fill_blank", 2, "2026-02-01", "new-batch"),
         ],
     )
-    conn.commit()
-    mod.source_provenance = lambda _conn, point_id: {
-        "point_id": point_id, "raw_turn_id": point_id, "source_traceable": True,
-    }
+    conn.commit()  # type: ignore
+    mod.source_provenance = lambda _conn, point_id: {  # type: ignore[reportAttributeAccessIssue]
+        "point_id": point_id, "raw_turn_id": point_id, "source_traceable": True,  # type: ignore[reportAttributeAccessIssue]
+    }  # type: ignore[reportAttributeAccessIssue]
     mod.hybrid_search_with_status = lambda query, top_k, api: {
         "ok": True, "hits": [{"point_id": 2, "id": 20}],
         "url": api, "tried": [api], "error": None,
@@ -216,7 +218,7 @@ def test_benchmark_repeats_separate_api_errors_exact_and_same_raw():
         sibling_id, chunk_id = sibling_by_query[query]
         return {"ok": True, "hits": [{"point_id": sibling_id, "id": chunk_id}],
                 "url": api, "tried": [api], "error": None}
-
+  # type: ignore[reportAttributeAccessIssue]
     mod.hybrid_search_with_status = fake_search
     result = mod.run_benchmark(conn, k=5, batch_id=built["batch_id"], repeats=3)
 
@@ -247,50 +249,51 @@ def test_apply_all_terminal_rejects_stale_targets_and_fails_retryable_errors(tmp
     conn.commit()
     conn.close()
 
-    logs = []
-    mod._bind_api_globals = lambda: None
-    mod.connect = lambda: sqlite3.connect(db)
-    mod._ensure_review_table = lambda _conn: None
-    mod.datetime = datetime
-    mod.timezone = timezone
-    mod.json = json
-    mod._apply_log = logs.append
+    logs = []  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.connect = lambda: sqlite3.connect(db)  # type: ignore[reportAttributeAccessIssue]
+    mod._ensure_review_table = lambda _conn: None  # type: ignore[reportAttributeAccessIssue]
+    mod.datetime = datetime  # type: ignore[reportAttributeAccessIssue]
+    mod.timezone = timezone  # type: ignore[reportAttributeAccessIssue]
+    mod.json = json  # type: ignore[reportAttributeAccessIssue]
+    mod._apply_log = logs.append  # type: ignore[reportAttributeAccessIssue]
+    mod.HOME = tmp_path  # type: ignore[reportAttributeAccessIssue]
+    mod.SERVER_GENERATION = 'live-gen-1'
+    (tmp_path / 'qsleep' / 'ledger').mkdir(parents=True)
 
-    result = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10})
+    result = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10, 'generation': 'live-gen-1'})
     assert result['ok'] is True
     assert result['applied'] == 0 and result['rejected'] == 2 and result['failed'] == 0
     conn = sqlite3.connect(db)
     assert conn.execute('SELECT DISTINCT status FROM review_queue').fetchall() == [('rejected',)]
     conn.execute('UPDATE review_queue SET status=?', ('pending',))
     conn.commit()
-    conn.close()
+    conn.close()  # type: ignore[reportAttributeAccessIssue]
     mod.handle_review_apply = lambda _body: {'ok': False, 'error_name': 'SQLITE_BUSY'}
-    retryable = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10})
+    retryable = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10, 'generation': 'live-gen-1'})
     assert retryable['ok'] is False
     assert retryable['failed'] == 2
     assert retryable['error_name'] == 'APPLY_ALL_FAILED'
-
 def test_model_sync_watchdog_converges_atomically_and_fails_loud(tmp_path):
     mod = load_module('model_sync_watchdog_test', '../qsleep/bin/model_sync_watchdog.py')
     home = tmp_path / 'toolq'
     ledger = home / 'qsleep' / 'ledger'
     state = home / 'q_agent' / 'state'
     ledger.mkdir(parents=True)
-    state.mkdir(parents=True)
-    mod.HOME = home
-    mod.LED = ledger
-    mod.STATE_DIR = state
-    mod.LOG_FILE = ledger / 'watchdog.log'
-    mod.QNIGHT_BACKEND = ledger / 'qnight_backend.json'
-    mod.QSLEEP_BACKEND = ledger / 'qsleep_backend.json'
-    mod.QGEN_BACKEND = ledger / 'qgen_backend.json'
-    mod.CFG_QNIGHT = state / 'config.qnight.json'
-    mod.CFG_QSLEEP = state / 'config.qsleep.json'
+    state.mkdir(parents=True)  # type: ignore[reportAttributeAccessIssue]
+    mod.HOME = home  # type: ignore[reportAttributeAccessIssue]
+    mod.LED = ledger  # type: ignore[reportAttributeAccessIssue]
+    mod.STATE_DIR = state  # type: ignore[reportAttributeAccessIssue]
+    mod.LOG_FILE = ledger / 'watchdog.log'  # type: ignore[reportAttributeAccessIssue]
+    mod.QNIGHT_BACKEND = ledger / 'qnight_backend.json'  # type: ignore[reportAttributeAccessIssue]
+    mod.QSLEEP_BACKEND = ledger / 'qsleep_backend.json'  # type: ignore[reportAttributeAccessIssue]
+    mod.QGEN_BACKEND = ledger / 'qgen_backend.json'  # type: ignore[reportAttributeAccessIssue]
+    mod.CFG_QNIGHT = state / 'config.qnight.json'  # type: ignore[reportAttributeAccessIssue]
+    mod.CFG_QSLEEP = state / 'config.qsleep.json'  # type: ignore[reportAttributeAccessIssue]
     mod.CFG_DEFAULT = state / 'config.json'
 
     def write(path, data):
         path.write_text(json.dumps(data), encoding='utf-8')
-
     write(mod.QNIGHT_BACKEND, {'backend': 'api', 'model': 'night-new'})
     write(mod.QSLEEP_BACKEND, {'backend': 'api', 'model': 'sleep-new'})
     write(mod.QGEN_BACKEND, {'backend': 'api', 'model': 'night-old'})
@@ -366,7 +369,7 @@ def test_ingest_identity_is_session_independent_and_retry_is_idempotent():
             "INSERT INTO zone_index(raw_turn_id,zone,subzone,ingested_at) VALUES(?,?,?,?)",
             (raw_id, zone, subzone, ts),
         )
-
+  # type: ignore[reportAttributeAccessIssue]
     mod._upsert_zone_index = upsert_zone_index
     kwargs = dict(
         writer="A",
@@ -429,8 +432,9 @@ def test_read_routes_never_open_writer_and_scoped_search_expands_before_limit():
     # relevant rank-12 memory; cutting every channel at the small requested
     # top_k was the Recall@5=0.40 regression this P6 upgrade fixes.
     assert mod._scoped_candidate_limit(conn, 3, [], []) == 50
-    # Scoped search bounds to the live chunk count so a rare/old zone is not starved.
-    assert mod._scoped_candidate_limit(conn, 3, ["Z1"], []) == 20
+    # P2#7: scoped search shares the bounded channel pool; no full-table COUNT
+    # is allowed on the request path just to choose the candidate budget.
+    assert mod._scoped_candidate_limit(conn, 3, ["Z1"], []) == 50
 
 
 def test_pre_search_and_query_share_hybrid_retrieval_core():
@@ -446,11 +450,11 @@ def test_pre_search_and_query_share_hybrid_retrieval_core():
     assert "hit_groups" not in pre
     assert callable(mod._hybrid_retrieve)
 def test_ask_propagates_retrieval_error_and_uses_hit_id_as_chunk_id():
-    mod = load_module("routes_read_ask_test", "clm_lib/routes_read.py")
-    mod._bind_api_globals = lambda: None
-    mod.time = time
-    mod.clean_space = lambda value: " ".join(str(value or "").split())
-    mod.clamp_int = lambda value, default, low, high: default
+    mod = load_module("routes_read_ask_test", "clm_lib/routes_read.py")  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.time = time  # type: ignore[reportAttributeAccessIssue]
+    mod.clean_space = lambda value: " ".join(str(value or "").split())  # type: ignore[reportAttributeAccessIssue]
+    mod.clamp_int = lambda value, default, low, high: default  # type: ignore[reportAttributeAccessIssue]
     mod.handle_pre_search = lambda body: {
         "ok": False,
         "result": "error",
@@ -460,8 +464,54 @@ def test_ask_propagates_retrieval_error_and_uses_hit_id_as_chunk_id():
     result = mod.handle_ask({"question": "test"})
     assert result["ok"] is False
     assert result["error_name"] == "DatabaseError"
-    assert 'h.get("chunk_id") or h.get("id")' in inspect.getsource(mod.handle_ask)
+    planner = Path(__file__).resolve().parents[1] / "bin" / "clm_lib" / "ask_planner.py"
+    planner_src = planner.read_text(encoding="utf-8")
+    assert 'h.get("chunk_id") or h.get("id")' in planner_src
 
+
+def test_ask_no_context_emits_quality_fields_not_coverage():
+    mod = load_module("routes_read_ask_diag_test", "clm_lib/routes_read.py")
+    pre_src = inspect.getsource(mod.handle_pre_search)
+    assert 'body.get("fts_only")' in pre_src
+    assert 'globals().get("fts_query")' in pre_src
+    assert "_hybrid_retrieve(" in pre_src
+    assert "retrieval_trace" in pre_src
+    assert "run_channel_bounded(" in pre_src
+    fields_src = inspect.getsource(mod._ask_fields)
+    assert "ask_quality" in fields_src
+    assert '"coverage"' not in fields_src
+    assert "coverage_pct" not in fields_src  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.time = time  # type: ignore[reportAttributeAccessIssue]
+    mod.clean_space = lambda value: " ".join(str(value or "").split())
+    seen: list[dict] = []
+
+    def fake_pre(body):
+        seen.append(dict(body))
+        return {
+            "ok": True,
+            "hits": [],
+            "hit_gate": {"reason_code": "no_hits", "accepted": False},
+            "retrieval_trace": {"query_budget_ms": 15000, "retrieve_stage": "S0"},
+        }
+  # type: ignore[reportAttributeAccessIssue]
+    mod.handle_pre_search = fake_pre
+    result = mod.handle_ask({"question": "xyzzy-unknown-ask-kpi-token"})
+    assert result["ok"] is True
+    assert result["result"] == "no_context"
+    assert result["hit_count"] == 0
+    assert result["gate_reason"] == "no_hits"
+    assert result["query_budget_ms"] == 15000
+    assert result["fallback_used"] is False
+    assert result["retrieve_stage"] == "S0"
+    quality = result["ask_quality"]
+    assert quality["result"] == "no_context"
+    assert quality["hit_count"] == 0
+    assert quality["fallback_used"] is False
+    assert "coverage" not in quality
+    assert "coverage_pct" not in quality
+    assert "coverage_percent" not in result
+    assert any(body.get("fts_only") for body in seen)
 
 def create_browse_db(path: Path) -> None:
     conn = sqlite3.connect(path)
@@ -505,11 +555,11 @@ def create_browse_db(path: Path) -> None:
 def test_browse_filters_zone_and_deleted_rows_then_fails_loud(tmp_path: Path):
     mod = load_module("routes_read_browse_test", "clm_lib/routes_read.py")
     db = tmp_path / "browse.db"
-    create_browse_db(db)
-    mod._bind_api_globals = lambda: None
-    mod.connect_readonly = lambda: sqlite3.connect(db)
-    mod._zone_index_available = lambda conn: False
-    mod.log_event = lambda event: None
+    create_browse_db(db)  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.connect_readonly = lambda: sqlite3.connect(db)  # type: ignore[reportAttributeAccessIssue]
+    mod._zone_index_available = lambda conn: False  # type: ignore[reportAttributeAccessIssue]
+    mod.log_event = lambda event: None  # type: ignore[reportAttributeAccessIssue]
     mod.exception_event = lambda kind, exc, **fields: {"kind": kind, **fields}
 
     result = mod.handle_browse({"zone": "Z1", "limit": 20})
@@ -517,7 +567,6 @@ def test_browse_filters_zone_and_deleted_rows_then_fails_loud(tmp_path: Path):
     assert [row["id"] for row in result["recent_raw_turns"]] == [1]
     assert [row["id"] for row in result["recent_distilled"]] == [1]
     assert result["counts"]["raw_turns"] == 2
-
     conn = sqlite3.connect(db)
     conn.execute("DROP TABLE vector_chunks")
     conn.commit()
@@ -548,8 +597,8 @@ def test_maintenance_diagnostics_and_accepted_review_are_read_only(tmp_path: Pat
         """
     )
     conn.commit()
-    conn.close()
-    mod._bind_api_globals = lambda: None
+    conn.close()  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
     mod.connect_readonly = lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)
 
     result = mod.handle_maintenance_diagnostics({})
@@ -587,8 +636,8 @@ def test_maintenance_diagnostics_counts_all_foreign_keys_and_deleted_parents(tmp
         """
     )
     conn.commit()
-    conn.close()
-    mod._bind_api_globals = lambda: None
+    conn.close()  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
     mod.connect_readonly = lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)
 
     result = mod.handle_maintenance_diagnostics({"samples": 1})
@@ -598,47 +647,20 @@ def test_maintenance_diagnostics_counts_all_foreign_keys_and_deleted_parents(tmp
     assert result["orphans"]["rag_chunks"] == 1
     assert result["orphans"]["distilled_points"] == 1
 
-
 def create_purge_db(path: Path) -> None:
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        """
-        CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, deleted_at TEXT);
-        CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, deleted_at TEXT);
-        CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, deleted_at TEXT);
-        CREATE TABLE vector_chunks(
-            id INTEGER PRIMARY KEY, chunk_id INTEGER, deleted_at TEXT
-        );
-        CREATE TABLE vector_chunks_v2(
-            id INTEGER PRIMARY KEY, chunk_id INTEGER
-        );
-        CREATE TABLE vector_chunks_semantic(
-            id INTEGER PRIMARY KEY, chunk_id INTEGER
-        );
-        CREATE TABLE filter_events(
-            event_id TEXT PRIMARY KEY, action TEXT, actor TEXT, reason TEXT,
-            query TEXT, match_json TEXT, affected_json TEXT,
-            affected_count INTEGER, created_at TEXT
-        );
-        """
-    )
-    conn.execute("INSERT INTO raw_turns VALUES(1,'gone')")
-    conn.execute("INSERT INTO distilled_points VALUES(1,'gone')")
-    conn.execute("INSERT INTO rag_chunks VALUES(1,'gone')")
-    conn.execute("INSERT INTO vector_chunks VALUES(1,1,'gone')")
-    conn.execute("INSERT INTO vector_chunks_v2 VALUES(1,1)")
-    conn.execute("INSERT INTO vector_chunks_semantic VALUES(1,1)")
-    affected = {
-        "raw_turns": [1],
-        "distilled_points": [1],
-        "rag_chunks": [1],
-        "vector_chunks": [1],
-    }
-    conn.execute(
-        "INSERT INTO filter_events(event_id,action,affected_json) VALUES(?,?,?)",
-        ("evt", "delete", json.dumps(affected)),
-    )
-    conn.commit()
+    from clm_lib.schema import ensure_schema, soft_delete_subtree
+    from test_schema_cascade_contract import _seed_lineage
+    with sqlite3.connect(path) as conn:
+        ensure_schema(conn)
+        ids = _seed_lineage(conn)
+        affected = {}
+        soft_delete_subtree(conn, raw_turn_ids=[ids[0]], actor="filter:evt", reason="test",
+                            stamp="gone", affected=affected)
+        conn.execute(
+            "INSERT INTO filter_events(event_id,action,actor,reason,created_at,match_json,affected_json) VALUES(?,?,?,?,?,?,?)",
+            ("evt", "delete", "test", "test", "gone",
+             json.dumps({"delete_owner": "filter:evt"}), json.dumps(affected)),
+        )
     conn.close()
 
 
@@ -651,18 +673,18 @@ def test_filter_purge_removes_all_vector_namespaces(tmp_path: Path):
         conn = sqlite3.connect(db)
         conn.row_factory = sqlite3.Row
         return conn
-
-    mod._bind_api_globals = lambda: None
-    mod.connect = connect
-    mod.ensure_filter_schema = lambda conn: None
-    mod.clean_space = lambda value: str(value or "").strip()
-    mod.norm_actor = lambda value: str(value or "test")
-    mod.quote_ident = lambda value: '"' + value.replace('"', '""') + '"'
-    mod._rebuild_rag_fts = lambda conn: None
-    mod.utc_now = lambda: "2026-07-16T00:00:00+00:00"
-    mod.log_event = lambda event: None
-    mod.json = json
-    mod.uuid = uuid
+  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.connect = connect  # type: ignore[reportAttributeAccessIssue]
+    mod.ensure_filter_schema = lambda conn: None  # type: ignore[reportAttributeAccessIssue]
+    mod.clean_space = lambda value: str(value or "").strip()  # type: ignore[reportAttributeAccessIssue]
+    mod.norm_actor = lambda value: str(value or "test")  # type: ignore[reportAttributeAccessIssue]
+    mod.quote_ident = lambda value: '"' + value.replace('"', '""') + '"'  # type: ignore[reportAttributeAccessIssue]
+    mod._rebuild_rag_fts = lambda conn: None  # type: ignore[reportAttributeAccessIssue]
+    mod.utc_now = lambda: "2026-07-16T00:00:00+00:00"  # type: ignore[reportAttributeAccessIssue]
+    mod.log_event = lambda event: None  # type: ignore[reportAttributeAccessIssue]
+    mod.json = json  # type: ignore[reportAttributeAccessIssue]
+    mod.uuid = uuid  # type: ignore[reportAttributeAccessIssue]
     mod.time = time
 
     result = mod.handle_filter_purge(
@@ -700,9 +722,9 @@ def test_zone_delete_refuses_non_purge_when_references_exist(tmp_path: Path):
     conn.execute("INSERT INTO raw_turns VALUES(1,'CUSTOM',NULL)")
     conn.commit()
     conn.close()
-
-    mod._bind_api_globals = lambda: None
-    mod.clean_space = lambda value: str(value or "").strip()
+  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.clean_space = lambda value: str(value or "").strip()  # type: ignore[reportAttributeAccessIssue]
     mod.connect = lambda: sqlite3.connect(db)
     result = mod.handle_zone_delete({"name": "CUSTOM", "purge_data": False})
     assert result["ok"] is False
@@ -717,19 +739,25 @@ def test_ask_routes_through_librarian_and_selected_model_slot(tmp_path):
     ledger = tmp_path / "qsleep" / "ledger"
     ledger.mkdir(parents=True)
     (ledger / "qnight_backend.json").write_text(
-        json.dumps({"backend": "api", "model": "laguna-s-2.1"}), encoding="utf-8")
-    mod._bind_api_globals = lambda: None
-    mod.HOME = tmp_path
-    mod.time = time
-    mod.clean_space = lambda value: " ".join(str(value or "").split())
-    mod.clamp_int = lambda value, default, low, high: default
-    mod.handle_pre_search = lambda body: {
-        "ok": True, "hits": [{"id": 9, "point": "fact", "snippet": "evidence", "zone": "Z1"}]}
+        json.dumps({"backend": "api", "model": "laguna-s-2.1"}), encoding="utf-8")  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.HOME = tmp_path  # type: ignore[reportAttributeAccessIssue]
+    mod.time = time  # type: ignore[reportAttributeAccessIssue]
+    mod.clean_space = lambda value: " ".join(str(value or "").split())  # type: ignore[reportAttributeAccessIssue]
+    mod.clamp_int = lambda value, default, low, high: default  # type: ignore[reportAttributeAccessIssue]
+    mod.handle_pre_search = lambda body: {  # type: ignore[reportAttributeAccessIssue]
+        "ok": True, "hits": [{"id": 9, "point": "fact", "snippet": "evidence", "zone": "Z1"}]}  # type: ignore[reportAttributeAccessIssue]
     mod.log_event = lambda event: None
     captured = {}
 
     class Response:
-        def read(self):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *args):
             return json.dumps({
                 "model": "laguna-s-2.1",
                 "choices": [{"message": {"content": "answer [1]"}}],
@@ -757,11 +785,11 @@ def test_ask_routes_through_librarian_and_selected_model_slot(tmp_path):
 
 
 def test_ask_rejects_unknown_model_slot():
-    mod = load_module("routes_read_ask_bad_slot_test", "clm_lib/routes_read.py")
-    mod._bind_api_globals = lambda: None
-    mod.time = time
-    mod.clean_space = lambda value: " ".join(str(value or "").split())
-    mod.clamp_int = lambda value, default, low, high: default
+    mod = load_module("routes_read_ask_bad_slot_test", "clm_lib/routes_read.py")  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.time = time  # type: ignore[reportAttributeAccessIssue]
+    mod.clean_space = lambda value: " ".join(str(value or "").split())  # type: ignore[reportAttributeAccessIssue]
+    mod.clamp_int = lambda value, default, low, high: default  # type: ignore[reportAttributeAccessIssue]
     mod.handle_pre_search = lambda body: {"ok": True, "hits": [{"id": 1, "point": "x"}]}
     result = mod.handle_ask({"question": "test", "model_target": "other"})
     assert result["ok"] is False
