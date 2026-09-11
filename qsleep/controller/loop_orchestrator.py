@@ -374,24 +374,33 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     # than failing the whole cluster on the first timeout. Each attempt keeps the
     # generous per-call deadline; QSLEEP_API_ATTEMPTS bounds the total.
     import time as _time
+    from _http_deadline import read_bounded, urlopen_deadline
     _url = os.environ.get('QSLEEP_MODEL_URL', 'http://127.0.0.1:8090/v1/chat/completions')
     _hdr = {'Content-Type': 'application/json', 'X-QGen-Backend': 'api',
             'X-QGen-Target': 'qsleep', 'X-QGen-Model': model}
     _to = max(60, min(int(timeout), 1800))
     _attempts = _positive_int_env('QSLEEP_API_ATTEMPTS', 3)
     reply = None
+    deadline = _time.monotonic() + float(_to)
     for _att in range(_attempts):
+        remaining = deadline - _time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('HTTP_REQUEST_DEADLINE')
         req = urllib.request.Request(_url, data=json.dumps(payload).encode('utf-8'),
                                      headers=_hdr, method='POST')
         try:
-            with urllib.request.urlopen(req, timeout=_to) as resp:
-                reply = json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content']
+            with urlopen_deadline(req, deadline) as resp:
+                raw = read_bounded(resp, deadline, 8 * 1024 * 1024, 'API_RESPONSE_INVALID')
+                reply = json.loads(raw.decode('utf-8'))['choices'][0]['message']['content']
             break
         except Exception as _api_exc:
             _log_event(run_dir, 'api_retry', phase=phase, attempt=_att + 1, error=str(_api_exc)[:160])
             if _att >= _attempts - 1:
                 raise
-            _time.sleep(min(12.0, 3.0 * (_att + 1)))
+            sleep_for = min(12.0, 3.0 * (_att + 1), max(0.0, deadline - _time.monotonic()))
+            if sleep_for <= 0:
+                raise TimeoutError('HTTP_REQUEST_DEADLINE')
+            _time.sleep(sleep_for)
     if reply is None:
         raise RuntimeError('api_no_reply')
     data = _extract_json_object(reply)
@@ -634,12 +643,14 @@ def _run_hermes_ultra(prompt: str, run_dir: Path, timeout: int, phase: str):
         payload['model'] = model
     _log_event(run_dir, 'ultra_dispatch', phase=phase, worker=worker,
                model=model or 'slot-default', prompt_chars=len(prompt))
+    from _http_deadline import read_bounded, urlopen_deadline
     req = urllib.request.Request(
         broker.rstrip('/') + '/api/call/council_message',
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={'Content-Type': 'application/json'}, method='POST')
-    with urllib.request.urlopen(req, timeout=payload['timeout_sec'] + 60) as resp:
-        raw = json.loads(resp.read().decode('utf-8', 'replace'))
+    deadline = time.monotonic() + float(payload['timeout_sec'] + 60)
+    with urlopen_deadline(req, deadline) as resp:
+        raw = json.loads(read_bounded(resp, deadline, 8 * 1024 * 1024, "ULTRA_RESPONSE_INVALID").decode('utf-8', 'replace'))
     if not isinstance(raw, dict) or not raw.get('ok', True):
         raise RuntimeError('ultra_broker_error: %s' % str(raw)[:200])
     reply = ''

@@ -91,12 +91,19 @@ WATCHDOG_PROBE_TIMEOUT = 25    # seconds allowed for a max_tokens=1 completion
 WATCHDOG_FAILS_TO_RESTART = 2  # consecutive confirmed hangs before kill+restart
 
 
-def _llama_inference_hung() -> bool:
+def _llama_inference_hung(timeout=None) -> bool:
     """True when the llama-server port serves /v1/models (HTTP handler alive)
     but a tiny completion times out -> inference thread deadlocked. This is the
     18h-hang signature (Anh 13-07 root-cause #1). Callers gate on NOT job_running
     so a genuinely busy server is never probed."""
+    import sys
+    import time
     import urllib.request
+    from pathlib import Path as _DeadlinePath
+    _here = str(_DeadlinePath(__file__).resolve().parent)
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    from _http_deadline import read_bounded, urlopen_deadline
     if not mm.llama_alive():
         return False  # port fully down -> not a hang; start_llama/QWake handles it
     url = f"http://127.0.0.1:{mm.PORT}/v1/chat/completions"
@@ -107,9 +114,11 @@ def _llama_inference_hung() -> bool:
     }).encode("utf-8")
     req = urllib.request.Request(
         url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    probe_timeout = WATCHDOG_PROBE_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + float(probe_timeout)
     try:
-        with urllib.request.urlopen(req, timeout=WATCHDOG_PROBE_TIMEOUT) as r:
-            r.read()
+        with urlopen_deadline(req, deadline) as r:
+            read_bounded(r, deadline, 8 * 1024 * 1024, "IDLE_PROBE_INVALID")
         return False  # responded -> inference healthy
     except Exception:
         return True   # timeout/error while port is up -> hung

@@ -31,14 +31,24 @@ def _log(msg):
         pass
 
 
-def ping():
+def ping(timeout=None):
     require_local("wedge", url_override=URL)
     body = json.dumps({"model": "q", "messages": [{"role": "user", "content": "ok"}],
                        "max_tokens": 2, "temperature": 0,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode("utf-8")
     try:
-        urllib.request.urlopen(urllib.request.Request(URL, data=body,
-            headers={"Content-Type": "application/json"}, method="POST"), timeout=PING_TIMEOUT).read()
+        import sys as _sys
+        from pathlib import Path as _DeadlinePath
+        _here = str(_DeadlinePath(__file__).resolve().parent)
+        if _here not in _sys.path:
+            _sys.path.insert(0, _here)
+        from _http_deadline import read_bounded, urlopen_deadline
+        probe_timeout = PING_TIMEOUT if timeout is None else timeout
+        deadline = time.monotonic() + float(probe_timeout)
+        req = urllib.request.Request(URL, data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen_deadline(req, deadline) as resp:
+            read_bounded(resp, deadline, 8 * 1024 * 1024, "WEDGE_PING_INVALID")
         return True
     except Exception:
         return False

@@ -43,8 +43,18 @@ QSLEEP_MAX = max(1, int(os.environ.get("QNIGHT_QSLEEP_MAX", "500") or 500))
 def _live_apply_generation() -> str:
     """GET :8082/health generation so apply_all does not refuse GENERATION_MISSING."""
     try:
+        import sys
+        import time
         import urllib.request
-        raw = urllib.request.urlopen("http://127.0.0.1:8082/health", timeout=5).read()
+        from pathlib import Path as _DeadlinePath
+        _here = str(_DeadlinePath(__file__).resolve().parent)
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        from _http_deadline import read_bounded, urlopen_deadline
+        deadline = time.monotonic() + 5.0
+        req = urllib.request.Request("http://127.0.0.1:8082/health", method="GET")
+        with urlopen_deadline(req, deadline) as response:
+            raw = read_bounded(response, deadline, 65536, "HEALTH_RESPONSE_INVALID")
         data = json.loads(raw.decode("utf-8", "replace"))
         gen = str((data or {}).get("generation") or "").strip()
         if gen:
@@ -320,10 +330,14 @@ def _run_post_dedup():
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
         import urllib.request
+        from _http_deadline import read_bounded, urlopen_deadline
         b = json.dumps({"candidate_type": "dedup_merge", "limit": 5000, "generation": _live_apply_generation()}).encode()
-        urllib.request.urlopen(urllib.request.Request(
+        deadline = time.monotonic() + 600.0
+        req = urllib.request.Request(
             "http://127.0.0.1:8082/qjobs/apply_all", data=b,
-            headers={"Content-Type": "application/json"}), timeout=600).read()
+            headers={"Content-Type": "application/json"})
+        with urlopen_deadline(req, deadline) as resp:
+            read_bounded(resp, deadline, 8 * 1024 * 1024, "APPLY_ALL_INVALID")
     except Exception as e:
         _log("post-dedup err: %s" % str(e)[:80])
 

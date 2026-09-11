@@ -64,19 +64,26 @@ def stop_server():
 
 
 def wait_healthy(port: int, timeout: int = 60) -> bool:
-    """Wait until /v1/models returns 200."""
+    """Wait until /v1/models returns 200. Status-only; no body read."""
+    import sys as _sys
     import urllib.request
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    from pathlib import Path as _DeadlinePath
+    _here = str(_DeadlinePath(__file__).resolve().parent)
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    from _http_deadline import urlopen_deadline
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         try:
-            resp = urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/v1/models", timeout=5
-            )
-            if resp.status == 200:
-                return True
+            probe_deadline = min(deadline, time.monotonic() + 5.0)
+            with urlopen_deadline(
+                f"http://127.0.0.1:{port}/v1/models", probe_deadline
+            ) as resp:
+                if resp.status == 200:
+                    return True
         except Exception:
             pass
-        time.sleep(2)
+        time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
     return False
 
 

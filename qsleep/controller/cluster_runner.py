@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 def _configure_stdout() -> None:
     """Best-effort UTF-8 stdout without re-wrapping a possibly closed buffer."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        getattr(sys.stdout, "reconfigure")(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
 
@@ -52,7 +52,8 @@ assert len(REQUIRED_REPORT_KEYS) == 19, f"Expected 19 keys, got {len(REQUIRED_RE
 
 def call_machine_cluster_report(query: str,
                                 agent_id: str = "comc",
-                                url: str = Q_BACKEND_URL) -> Dict[str, Any]:
+                                url: str = Q_BACKEND_URL,
+                                timeout: float = 30) -> Dict[str, Any]:
     """POST /machine_cluster_report to Q backend and return top-level dict.
 
     Parameters
@@ -69,7 +70,8 @@ def call_machine_cluster_report(query: str,
     The top-level response dict.  Must contain 'result' == 'machine_cluster_report'.
     """
     import os as _os
-    _pd = {"query": query, "agent_id": agent_id}
+    from _http_deadline import read_bounded, urlopen_deadline
+    _pd: Dict[str, Any] = {"query": query, "agent_id": agent_id}
     _rids = _os.environ.get("QSLEEP_RAW_IDS")
     if _rids:
         try:
@@ -83,8 +85,10 @@ def call_machine_cluster_report(query: str,
         method="POST",
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data: Dict[str, Any] = json.loads(resp.read().decode("utf-8", errors="replace"))
+    deadline = time.monotonic() + float(timeout)
+    with urlopen_deadline(req, deadline) as resp:
+        raw = read_bounded(resp, deadline, 8 * 1024 * 1024, "CLUSTER_RESPONSE_INVALID")
+        data: Dict[str, Any] = json.loads(raw.decode("utf-8", errors="replace"))
 
     # Verify result label
     actual_result = data.get("result")

@@ -10,10 +10,22 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
+import math
+import http.client
 from http.client import HTTPConnection
 from typing import Any, Dict
 from urllib import request
 from urllib.error import HTTPError, URLError
+
+from _http_deadline import (
+    install_begin_deadline,
+    read_bounded,
+    restore_begin_deadline,
+    urlopen_deadline,
+)
+
+ADJ_BODY_LIMIT = 8 * 1024 * 1024
 
 
 def _configure_stdout() -> None:
@@ -38,13 +50,13 @@ def adjudicate(
     ``approved_candidates``, ``rejected_candidates``, ``improvement_candidates``,
     and any other top-level key the librarian returns.
 
-    The ``result`` field (always ``"librarian_adjudication"``) is a label
+    The ``result`` field (always ``\"librarian_adjudication\"``) is a label
     string — **not** a useful discriminator.
 
     Returns a dict with at minimum:
         {hallucination_risk, approved_candidates, rejected_candidates, ok}
 
-    When *hallucination_risk* is ``"high"`` the caller is expected to
+    When *hallucination_risk* is ``\"high\"`` the caller is expected to
     bail — this function **does not raise**, it just returns the risk
     as-is.
     """
@@ -58,7 +70,7 @@ def adjudicate(
     raw: Dict[str, Any]
     try:
         raw = _ka_post_json(url, body, timeout=120)
-    except (URLError, OSError, json.JSONDecodeError, HTTPError) as exc:
+    except (URLError, OSError, json.JSONDecodeError, HTTPError, TimeoutError, ValueError, http.client.HTTPException) as exc:
         return {
             "ok": False,
             "hallucination_risk": "unknown",
@@ -101,11 +113,10 @@ def adjudicate(
     return result
 
 
-# ── keep-alive (CHURN2707 Q1) ────────────────────────────────────────
+# ── keep-alive (CHURN2707 Q1) ────────────────────────────
 # urllib builds a fresh TCP connection per call -> 12-18 NEW TCP/cycle.
 # Reuse one HTTPConnection to 127.0.0.1:8082 across the lifetime of the
-# process; fall back to a fresh urllib call if the server closes the
-# socket or the host:port is not the loopback librarian.
+# process. Failed POSTs propagate without replay; non-loopback uses urllib.
 _KA_LOCK = threading.Lock()
 _KA_POOL: Dict[str, HTTPConnection] = {}
 
@@ -119,32 +130,56 @@ def _decode_json_body(data: bytes, status: int | None = None) -> Dict[str, Any]:
 
 
 def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("POST timeout must be finite and positive")
+    deadline = time.monotonic() + float(timeout)
     if not url.startswith("http://127.0.0.1:") and not url.startswith("http://localhost:"):
         req = request.Request(url, data=body,
                              headers={"Content-Type": "application/json"},
                              method="POST")
-        with request.urlopen(req, timeout=timeout) as resp:
-            return _decode_json_body(resp.read(), getattr(resp, "status", None))
-    # Parse http://host:port/path
+        with urlopen_deadline(req, deadline, urlopen=request.urlopen) as resp:
+            data = read_bounded(resp, deadline, ADJ_BODY_LIMIT, "ADJ_RESPONSE_INVALID")
+            return _decode_json_body(data, getattr(resp, "status", None))
     rest = url[len("http://"):]
     host_port, _, _path = rest.partition("/")
     host, _, port_s = host_port.partition(":")
     port = int(port_s) if port_s else 80
     path = "/" + _path
-    with _KA_LOCK:
-        conn = _KA_POOL.get(f"{host}:{port}")
-        if conn is None or conn.sock is None:
-            conn = HTTPConnection(host, port, timeout=timeout)
-            _KA_POOL[f"{host}:{port}"] = conn
+    key = f"{host}:{port}"
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP_REQUEST_DEADLINE")
+    if not _KA_LOCK.acquire(timeout=remaining):
+        raise TimeoutError("HTTP_REQUEST_DEADLINE")
+    try:
+        prev = install_begin_deadline(deadline)
+    except BaseException:
+        _KA_LOCK.release()
+        raise
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP_REQUEST_DEADLINE")
+        conn = _KA_POOL.get(key)
+        if conn is None or getattr(conn, "sock", None) is None:
+            conn = HTTPConnection(host, port, timeout=remaining)
+            _KA_POOL[key] = conn
         try:
+            conn.timeout = remaining
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(remaining)
+                except OSError:
+                    pass
             conn.request("POST", path, body=body,
                          headers={"Content-Type": "application/json",
                                   "Content-Length": str(len(body)),
                                   "Connection": "keep-alive"})
             resp = conn.getresponse()
             try:
-                data = resp.read()
+                data = read_bounded(resp, deadline, ADJ_BODY_LIMIT, "ADJ_RESPONSE_INVALID")
                 status = int(resp.status)
+                close_connection = (resp.getheader("Connection") or "").lower() == "close"
             finally:
                 resp.close()
         except Exception:
@@ -152,16 +187,16 @@ def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
                 conn.close()
             except Exception:
                 pass
-            _KA_POOL.pop(f"{host}:{port}", None)
-            req = request.Request(url, data=body,
-                                 headers={"Content-Type": "application/json"},
-                                 method="POST")
-            with request.urlopen(req, timeout=timeout) as r:
-                return _decode_json_body(r.read(), getattr(r, "status", None))
-        if resp.getheader("Connection", "").lower() == "close":
+            _KA_POOL.pop(key, None)
+            # A missing response cannot prove the POST was not applied.
+            raise
+        if close_connection:
             try:
                 conn.close()
             except Exception:
                 pass
-            _KA_POOL.pop(f"{host}:{port}", None)
-    return _decode_json_body(data, status)
+            _KA_POOL.pop(key, None)
+        return _decode_json_body(data, status)
+    finally:
+        restore_begin_deadline(prev)
+        _KA_LOCK.release()

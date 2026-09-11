@@ -5,6 +5,16 @@ Usage: python clm_qnight_runner.py [--skip-qsleep] [--p2-llm] [--release-after]
        [--qsleep-max N] [--qsleep-max-audit-fails N] [--qsleep-hermes-timeout-sec N]
 """
 import argparse, hashlib, json, math, os, subprocess, sys, threading, time, urllib.request
+from pathlib import Path as _DeadlinePath
+_deadline_here = str(_DeadlinePath(__file__).resolve().parent)
+if _deadline_here not in sys.path:
+    sys.path.insert(0, _deadline_here)
+from _http_deadline import (  # noqa: E402
+    install_begin_deadline,
+    read_bounded,
+    restore_begin_deadline,
+    urlopen_deadline,
+)
 try:
     from http.client import HTTPConnection as _HTTPConnection
     _KEEPALIVE_AVAILABLE = True
@@ -36,44 +46,58 @@ def _ka_post(url: str, body: bytes, timeout: float) -> bytes:
     from urllib.error import HTTPError
     if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("POST timeout must be finite and positive")
+    deadline = time.monotonic() + float(timeout)
     parts = urlsplit(url)
     limit = 8 * 1024 * 1024
-
-    def read_bounded(response):
-        data = response.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError("POST response too large")
-        return data
-
-    if not _KEEPALIVE_AVAILABLE or (parts.scheme, parts.hostname, parts.port) != ("http", *_KA_HOST):
+    host_match = (
+        parts.scheme == "http"
+        and parts.hostname == _KA_HOST[0]
+        and int(parts.port or 80) == int(_KA_HOST[1])
+    )
+    if not _KEEPALIVE_AVAILABLE or not host_match:
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return read_bounded(response)
+            with urlopen_deadline(req, deadline) as response:
+                return read_bounded(response, deadline, limit, "RUNNER_RESPONSE_INVALID")
         except HTTPError as exc:
-            exc.close()
+            closer = getattr(exc, "close", None)
+            if callable(closer):
+                closer()
             raise
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
     headers = {"Content-Type": "application/json", "Content-Length": str(len(body)),
                "Connection": "keep-alive"}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("HTTP_REQUEST_DEADLINE")
     if _KA_CONN is None or _KA_CONN.sock is None:
         _ka_reset()
-        assert _KEEPALIVE_AVAILABLE
-        _KA_CONN = _HTTPConnection(*_KA_HOST, timeout=timeout)  # type: ignore[possibly-unbound]
-    _KA_CONN.timeout = timeout
-    _KA_CONN.timeout = timeout
+        _KA_CONN = _HTTPConnection(*_KA_HOST, timeout=remaining)  # type: ignore[possibly-unbound]
+    else:
+        try:
+            if hasattr(_KA_CONN.sock, "getpeername"):
+                _KA_CONN.sock.getpeername()
+        except OSError:
+            _ka_reset()
+            _KA_CONN = _HTTPConnection(*_KA_HOST, timeout=remaining)  # type: ignore[possibly-unbound]
+    _KA_CONN.timeout = remaining
     if _KA_CONN.sock is not None:
-        _KA_CONN.sock.settimeout(timeout)
+        try:
+            _KA_CONN.sock.settimeout(remaining)
+        except OSError:
+            pass
+    prev = install_begin_deadline(deadline)
+    close_connection = False
     try:
         _KA_CONN.request("POST", path, body=body, headers=headers)
         response = _KA_CONN.getresponse()
         try:
             status, reason = response.status, response.reason
             response_headers = response.headers
-            close_connection = response.getheader("Connection", "").lower() == "close"
-            data = read_bounded(response)
+            close_connection = (response.getheader("Connection") or "").lower() == "close"
+            data = read_bounded(response, deadline, limit, "RUNNER_RESPONSE_INVALID")
         finally:
             response.close()
         if not 200 <= status < 300:
@@ -81,6 +105,8 @@ def _ka_post(url: str, body: bytes, timeout: float) -> bytes:
     except BaseException:
         _ka_reset()
         raise
+    finally:
+        restore_begin_deadline(prev)
     if close_connection:
         _ka_reset()
     return data
@@ -89,10 +115,10 @@ def _ka_post(url: str, body: bytes, timeout: float) -> bytes:
 def _live_apply_generation() -> str:
     """GET :8082/health generation so apply_all does not refuse GENERATION_MISSING."""
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8082/health", timeout=5) as response:
-            raw = response.read(65537)
-        if len(raw) > 65536:
-            return ""
+        deadline = time.monotonic() + 5.0
+        req = urllib.request.Request("http://127.0.0.1:8082/health", method="GET")
+        with urlopen_deadline(req, deadline) as response:
+            raw = read_bounded(response, deadline, 65536, "HEALTH_RESPONSE_INVALID")
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             return ""
@@ -1019,8 +1045,10 @@ def _resolve_local_model_provenance() -> dict:
     first: dict = {}
     error_class = ""
     try:
-        with urllib.request.urlopen(endpoint + "/models", timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        deadline = time.monotonic() + 3.0
+        req = urllib.request.Request(endpoint + "/models", method="GET")
+        with urlopen_deadline(req, deadline) as resp:
+            data = json.loads(read_bounded(resp, deadline, 65536, "MODELS_RESPONSE_INVALID").decode("utf-8"))
         entries = data.get("data") or data.get("models") or []
         if entries and isinstance(entries[0], dict):
             first = entries[0]
@@ -1150,9 +1178,11 @@ def _probe_local_model_state(
     """Classify :8088 without treating a real 503 Loading response as dead."""
     url = "http://127.0.0.1:8088/v1/models"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        deadline = time.monotonic() + float(timeout)
+        req = urllib.request.Request(url, method="GET")
+        with urlopen_deadline(req, deadline) as response:
             status = int(getattr(response, "status", 200) or 200)
-            raw_body = response.read()
+            raw_body = read_bounded(response, deadline, 65536, "MODELS_RESPONSE_INVALID")
     except Exception as exc:
         status = int(getattr(exc, "code", 0) or 0)
         raw_body = b""

@@ -7,6 +7,7 @@ Stdlib only.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -316,6 +317,7 @@ def write_queue(
 def preview(
     items: List[Dict[str, Any]],
     base_url: str = "http://127.0.0.1:8082",
+    timeout: float = 30,
 ) -> Dict[str, Any]:
     """POST *items* to the ``/candidate_queue_preview`` endpoint for
     read-only verification.
@@ -328,21 +330,22 @@ def preview(
     url = f"{base_url.rstrip('/')}/candidate_queue_preview"
 
     try:
+        import time as _time
+        from _http_deadline import read_bounded, urlopen_deadline
         req = request.Request(
             url,
             data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with request.urlopen(req, timeout=30) as resp:
-            payload = resp.read(4 * 1024 * 1024 + 1)
-            if len(payload) > 4 * 1024 * 1024:
-                raise ValueError("preview response exceeds 4 MiB")
+        deadline = _time.monotonic() + float(timeout)
+        with urlopen_deadline(req, deadline, urlopen=request.urlopen) as resp:
+            payload = read_bounded(resp, deadline, 4 * 1024 * 1024, "PREVIEW_RESPONSE_INVALID")
             raw = json.loads(payload.decode("utf-8"))
         if not isinstance(raw, dict) or not isinstance(raw.get("ok"), bool):
             raise ValueError("invalid preview response")
         return raw
-    except (URLError, OSError, ValueError) as exc:
+    except (URLError, OSError, ValueError, TimeoutError, http.client.HTTPException) as exc:
         close = getattr(exc, 'close', None)
         if callable(close):
             close()

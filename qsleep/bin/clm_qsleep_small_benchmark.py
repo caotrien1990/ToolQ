@@ -123,7 +123,14 @@ def any_keyword(text: str, keywords: Iterable[str]) -> bool:
     return any(norm(k) in n for k in keywords)
 
 
-def post_query(question: str, top_k: int) -> Dict[str, Any]:
+def post_query(question: str, top_k: int, timeout: float = 60) -> Dict[str, Any]:
+    import sys as _sys
+    import time as _time
+    from pathlib import Path as _DeadlinePath
+    _here = str(_DeadlinePath(__file__).resolve().parent)
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    from _http_deadline import read_bounded, urlopen_deadline
     body = json.dumps({"query": question, "top_k": top_k}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         QUERY_URL,
@@ -131,8 +138,10 @@ def post_query(question: str, top_k: int) -> Dict[str, Any]:
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+    deadline = _time.monotonic() + float(timeout)
+    with urlopen_deadline(req, deadline) as resp:
+        raw = read_bounded(resp, deadline, 8 * 1024 * 1024, "BENCH_QUERY_INVALID")
+        return json.loads(raw.decode("utf-8", "replace"))
 
 
 def fetch_points(ids: List[int]) -> Dict[int, str]:

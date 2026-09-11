@@ -7,6 +7,7 @@ Imports lease_manager from same directory.
 from __future__ import annotations
 
 import ctypes
+import http.client
 import json
 import os
 import socket
@@ -114,16 +115,18 @@ def check_idle(min_seconds: float = MIN_IDLE_SECONDS) -> Tuple[bool, str]:
     return (True, f"User idle: {idle:.0f}s >= {min_seconds}s")
 
 
-def check_model_alive(url: str = MODEL_HEALTH_URL) -> Tuple[bool, str]:
-    """Check that the Q backend model responds at *url*."""
+def check_model_alive(url: str = MODEL_HEALTH_URL, timeout: float = 5) -> Tuple[bool, str]:
+    """Check that the Q backend model responds at *url*. Status-only; no body read."""
     try:
+        from _http_deadline import urlopen_deadline
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        deadline = time.monotonic() + float(timeout)
+        with urlopen_deadline(req, deadline) as resp:
             if resp.status == 200:
                 return (True, f"Model alive at {url} (HTTP 200)")
             return (False, f"Model at {url} returned HTTP {resp.status}")
     except (urllib.error.URLError, urllib.error.HTTPError,
-            socket.timeout) as exc:
+            socket.timeout, TimeoutError, OSError, ValueError, http.client.HTTPException) as exc:
         return (False, f"Model unreachable at {url}: {exc}")
 
 
