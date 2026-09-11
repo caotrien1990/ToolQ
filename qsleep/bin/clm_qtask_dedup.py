@@ -284,6 +284,8 @@ def make_process_fn(url, clusters, no_llm, job):
                             budget = min(budget, max_sec - (time.time() - started))
                             if budget <= 0:
                                 return [], {"merges": 0, "stopped_on_budget": True}
+                        if not math.isfinite(budget) or budget <= 0:
+                            budget = 120.0
                         same = llm_same(url, base["point"], candidate["point"], timeout=int(budget))
                         heartbeat = getattr(job, "heartbeat", None)
                         if callable(heartbeat):
