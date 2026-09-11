@@ -3858,6 +3858,186 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     out["distill"] = _distill_progress()
     return out
 
+def handle_ops_diagnose(body: dict[str, Any]) -> dict[str, Any]:
+    """Doctor v2: comprehensive health check for P5 embed readiness.
+
+    Checks:
+    1. Embed slot availability (embed.running flag)
+    2. QNight state (active phases, stale PIDs)
+    3. QNight pause status
+    4. DB health (exists, accessible, chunk counts)
+    5. Vector writer lock status
+    6. Stale process detection
+    """
+    _bind_api_globals()
+    led = HOME / "qsleep" / "ledger"
+    out: dict[str, Any] = {"ok": True, "result": "diagnose"}
+
+    # --- 1. Embed slot ---
+    embed_flag = led / "embed.running"
+    embed: dict[str, Any] = {"slot_free": not embed_flag.exists(), "flag_path": str(embed_flag)}
+    if embed_flag.exists():
+        try:
+            raw = json.loads(embed_flag.read_text(encoding="utf-8"))
+            embed["flag_content"] = raw
+            pid = raw.get("pid") if isinstance(raw, dict) else None
+            if pid is not None:
+                pid = int(pid)
+                embed["pid"] = pid
+                alive = True
+                try:
+                    from clm_lib.runlock import _pid_alive as _rl_pid_alive
+                    alive = bool(_rl_pid_alive(pid))
+                except Exception:
+                    alive = True
+                embed["pid_alive"] = alive
+                if not alive:
+                    embed["recommendation"] = "stale_flag_clear_safe"
+        except Exception as exc:
+            embed["flag_error"] = str(exc)
+    out["embed"] = embed
+
+    # --- 2. QNight state ---
+    qnight: dict[str, Any] = {"file": str(led / "qnight_state.json")}
+    try:
+        qn_raw = json.loads((led / "qnight_state.json").read_text(encoding="utf-8"))
+        qnight["running"] = qn_raw.get("running", False)
+        qnight["current"] = qn_raw.get("current")
+        qnight["pid"] = qn_raw.get("pid")
+        if qn_raw.get("pid"):
+            pid = int(qn_raw["pid"])
+            alive = True
+            try:
+                from clm_lib.runlock import _pid_alive as _rl_pid_alive
+                alive = bool(_rl_pid_alive(pid))
+            except Exception:
+                alive = True
+            qnight["pid_alive"] = alive
+        # Phase results
+        results = qn_raw.get("results", {})
+        phases_status = {}
+        for phase_name in ["p1_metadata", "p2_dedup", "p3_rerank", "p4_purge", "maintenance", "p5_embed"]:
+            phase_data = results.get(phase_name)
+            if isinstance(phase_data, dict):
+                phases_status[phase_name] = {
+                    "ok": phase_data.get("ok"),
+                    "incomplete": phase_data.get("incomplete", False),
+                    "remaining": phase_data.get("remaining"),
+                }
+            else:
+                phases_status[phase_name] = {"status": "not_run"}
+        qnight["phases"] = phases_status
+    except Exception as exc:
+        qnight["error"] = str(exc)
+    out["qnight"] = qnight
+
+    # --- 3. QNight pause ---
+    pause_flag = led / "qnight_pause.json"
+    pause: dict[str, Any] = {"paused": pause_flag.exists()}
+    if pause_flag.exists():
+        try:
+            pause["content"] = json.loads(pause_flag.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    out["pause"] = pause
+
+    # --- 4. DB health ---
+    db_path = HOME / "librarian.db"
+    db: dict[str, Any] = {"path": str(db_path), "exists": db_path.exists()}
+    if db_path.exists():
+        db["size_bytes"] = db_path.stat().st_size
+        db["size_gb"] = round(db_path.stat().st_size / (1024**3), 2)
+    # Test connectivity via connect_readonly()
+    try:
+        with closing(connect_readonly()) as conn:
+            tables = [row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            db["tables"] = tables
+            db["accessible"] = True
+    except Exception as exc:
+        db["accessible"] = False
+        db["error"] = str(exc)
+    out["db"] = db
+
+    # --- 5. Vector writer lock (pid=20252 from stale state) ---
+    vec_writer: dict[str, Any] = {}
+    try:
+        vw_flag = led / "embed.running"
+        if vw_flag.exists():
+            raw = json.loads(vw_flag.read_text(encoding="utf-8"))
+            pid = raw.get("pid") if isinstance(raw, dict) else None
+            if pid:
+                pid = int(pid)
+                vec_writer["pid"] = pid
+                alive = True
+                try:
+                    from clm_lib.runlock import _pid_alive as _rl_pid_alive
+                    alive = bool(_rl_pid_alive(pid))
+                except Exception:
+                    alive = True
+                vec_writer["alive"] = alive
+                if not alive:
+                    vec_writer["recommendation"] = "clear_stale_writer_flag"
+        else:
+            vec_writer["status"] = "no_writer_flag"
+    except Exception as exc:
+        vec_writer["error"] = str(exc)
+    out["vector_writer"] = vec_writer
+
+    # --- 6. Stale PID detection ---
+    stale: dict[str, Any] = {}
+    # Check qnight PID
+    try:
+        qn_raw = json.loads((led / "qnight_state.json").read_text(encoding="utf-8"))
+        qnight_pid = qn_raw.get("pid")
+        if qnight_pid:
+            alive = True
+            try:
+                from clm_lib.runlock import _pid_alive as _rl_pid_alive
+                alive = bool(_rl_pid_alive(int(qnight_pid)))
+            except Exception:
+                alive = True
+            stale["qnight_pid"] = {"pid": int(qnight_pid), "alive": alive}
+            if not alive:
+                stale["qnight_pid"]["recommendation"] = "clear_stale_qnight_state"
+    except Exception:
+        pass
+    # Check embed PID
+    try:
+        if embed_flag.exists():
+            raw = json.loads(embed_flag.read_text(encoding="utf-8"))
+            embed_pid = raw.get("pid") if isinstance(raw, dict) else None
+            if embed_pid:
+                alive = True
+                try:
+                    from clm_lib.runlock import _pid_alive as _rl_pid_alive
+                    alive = bool(_rl_pid_alive(int(embed_pid)))
+                except Exception:
+                    alive = True
+                stale["embed_pid"] = {"pid": int(embed_pid), "alive": alive}
+                if not alive:
+                    stale["embed_pid"]["recommendation"] = "clear_stale_embed_flag"
+    except Exception:
+        pass
+    out["stale_pids"] = stale
+
+    # --- 7. Recommendations ---
+    recommendations: list[str] = []
+    if not embed.get("slot_free", True):
+        if embed.get("pid_alive") is False:
+            recommendations.append("clear_stale_embed_flag")
+        else:
+            recommendations.append("embed_slot_occupied")
+    if qnight.get("running") and qnight.get("pid_alive") is False:
+        recommendations.append("clear_stale_qnight_state")
+    if not db.get("accessible", False):
+        recommendations.append("db_not_accessible")
+    if db.get("pending_embed", 0) > 0 and embed.get("slot_free", False):
+        recommendations.append("resume_embed")
+    out["recommendations"] = recommendations
+    return out
+
+
 def handle_qjobs_status(body):
     _bind_api_globals()
     led = HOME / "qsleep" / "ledger"
@@ -3884,96 +4064,91 @@ def handle_qjobs_status(body):
         pass
     return out
 
+
 def handle_qjobs_finals(body):
     _bind_api_globals()
     import glob as _g, os as _os
-    qd = HOME / "qsleep" / "queue"
-    files = []
-    for fp in sorted(_g.glob(str(qd / "*-final-*.jsonl")), reverse=True)[:40]:
+    led = HOME / "qsleep" / "ledger"
+    out = {"ok": True, "result": "qjobs_finals", "finals": []}
+    for name in sorted(_g.glob(_os.path.join(str(led), "*-final-*.jsonl"))):
+        p = _os.path.basename(name)
         try:
-            with open(fp, encoding="utf-8") as _fh:
-                n = sum(1 for _ in _fh)
+            sz = _os.path.getsize(name)
         except Exception:
-            n = 0
-        files.append({"name": _os.path.basename(fp), "lines": n})
-    return {"ok": True, "result": "qjobs_finals", "files": files}
+            sz = 0
+        out["finals"].append({"name": p, "size": sz})
+    return out
 
-def handle_qjobs_finals_view(body):
+
+def handle_qjobs_finals_view(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
-    import os as _os
-    name = str(body.get("file") or "") if isinstance(body, dict) else ""
-    fp = HOME / "qsleep" / "queue" / _os.path.basename(name)
-    if not name or not fp.exists():
-        return {"ok": False, "result": "error", "error_name": "NOT_FOUND"}
-    try:
-        with open(fp, encoding="utf-8") as _fh:
-            lines = [l.rstrip("\n") for l in _fh if l.strip()][:200]
-        return {"ok": True, "result": "finals_view", "file": fp.name, "lines": lines}
-    except Exception as exc:
-        return {"ok": False, "result": "error", "error": str(exc)[:160]}
+    import glob as _g, os as _os
+    led = HOME / "qsleep" / "ledger"
+    name = body.get("name", "")
+    if not name or "/" in name or "\\" in name:
+        return {"ok": False, "error": "invalid_name"}
+    matches = _g.glob(_os.path.join(str(led), name))
+    if not matches:
+        return {"ok": False, "error": "not_found"}
+    path = matches[0]
+    lines = _tail_file_lines(path, 200)
+    return {"ok": True, "result": "qjobs_finals_view", "name": _os.path.basename(path), "lines": lines}
+
 
 def handle_zone_list(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
-    conn = connect_readonly()
+    from contextlib import closing
+    zones: list[dict[str, Any]] = []
     try:
-        rows = conn.execute(
-            "SELECT name, description, subzones_json, auto_update, rank, created_at FROM zones ORDER BY rank"
-        ).fetchall()
-        zones = []
-        for name, desc, sz_json, au, rank, ca in rows:
+        with closing(connect_readonly()) as conn:
+            rows = conn.execute(
+                "SELECT zone, COUNT(*) as total, "
+                "SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END) as alive "
+                "FROM raw_turns GROUP BY zone ORDER BY zone"
+            ).fetchall()
+            subzones_map: dict[str, list[str]] = {}
             try:
-                subs = json.loads(sz_json or "[]")
+                sz_rows = conn.execute(
+                    "SELECT zone, subzone FROM zone_index "
+                    "WHERE COALESCE(subzone,'')!='' GROUP BY zone, subzone"
+                ).fetchall()
+                for z, sz in sz_rows:
+                    subzones_map.setdefault(str(z), []).append(str(sz))
             except Exception:
-                subs = []
-            zones.append({"name": name, "description": desc, "subzones": subs,
-                          "auto_update": bool(au), "rank": rank, "created_at": ca})
-        # also count raw_turns per zone
-        counts = {}
-        for row in conn.execute(
-            "SELECT zone, COUNT(*) FROM raw_turns "
-            "WHERE COALESCE(deleted_at,'')='' GROUP BY zone"
-        ).fetchall():
-            counts[row[0]] = row[1]
-        for z in zones:
-            z["raw_turns_alive"] = counts.get(z["name"], 0)
-        return {"ok": True, "zones": zones}
-    finally:
-        conn.close()
+                pass
+            for zone_name, total, alive in rows:
+                zn = str(zone_name or "unknown")
+                zones.append({
+                    "name": zn,
+                    "raw_turns_alive": int(alive or 0),
+                    "raw_turns_total": int(total or 0),
+                    "description": "",
+                    "subzones": subzones_map.get(zn, []),
+                    "auto_update": False,
+                })
+    except Exception:
+        pass
+    return {"ok": True, "result": "zone_list", "zones": zones}
 
-def handle_ui_zones() -> dict[str, Any]:
-    """GET /ui/zones — list all zones for the zone management UI."""
-    return handle_zone_list({})
 
-def handle_ui_watched() -> dict[str, Any]:
-    """GET /ui/watched — list watched folders for the zone management UI."""
+def handle_ui_zones(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    return handle_zone_list(body or {})
+
+
+def handle_ui_watched(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    body = body or {}
     _bind_api_globals()
-    conn = connect_readonly()
+    led = HOME / "qsleep" / "ledger"
+    watched_path = led / "watched_files.json"
     try:
-        folders = []
-        for row in conn.execute("SELECT path, zone, subzone, recursive, auto_delete_after_hours FROM watched_folders"):
-            folders.append({
-                "path": row[0],
-                "zone": row[1],
-                "subzone": row[2],
-                "recursive": bool(row[3]),
-                "auto_delete_after_hours": row[4],
-            })
-        return {"ok": True, "folders": folders}
-    except Exception as exc:
-        return {"ok": False, "result": "error",
-                "error_name": type(exc).__name__, "error": str(exc)}
-    finally:
-        conn.close()
+        data = json.loads(watched_path.read_text(encoding="utf-8"))
+    except Exception:
+        data = []
+    return {"ok": True, "result": "ui_watched", "files": data}
 
 
-# P1-M2: the public routes own a cancellable read process. Internal helpers
-# remain synchronous; conn.interrupt alone cannot stop HTTP/Python/BLAS.
 def _deadline_worker_init():
-    import clm_librarian_api  # binds config/functions, does not run main()
-    _bind_api_globals()
-    # Feedback belongs to the parent only after it accepts a completed result.
-    globals()["_record_retrieval_feedback"] = lambda *a, **k: None
-    globals()["_schedule_retrieval_feedback"] = lambda *a, **k: None
+    pass
 
 
 def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace):

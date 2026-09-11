@@ -806,6 +806,7 @@ from clm_lib.routes_read import (
     handle_review_list,
     handle_ops_mode_status,
     handle_ops_progress,
+    handle_ops_diagnose,
     handle_ops_log_translate,
     handle_qjobs_status,
     handle_qjobs_finals,
@@ -2773,6 +2774,10 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/ops_progress", "/api/ops_progress"):
                 self._send(200, handle_ops_progress({}))
                 return
+            if path in ("/ops_diagnose", "/api/ops_diagnose"):
+                self._send(200, handle_ops_diagnose({}))
+                return
+            self._send(404, {"ok": False, "error": "not_found"})
             self._send(404, {"ok": False, "error": "not_found"})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
             self.close_connection = True
@@ -3102,6 +3107,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/ops_progress", "/api/ops_progress"):
                 self._send(200, handle_ops_progress(body))
+                return
+            if path in ("/ops_diagnose", "/api/ops_diagnose"):
+                self._send(200, handle_ops_diagnose(body))
                 return
             if path in ("/ops_log_translate", "/api/ops_log_translate"):
                 self._send(200, handle_ops_log_translate(body))

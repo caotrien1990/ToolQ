@@ -48,10 +48,25 @@ try {
     Write-Log "api already healthy; no new process"
     exit 0
   }
-  $listener = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue)
+  $listener = @($null)
+  try { $listener = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue) } catch {}
   if ($listener.Count -gt 0) {
-    Write-Crash "port 8082 occupied without matching healthy API; no new process"
-    exit 4
+    # Port occupied but health check above already failed → zombie holding port.
+    # Kill the occupying process so we can start a fresh server.
+    $zombiePid = $listener[0].OwningProcess
+    Write-Crash "port 8082 occupied by PID $zombiePid (health failed); killing zombie"
+    try {
+      Stop-Process -Id $zombiePid -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 2
+    } catch {}
+    # Verify port freed
+    $recheck = @($null)
+    try { $recheck = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue) } catch {}
+    if ($recheck.Count -gt 0) {
+      Write-Crash "port 8082 still occupied after killing PID $zombiePid; exit"
+      exit 4
+    }
+    Write-Log "zombie PID $zombiePid killed; port 8082 freed"
   }
   if (-not (Test-Path -LiteralPath $ScriptPath)) {
     Write-Crash "FATAL missing script: $ScriptPath"
@@ -154,7 +169,8 @@ try {
     }
     Start-Sleep -Milliseconds 500
   } while ((Get-Date).ToUniversalTime() -lt $deadline)
-  Write-Crash "api startup health timeout pid=$($proc.Id); process retained for diagnosis"
+  Write-Crash "api startup health timeout pid=$($proc.Id); killing zombie process"
+  try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
   exit 5
 }
 catch {
