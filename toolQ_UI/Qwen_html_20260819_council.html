@@ -178,6 +178,9 @@ select.inp{appearance:none;cursor:pointer}
 .msg.bot{align-self:flex-start;background:rgba(12,18,38,.88);border:1px solid var(--line);border-bottom-left-radius:4px;box-shadow:0 10px 26px rgba(2,4,14,.4)}
 .msg .who{font:9.5px var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--dim);margin-bottom:7px}
 .src{display:inline-flex;align-items:center;gap:6px;font:10.5px var(--mono);padding:3px 9px;border-radius:6px;border:1px solid rgba(125,211,252,.35);color:var(--ice);background:rgba(125,211,252,.07);margin:3px 4px 0 0;cursor:pointer;transition:.2s}
+.src.hidden{display:none!important}
+.cite-toggle{display:inline-flex;align-items:center;gap:5px;font:11px var(--mono);padding:3px 10px;border-radius:6px;border:1px solid var(--line2);color:var(--mut);background:transparent;cursor:pointer;transition:.2s;margin-top:8px}
+.cite-toggle:hover{color:var(--ink);border-color:rgba(91,140,255,.4)}
 .src:hover{background:rgba(125,211,252,.16);transform:translateY(-1px)}
 .pipe{display:flex;flex-direction:column;gap:5px;font:11.5px var(--mono);color:var(--mut);padding:4px 0}
 .pipe .step{display:flex;gap:9px;align-items:center;opacity:.35;transition:.3s}
@@ -1919,7 +1922,8 @@ async function ask(q){
 function srcZoneBlock(sources){
   const arr=sources||[];
   if(!arr.length)return '';
-  return arr.map(s=>{
+  const id='cit'+Math.random().toString(36).slice(2,8);
+  const items=arr.map(s=>{
     const ref=String(s.source_ref||s.source_path||('chunk '+(s.chunk_id||''))||'');
     const lined=/:\d+\s*$/.test(ref);
     const extra=(!lined && s.source_line_start!=null && String(s.source_line_start)!=='')
@@ -1930,6 +1934,19 @@ function srcZoneBlock(sources){
       +num+'⌗ '+esc(ref+extra)+esc(zone)
       +(s.score!=null?(' · '+Number(s.score).toFixed(2)):'')+'</div>';
   }).join('');
+  return '<div class="cit-wrap" data-cit="'+id+'">'
+    +'<button class="cite-toggle" onclick="toggleCitations(this)" aria-expanded="true">'
+    +'▲ trích dẫn ('+arr.length+')</button>'
+    +items+'</div>';
+}
+function toggleCitations(btn){
+  const wrap=btn.closest('.cit-wrap');
+  if(!wrap)return;
+  const srcs=wrap.querySelectorAll('.src');
+  const hidden=srcs[0]&&srcs[0].classList.contains('hidden');
+  srcs.forEach(el=>el.classList.toggle('hidden',!hidden));
+  btn.innerHTML=hidden?('▲ trích dẫn ('+srcs.length+')'):('▼ hiển thị ('+srcs.length+')');
+  btn.setAttribute('aria-expanded',hidden);
 }
 function fillKwZone(){
   const z=$('#kwZone');if(!z)return
