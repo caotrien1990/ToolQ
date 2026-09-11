@@ -1,0 +1,269 @@
+"""Owned-process deadlines for read routes. No caller SQLite connection crosses IPC."""
+from __future__ import annotations
+
+import functools
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+_MAX_WIRE = 4 * 1024 * 1024
+_SLOTS = threading.BoundedSemaphore(2)
+_WORKER_DEADLINE = None
+_CHECKPOINT = None
+
+
+def budget_seconds():
+    try:
+        from clm_lib.stage_budget import get_budget, stage_budget_enabled
+        if stage_budget_enabled():
+            b = get_budget()
+            return max(2.0, min(120.0, b.pre_search_s + b.rerank_s))
+    except (ImportError, ValueError, AttributeError):
+        pass
+    try:
+        return max(2.0, min(120.0, int(os.environ.get("CLM_QUERY_DEADLINE_MS", "12000")) / 1000))
+    except ValueError:
+        return 12.0
+
+
+def checkpoint(stage, trace=None, hits=None):
+    if _CHECKPOINT is not None:
+        _CHECKPOINT(stage, trace or {}, hits)
+
+
+def _degraded(stage, trace, hits, budget, reason, pid=None):
+    trace = dict(trace or {})
+    events = trace.get("deadline_events")
+    events = list(events) if isinstance(events, list) else []
+    suffix = stage.rsplit(".", 1)[-1]
+    event = "budget_skipped_" + (suffix if suffix in ("semantic", "sparse") else "channel")
+    events.append({"stage": stage, "action": "interrupted" if pid else "skipped",
+                   "event": event, "reason": reason, "budget_left_ms": 0.0})
+    # Record remaining optional channels explicitly, preserving any prior evidence.
+    if suffix == "semantic":
+        events.append({"stage": stage.rsplit(".", 1)[0] + ".sparse", "action": "skipped",
+                       "event": "budget_skipped_sparse", "reason": reason, "budget_left_ms": 0.0})
+    for branch in trace.get("branches", []):
+        name = branch.get("name", "")
+        if name and name != "raw":
+            events.append({"stage": name + ".*", "action": "skipped",
+                           "event": "budget_skipped_branch", "reason": reason, "budget_left_ms": 0.0})
+    trace.update(deadline_events=events, query_budget_ms=round(budget * 1000),
+                 deadline_enforced=True, interrupted_stage=stage, worker_pid=pid)
+    return {"ok": True, "result": "degraded", "reason": reason,
+            "degraded": True, "partial": True, "hits": hits,
+            "memory_ids": [h["id"] for h in hits if "id" in h],
+            "auto_queried": False, "suggested_query": "", "hints": [],
+            "hit_gate": {"accepted": False, "reason_code": reason},
+            "negation_gate": {"flagged": False}, "graph_hits": [],
+            "retrieval_trace": trace, "events": events}
+
+
+def _stop_owned(child):
+    if child.poll() is None:
+        child.terminate()
+    try:
+        child.wait(timeout=0.15)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=0.15)
+    return child.poll() is not None
+
+
+
+_IDLE_WORKERS = []
+_IDLE_LOCK = threading.Lock()
+
+
+def _worker_cache_key(routes_path, endpoint):
+    root = Path(__file__).resolve().parents[1]
+    files = [Path(routes_path), Path(__file__).with_name("retrieval_deadline_worker.py"),
+             root / "clm_semantic_embed.py", root / "clm_librarian_api.py"]
+    versions = tuple((str(p.resolve()), p.stat().st_mtime_ns, p.stat().st_size) for p in files)
+    return versions, tuple(sorted(os.environ.items()))
+
+
+def close_idle_workers():
+    with _IDLE_LOCK:
+        idle, _IDLE_WORKERS[:] = list(_IDLE_WORKERS), []
+    for _, child, channel, _ in idle:
+        channel.close()
+        _stop_owned(child)
+
+
+def _take_worker(key):
+    with _IDLE_LOCK:
+        found = next((i for i, item in enumerate(_IDLE_WORKERS) if item[0] == key), None)
+        item = _IDLE_WORKERS.pop(found if found is not None else -1) if _IDLE_WORKERS else None
+    if item is None:
+        return None
+    old_key, child, channel, stamp = item
+    if old_key == key and child.poll() is None and time.monotonic() - stamp < 50:
+        return child, channel
+    channel.close()
+    _stop_owned(child)
+    return None
+
+
+import atexit as _worker_atexit
+_worker_atexit.register(close_idle_workers)
+
+
+def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
+    """Hard request wall includes startup, imports, SQLite, Python, HTTP and BLAS.
+
+    Only the dedicated child is terminated; it opens its own connections.
+    Socket IPC is bounded/nonblocking in the parent. No timeout executor threads.
+    """
+    start = time.monotonic()
+    deadline = start + budget
+    trace, hits, stage = {}, [], "request.startup"
+    if not _SLOTS.acquire(blocking=False):
+        out = _degraded(stage, trace, hits, budget, "retrieval_capacity")
+        out["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+        return out
+    listener = channel = child = None
+    result = None
+    retained = False
+    cache_key = None
+    try:
+        token = secrets.token_hex(24)
+        payload = json.dumps({"body": body, "deadline": deadline, "endpoint": endpoint}, ensure_ascii=False).encode() + b"\n"
+        if len(payload) > _MAX_WIRE:
+            raise ValueError("retrieval request exceeds IPC bound")
+        cache_key = _worker_cache_key(routes_path, endpoint) if reuse_worker else None
+        lease = _take_worker(cache_key) if reuse_worker else None
+        if lease:
+            child, channel = lease
+        else:
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.setblocking(False)
+            env = dict(os.environ)
+            env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                       PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+            worker = Path(__file__).with_name("retrieval_deadline_worker.py")
+            child = subprocess.Popen(
+                [sys.executable, str(worker), str(listener.getsockname()[1]),
+                 token, str(Path(routes_path).resolve()), endpoint],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        incoming = bytearray()
+        outgoing = payload if lease else b""
+        authenticated = bool(lease)
+        while time.monotonic() < deadline:
+            left = deadline - time.monotonic()
+            watch = channel or listener
+            if watch is None:
+                raise ValueError("retrieval IPC unavailable")
+            readable, writable, _ = select.select(
+                [watch], [channel] if channel and outgoing else [], [], min(0.05, max(0, left)))
+            if channel is None and listener is not None and readable:
+                channel, _ = listener.accept()
+                channel.setblocking(False)
+                continue
+            if writable and channel is not None:
+                sent = channel.send(outgoing)
+                outgoing = outgoing[sent:]
+            if readable and channel:
+                chunk = channel.recv(65536)
+                if not chunk:
+                    break
+                incoming.extend(chunk)
+                if len(incoming) > _MAX_WIRE:
+                    raise ValueError("retrieval response exceeds IPC bound")
+                while b"\n" in incoming:
+                    line, _, tail = incoming.partition(b"\n")
+                    incoming = bytearray(tail)
+                    msg = json.loads(line)
+                    if not authenticated:
+                        if msg != {"token": token}:
+                            raise ValueError("retrieval worker authentication failed")
+                        authenticated = True
+                        outgoing = payload
+                        continue
+                    if not isinstance(msg, dict):
+                        raise ValueError("invalid retrieval worker message")
+                    if msg.get("kind") == "checkpoint":
+                        stage = str(msg.get("stage") or stage)
+                        if isinstance(msg.get("trace"), dict):
+                            trace = msg["trace"]
+                        if isinstance(msg.get("hits"), list):
+                            hits = [h for h in msg["hits"] if isinstance(h, dict)]
+                    elif msg.get("kind") == "result":
+                        if not isinstance(msg.get("value"), dict):
+                            raise ValueError("invalid retrieval worker result")
+                        result = msg["value"]
+                        break
+                if result is not None:
+                    break
+            if child.poll() is not None and not readable:
+                break
+        if result is None:
+            reason = "deadline_exceeded" if time.monotonic() >= deadline else "retrieval_worker_exit"
+            result = _degraded(stage, trace, hits, budget, reason, child.pid)
+    except (OSError, ValueError, TypeError) as exc:
+        result = _degraded(stage, trace, hits, budget, "retrieval_worker_error",
+                           child.pid if child else None)
+        result["error_name"] = type(exc).__name__
+    finally:
+        if listener:
+            listener.close()
+        try:
+            retained = bool(reuse_worker and cache_key is not None and child and channel
+                            and result and result.get("ok") and not result.get("partial")
+                            and child.poll() is None and time.monotonic() < deadline)
+            if retained:
+                with _IDLE_LOCK:
+                    _IDLE_WORKERS.append((cache_key, child, channel, time.monotonic()))
+                stopped = False
+            else:
+                if channel:
+                    channel.close()
+                stopped = _stop_owned(child) if child else True
+        finally:
+            _SLOTS.release()
+    if result is None:
+        result = _degraded(stage, trace, hits, budget, "retrieval_worker_exit")
+    trace = result.get("retrieval_trace")
+    trace = trace if isinstance(trace, dict) else {}
+    events = trace.get("deadline_events")
+    events = [dict(e) for e in events if isinstance(e, dict)] if isinstance(events, list) else []
+    for event in events:
+        if not event.get("event"):
+            suffix = str(event.get("stage", "channel")).rsplit(".", 1)[-1]
+            event["event"] = "budget_skipped_" + suffix
+    trace.update(deadline_events=events, query_budget_ms=round(budget * 1000),
+                 deadline_enforced=True, worker_reaped=stopped, worker_retained=retained,
+                 worker_pid=child.pid if child else None)
+    result.update(retrieval_trace=trace, events=events,
+                  elapsed_ms=round((time.monotonic() - start) * 1000))
+    return result
+
+
+def bounded_route(fn, routes_path):
+    @functools.wraps(fn)
+    def bounded(body):
+        start = time.monotonic()
+        budget = budget_seconds()
+        bind = fn.__globals__.get("_bind_api_globals")
+        if bind:
+            bind()
+        result = execute_route(routes_path, fn.__name__, body,
+                               max(0.0, budget - (time.monotonic() - start)), reuse_worker=True)
+        feedback = fn.__globals__.get("_schedule_retrieval_feedback")
+        if feedback and result.get("hits") and not result.get("partial"):
+            query = str(body.get("q") or body.get("query") or body.get("prompt") or "")
+            feedback(result["hits"], query)
+        result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+        return result
+    return bounded

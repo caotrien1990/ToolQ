@@ -2,6 +2,7 @@
 """P2 dedup/merge with durable keyset warehouse scanning."""
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -26,6 +27,7 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _http_deadline import read_bounded, urlopen_deadline  # noqa: E402
 from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import (  # noqa: E402
     DEFAULT_DB,
@@ -51,6 +53,25 @@ def jaccard(a, b):
     return (len(a & b) / union) if union else 0.0
 
 
+def _urlopen_deadline(req, deadline):
+    try:
+        return urlopen_deadline(req, deadline, urlopen=_u.urlopen)
+    except TimeoutError as exc:
+        raise TimeoutError("DEDUP_REQUEST_DEADLINE") from exc
+    except http.client.HTTPException as exc:
+        raise ValueError("DEDUP_RESPONSE_INVALID: invalid HTTP headers") from exc
+
+
+def _read_response_deadline(response, deadline, limit):
+    try:
+        return read_bounded(response, deadline, limit=limit,
+                            err="DEDUP_RESPONSE_INVALID")
+    except TimeoutError as exc:
+        raise TimeoutError("DEDUP_REQUEST_DEADLINE") from exc
+    except (http.client.HTTPException, ValueError) as exc:
+        raise ValueError("DEDUP_RESPONSE_INVALID: " + str(exc)) from exc
+
+
 def llm_same(url, pa, pb, timeout=120):
     require_local("dedup", url_override=url)
     try:
@@ -73,8 +94,8 @@ def llm_same(url, pa, pb, timeout=120):
             raise TimeoutError("DEDUP_REQUEST_DEADLINE")
         delay = min(12.0, 3.0 * (attempt + 1))
         try:
-            with _u.urlopen(req, timeout=remaining) as response:
-                raw = response.read(4 * 1024 * 1024 + 1)
+            with _urlopen_deadline(req, deadline) as response:
+                raw = _read_response_deadline(response, deadline, 4 * 1024 * 1024)
             if len(raw) > 4 * 1024 * 1024:
                 raise ValueError("DEDUP_RESPONSE_INVALID: response too large")
             try:
