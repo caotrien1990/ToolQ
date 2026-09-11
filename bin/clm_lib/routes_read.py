@@ -77,10 +77,10 @@ def _feedback_pool():
 def _active_api_module():
     for name in ("clm_librarian_api", "__main__"):
         mod = sys.modules.get(name)
-        if mod is None:
-            continue
-        path = str(getattr(mod, "__file__", "") or "").replace("\\", "/")
-        if path.rsplit("/", 1)[-1] == "clm_librarian_api.py":
+        if mod is not None and str(getattr(mod, "__file__", "")).replace("\\", "/").endswith("/clm_librarian_api.py"):
+            return mod
+    for mod in tuple(sys.modules.values()):
+        if mod is not None and str(getattr(mod, "__file__", "")).replace("\\", "/").endswith("/clm_librarian_api.py"):
             return mod
     raise RuntimeError("active clm_librarian_api module is not loaded")
 
