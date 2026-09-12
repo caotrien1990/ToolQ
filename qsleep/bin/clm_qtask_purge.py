@@ -53,7 +53,8 @@ def classify(row, stale_cut):
 
 
 def build_clusters(db, limit, ledger=LEDGER):
-    conn = sqlite3.connect(db, timeout=30)
+    # Planning only reads; queue writes belong to QNightJob's 60s writer.
+    conn = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         scan = plan_warehouse_scan(conn, "purge", limit, ledger=ledger)

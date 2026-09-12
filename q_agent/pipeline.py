@@ -59,11 +59,10 @@ def _norm(text: str) -> str:
 
 @contextmanager
 def _cx(db_path: str | Path):
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = sqlite3.connect(str(db_path), timeout=60)
     conn.row_factory = sqlite3.Row
-    # Fix-S 2026-08-21: 8000 la muc rieng, thap hon chuan F021 30000. Xem
-    # q_agent/jobs.py._cx cho ly do day du. connect(timeout=) phai >= pragma.
-    conn.execute("PRAGMA busy_timeout=30000")
+    # One SQLite busy handler: PRAGMA replaces connect(timeout), not a second wall.
+    conn.execute("PRAGMA busy_timeout=60000")
     try:
         conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.OperationalError as exc:

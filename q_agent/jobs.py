@@ -123,14 +123,11 @@ class JobStore:
     def _cx(self):
         """Commit-and-CLOSE connection scope. sqlite3's own context manager
         never closes, which leaks Windows file locks on the db."""
-        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn = sqlite3.connect(self.db_path, timeout=60)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        # Fix-S 2026-08-21: 5000 la muc rieng cua q_agent, thap hon chuan F021
-        # 30000 o clm_lib/store.py. Mot phase qnight giu write-lock >5s la
-        # binh thuong, nen job store bo cuoc truoc khi phase kia xong. timeout
-        # cua connect() cung phai >= busy_timeout, khong thi 10s cat truoc.
-        conn.execute("PRAGMA busy_timeout=30000")
+        # PRAGMA replaces the connection's initial busy handler; both use 60s.
+        conn.execute("PRAGMA busy_timeout=60000")
         conn.execute("PRAGMA foreign_keys=ON")
         try:
             yield conn

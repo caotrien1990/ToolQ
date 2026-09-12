@@ -22,7 +22,7 @@ def test_cx_sets_writer_pragmas(tmp_path) -> None:
     assert str(journal).lower() == "wal"
     assert int(sync) == 1
     assert int(fk) == 1
-    assert int(busy) == 30000
+    assert int(busy) == 60000
 
 
 def test_cx_commits_on_success(tmp_path) -> None:

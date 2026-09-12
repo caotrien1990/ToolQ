@@ -1395,9 +1395,9 @@ def _eligible_qsleep_rows(
     """
     import sqlite3 as _sq
     deferred_raw = deferred_raw or set()
-    con = _sq.connect(db_path, timeout=30)
+    con = _sq.connect(db_path, timeout=60)
     con.row_factory = _sq.Row
-    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA busy_timeout=60000")
     # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
     # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
     con.execute("PRAGMA synchronous=NORMAL")

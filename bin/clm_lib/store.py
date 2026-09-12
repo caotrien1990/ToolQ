@@ -50,7 +50,7 @@ def _apply_writer_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
     """Apply writer pragmas; close-then-raise on any failure (N-03)."""
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA busy_timeout=60000")
         conn.execute(f"PRAGMA synchronous={_SYNC_MODE}")  # Fix-S: HDD fsync -> lock hold
         conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")
         # DB is long-lived WAL; this pragma is a no-op except for the first creator.
@@ -70,7 +70,7 @@ def _apply_writer_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), timeout=30.0)
+    conn = sqlite3.connect(str(DB_PATH), timeout=60.0)
     return _apply_writer_pragmas(conn)
 
 
@@ -89,7 +89,7 @@ def connect_readonly() -> sqlite3.Connection:
 
     2026-09-03 (HOLD-RETRIEVE): busy_timeout 30s sat outside CLM_QUERY_DEADLINE_MS
     and hung /pre_search 45s while P5 held the HDD WAL lock. Interactive reads
-    fail open after CLM_RETRIEVE_BUSY_MS (default 1500). Writers keep 30s.
+    fail open after CLM_RETRIEVE_BUSY_MS (default 1500). Writers use 60s.
     """
     uri = DB_PATH.resolve().as_uri() + "?mode=ro"
     busy_ms = _retrieve_busy_timeout_ms()
@@ -108,5 +108,6 @@ def connect_readonly() -> sqlite3.Connection:
 
 
 def _connect_db_path(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn = sqlite3.connect(str(db_path), timeout=60.0)
     return _apply_writer_pragmas(conn)
+
