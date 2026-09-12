@@ -28,7 +28,9 @@ def test_bulk_forbidden():
 
 def test_high_priority_local_only():
     out = mt.process_image(b"img", priority_score=0.5, page=2)
-    assert out["ok"] is True
+    assert out["ok"] is False
+    assert out["reason"] == "OCR_BACKEND_UNAVAILABLE"
+    assert out["ocr"]["bbox"] is None
     assert out["ocr"]["page"] == 2
     assert out["ocr"]["backend_provenance"]["provider_id"].startswith("local-")
     assert out["clip"]["backend_provenance"]["provider_id"].startswith("local-")

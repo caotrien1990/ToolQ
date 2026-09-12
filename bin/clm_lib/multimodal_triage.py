@@ -72,9 +72,11 @@ def local_ocr_stub(raw: bytes, *, page: int = 1) -> dict[str, Any]:
     """Deterministic local stub — no cloud, no bulk decode."""
     digest = hashlib.sha256(raw).hexdigest()
     return {
-        "ok": True,
+        "ok": False,
+        "reason": "OCR_BACKEND_UNAVAILABLE",
         "page": page,
-        "bbox": [0, 0, 0, 0],
+        "bbox": None,
+        "source_sha256": digest,
         "image_id": digest[:16],
         "ocr_text": "",
         "phash": digest[:16],
@@ -115,4 +117,5 @@ def process_image(
         return {"ok": False, "skipped": True, **decision.as_dict()}
     ocr = local_ocr_stub(raw, page=page)
     clip = local_clip_stub(raw)
-    return {"ok": True, "skipped": False, "triage": decision.as_dict(), "ocr": ocr, "clip": clip}
+    return {"ok": bool(ocr.get("ok")), "skipped": False, "partial": not bool(ocr.get("ok")),
+            "reason": ocr.get("reason"), "triage": decision.as_dict(), "ocr": ocr, "clip": clip}

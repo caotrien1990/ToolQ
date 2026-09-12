@@ -7,6 +7,7 @@ Flag CLM_CODE_GRAPH=0 default.
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS code_symbol(
     file_path TEXT NOT NULL,
     line_start INTEGER NOT NULL,
     line_end INTEGER NOT NULL,
+    source_sha256 TEXT NOT NULL DEFAULT '',
     UNIQUE(qualname, file_path)
 );
 CREATE TABLE IF NOT EXISTS code_edge(
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS code_edge(
     kind TEXT NOT NULL,
     file_path TEXT NOT NULL,
     line_start INTEGER NOT NULL DEFAULT 0,
+    resolution TEXT NOT NULL DEFAULT 'static',
     UNIQUE(source_qualname, target_qualname, kind, file_path)
 );
 CREATE INDEX IF NOT EXISTS idx_code_symbol_name ON code_symbol(name);
@@ -48,6 +51,7 @@ class CodeSymbol:
     file_path: str
     line_start: int
     line_end: int
+    source_sha256: str = ""
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -60,6 +64,7 @@ class CodeEdge:
     kind: str
     file_path: str
     line_start: int = 0
+    resolution: str = "static"
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -74,123 +79,136 @@ def apply_schema(conn: sqlite3.Connection) -> None:
 
 
 def extract_python(src: str, *, file_path: str, module: str | None = None) -> tuple[list[CodeSymbol], list[CodeEdge]]:
+    """Conservative lexical graph: unresolved/dynamic dispatch is explicitly unknown."""
     mod = module or os.path.splitext(os.path.basename(file_path or "mod.py"))[0] or "mod"
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return [], []
+    digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
     symbols: list[CodeSymbol] = []
     edges: list[CodeEdge] = []
-    defined: dict[str, str] = {}
+    bindings: dict[str, dict[str, str | None]] = {}
+    parents: dict[str, str | None] = {mod: None}
+    node_scopes: dict[int, str] = {}
+    scope_kinds: dict[str, str] = {mod: "module"}
 
-    def add_sym(name: str, kind: str, node: ast.AST, qual: str) -> None:
-        start = int(getattr(node, "lineno", 1) or 1)
-        end = int(getattr(node, "end_lineno", start) or start)
-        symbols.append(CodeSymbol(name, kind, qual, file_path, start, end))
-        defined[name] = qual
-        defined[qual] = qual
-        edges.append(CodeEdge(mod, qual, "defines", file_path, start))
-
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                tgt = alias.name.split(".", 1)[0]
-                edges.append(CodeEdge(mod, tgt, "imports", file_path, int(node.lineno or 1)))
-        elif isinstance(node, ast.ImportFrom):
-            tgt = (node.module or ".").split(".", 1)[0]
-            edges.append(CodeEdge(mod, tgt, "imports", file_path, int(node.lineno or 1)))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            add_sym(node.name, "function", node, f"{mod}.{node.name}")
-        elif isinstance(node, ast.ClassDef):
-            add_sym(node.name, "class", node, f"{mod}.{node.name}")
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    add_sym(child.name, "method", child, f"{mod}.{node.name}.{child.name}")
-
-    class _Walk(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self.current = mod
-            self.cls = ""
-
-        def _enter_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            prev = self.current
-            if self.cls:
-                qual = f"{self.cls}.{node.name}"
-                self.current = defined.get(qual, qual)
+    def scan(body, scope: str) -> None:
+        names = bindings.setdefault(scope, {})
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                qual = f"{scope}.{node.name}"
+                # Multiple definitions of a name cannot be resolved statically.
+                names[node.name] = qual if node.name not in names else None
+                node_scopes[id(node)] = qual
+                kind = "class" if isinstance(node, ast.ClassDef) else ("method" if scope_kinds[scope] == "class" else "function")
+                scope_kinds[qual] = kind
+                parents[qual] = scope
+                start = min([int(node.lineno)] + [int(d.lineno) for d in node.decorator_list])
+                symbols.append(CodeSymbol(node.name, kind, qual, file_path, start, int(node.end_lineno or node.lineno), digest))
+                edges.append(CodeEdge(scope, qual, "defines", file_path, start))
+                scan(node.body, qual)
+                if not isinstance(node, ast.ClassDef):
+                    args = node.args
+                    for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs,
+                                *([args.vararg] if args.vararg else []), *([args.kwarg] if args.kwarg else [])]:
+                        bindings[qual][arg.arg] = None
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    target = alias.name if isinstance(node, ast.Import) else "." * node.level + (node.module or "") + "." + alias.name
+                    local = alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+                    resolved = target if alias.asname or isinstance(node, ast.ImportFrom) else alias.name.split(".")[0]
+                    names[local] = resolved if local not in names and local != "*" else None
+                    edges.append(CodeEdge(scope, target, "imports", file_path, node.lineno))
             else:
-                self.current = defined.get(node.name, f"{mod}.{node.name}")
+                # Bindings inside control flow may never execute; do not invent certainty.
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                        names[child.id] = None
+                    elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        names[child.name] = None
+                    elif isinstance(child, (ast.Global, ast.Nonlocal)):
+                        for name in child.names:
+                            names[name] = None
+    scan(tree.body, mod)
+
+    def resolve(scope: str, name: str) -> str | None:
+        current: str | None = scope
+        while current is not None:
+            if name in bindings.get(current, {}):
+                return bindings[current][name]
+            parent = parents.get(current)
+            # Function lookup does not resolve bare names through a class namespace.
+            if parent is not None and scope_kinds.get(parent) == "class":
+                parent = parents.get(parent)
+            current = parent
+        return None
+
+    class Walk(ast.NodeVisitor):
+        def __init__(self):
+            self.current = mod
+        def enter(self, node):
+            previous = self.current
+            self.current = node_scopes.get(id(node), previous)
+            for child in node.body:
+                self.visit(child)
+            self.current = previous
+        def visit_FunctionDef(self, node):
+            self.enter(node)
+        def visit_AsyncFunctionDef(self, node):
+            self.enter(node)
+        def visit_ClassDef(self, node):
+            self.enter(node)
+        def visit_Call(self, node):
+            name = node.func.id if isinstance(node.func, ast.Name) else None
+            target = resolve(self.current, name) if name else None
+            expression = ast.unparse(node.func)
+            edges.append(CodeEdge(self.current, target or f"unknown:{expression}", "calls",
+                                  file_path, int(node.lineno), "static" if target else "unknown"))
             self.generic_visit(node)
-            self.current = prev
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            prev = self.current
-            prev_cls = self.cls
-            self.cls = defined.get(node.name, f"{mod}.{node.name}")
-            self.current = self.cls
-            self.generic_visit(node)
-            self.current = prev
-            self.cls = prev_cls
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._enter_fn(node)
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._enter_fn(node)
-
-        def visit_Call(self, node: ast.Call) -> None:
-            name = _call_name(node.func)
-            if name:
-                tgt = defined.get(name, name)
-                edges.append(CodeEdge(
-                    self.current, tgt, "calls", file_path, int(getattr(node, "lineno", 0) or 0),
-                ))
-            self.generic_visit(node)
-
-        def visit_Name(self, node: ast.Name) -> None:
-            if isinstance(node.ctx, ast.Load) and node.id in defined:
-                edges.append(CodeEdge(
-                    self.current, defined[node.id], "references", file_path,
-                    int(getattr(node, "lineno", 0) or 0),
-                ))
-            self.generic_visit(node)
-
-    _Walk().visit(tree)
+        def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load):
+                target = resolve(self.current, node.id)
+                if target:
+                    edges.append(CodeEdge(self.current, target, "references", file_path, node.lineno))
+    Walk().visit(tree)
     return symbols, edges
-
 
 def _call_name(func: ast.AST) -> str | None:
     if isinstance(func, ast.Name):
         return func.id
     if isinstance(func, ast.Attribute):
-        return func.attr
+        return None  # Object dispatch cannot be resolved by attribute name alone.
     return None
 
 
 def persist(conn: sqlite3.Connection, symbols: Iterable[CodeSymbol], edges: Iterable[CodeEdge]) -> dict[str, int]:
+    if "source_sha256" not in {r[1] for r in conn.execute("PRAGMA table_info(code_symbol)")} or "resolution" not in {r[1] for r in conn.execute("PRAGMA table_info(code_edge)")}:
+        raise RuntimeError("CODE_GRAPH_SCHEMA_REQUIRED: prepare upgraded schema on clone before enabling")
     n_sym = n_edge = 0
     for sym in symbols:
-        conn.execute(
-            "INSERT OR IGNORE INTO code_symbol(name,kind,qualname,file_path,line_start,line_end) "
-            "VALUES(?,?,?,?,?,?)",
-            (sym.name, sym.kind, sym.qualname, sym.file_path, sym.line_start, sym.line_end),
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO code_symbol(name,kind,qualname,file_path,line_start,line_end,source_sha256) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (sym.name, sym.kind, sym.qualname, sym.file_path, sym.line_start, sym.line_end, sym.source_sha256),
         )
-        n_sym += 1
+        n_sym += cursor.rowcount
     for edge in edges:
         if edge.kind not in EDGE_KINDS:
             continue
-        conn.execute(
-            "INSERT OR IGNORE INTO code_edge(source_qualname,target_qualname,kind,file_path,line_start) "
-            "VALUES(?,?,?,?,?)",
-            (edge.source_qualname, edge.target_qualname, edge.kind, edge.file_path, edge.line_start),
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO code_edge(source_qualname,target_qualname,kind,file_path,line_start,resolution) "
+            "VALUES(?,?,?,?,?,?)",
+            (edge.source_qualname, edge.target_qualname, edge.kind, edge.file_path, edge.line_start, edge.resolution),
         )
-        n_edge += 1
+        n_edge += cursor.rowcount
     return {"symbols": n_sym, "edges": n_edge}
 
 
 def retrieve_symbol_context(conn: sqlite3.Connection, qualname: str) -> dict[str, Any]:
     """def-chunk + callers + callees + import path + file:line_start-line_end."""
     row = conn.execute(
-        "SELECT name,kind,qualname,file_path,line_start,line_end "
+        "SELECT name,kind,qualname,file_path,line_start,line_end,source_sha256 "
         "FROM code_symbol WHERE qualname=? OR name=? ORDER BY id LIMIT 1",
         (qualname, qualname),
     ).fetchone()
@@ -221,9 +239,9 @@ def retrieve_symbol_context(conn: sqlite3.Connection, qualname: str) -> dict[str
         "symbol": {
             "name": row[0], "kind": row[1], "qualname": qn,
             "file_path": row[3], "line_start": row[4], "line_end": row[5],
-            "location": loc,
+            "location": loc, "source_sha256": row[6],
         },
-        "definition": {"qualname": qn, "location": loc},
+        "definition": {"qualname": qn, "location": loc, "source_sha256": row[6]},
         "callers": callers,
         "callees": callees,
         "imports": imports,

@@ -33,7 +33,7 @@ def test_extract_and_retrieve_context():
     symbols, edges = cg.extract_python(SRC, file_path="mod.py", module="mod")
     kinds = {e.kind for e in edges}
     assert {"imports", "calls", "defines"} <= kinds
-    assert any(e.kind == "references" for e in edges) or True
+    assert any(e.kind == "references" and e.target_qualname == "mod.beta" for e in edges)
     conn = sqlite3.connect(":memory:")
     cg.apply_schema(conn)
     cg.persist(conn, symbols, edges)
