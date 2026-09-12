@@ -832,7 +832,7 @@ def _maintenance(db):
     #  (1) BEGIN mac dinh la DEFERRED. SELECT o duoi lay SHARED, roi UPDATE moi
     #      nang len RESERVED. SQLite KHONG goi busy handler cho cu NANG lock
     #      (SQLITE_BUSY_SNAPSHOT) -- cho chi dan toi deadlock -- nen no tra BUSY
-    #      NGAY. Vi vay timeout=30 va PRAGMA busy_timeout=30000 deu VO HIEU dung
+    #      NGAY. Vi vay timeout=60 va PRAGMA busy_timeout=60000 deu VO HIEU dung
     #      tai dong UPDATE. Sua: BEGIN IMMEDIATE, lay write lock ngay tu dau --
     #      luc do busy handler MOI thuc su cho duoc.
     #  (2) do duoc 275074 hang khop dieu kien junk-tag. Gop het vao MOT

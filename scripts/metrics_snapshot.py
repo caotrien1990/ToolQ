@@ -12,8 +12,9 @@ Usage:
 """
 
 import argparse
-import hashlib
 import json
+import math
+import uuid
 import sqlite3
 import subprocess
 from datetime import datetime, timezone
@@ -73,21 +74,21 @@ def _git_dirty_count(repo_root):
         lines = [l for l in out.strip().splitlines() if l.strip()]
         return len(lines)
     except Exception:
-        return -1
+        return None
 
 
 def _count_pattern_files(directory, pattern):
     try:
         return sum(1 for _ in Path(directory).rglob(pattern))
     except Exception:
-        return 0
+        return None
 
 
 def _dir_size_bytes(directory):
     try:
         return sum(f.stat().st_size for f in Path(directory).rglob("*") if f.is_file())
     except Exception:
-        return 0
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -95,18 +96,24 @@ def _dir_size_bytes(directory):
 # ---------------------------------------------------------------------------
 
 def _connect(db_path):
-    conn = sqlite3.connect(db_path, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
-    return conn
+    # Snapshot never creates or writes a database; its lock-wait policy is 60s.
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=60.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def _table_rowcount(conn, table):
     try:
         r = conn.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()
-        return r[0] if r else 0
+        return r[0] if r else None
     except Exception:
-        return -1
+        return None
 
 
 def _table_watermark(conn, table):
@@ -140,50 +147,28 @@ def collect_db(conn):
 
 
 def collect_coverage(conn):
-    """Vector coverage %, verify coverage %."""
-    total_chunks = 0
-    vector_count = 0
-    total_points = 0
-    verified = 0
-    try:
-        total_chunks = conn.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0]
-    except Exception:
-        pass
-    # Prefer vector_chunks_semantic (live vector table); fall back to vector_chunks
-    try:
-        vector_count = conn.execute(
-            "SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc "
-            "JOIN vector_chunks_semantic vcs ON vcs.chunk_id = rc.id"
-        ).fetchone()[0]
-    except Exception:
-        print("WARN: vector_chunks_semantic join failed, falling back to legacy vector_chunks")
+    """Unknown counts remain null; never turn a failed query into zero coverage."""
+    def count(sql):
         try:
-            vector_count = conn.execute(
-                "SELECT COUNT(*) FROM rag_chunks rc "
-                "JOIN vector_chunks vc ON vc.chunk_id = rc.id"
-            ).fetchone()[0]
-        except Exception:
-            pass
-    vector_pct = (vector_count / total_chunks * 100) if total_chunks > 0 else 0.0
-
-    try:
-        total_points = conn.execute("SELECT COUNT(*) FROM distilled_points").fetchone()[0]
-        verified = conn.execute(
-            "SELECT COUNT(*) FROM distilled_points WHERE verify_status IS NOT NULL AND verify_status != ''"
-        ).fetchone()[0]
-    except Exception:
-        pass
-    verify_pct = (verified / total_points * 100) if total_points > 0 else 0.0
-
-    return {
-        "vector_pct": round(vector_pct, 2),
-        "verify_pct": round(verify_pct, 2),
-        "_total_chunks": total_chunks,
-        "_vector_chunks": vector_count,
-        "_total_points": total_points,
-        "_verified_points": verified,
-    }
-
+            return int(conn.execute(sql).fetchone()[0])
+        except sqlite3.Error:
+            return None
+    def pct(n, total):
+        return round(n / total * 100, 2) if n is not None and total is not None and total > 0 else None
+    total_chunks = count("SELECT COUNT(*) FROM rag_chunks")
+    vector_count = count("SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN vector_chunks_semantic vcs ON vcs.chunk_id=rc.id")
+    vector_source = "vector_chunks_semantic"
+    degraded = []
+    if vector_count is None:
+        vector_count = count("SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN vector_chunks vc ON vc.chunk_id=rc.id")
+        vector_source = "vector_chunks" if vector_count is not None else None
+        degraded.append("semantic_vector_coverage_unavailable")
+    total_points = count("SELECT COUNT(*) FROM distilled_points")
+    verified = count("SELECT COUNT(*) FROM distilled_points WHERE verify_status IS NOT NULL AND verify_status NOT IN ('','pending')")
+    return {"vector_pct": pct(vector_count, total_chunks), "verify_pct": pct(verified, total_points),
+            "_total_chunks": total_chunks, "_vector_chunks": vector_count,
+            "_total_points": total_points, "_verified_points": verified,
+            "vector_source": vector_source, "degraded": degraded}
 
 def collect_quality(conn):
     """Suspect ratio, backlog age."""
@@ -194,7 +179,7 @@ def collect_quality(conn):
         ).fetchone()[0]
         suspect_ratio = (suspect / total * 100) if total > 0 else 0.0
     except Exception:
-        suspect_ratio = 0.0
+        suspect_ratio = None
 
     try:
         r = conn.execute(
@@ -207,11 +192,11 @@ def collect_quality(conn):
         else:
             backlog_age_days = 0.0
     except Exception:
-        backlog_age_days = 0.0
+        backlog_age_days = None
 
     return {
-        "suspect_ratio": round(suspect_ratio, 2),
-        "backlog_age_days": round(backlog_age_days, 2),
+        "suspect_ratio": round(suspect_ratio, 2) if suspect_ratio is not None else None,
+        "backlog_age_days": round(backlog_age_days, 2) if backlog_age_days is not None else None,
     }
 
 
@@ -225,7 +210,7 @@ def collect_orphans(conn):
             "WHERE dp.raw_turn_id IS NOT NULL AND rt.id IS NULL"
         ).fetchone()[0]
     except Exception:
-        orphans["point_to_raw"] = -1
+        orphans["point_to_raw"] = None
 
     try:
         orphans["chunk_to_point"] = conn.execute(
@@ -234,7 +219,7 @@ def collect_orphans(conn):
             "WHERE rc.point_id IS NOT NULL AND dp.id IS NULL"
         ).fetchone()[0]
     except Exception:
-        orphans["chunk_to_point"] = -1
+        orphans["chunk_to_point"] = None
 
     try:
         orphans["chunk_to_raw"] = conn.execute(
@@ -243,7 +228,7 @@ def collect_orphans(conn):
             "WHERE rc.raw_turn_id IS NOT NULL AND rt.id IS NULL"
         ).fetchone()[0]
     except Exception:
-        orphans["chunk_to_raw"] = -1
+        orphans["chunk_to_raw"] = None
 
     try:
         orphans["vector_to_chunk"] = conn.execute(
@@ -252,53 +237,65 @@ def collect_orphans(conn):
             "WHERE vc.chunk_id IS NOT NULL AND rc.id IS NULL"
         ).fetchone()[0]
     except Exception:
-        orphans["vector_to_chunk"] = -1
+        orphans["vector_to_chunk"] = None
 
     return orphans
 
 
-def collect_context():
-    """Corpus/vector epoch, source weight snapshot, retrieval policy version, stage."""
-    # Read qnight_state for model provenance
+def collect_context(conn=None):
+    """Read actual epochs. A MAX(id) watermark cannot represent updates/deletes."""
     state = _safe_json(LEDGER_DIR / "qnight_state.json") or {}
-    stage = state.get("phase", "unknown")
+    result = {"corpus_epoch": None, "vector_index_epoch": None,
+              "source_weight_snapshot": None, "retrieval_policy_version": None,
+              "stage": state.get("phase"), "epoch_source": "meta_kv"}
+    if conn is not None:
+        for key in ("corpus_epoch", "vector_index_epoch"):
+            try:
+                row = conn.execute("SELECT v FROM meta_kv WHERE k=?", (key,)).fetchone()
+                value = int(row[0]) if row is not None else None
+                result[key] = value if value is not None and value >= 0 else None
+            except (sqlite3.Error, TypeError, ValueError):
+                pass
+    return result
 
-    # corpus_epoch = max(raw_turns.id) — represents corpus state
-    # vector_index_epoch = max vector_chunks.chunk_id or 0
-    # source_weight_snapshot = SHA256 of default weights (all 1.0 initially)
-    weights_hash = hashlib.sha256(b"all_sources_weight_1.0").hexdigest()
-
-    return {
-        "corpus_epoch": 0,  # Will be populated from DB max id
-        "vector_index_epoch": 0,
-        "source_weight_snapshot": weights_hash,
-        "retrieval_policy_version": 1,
-        "stage": stage,
-    }
-
-
-def collect_lock():
-    """db_lock_wait via app_level_busy_retry method (no live probe, metadata only)."""
-    return {
-        "method": "app_level_busy_retry",
-        "samples_count": 0,
-        "p95_ms": None,
-        "p99_ms": None,
-        "max_ms": None,
-        "coverage": "Phase 0 baseline — no writer contention measured yet",
-    }
-
+def collect_lock(samples=None, instrumented_writers=None):
+    """Use explicit lock acquisition samples only; transaction duration is separate."""
+    writers = set(instrumented_writers or ())
+    waits, transactions = [], []
+    rejected = 0
+    observed = set()
+    for sample in samples or ():
+        if not isinstance(sample, dict) or sample.get("writer") not in writers or sample.get("event") != "writer_lock":
+            rejected += 1
+            continue
+        wait = sample.get("lock_wait_ms")
+        duration = sample.get("transaction_duration_ms")
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0:
+            rejected += 1
+            continue
+        waits.append(float(wait))
+        observed.add(sample["writer"])
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) and duration >= 0:
+            transactions.append(float(duration))
+    def summary(values):
+        values = sorted(values)
+        def percentile(q):
+            if not values:
+                return None
+            k = (len(values) - 1) * q
+            lo, hi = math.floor(k), math.ceil(k)
+            return values[lo] + (values[hi] - values[lo]) * (k - lo)
+        return {"samples_count": len(values), "p95_ms": percentile(.95),
+                "p99_ms": percentile(.99), "max_ms": max(values) if values else None}
+    return {"method": "instrumented_writer_lock", **summary(waits),
+            "transaction_duration": summary(transactions), "rejected_samples": rejected,
+            "coverage": {"instrumented_writers": sorted(writers), "observed_writers": sorted(observed),
+                         "scope": "instrumented_writers_only", "status": "measured" if waits else "unknown"}}
 
 def collect_admission():
-    """Admission guard metrics (from in-process pool)."""
-    return {
-        "queue_depth": 0,
-        "queue_wait_ms": {"p50": None, "p95": None},
-        "active_generations": 0,
-        "rejected_count": 0,
-        "timeout_in_queue_count": 0,
-    }
-
+    """No process instrumentation supplied; missing measurements are unknown."""
+    return {"queue_depth": None, "queue_wait_ms": {"p50": None, "p95": None},
+            "active_generations": None, "rejected_count": None, "timeout_in_queue_count": None}
 
 def collect_runtime():
     """Per-endpoint HTTP status + readiness."""
@@ -315,14 +312,17 @@ def collect_runtime():
         try:
             req = urllib.request.Request(url, method="GET")
             with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()  # consume body
+                body = json.loads(resp.read(65537))
+                body_ok = isinstance(body, dict) and body.get("ok") is True
                 runtime[name] = {
                     "http_status": resp.status,
-                    "body_ok": resp.status == 200,
-                    "readiness": "ready",
+                    "body_ok": body_ok,
+                    "readiness": "ready" if body_ok else "unknown",
+                    "runtime_source_sha256": body.get("runtime_source_sha256") if isinstance(body, dict) else None,
+                    "source_sha256_disk": body.get("source_sha256") if isinstance(body, dict) else None,
                     "pid": None,
                     "owner": None,
-                    "last_success_ts": _now_iso(),
+                    "last_success_ts": _now_iso() if body_ok else None,
                 }
         except urllib.error.HTTPError as e:
             runtime[name] = {
@@ -347,14 +347,8 @@ def collect_runtime():
 
 
 def collect_watchdog():
-    """Watchdog stats (placeholder until Phase 3)."""
-    return {
-        "attempted_count": 0,
-        "transition_count": 0,
-        "suppressed_count": 0,
-        "last_reason": None,
-    }
-
+    return {"attempted_count": None, "transition_count": None,
+            "suppressed_count": None, "last_reason": None}
 
 def collect_backend_provenance():
     """Backend provenance from qnight_state.json model_provenance (real, not inferred)."""
@@ -371,7 +365,7 @@ def collect_backend_provenance():
             "model": src.get("model", ""),
             "model_fingerprint": {
                 "sha256": fp.get("sha256", ""),
-                "n_params": fp.get("n_params", 0),
+                "n_params": fp.get("n_params"),
             },
         }
         # CONTRACT CHECK: provider_id must start with "local-"
@@ -383,80 +377,19 @@ def collect_backend_provenance():
 
 
 def collect_disk_context(db_path):
-    """Disk metrics: db_path, physical_disk, media_type, pct_idle, avg_sec_per_read, queue_length."""
+    """Do not label the first physical disk or _Total counters as this DB's disk."""
     db = Path(db_path)
-
-    ctx = {
-        "db_path": str(db),
-        "db_size_bytes": db.stat().st_size if db.exists() else 0,
-        "physical_disk": "unknown",
-        "media_type": "unknown",
-        "pct_idle": None,
-        "avg_sec_per_read": None,
-        "queue_length": None,
-    }
-
-    # Try PowerShell for disk stats
-    try:
-        ps_cmd = (
-            f'Get-PhysicalDisk | Select-Object DeviceId, MediaType, BusType | '
-            f'ConvertTo-Json -Compress'
-        )
-        out = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-            text=True, timeout=10, stderr=subprocess.DEVNULL
-        )
-        disks = json.loads(out)
-        if isinstance(disks, list) and disks:
-            ctx["physical_disk"] = disks[0].get("DeviceId", "unknown")
-            ctx["media_type"] = disks[0].get("MediaType", "unknown")
-        elif isinstance(disks, dict):
-            ctx["physical_disk"] = disks.get("DeviceId", "unknown")
-            ctx["media_type"] = disks.get("MediaType", "unknown")
-    except Exception:
-        pass
-
-    # Performance counters via PowerShell
-    try:
-        ps_perf = (
-            f'$c = Get-Counter "\\PhysicalDisk(_Total)\\% Idle Time", '
-            f'"\\PhysicalDisk(_Total)\\Avg. Disk sec/Read", '
-            f'"\\PhysicalDisk(_Total)\\Current Disk Queue Length" '
-            f'-ErrorAction SilentlyContinue; '
-            f'$c.CounterSamples | ForEach-Object {{ "$($_.Path)|$($_.CookedValue)" }}'
-        )
-        out = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-Command", ps_perf],
-            text=True, timeout=10, stderr=subprocess.DEVNULL
-        )
-        for line in out.strip().splitlines():
-            if "|" in line:
-                path_part, val_part = line.rsplit("|", 1)
-                try:
-                    val = float(val_part)
-                except ValueError:
-                    continue
-                if "Idle Time" in path_part:
-                    ctx["pct_idle"] = round(val, 2)
-                elif "sec/Read" in path_part:
-                    ctx["avg_sec_per_read"] = round(val, 6)
-                elif "Queue Length" in path_part:
-                    ctx["queue_length"] = round(val, 2)
-    except Exception:
-        pass
-
-    return ctx
-
+    return {"db_path": str(db), "db_size_bytes": db.stat().st_size if db.exists() else None,
+            "physical_disk": None, "media_type": None, "pct_idle": None,
+            "avg_sec_per_read": None, "queue_length": None, "status": "unmeasured"}
 
 def collect_cleanliness():
     """Git dirty count, .bak files, orphan locks, stale state, cleanup dir bytes."""
     return {
         "git_dirty_count": _git_dirty_count(TOOLQ_ROOT),
         "bak_file_count": _count_pattern_files(TOOLQ_ROOT, "*.bak"),
-        "orphan_lock_count": _count_pattern_files(TOOLQ_ROOT / "qsleep", "*.lock"),
-        "stale_state_file_count": _count_pattern_files(
-            TOOLQ_ROOT / "qsleep" / "ledger", "*.json"
-        ),
+        "orphan_lock_count": None,  # File presence does not establish orphan ownership.
+        "stale_state_file_count": None,  # Requires owner and freshness evidence.
         "cleanup_dir_bytes": _dir_size_bytes(TOOLQ_ROOT / "qsleep" / "queue"),
     }
 
@@ -465,78 +398,43 @@ def collect_cleanliness():
 # Main
 # ---------------------------------------------------------------------------
 
-def build_metrics(db_path=DEFAULT_DB):
-    """Build the full metrics dict."""
+def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
+                  lock_samples=None, instrumented_writers=None):
+    """Explicit offline snapshot; no endpoint or process probe unless requested."""
     conn = _connect(db_path)
-
-    # Basic info
-    metrics = {
-        "schema_version": 12,
-        "ts_utc": _now_iso(),
-    }
-
-    # DB
-    metrics["db"] = collect_db(conn)
-
-    # Coverage
-    coverage = collect_coverage(conn)
-    metrics["coverage"] = {
-        "vector_pct": coverage["vector_pct"],
-        "verify_pct": coverage["verify_pct"],
-    }
-
-    # Quality
-    metrics["quality"] = collect_quality(conn)
-
-    # Latency (placeholder — needs endpoint probing with real requests)
-    metrics["latency"] = {
-        "pre_search": {"samples_count": 0, "p50": None, "p95": None, "p99": None},
-        "query": {"samples_count": 0, "p50": None, "p95": None, "p99": None},
-        "ask": {"samples_count": 0, "p50": None, "p95": None, "p99": None},
-    }
-
-    # Lock
-    metrics["lock"] = collect_lock()
-
-    # Orphans
-    metrics["orphan"] = collect_orphans(conn)
-
-    # Context
-    ctx = collect_context()
-    # Populate corpus_epoch from DB
     try:
-        max_raw = conn.execute("SELECT MAX(id) FROM raw_turns").fetchone()[0]
-        ctx["corpus_epoch"] = max_raw or 0
-    except Exception:
-        pass
+        # All SQL metrics use one consistent read snapshot, never a writer transaction.
+        conn.execute("BEGIN")
+        database = collect_db(conn)
+        coverage = collect_coverage(conn)
+        quality = collect_quality(conn)
+        orphan = collect_orphans(conn)
+        context = collect_context(conn)
+    finally:
+        conn.close()
     try:
-        max_vec = conn.execute("SELECT MAX(chunk_id) FROM vector_chunks_semantic").fetchone()[0]
-        ctx["vector_index_epoch"] = max_vec or 0
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(TOOLQ_ROOT),
+                                       text=True, timeout=10, stderr=subprocess.DEVNULL).strip()
     except Exception:
-        pass
-    metrics["context"] = ctx
-
-    # Admission
-    metrics["admission"] = collect_admission()
-
-    # Runtime
-    metrics["runtime"] = collect_runtime()
-
-    # Watchdog
-    metrics["watchdog"] = collect_watchdog()
-
-    # Backend provenance
-    metrics["backend_provenance"] = collect_backend_provenance()
-
-    # Disk context
-    metrics["disk_context"] = collect_disk_context(db_path)
-
-    # Cleanliness
-    metrics["cleanliness"] = collect_cleanliness()
-
-    conn.close()
-    return metrics
-
+        head = None
+    dirty = _git_dirty_count(TOOLQ_ROOT)
+    runtime = collect_runtime() if probe_runtime else {}
+    health = runtime.get("librarian_8082", {})
+    return {
+        "schema_version": 12, "measurement_contract": "S2.3-R4",
+        "ts_utc": _now_iso(), "timezone": "UTC", "run_id": run_id or uuid.uuid4().hex,
+        "source": {"head": head, "dirty": dirty != 0 if dirty is not None else None,
+                   "dirty_count": dirty, "loaded_sha256": health.get("runtime_source_sha256"),
+                   "disk_sha256": health.get("source_sha256_disk"),
+                   "loaded_hash_source": "/health.runtime_source_sha256" if probe_runtime else None},
+        "db": database, "coverage": coverage, "quality": quality, "orphan": orphan,
+        "context": context, "lock": collect_lock(lock_samples, instrumented_writers),
+        "latency": {name: {"samples_count": 0, "p50": None, "p95": None, "p99": None}
+                    for name in ("pre_search", "query", "ask")},
+        "admission": collect_admission(), "runtime": runtime, "watchdog": collect_watchdog(),
+        "backend_provenance": collect_backend_provenance(),
+        "disk_context": collect_disk_context(db_path), "cleanliness": collect_cleanliness(),
+    }
 
 def main():
     parser = argparse.ArgumentParser(description="Export metrics.json for Phase 0 baseline")
@@ -546,9 +444,10 @@ def main():
                         help="Latency samples per endpoint")
     parser.add_argument("--latency-timeout", type=int, default=DEFAULT_LATENCY_TIMEOUT,
                         help="Timeout per endpoint probe (seconds)")
+    parser.add_argument("--probe-runtime", action="store_true", help="Read local health endpoints explicitly")
     args = parser.parse_args()
 
-    metrics = build_metrics(args.db)
+    metrics = build_metrics(args.db, probe_runtime=args.probe_runtime)
 
     # Ensure output dir
     out_path = Path(args.out)

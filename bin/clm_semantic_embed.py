@@ -60,7 +60,8 @@ def ensure_table(conn: sqlite3.Connection, *, attempts: int = 6) -> None:
     Fix-E 2026-08-20: P5 embed chet ngay dong dau (rc=1,
     'embed_invalid_json_or_schema') vi ensure_schema() ghi
     schema_versions/model_registry trong khi P1 metadata dang INSERT review_queue.
-    busy_timeout=30000 co roi nhung 30s van khong du -> sqlite3.OperationalError
+    Writer hien tai dung busy_timeout=60000 (60s); lock van co the vuot budget.
+    Su co cu het busy timeout -> sqlite3.OperationalError
     thoat ngay, ca phase p5 mat trang du 19163 chunk dang cho embed. Nay retry co
     backoff (~2+4+6+8+10 = 30s nua) roi moi bo cuoc; DDL la idempotent nen retry
     an toan. Loi khong phai 'locked' van raise nguyen ven."""
@@ -1415,7 +1416,7 @@ def _acquire_embed_slot(force: bool = False):
     # dung mot ke: watcher vao TRUOC, p5 vao sau. O day p5 KHONG nhuong - nhuong
     # thi p5 bi bo doi, vi watcher chay lai moi 10 phut con p5 la phase cuoi va
     # von da hiem khi den luot. Thay vao do CHO CO HAN roi chay tiep: cho la tuan
-    # tu, con bo cuoc la mat luot. Het han thi van chay - busy_timeout=30s cua
+    # tu, con bo cuoc la mat luot. Het han thi van chay - busy_timeout=60s cua
     # SQLite lo phan con lai, va moi chunk co savepoint rieng nen mot dong loi
     # khong lam do ca lo.
     _wait = float(os.environ.get("CLM_EMBED_YIELD_WAIT_SEC") or 120)

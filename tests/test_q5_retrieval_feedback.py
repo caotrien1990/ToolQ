@@ -63,9 +63,9 @@ def _feedback_target(db_path: Path):
     from clm_lib import store as store_mod
 
     def _connect():
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        conn = sqlite3.connect(str(db_path), timeout=60.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA busy_timeout=60000")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 

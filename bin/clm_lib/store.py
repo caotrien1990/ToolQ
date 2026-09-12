@@ -9,7 +9,8 @@ from .config import DB_PATH
 # Fix-S 2026-08-21 (Anh: he thong khong duoc qua tai): PRAGMA synchronous KHONG
 # duoc set o BAT KY file nao trong repo -> SQLite lay default = 2 (FULL). librarian.db
 # ~2.96 GB nam tren D: la HDD (khong phai SSD), nen moi commit fsync xuong dia quay:
-# writer giu write-lock LAU HON ca busy_timeout=30000 va tong backoff ~10.5s cua
+# Writer policy hien tai: timeout=60 / busy_timeout=60000. Lock co the vuot budget.
+# Trong su co cu, writer vuot busy timeout va tong backoff ~10.5s cua
 # clm_qtask_metadata.py:310 -> "database is locked" du vong retry viet dung.
 # NORMAL duoi WAL van an toan voi process crash / taskkill (WAL da fsync o
 # checkpoint); chi mat commit cuoi khi MAT DIEN hoac OS crash. Doi lai la write-lock

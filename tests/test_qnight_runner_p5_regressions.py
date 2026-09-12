@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import io
+import socket
 import json
 import os
 import sqlite3
@@ -36,6 +38,14 @@ def _load_module(name: str, path: Path):
 
 runner = _load_module("test_qnight_runner_p5_runner", RUNNER_PATH)
 semantic = _load_module("test_qnight_runner_p5_semantic", SEMANTIC_PATH)
+
+
+@pytest.fixture(autouse=True)
+def isolated_runner_environment(monkeypatch):
+    monkeypatch.setattr(runner, "HOME", ROOT)
+    def forbidden_network(*args, **kwargs):
+        raise AssertionError("regression tests must not contact live services")
+    monkeypatch.setattr(socket, "create_connection", forbidden_network)
 
 
 def test_multiline_paused_phase_is_structured_and_cannot_reach_done_gate():
@@ -424,11 +434,11 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
     monkeypatch.setattr(semantic, "index", lambda *args, **kwargs: {"ok": True})
 
     assert semantic.main([]) == 0
-    assert calls["connect"] == (":memory:", 30.0)
+    assert calls["connect"] == (":memory:", 60.0)
     # Fix-S 2026-08-21: synchronous=NORMAL di kem busy_timeout - FULL fsync moi
     # commit xuong HDD D: giu write-lock lau hon 30s va gay 'database is locked'.
     # busy_timeout PHAI la lenh dau tien (dat truoc moi truy van thuc).
-    assert calls["statements"][0] == "PRAGMA busy_timeout=30000"
+    assert calls["statements"][0] == "PRAGMA busy_timeout=60000"
     assert "PRAGMA synchronous=NORMAL" in calls["statements"]
     assert calls["closed"] is True
 
@@ -466,6 +476,8 @@ def _prepare_runner_main(monkeypatch, tmp_path, p1_result):
     monkeypatch.setattr(runner, "LEDGER", tmp_path / "ledger")
     monkeypatch.setattr(runner, "_semantic_python", lambda: sys.executable)
     monkeypatch.setattr(runner, "_maintenance", lambda *_: {"ok": True})
+    monkeypatch.setattr(runner, "_probe_local_model_state", lambda *a, **k: ("ready", "fixture-model"))
+    monkeypatch.setattr(runner, "_resolve_local_model_provenance", lambda: {"model": "fixture-model", "provider_id": "local-fixture"})
     # Fix-V 2026-08-21: main() goi _embed_pending(db, budget_sec=<con lai cua pass>),
     # nen stub phai nhan keyword - `lambda *_` cu raise TypeError va lam ca test do.
     monkeypatch.setattr(runner, "_embed_pending", lambda *_, **__: {"ok": True})
@@ -691,7 +703,7 @@ def test_non_loading_503_is_not_classified_as_loading(monkeypatch):
     def fail_urlopen(*args, **kwargs):
         raise NonLoading503()
 
-    monkeypatch.setattr(runner.urllib.request, "urlopen", fail_urlopen)
+    monkeypatch.setattr(runner, "urlopen_deadline", fail_urlopen)
 
     state, detail = runner._probe_local_model_state("expected.gguf")
 
@@ -701,24 +713,17 @@ def test_non_loading_503_is_not_classified_as_loading(monkeypatch):
 
 def test_ready_requires_the_configured_model_identity(monkeypatch):
     """HTTP 200 is ready only when /v1/models serves the configured model."""
-    class ModelResponse:
+    class ModelResponse(io.BytesIO):
         status = 200
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        @staticmethod
-        def read():
-            return json.dumps({
+        def __init__(self):
+            super().__init__(json.dumps({
                 "object": "list",
                 "data": [{"id": "expected.gguf", "object": "model"}],
-            }).encode("utf-8")
+            }).encode("utf-8"))
 
     monkeypatch.setattr(
-        runner.urllib.request, "urlopen", lambda *args, **kwargs: ModelResponse()
+        runner, "urlopen_deadline", lambda *args, **kwargs: ModelResponse()
     )
 
     assert runner._probe_local_model_state("expected.gguf")[0] == "ready"

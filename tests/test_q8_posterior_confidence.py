@@ -115,9 +115,9 @@ def test_pure_evidence_never_drops_below_base():
 
 def _build_db() -> tuple[Path, sqlite3.Connection]:
     tmp = Path(tempfile.mkdtemp(prefix="q8_")) / "post.db"
-    conn = sqlite3.connect(str(tmp), timeout=30.0)
+    conn = sqlite3.connect(str(tmp), timeout=60.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA busy_timeout=60000")
     ensure_schema(conn)
     conn.commit()
     return tmp, conn
@@ -233,14 +233,13 @@ def test_recompute_authority_from_zone_rank():
 
 def test_recompute_stays_in_bounds_for_all_points():
     db, conn = _build_db()
-    cases = [
-        dict(base=0.0,  obs=0,     hits=0,    subject="a"),
-        dict(base=1.0,  obs=0,     hits=0,    subject="b"),
-        dict(base=0.0,  obs=10000, hits=10000, subject="c"),
-        dict(base=1.0,  obs=10000, hits=10000, subject="d"),
-        dict(base=0.5,  obs=3,     hits=7,    subject="e"),
+    cases: list[tuple[float, int, int, str]] = [
+        (0.0, 0, 0, "a"), (1.0, 0, 0, "b"),
+        (0.0, 10000, 10000, "c"), (1.0, 10000, 10000, "d"),
+        (0.5, 3, 7, "e"),
     ]
-    ids = [_seed_point(conn, **c) for c in cases]
+    ids = [_seed_point(conn, base=base, obs=obs, hits=hits, subject=subject)
+           for base, obs, hits, subject in cases]
     conn.commit()
     res = recompute_confidence(conn)
     conn.commit()
@@ -280,8 +279,8 @@ def test_integration_with_record_retrieval_feedback():
     conn.close()
 
     def _connect():
-        c = sqlite3.connect(str(db), timeout=30.0); c.row_factory = sqlite3.Row
-        c.execute("PRAGMA busy_timeout=30000"); c.execute("PRAGMA foreign_keys=ON")
+        c = sqlite3.connect(str(db), timeout=60.0); c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout=60000"); c.execute("PRAGMA foreign_keys=ON")
         return c
 
     from clm_lib.routes_read import _record_retrieval_feedback

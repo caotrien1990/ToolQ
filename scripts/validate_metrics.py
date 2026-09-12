@@ -6,6 +6,7 @@ Usage:
 """
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -51,7 +52,7 @@ def validate(path):
     for t in REQUIRED_DB_TABLES:
         if t in db:
             rc = db[t].get("rowcount", -1)
-            ok = rc >= 0
+            ok = isinstance(rc, int) and not isinstance(rc, bool) and rc >= 0
             checks.append((f"db.{t}.rowcount >= 0", ok, f"got {rc}"))
             if not ok:
                 errors.append(f"db.{t}.rowcount = {rc} (table missing or error)")
@@ -63,8 +64,8 @@ def validate(path):
     cov = data.get("coverage", {})
     vpct = cov.get("vector_pct")
     checks.append(("coverage.vector_pct is number", isinstance(vpct, (int, float)), f"got {type(vpct).__name__}"))
-    if not isinstance(vpct, (int, float)):
-        errors.append("coverage.vector_pct not a number")
+    if not isinstance(vpct, (int, float)) or isinstance(vpct, bool) or not math.isfinite(vpct) or not 0 <= vpct <= 100:
+        errors.append("coverage.vector_pct unknown or outside finite 0..100")
 
     # 5. Orphan counts all = 0
     orphan = data.get("orphan", {})
@@ -86,8 +87,20 @@ def validate(path):
 
     # 7. lock.method
     lock = data.get("lock", {})
-    ok = lock.get("method") == "app_level_busy_retry"
-    checks.append(("lock.method == app_level_busy_retry", ok, f"got '{lock.get('method')}'"))
+    ok = lock.get("method") in {"app_level_busy_retry", "instrumented_writer_lock"}
+    checks.append(("lock.method recognized", ok, f"got '{lock.get('method')}'"))
+    if not ok:
+        errors.append("lock.method unknown")
+    if data.get("measurement_contract") == "S2.3-R4":
+        for key in ("run_id", "timezone", "source"):
+            if not data.get(key):
+                errors.append(f"R4 missing {key}")
+        source = data.get("source", {})
+        for key in ("head", "dirty", "loaded_sha256"):
+            if source.get(key) is None:
+                errors.append(f"R4 source.{key} unknown; release evidence incomplete")
+        if not isinstance(lock.get("coverage"), dict):
+            errors.append("R4 lock.coverage missing")
 
     # Print results
     print(f"=== Metrics Validation: {path} ===")

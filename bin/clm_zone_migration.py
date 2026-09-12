@@ -133,6 +133,11 @@ def connect_database(path: Path, readonly: bool) -> sqlite3.Connection:
         con.execute("PRAGMA query_only=ON")
     else:
         con = sqlite3.connect(path, timeout=60)
+        try:
+            con.execute("PRAGMA busy_timeout=60000")
+        except Exception:
+            con.close()
+            raise
     con.row_factory = sqlite3.Row
     return con
 

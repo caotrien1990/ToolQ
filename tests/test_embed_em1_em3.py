@@ -60,7 +60,7 @@ def test_connect_embed_db_sets_writer_pragmas(tmp_path) -> None:
         assert journal == "wal"
         assert int(conn.execute("PRAGMA synchronous").fetchone()[0]) == 1
         assert int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
-        assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 30000
+        assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 60000
     finally:
         conn.close()
 

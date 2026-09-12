@@ -312,7 +312,8 @@ def runlock_writer_running(self_job, lock_dir=None):
     hoan toan voi ToolQ/locks/. Bang chung 2026-08-21 15:19: folder_watcher pid
     39264 giu q_runlock_folder_watcher.lock tu 14:58, vua ghi librarian.db vua bom
     prompt 1164-token vao :8088; bm25 khong thay nen van start, roi (a) doi het
-    connect(timeout=30) va chet "database is locked", (b) tut tu 2-5s/item xuong
+    busy timeout va chet "database is locked", (b) tut tu 2-5s/item xuong
+    (Writer policy hien tai: connect(timeout=60), PRAGMA busy_timeout=60000.)
     36-74s/item vi tranh slot duy nhat (--parallel 1).
 
     KHONG import clm_lib.runlock: runlock nam ngoai sys.path cua qsleep/bin va co
