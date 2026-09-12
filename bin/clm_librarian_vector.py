@@ -510,14 +510,13 @@ def main() -> int:
                               "runner": "vector", "busy": _busy},
                              ensure_ascii=False))
             return 0
-    conn = sqlite3.connect(str(args.db))
+    conn = sqlite3.connect(str(args.db), timeout=60)
     conn.row_factory = sqlite3.Row
     # Fix-S 2026-08-21: vector la writer THAT (init_db DDL + DELETE/INSERT o
     # index_vectors) nhung la runner duy nhat khong dat busy_timeout -> mot
     # phase khac dang giu write-lock lam vector nem "database is locked" NGAY,
-    # thay vi cho. 30000 la chuan F021 dung o clm_lib/store.py va moi runner
-    # qnight khac. Chi doi 30s roi moi bo cuoc.
-    conn.execute("PRAGMA busy_timeout=30000")
+    # Writer wait matches the 60s API/QNight policy.
+    conn.execute("PRAGMA busy_timeout=60000")
     init_db(conn)
     try:
         if args.self_test:

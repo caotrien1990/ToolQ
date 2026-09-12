@@ -1937,8 +1937,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
 
     try:
         mode = "ro" if dry_run else "rw"
-        folder_db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30)
-        folder_db.execute("PRAGMA busy_timeout=30000")  # F021 standardized
+        folder_db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30 if dry_run else 60)
+        folder_db.execute("PRAGMA busy_timeout=%d" % (30000 if dry_run else 60000))  # F021 standardized
         folder_db.execute("PRAGMA foreign_keys=ON")  # F026
     except Exception as e:
         stats["errors"].append(f"connect error: {e}")
@@ -2272,9 +2272,9 @@ def main() -> int:
                 print(json.dumps({"ok": True, "yielded": True, "runner": "folder_watcher",
                                   "blocked_by": _purge_busy, "stage": "maintenance_purges"}))
                 return 0
-            purge_conn = sqlite3.connect(args.db, timeout=30)
+            purge_conn = sqlite3.connect(args.db, timeout=60)
             purge_conn.row_factory = sqlite3.Row
-            purge_conn.execute("PRAGMA busy_timeout=30000")
+            purge_conn.execute("PRAGMA busy_timeout=60000")
             purge_conn.execute("PRAGMA foreign_keys=ON")
             try:
                 purge_stats = run_maintenance_purges(purge_conn)
@@ -2312,7 +2312,7 @@ def main() -> int:
         # 1/51 cluster (~16h) va giu metadata.running suot. Nhuong vo dieu kien =
         # ingest dung 16 gio, tuc la bo doi chu khong phai tuan tu. Sau
         # CLM_WATCHER_YIELD_MAX_SEC (default 2h) thi watcher chay bat chap:
-        # busy_timeout=30000 + savepoint tung file lo phan an toan, va mot lo
+        # busy_timeout=60000 + savepoint tung file lo phan an toan, va mot lo
         # ingest tre con hon mot ngay khong ingest.
         _busy = foreign_writer_running("folder_watcher")
         if _busy is not None:
@@ -2361,14 +2361,14 @@ def main() -> int:
 
     mode = "ro" if args.dry_run else "rw"
     try:
-        conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30)
+        conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30 if args.dry_run else 60)
     except sqlite3.Error as exc:
         print(json.dumps({"ok": False, "error_name": "WATCHER_DB_OPEN_FAILED", "error": str(exc)}))
         return 1
     if args.dry_run:
         conn.execute("PRAGMA query_only=ON")
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA busy_timeout=%d" % (30000 if args.dry_run else 60000))
     # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
     # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
     conn.execute("PRAGMA synchronous=NORMAL")

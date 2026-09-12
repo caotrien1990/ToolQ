@@ -773,9 +773,9 @@ def main() -> int:
                               "runner": "capture", "busy": _busy}))
             return 0
         args.db.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(args.db), timeout=30)
+        conn = sqlite3.connect(str(args.db), timeout=60)
         # F021/F026: standardized writer settings
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA busy_timeout=60000")
         # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
         # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
         conn.execute("PRAGMA synchronous=NORMAL")

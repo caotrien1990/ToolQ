@@ -23,8 +23,8 @@ def connect_database(path: Path, readonly: bool) -> sqlite3.Connection:
         conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
         conn.execute("PRAGMA query_only=ON")
     else:
-        conn = sqlite3.connect(str(path), timeout=30)
-    conn.execute("PRAGMA busy_timeout=30000")
+        conn = sqlite3.connect(str(path), timeout=60)
+    conn.execute("PRAGMA busy_timeout=%d" % (30000 if readonly else 60000))
     return conn
 
 

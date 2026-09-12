@@ -1282,12 +1282,12 @@ def main() -> int:
             return 0
     readonly = bool(args.search or args.dry_run)
     target = args.db.resolve().as_uri() + "?mode=ro" if readonly else str(args.db)
-    conn = sqlite3.connect(target, uri=readonly, timeout=1.5 if readonly else 30)
+    conn = sqlite3.connect(target, uri=readonly, timeout=1.5 if readonly else 60)
     try:
         if readonly:
             conn.execute("PRAGMA query_only=ON")
         else:
-            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA busy_timeout=60000")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             init_db(conn)

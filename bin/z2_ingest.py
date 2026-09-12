@@ -94,8 +94,8 @@ def ingest_file(conn, path, zone, subzone, project, writer="A"):
 
 
 def main():
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.execute("PRAGMA busy_timeout=30000")  # F021 standardized
+    conn = sqlite3.connect(DB, timeout=60)
+    conn.execute("PRAGMA busy_timeout=60000")  # F021 standardized
     conn.execute("PRAGMA foreign_keys=ON")  # F026
     conn.execute("BEGIN")
 

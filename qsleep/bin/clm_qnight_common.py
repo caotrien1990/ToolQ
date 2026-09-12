@@ -751,10 +751,10 @@ class QNightJob:
         # truoc khi QNightJob duoc tao/chay; cap dem tu luc THAT SU vao vong lap.
         self._cap_started = started
         done = processed_set(self.job, self.processed_path) if track_processed else set()
-        conn = sqlite3.connect(self.db, timeout=30)
+        conn = sqlite3.connect(self.db, timeout=60)
         conn.row_factory = sqlite3.Row
         # Match store.connect() pragmas so QNight writers share the API policy.
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA busy_timeout=60000")
         # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu
         # write-lock lau hon busy_timeout. Xem clm_lib/store.py._SYNC_MODE.
         conn.execute("PRAGMA synchronous=NORMAL")

@@ -3241,7 +3241,7 @@ def _api_schema_ready(conn: sqlite3.Connection) -> bool:
 
 def _prepare_startup_database() -> str:
     with closing(connect()) as conn:
-        conn.execute("PRAGMA busy_timeout=30000")
+        # Preserve the writer policy applied by connect().
         schema_ready = _api_schema_ready(conn)
         status = "ready"
         if not schema_ready:

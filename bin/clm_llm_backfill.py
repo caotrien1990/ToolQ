@@ -135,8 +135,8 @@ def connect(readonly=False):
         uri = "file:" + DB.replace("\\", "/") + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=30)
     else:
-        conn = sqlite3.connect(DB, timeout=30)
-    conn.execute("PRAGMA busy_timeout=30000")
+        conn = sqlite3.connect(DB, timeout=60)
+    conn.execute("PRAGMA busy_timeout=%d" % (30000 if readonly else 60000))
     return conn
 
 

@@ -64,8 +64,7 @@ def test_startup_defers_locked_refresh_when_schema_is_ready(monkeypatch) -> None
     assert status == "migration_deferred"
     assert conn.rolled_back is True
     assert conn.closed is True
-    assert "PRAGMA busy_timeout=30000" in conn.statements
-    assert "PRAGMA busy_timeout=3000" not in conn.statements
+    assert not any("busy_timeout" in sql.lower() for sql in conn.statements)
     assert taxonomy_calls == [True]
     assert events == [{
         "kind": "startup_migration_deferred",
