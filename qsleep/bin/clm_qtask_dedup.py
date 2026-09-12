@@ -72,7 +72,7 @@ def _read_response_deadline(response, deadline, limit):
         raise ValueError("DEDUP_RESPONSE_INVALID: " + str(exc)) from exc
 
 
-def llm_same(url, pa, pb, timeout=120):
+def llm_same(url, pa, pb, timeout: float = 120.0):
     require_local("dedup", url_override=url)
     try:
         budget = float(timeout)
@@ -297,23 +297,27 @@ def make_process_fn(url, clusters, no_llm, job):
                 if similarity >= SIM_AUTO:
                     duplicate_cluster.append(candidate)
                 elif similarity >= SIM_LLM and not no_llm:
+                    max_sec = getattr(job, "_max_sec", 0)
+                    started = getattr(job, "_cap_started", None)
                     try:
                         budget = 120.0
-                        max_sec = getattr(job, "_max_sec", 0)
-                        started = getattr(job, "_cap_started", None)
                         if max_sec and started is not None:
-                            budget = min(budget, max_sec - (time.time() - started))
-                            if budget <= 0:
+                            remaining = max_sec - (time.time() - started)
+                            if not math.isfinite(remaining) or remaining <= 0:
                                 return [], {"merges": 0, "stopped_on_budget": True}
+                            budget = min(budget, remaining)
                         if not math.isfinite(budget) or budget <= 0:
                             budget = 120.0
-                        same = llm_same(url, base["point"], candidate["point"], timeout=int(budget))
+                        same = llm_same(url, base["point"], candidate["point"], timeout=budget)
                         heartbeat = getattr(job, "heartbeat", None)
                         if callable(heartbeat):
                             heartbeat(current_cluster=str(cid))
                         if same:
                             duplicate_cluster.append(candidate)
                     except Exception as exc:
+                        if (isinstance(exc, TimeoutError) and max_sec and started is not None
+                                and time.time() - started >= max_sec):
+                            return [], {"merges": 0, "stopped_on_budget": True}
                         # Cluster-local: timeout/transport/poison retryable;
                         # auth/config 4xx not. Never abort remaining clusters.
                         retryable = _llm_failure_retryable(exc)
@@ -462,3 +466,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -457,7 +457,7 @@ def _hybrid_retrieve(
     # with room for response serialisation.
     # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, this retrieve+rerank wall is
     # pre_search_s + rerank_s (S0=15 / S1=8 / S2=5). LLM leftover stays outside.
-    # Flag off keeps the 12s wall-clock path.
+    # Flag off uses the same configured wall as the owning read worker.
     _stage_budget = None
     try:
         from clm_lib.stage_budget import get_budget, stage_budget_enabled
@@ -467,15 +467,8 @@ def _hybrid_retrieve(
             trace["stage_budget"] = _stage_budget.as_dict()
     except Exception:
         _stage_budget = None
-    try:
-        if _stage_budget is not None:
-            _budget_ms = int((_stage_budget.pre_search_s + _stage_budget.rerank_s) * 1000)
-        else:
-            _budget_ms = int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
-                             or 12000)
-    except (TypeError, ValueError):
-        _budget_ms = 12000
-    _budget_ms = max(2000, min(120000, _budget_ms))
+    from clm_lib.retrieval_deadline import budget_seconds
+    _budget_ms = round(budget_seconds() * 1000)
     _query_budget_s = _budget_ms / 1000.0
     trace["query_budget_ms"] = _budget_ms
 
@@ -4170,3 +4163,4 @@ def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace):
 from clm_lib.retrieval_deadline import bounded_route as _bounded_read_route
 handle_query = _bounded_read_route(handle_query, __file__)
 handle_pre_search = _bounded_read_route(handle_pre_search, __file__)
+

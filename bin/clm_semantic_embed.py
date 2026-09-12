@@ -216,13 +216,17 @@ def _commit_index_batch(conn: sqlite3.Connection, stats: dict[str, object]) -> N
             rb_delay = min(2.0, rb_delay * 2)
 def _connect_embed_db(db_path: str | Path) -> sqlite3.Connection:
     """CLI/file writer PRAGMAs. Do not import dirty clm_lib.store."""
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    _exec_busy(conn, "PRAGMA busy_timeout=30000")
-    _exec_busy(conn, "PRAGMA journal_mode=WAL")
-    _exec_busy(conn, "PRAGMA synchronous=NORMAL")
-    _exec_busy(conn, "PRAGMA foreign_keys=ON")
-    return conn
+    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        _exec_busy(conn, "PRAGMA busy_timeout=60000")
+        _exec_busy(conn, "PRAGMA journal_mode=WAL")
+        _exec_busy(conn, "PRAGMA synchronous=NORMAL")
+        _exec_busy(conn, "PRAGMA foreign_keys=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 # ---------------------------------------------------------------------------

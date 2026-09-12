@@ -28,9 +28,9 @@ def budget_seconds():
     except (ImportError, ValueError, AttributeError):
         pass
     try:
-        return max(2.0, min(120.0, int(os.environ.get("CLM_QUERY_DEADLINE_MS", "12000")) / 1000))
+        return max(2.0, min(120.0, int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip() or "20000") / 1000))
     except ValueError:
-        return 12.0
+        return 20.0
 
 
 def checkpoint(stage, trace=None, hits=None):
