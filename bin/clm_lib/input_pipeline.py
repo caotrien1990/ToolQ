@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Any, Callable
 from .input_contract import detect_encoding_and_language, resolve_capability
 
+# Design: input_requests has no partial UNIQUE active-identity index.
+# BEGIN IMMEDIATE serializes producers; stream_key selects the latest revision.
+# A -> B -> A requires distinct jobs even when the last A repeats an older hash.
+# This is separate from the legacy ingest_jobs index in input_contract.py.
+# Provision only on a clone; never add/drop a UNIQUE index on the live corpus.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS input_requests(
  job_id TEXT PRIMARY KEY, identity TEXT NOT NULL, stream_key TEXT NOT NULL, state TEXT NOT NULL,

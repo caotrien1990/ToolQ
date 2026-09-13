@@ -285,13 +285,20 @@ def test_own_child_crash_rolls_back_then_recovers(tmp_path):
     script="\n".join([
         "import os,sqlite3",
         "from clm_lib import input_pipeline as ip",
+        "from pathlib import Path",
+        "assert Path(ip.__file__).resolve() == Path("+repr(str(SOURCE.resolve()/"bin/clm_lib/input_pipeline.py"))+")",
         "c=sqlite3.connect("+repr(str(db))+")",
         "def consume(payload):",
         "    c.execute(\"INSERT INTO child_effect VALUES('uncommitted')\")",
         "    os._exit(72)",
         "ip.run_job(c,"+repr(job)+",consume)",
     ])
-    child=subprocess.run([sys.executable,"-c",script],capture_output=True,timeout=8)
+    child_env = dict(os.environ)
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        [str(SOURCE.resolve() / "bin"), str(SOURCE.resolve())]
+    )
+    child=subprocess.run([sys.executable,"-c",script],capture_output=True,timeout=8,
+                         env=child_env,cwd=tmp_path)
     assert child.returncode==72,child.stderr
     with sqlite3.connect(db) as c:
         current=ip.status(c,job)

@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(os.environ["TOOLQ_OBSERVE_SOURCE"])
+REPO = next(p for p in Path(__file__).resolve().parents if (p / ".git").exists())
+ROOT = Path(os.environ.get("TOOLQ_OBSERVE_SOURCE", str(REPO))).resolve()
 spec = importlib.util.spec_from_file_location("observe_isolated", ROOT / "bin/clm_lib/observability.py")
 assert spec and spec.loader
 obs = importlib.util.module_from_spec(spec)

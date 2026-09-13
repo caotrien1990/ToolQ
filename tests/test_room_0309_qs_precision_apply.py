@@ -18,6 +18,16 @@ def identity():
     assert Path(A.__file__).resolve() == (expected / "clm_lib/qs_precision_apply.py").resolve()
 
 
+def child_env():
+    """A fresh interpreter needs the selected source, not the parent's sys.path."""
+    assert A.__file__ is not None
+    source_bin = Path(A.__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(source_bin), str(source_bin.parent)])
+    env["QS_APPLY_EXPECT_MODULE"] = str(Path(A.__file__).resolve())
+    return env
+
+
 def basis(value=.8):
     return {"manifest_hash":"a"*64, "label_hash":"b"*64, "corpus_epoch":1,"vector_epoch":1,
             "query_ids":["q1","q2"],"sample_size":2,"recall_at_5":value,"mrr":value}
@@ -134,6 +144,8 @@ def test_real_owned_child_exit_reconciles_without_partial_receipt(tmp_path, deat
     script = """
 import os, sqlite3, sys
 from clm_lib import qs_precision_apply as A
+from pathlib import Path
+assert Path(A.__file__).resolve() == Path(os.environ["QS_APPLY_EXPECT_MODULE"])
 con=sqlite3.connect(sys.argv[1])
 items=__import__('json').loads(sys.argv[2])
 basis=__import__('json').loads(sys.argv[3])
@@ -147,7 +159,7 @@ def crash_after_first_write(c,p,v):
 A.update_point=crash_after_first_write
 A.publish(con,batch)
 """
-    child = subprocess.run([sys.executable,"-c",script,str(path),json.dumps(items),json.dumps(basis()),death],timeout=15)
+    child = subprocess.run([sys.executable,"-c",script,str(path),json.dumps(items),json.dumps(basis()),death],timeout=15,env=child_env(),cwd=tmp_path)
     assert child.returncode == 73
     con=sqlite3.connect(path)
     batch,state,receipt=con.execute("SELECT batch_id,state,receipt_json FROM qs_apply_runs").fetchone()
@@ -178,6 +190,8 @@ def test_owned_child_crash_during_rollback_leaves_publication_whole(tmp_path):
     script = """
 import os,sqlite3,sys,json
 from clm_lib import qs_precision_apply as A
+from pathlib import Path
+assert Path(A.__file__).resolve() == Path(os.environ["QS_APPLY_EXPECT_MODULE"])
 con=sqlite3.connect(sys.argv[1])
 original=A.update_point
 def crash(c,p,v):
@@ -186,7 +200,7 @@ def crash(c,p,v):
 A.update_point=crash
 A.assess_and_recover(con,sys.argv[2],json.loads(sys.argv[3]))
 """
-    child=subprocess.run([sys.executable,"-c",script,str(path),batch,json.dumps(basis(.6))],timeout=15)
+    child=subprocess.run([sys.executable,"-c",script,str(path),batch,json.dumps(basis(.6))],timeout=15,env=child_env(),cwd=tmp_path)
     assert child.returncode==74
     con=sqlite3.connect(path)
     assert con.execute("SELECT state FROM qs_apply_runs").fetchone()[0]=="published"
