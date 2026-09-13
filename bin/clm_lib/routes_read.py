@@ -1545,13 +1545,21 @@ def handle_observability(body: dict[str, Any]) -> dict[str, Any]:
 
 def handle_provenance(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
-    from clm_lib.observability import provenance
-    conn = connect_readonly()
+    from clm_lib.observability import provenance, utc_now
+    import sqlite3
+    conn = None
     try:
+        conn = connect_readonly()
         conn.execute("PRAGMA busy_timeout=750")
         return provenance(conn, body)
+    except sqlite3.Error as exc:
+        return {"ok": False, "result": "provenance", "read_only": True,
+                "partial": True, "generated_at": utc_now(), "items": [],
+                "measured": {"sample": 0, "resolved": 0, "failed": 0},
+                "degraded": ["provenance_unavailable:" + str(exc)[:160]]}
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:

@@ -58,9 +58,27 @@ def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
             "distilled_to_rag": ratio(None, None),
             "rag_to_vector": ratio(cov.get("_vector_chunks"), cov.get("_total_chunks")),
             "point_verify_status": ratio(cov.get("_verified_points"), cov.get("_total_points"))}
-        result["quality"] = {key: number((data.get("quality") or {}).get(key))
-                            for key in ("suspect_ratio", "backlog_age_days")}
-        result["degraded"] = list(cov.get("degraded") or [])
+        quality = data.get("quality") or {}
+        result["quality"] = {}
+        for key in ("suspect_ratio", "encoding", "language"):
+            metric = quality.get(key)
+            metric = metric if isinstance(metric, dict) else {}
+            measured = ratio(metric.get("numerator"), metric.get("denominator"))
+            measured.update(population=metric.get("population"), definition=metric.get("definition"))
+            result["quality"][key] = measured
+        result["quality"]["backlog_age_days"] = number(quality.get("backlog_age_days"))
+        result["counts"]["vector_chunks"] = number(cov.get("_vector_chunks"))
+        context = data.get("context")
+        result["context"] = dict(context if isinstance(context, dict) else {},
+                                 zone="*", observation_policy_version="observability-v2")
+        for key in ("review", "contamination"):
+            result[key] = data.get(key) if isinstance(data.get(key), dict) else {}
+        for key in ("zones", "source_breakdown"):
+            result[key] = [row for row in data.get(key, []) if isinstance(row, dict)] if isinstance(data.get(key), list) else []
+        result["degraded"] = list(cov.get("degraded") or []) + list(data.get("degraded") or [])
+        result["degraded"].extend("quality_" + key + "_unknown" for key in
+                                  ("suspect_ratio", "encoding", "language")
+                                  if result["quality"][key]["status"] == "unknown")
         if data.get("measurement_contract") != "S2.3-R4":
             result["degraded"].append("legacy_metrics_contract")
         result["status"] = "stale" if result["stale"] else "degraded" if result["degraded"] else "snapshot"
@@ -143,11 +161,17 @@ def provenance(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[str, Any]
         result["measured"] = {"sample": len(result["items"]),
             "resolved": sum(item["resolvable"] for item in result["items"]),
             "failed": sum(not item["resolvable"] for item in result["items"])}
+        result["partial"] = result["measured"]["failed"] > 0
+        if result["partial"]:
+            result["degraded"].append("unresolved_ancestry")
         result["next_before_id"] = min((item["id"] for item in result["items"]), default=None)
     except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError) as exc:
-        result.update(ok=False, partial=bool(result["items"]))
+        result.update(ok=False, partial=True)
         result["degraded"].append(type(exc).__name__ + ":" + str(exc)[:200])
     finally:
+        result["measured"] = {"sample": len(result["items"]),
+            "resolved": sum(bool(item["resolvable"]) for item in result["items"]),
+            "failed": sum(not item["resolvable"] for item in result["items"])}
         conn.set_progress_handler(None, 0)
         conn.row_factory = old_factory
         if own_transaction and conn.in_transaction:

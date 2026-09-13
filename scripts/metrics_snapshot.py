@@ -171,16 +171,31 @@ def collect_coverage(conn):
             "vector_source": vector_source, "degraded": degraded}
 
 def collect_quality(conn):
-    """Suspect ratio, backlog age."""
-    try:
-        total = conn.execute("SELECT COUNT(*) FROM distilled_points").fetchone()[0]
-        suspect = conn.execute(
-            "SELECT COUNT(*) FROM distilled_points WHERE verify_status = 'suspect'"
-        ).fetchone()[0]
-        suspect_ratio = (suspect / total * 100) if total > 0 else 0.0
-    except Exception:
-        suspect_ratio = None
+    """Scheduled-only measurements; metadata coverage is not language/encoding correctness."""
+    def measure(table, field, predicate, definition):
+        unknown = {"numerator": None, "denominator": None, "ratio": None,
+                   "status": "unknown", "population": table, "definition": definition}
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(" + table + ")")}
+            if field not in columns:
+                return unknown
+            live = " WHERE COALESCE(deleted_at,'')=''" if "deleted_at" in columns else ""
+            row = conn.execute("SELECT SUM(CASE WHEN " + predicate +
+                               " THEN 1 ELSE 0 END), COUNT(*) FROM " + table + live).fetchone()
+            n, d = row[0], row[1]
+            return dict(unknown, numerator=n, denominator=d, ratio=n / d if d else None,
+                        status="measured" if d else "unknown")
+        except sqlite3.Error:
+            return unknown
 
+    suspect_metric = measure("distilled_points", "verify_status", "verify_status='suspect'",
+                             "suspect verify_status among live points; not faithfulness")
+    metadata_metrics = {
+        key: measure("raw_turns", key,
+                     "lower(trim(COALESCE(" + key + ",''))) NOT IN ('','unknown','und','none')",
+                     "known " + key + " metadata among live raw turns; not correctness")
+        for key in ("encoding", "language")
+    }
     try:
         r = conn.execute(
             "SELECT MIN(created_at) FROM distilled_points WHERE verify_status IS NULL "
@@ -195,9 +210,40 @@ def collect_quality(conn):
         backlog_age_days = None
 
     return {
-        "suspect_ratio": round(suspect_ratio, 2) if suspect_ratio is not None else None,
+        "suspect_ratio": suspect_metric,
+        **metadata_metrics,
         "backlog_age_days": round(backlog_age_days, 2) if backlog_age_days is not None else None,
     }
+
+
+def collect_dimensions(conn):
+    """Scheduled snapshot only: bounded output, schema-aware, no UI SQL."""
+    result = {"zones": [], "source_breakdown": [], "contamination": {
+        "unknown_source": None, "orphan_total": None}, "degraded": []}
+    for key, sql in (
+        ("zones", "SELECT z.zone, COUNT(*) FROM zone_index z JOIN raw_turns r "
+         "ON r.id=z.raw_turn_id WHERE COALESCE(r.deleted_at,'')='' GROUP BY z.zone ORDER BY z.zone LIMIT 101"),
+        ("source_breakdown", "SELECT writer, COUNT(*) FROM raw_turns WHERE COALESCE(deleted_at,'')='' "
+         "GROUP BY writer ORDER BY writer LIMIT 101"),
+    ):
+        try:
+            rows = conn.execute(sql).fetchall()
+            label = "zone" if key == "zones" else "source"
+            result[key] = [{label: row[0], "raw_turns": row[1]} for row in rows[:100]]
+            if len(rows) > 100:
+                result["degraded"].append(key + "_truncated")
+        except sqlite3.Error:
+            result["degraded"].append(key + "_schema_unavailable")
+    try:
+        result["contamination"]["unknown_source"] = conn.execute(
+            "SELECT COUNT(*) FROM raw_turns WHERE COALESCE(deleted_at,'')='' "
+            "AND trim(COALESCE(source_path,''))='' "
+            "AND lower(trim(COALESCE(source_type,''))) IN ('','unknown')").fetchone()[0]
+    except sqlite3.Error:
+        result["degraded"].append("unknown_source_schema_unavailable")
+    # Distinct orphan entities cannot be obtained by adding overlapping join counts.
+    result["degraded"].append("orphan_total_not_measured")
+    return result
 
 
 def collect_orphans(conn):
@@ -408,6 +454,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         database = collect_db(conn)
         coverage = collect_coverage(conn)
         quality = collect_quality(conn)
+        dimensions = collect_dimensions(conn)
         orphan = collect_orphans(conn)
         context = collect_context(conn)
     finally:
@@ -428,6 +475,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
                    "disk_sha256": health.get("source_sha256_disk"),
                    "loaded_hash_source": "/health.runtime_source_sha256" if probe_runtime else None},
         "db": database, "coverage": coverage, "quality": quality, "orphan": orphan,
+        **dimensions,
         "context": context, "lock": collect_lock(lock_samples, instrumented_writers),
         "latency": {name: {"samples_count": 0, "p50": None, "p95": None, "p99": None}
                     for name in ("pre_search", "query", "ask")},

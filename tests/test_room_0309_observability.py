@@ -139,7 +139,105 @@ def test_real_http_handlers_on_clone_only(tmp_path,monkeypatch):
         resolved=post("/provenance",{"refs":[{"kind":"point","id":1}]})
         assert resolved["measured"]=={"sample":1,"resolved":1,"failed":0}
         assert resolved["items"][0]["source_path"]=="file.py"
+        def unavailable():
+            raise sqlite3.OperationalError("clone connection unavailable")
+        monkeypatch.setattr(routes_read, "connect_readonly", unavailable)
+        unavailable_result = post("/provenance", {"refs": [{"kind": "raw", "id": 1}]})
+        assert unavailable_result["partial"] and not unavailable_result["ok"]
+        assert unavailable_result["measured"] == {"sample": 0, "resolved": 0, "failed": 0}
+        assert unavailable_result["degraded"][0].startswith("provenance_unavailable:")
     finally:
         server.shutdown()
         thread.join(3)
         server.server_close()
+
+
+def test_quality_snapshot_contract_and_populations(tmp_path):
+    spec = importlib.util.spec_from_file_location("scheduled_metrics", ROOT / "scripts/metrics_snapshot.py")
+    assert spec and spec.loader
+    metrics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(metrics)
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE raw_turns(id INTEGER, encoding TEXT, language TEXT, deleted_at TEXT);
+            INSERT INTO raw_turns VALUES(1,'utf-8','vi',NULL),(2,NULL,'unknown',NULL),(3,'utf-8','en','dead');
+            CREATE TABLE distilled_points(verify_status TEXT, deleted_at TEXT, created_at TEXT);
+            INSERT INTO distilled_points VALUES('suspect',NULL,'2026-01-01T00:00:00Z'),
+                ('verified',NULL,'2026-01-01T00:00:00Z'),('suspect','dead','2026-01-01T00:00:00Z');
+        """)
+        q = metrics.collect_quality(db)
+    for key in ("suspect_ratio", "encoding", "language"):
+        assert q[key]["numerator"] == 1 and q[key]["denominator"] == 2
+        assert q[key]["ratio"] == .5 and q[key]["status"] == "measured"
+    folder = tmp_path / "metrics"
+    folder.mkdir()
+    payload = {"db": {}, "quality": q, "measurement_contract": "S2.3-R4",
+               "ts_utc": "2026-09-13T00:00:00Z",
+               "coverage": {"_vector_chunks": 7}, "context": {"corpus_epoch": "c1", "vector_index_epoch": "v1"},
+               "zones": [{"zone": "Z1", "raw_turns": 2}], "source_breakdown": [{"source": "writer", "raw_turns": 2}]}
+    (folder / "metrics.json").write_text(json.dumps(payload), encoding="utf-8")
+    result = obs.snapshot(tmp_path, now=datetime(2026,9,13,tzinfo=timezone.utc))
+    assert result["status"] == "snapshot"
+    assert result["quality"]["encoding"]["ratio"] == .5
+    assert result["counts"]["vector_chunks"] == 7
+    assert result["zones"] == payload["zones"]
+    assert result["context"]["corpus_epoch"] == "c1"
+    assert result["context"]["zone"] == "*"
+
+
+def test_missing_quality_schema_and_legacy_scalar_stay_unknown(tmp_path):
+    spec = importlib.util.spec_from_file_location("scheduled_metrics_missing", ROOT / "scripts/metrics_snapshot.py")
+    assert spec and spec.loader
+    metrics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(metrics)
+    with sqlite3.connect(":memory:") as db:
+        q = metrics.collect_quality(db)
+        assert all(q[key]["status"] == "unknown" for key in ("suspect_ratio","encoding","language"))
+    folder = tmp_path / "metrics"
+    folder.mkdir()
+    (folder / "metrics.json").write_text(json.dumps({"db": {}, "quality": {"suspect_ratio": 50},
+        "ts_utc": "2026-09-13T00:00:00Z"}), encoding="utf-8")
+    result = obs.snapshot(tmp_path, now=datetime(2026,9,13,tzinfo=timezone.utc))
+    assert result["quality"]["suspect_ratio"]["ratio"] is None
+    assert "legacy_metrics_contract" in result["degraded"]
+    assert "quality_encoding_unknown" in result["degraded"]
+    assert result["status"] == "degraded"
+
+
+def test_citation_positive_and_negative_sets_are_explicit(conn):
+    good = obs.provenance(conn, {"refs": [{"kind": "raw", "id": 1}, {"kind": "chunk", "id": 1}]})
+    assert good["measured"] == {"sample": 2, "resolved": 2, "failed": 0}
+    assert not good["partial"]
+    bad = obs.provenance(conn, {"refs": [{"kind": "raw", "id": 2}, {"kind": "point", "id": 3}]})
+    assert bad["partial"] and bad["measured"] == {"sample": 2, "resolved": 0, "failed": 2}
+    assert bad["degraded"] == ["unresolved_ancestry"]
+    assert all(item["reason"] == "dead_or_missing_ancestor" for item in bad["items"])
+
+
+def test_provenance_schema_failure_is_partial_with_measurement():
+    with sqlite3.connect(":memory:") as db:
+        result = obs.provenance(db, {"refs": [{"kind": "point", "id": 1}]})
+    assert result["ok"] is False and result["partial"]
+    assert result["measured"] == {"sample": 0, "resolved": 0, "failed": 0}
+
+
+def test_scheduled_dimensions_schema_and_membership():
+    spec = importlib.util.spec_from_file_location("scheduled_dimensions", ROOT / "scripts/metrics_snapshot.py")
+    assert spec and spec.loader
+    metrics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(metrics)
+    with sqlite3.connect(":memory:") as db:
+        missing = metrics.collect_dimensions(db)
+        assert "zones_schema_unavailable" in missing["degraded"]
+        assert missing["contamination"]["unknown_source"] is None
+        db.executescript("""
+            CREATE TABLE raw_turns(id INTEGER, writer TEXT, source_path TEXT, source_type TEXT, deleted_at TEXT);
+            CREATE TABLE zone_index(raw_turn_id INTEGER, zone TEXT);
+            INSERT INTO raw_turns VALUES(1,'A','file.py','code',NULL),(2,'B','','unknown',''),(3,'B','','unknown','dead');
+            INSERT INTO zone_index VALUES(1,'Z1'),(1,'Z2'),(2,'Z2'),(3,'Z2');
+        """)
+        dims = metrics.collect_dimensions(db)
+    assert dims["zones"] == [{"zone":"Z1","raw_turns":1},{"zone":"Z2","raw_turns":2}]
+    assert dims["source_breakdown"] == [{"source":"A","raw_turns":1},{"source":"B","raw_turns":1}]
+    assert dims["contamination"] == {"unknown_source":1,"orphan_total":None}
+    assert dims["degraded"] == ["orphan_total_not_measured"]

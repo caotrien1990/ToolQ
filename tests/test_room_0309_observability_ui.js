@@ -6,6 +6,7 @@ const start=html.indexOf('function _p4num('),end=html.indexOf('function initP4()
 assert(start>0&&end>start);
 function context(post){
   const boxes={};for(const id of ['#covBody','#dstBody','#trBody','#trQ','#prvList','#prvBody'])boxes[id]={innerHTML:'',value:'test'};
+  for(const box of Object.values(boxes))box.appendChild=()=>{};
   const cache=new Map(),clicks=[{dataset:{pi:'0'}}];
   const sandbox={console,Date,Number,JSON,Promise,Map,isFinite,Error,
     $:id=>boxes[id],$$:()=>clicks,window:{},
@@ -25,7 +26,7 @@ async function main(){
   });
   const one=c.s._stabDiag(),two=c.s._stabDiag();
   assert.equal(calls,1);
-  release({ok:true,result:'observability',status:'snapshot',counts:{raw_turns:null}});
+  release({ok:true,result:'observability',status:'snapshot',counts:{raw_turns:null},context:{zone:'*',corpus_epoch:'c1',vector_index_epoch:'v1',retrieval_policy_version:'p1'}});
   assert.equal((await one).diag,(await two).diag);
   await c.s._stabDiag();assert.equal(calls,1);
 
@@ -52,6 +53,67 @@ async function main(){
   assert(!p.boxes['#prvBody'].innerHTML.includes('<img>'));
   assert(!p.boxes['#prvBody'].innerHTML.includes('<svg>'));
   assert(html.includes("r.retrieval_trace||r.trace"));
-  console.log('PASS: shared inflight; real trace; zero latency; stale response; escaped provenance; timestamps');
+  const ctx={zone:'Z1',corpus_epoch:'c1',vector_index_epoch:'v1',retrieval_policy_version:'p1'};
+  const base=c.s._p4CacheKey(' Coverage ',ctx);
+  assert.equal(base,c.s._p4CacheKey('coverage',ctx));
+  for(const field of Object.keys(ctx))assert.notEqual(base,c.s._p4CacheKey('coverage',{...ctx,[field]:'changed'}));
+  assert.equal(c.s._p4CacheKey('coverage',{}),null);
+  let epochCalls=0;
+  const epoch=context(()=>{epochCalls++;return Promise.resolve({result:'observability',context:{...ctx,corpus_epoch:'c'+epochCalls}})});
+  await epoch.s._stabDiag('coverage',ctx);
+  await epoch.s._stabDiag('coverage',{...ctx,corpus_epoch:'c2'});
+  assert.equal(epochCalls,2,'changed epoch must miss in-memory cache');
+  assert.equal([...epoch.cache.keys()].filter(k=>k.startsWith('toolq.cache.observe.v2:')).length,2);
+  let refreshed=0,finish;
+  vm.runInContext('_diagSharedAt=0',epoch.s);
+  epoch.s.TQ.api.post=()=>new Promise(resolve=>{finish=resolve});
+  const stale=await epoch.s._stabDiag('coverage',null,()=>{refreshed++});
+  assert.equal(stale.cached,true);
+  finish({result:'observability',context:{...ctx,corpus_epoch:'c3'}});
+  for(let i=0;i<8;i++)await Promise.resolve();
+  assert.equal(refreshed,1,'SWR must deliver new snapshot');
+  vm.runInContext('_diagShared=null;_diagSharedAt=0',epoch.s);
+  epoch.s.TQ.api.post=()=>Promise.reject(Error('offline after reload'));
+  const reloaded=await epoch.s._stabDiag('coverage');
+  assert.equal(reloaded.cached,true);
+  assert.equal(reloaded.diag.status,'stale');
+  assert.equal(reloaded.diag.context.corpus_epoch,'c3');
+  await assert.rejects(()=>epoch.s._stabDiag('coverage',{...ctx,zone:'other'}),/offline/);
+  const ops=[];
+  const race=context(route=>route==='/ops_progress'?new Promise(resolve=>ops.push(resolve)):
+    Promise.resolve({result:'observability',context:ctx,counts:{raw_turns:1}}));
+  const covOld=race.s.loadCoverage(),covNew=race.s.loadCoverage();
+  ops[1]({p5:{reason:'new'}});await covNew;
+  ops[0]({p5:{reason:'old'}});await covOld;
+  assert.match(race.boxes['#covBody'].innerHTML,/new/);
+  assert(!race.boxes['#covBody'].innerHTML.includes('>old<'));
+  const show=context(route=>Promise.resolve(route==='/ops_progress'?{}:{
+    result:'observability',status:'degraded',generated_at:'2026-01-01T00:00:00Z',
+    counts:{raw_turns:null,vector_chunks:3},degraded:['legacy_metrics_contract'],
+    quality:{encoding:{numerator:1,denominator:2,ratio:.5,status:'measured'}}}));
+  await show.s.loadCoverage();await show.s.loadDistill();
+  assert.match(show.boxes['#covBody'].innerHTML,/legacy_metrics_contract/);
+  assert.match(show.boxes['#covBody'].innerHTML,/stale/);
+  assert.match(show.boxes['#covBody'].innerHTML,/vector_chunks/);
+  assert.match(show.boxes['#dstBody'].innerHTML,/50.0%/);
+  assert.match(show.boxes['#dstBody'].innerHTML,/legacy_metrics_contract/);
+  assert.equal(show.s._p4n(null),'—');
+  for(const stage of ['S0','S1','S2']){
+    const trace=context(route=>Promise.resolve(route==='/pre_search'?{
+      ok:true,hits:[{raw_turn_id:1},{raw_turn_id:2}],trace:{retrieve_stage:stage,deadline_events:[{stage:'semantic'}]}
+    }:{items:[{ref:{kind:'raw',id:1},resolvable:true,reason:'resolved',source_path:'file.py'}]}));
+    await trace.s.runTrace();
+    assert.match(trace.boxes['#trBody'].innerHTML,/partial/);
+    assert(trace.boxes['#trBody'].innerHTML.includes('stage_'+stage.toLowerCase()+'_budget_exhausted'));
+    assert.match(trace.boxes['#trBody'].innerHTML,/resolved 1 \/ 2/);
+    assert.match(trace.boxes['#trBody'].innerHTML,/citation_unresolved/);
+  }
+  const good=context(route=>Promise.resolve(route==='/pre_search'?{
+    ok:true,hits:[{raw_turn_id:1}],trace:{retrieve_stage:'S1'}
+  }:{items:[{ref:{kind:'raw',id:1},resolvable:true,reason:'resolved',source_path:'file.py'}]}));
+  await good.s.runTrace();
+  assert.match(good.boxes['#trBody'].innerHTML,/resolved 1 \/ 1/);
+  assert.match(good.boxes['#trBody'].innerHTML,/completed/);
+  console.log('PASS: inflight, epoch/zone/policy cache, unknown, legacy, quality, S0-S2, citations 1/1 positive + 1/2 negative, stale and escaping');
 }
 main().catch(e=>{console.error(e);process.exitCode=1});
