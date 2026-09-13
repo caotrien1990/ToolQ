@@ -709,7 +709,33 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
             "skipped_deleted": skipped_deleted}
 
 def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
+    from clm_lib.input_contract import contract_enabled
+    if not contract_enabled():
+        return _handle_ingest_path_legacy(body)
+    from clm_lib import input_pipeline
     _bind_api_globals()
+    if not DB_PATH.exists():
+        return _structured_ingest_error("target database missing", "DBNotFound")
+    conn = _connect_db_path(DB_PATH)
+    try:
+        def consume(payload):
+            snapshot = None
+            if payload.get("source_type") == "file":
+                snapshot = {"ok": True, "content": payload["content"],
+                            "source_path": payload["source_path"], "symbol_chunks": payload.get("symbol_chunks")}
+            return _handle_ingest_path_legacy(payload, _validated_file=snapshot, _job_conn=conn)
+        return input_pipeline.handle(conn, body, consume)
+    except (ValueError, RuntimeError, sqlite3.Error) as exc:
+        conn.rollback()
+        return _structured_ingest_error(str(exc), str(exc).split(":", 1)[0])
+    finally:
+        conn.close()
+
+
+def _handle_ingest_path_legacy(body: dict[str, Any], *, _validated_file: dict[str, Any] | None = None,
+                               _job_conn: sqlite3.Connection | None = None, _db_target: Path | None = None) -> dict[str, Any]:
+    _bind_api_globals()
+    db_target = _db_target if _db_target is not None else DB_PATH
     source_type = clean_space(body.get("source_type") or "")
     if source_type not in {"manual_text", "file", "folder"}:
         return _structured_ingest_error("source_type must be manual_text, file, or folder", "InvalidSourceType")
@@ -720,13 +746,13 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
     if zone_value is None or not clean_space(zone_value):
         return _structured_ingest_error("zone required", "MissingZone")
     zone = clean_space(zone_value).upper()
-    if not DB_PATH.exists():
+    if not db_target.exists():
         return _structured_ingest_error(
             "librarian.db not found in target folder",
             "DBNotFound",
-            db_path=str(DB_PATH),
+            db_path=str(db_target),
         )
-    _zone_conn = _connect_db_path(DB_PATH)
+    _zone_conn = _job_conn if _job_conn is not None else _connect_db_path(db_target)
     try:
         try:
             zone_row = _zone_conn.execute(
@@ -748,9 +774,11 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
             )
         if subzone:
             register_subzone(_zone_conn, zone, subzone)
-            _zone_conn.commit()
+            if _job_conn is None:
+                _zone_conn.commit()
     finally:
-        _zone_conn.close()
+        if _job_conn is None:
+            _zone_conn.close()
     session_id = clean_space(body.get("session_id") or "") or f"ingest-{uuid.uuid4().hex[:12]}"
     options = body.get("options")
     max_file_mb_value = body.get("max_file_mb")
@@ -758,7 +786,7 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
         max_file_mb_value = options.get("max_file_mb")
     max_file_mb = float(max_file_mb_value if max_file_mb_value not in (None, "") else 5.0)
     max_bytes = int(max_file_mb * 1024 * 1024)
-    writer = "A"
+    writer = str(body.get("writer") or "A").strip().upper() if _job_conn is not None else "A"
     source_line_start = 0
     source_line_end = 0
 
@@ -768,7 +796,7 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
             return _structured_ingest_error("content required", "MissingField")
         source_path = clean_space(body.get("source_path") or "manual_text") or "manual_text"
         project = clean_space(body.get("project") or "manual_text") or "manual_text"
-        db_path = DB_PATH
+        db_path = db_target
 
         prompt_hash = hashlib.sha256(
             content.encode("utf-8", errors="replace")
@@ -780,7 +808,7 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 "DBNotFound",
                 db_path=str(db_path),
             )
-        conn = _connect_db_path(db_path)
+        conn = _job_conn if _job_conn is not None else _connect_db_path(db_path)
         try:
             tables = {
                 str(r[0])
@@ -812,10 +840,13 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                 subzone=subzone,
                 redacted=1 if was_redacted else 0,
             )
-            conn.commit()
+            if _job_conn is None:
+                conn.commit()
         finally:
-            conn.close()
-        _register_job(job_id, "completed", 100, 1 if inserted else 0, 0 if inserted else 1, 0, source_type, zone)
+            if _job_conn is None:
+                conn.close()
+        if _job_conn is None:
+            _register_job(job_id, "completed", 100, 1 if inserted else 0, 0 if inserted else 1, 0, source_type, zone)
         return {
             "ok": True,
             "result": "ingest_path",
@@ -841,13 +872,13 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
         folder_path = Path(raw_path).expanduser().resolve()
         if not folder_path.is_dir():
             return _structured_ingest_error("folder path is not a directory", "NotADirectory", path=str(folder_path))
-        db_path = DB_PATH
+        db_path = db_target
         if not db_path.exists():
             return _structured_ingest_error("librarian.db not found in target folder", "DBNotFound", db_path=str(db_path))
         recursive = bool(body.get("recursive", True))
         if isinstance(options, dict):
             recursive = bool(options.get("recursive", recursive))
-        conn = _connect_db_path(db_path)
+        conn = _job_conn if _job_conn is not None else _connect_db_path(db_path)
         try:
             tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "raw_turns" not in tables:
@@ -907,7 +938,8 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                                           source_path=sp, zone=zone, keep_hashes=keep_hashes,
                                           keep_ids=keep_ids, now=file_now)
                 # One file is one transaction: never expose partial chunks.
-                conn.commit()
+                if _job_conn is None:
+                    conn.commit()
             now = utc_now()
             # Feature 2: register watched folder for auto-update
             try:
@@ -919,11 +951,13 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
                     "VALUES(?,?,?,?,?,?,?,?)",
                     (str(folder_path), str(db_path), zone, subzone, 1 if recursive else 0, ttl, now, now),
                 )
-                conn.commit()
+                if _job_conn is None:
+                    conn.commit()
             except sqlite3.OperationalError:
                 pass  # watched_folders table may not exist in old per-folder DBs
         finally:
-            conn.close()
+            if _job_conn is None:
+                conn.close()
         err_count = sum(1 for s in skipped if s.get("error_name") not in ("FileTypeNotAllowed", "SymlinkSkipped", "DuplicateContent"))
         _register_job(job_id, "completed", 100, inserted_count, len(skipped), err_count, source_type, zone)
         return {
@@ -951,18 +985,20 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
     if not raw_path:
         return _structured_ingest_error("path required", "MissingPath")
     file_path = Path(raw_path).expanduser().resolve()
-    file_check = validate_ingest_file(file_path, max_bytes, max_file_mb=max_file_mb)
+    file_check = _validated_file if _validated_file is not None else validate_ingest_file(file_path, max_bytes, max_file_mb=max_file_mb)
     if not file_check.get("ok"):
         return file_check
     content = file_check["content"]
     source_path = file_check["source_path"]
     project = clean_space(body.get("project") or file_path.parent.name) or file_path.parent.name
-    db_path = DB_PATH
+    db_path = db_target
 
-    chunks = _chunk_text_for_ingest(content)
+    symbol_chunks = _validated_file.get("symbol_chunks") if _validated_file else None
+    chunks = [{"content": c["text"], "line_start": c["line_start"], "line_end": c["line_end"]}
+              for c in symbol_chunks] if symbol_chunks else _chunk_text_for_ingest(content)
     if not db_path.exists():
         return _structured_ingest_error("librarian.db not found in target folder", "DBNotFound", db_path=str(db_path))
-    conn = _connect_db_path(db_path)
+    conn = _job_conn if _job_conn is not None else _connect_db_path(db_path)
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         if "raw_turns" not in tables:
@@ -1006,10 +1042,13 @@ def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
         _retire_stale_file_chunks(conn, writer=writer, source_type="file",
                                   source_path=source_path, zone=zone, keep_hashes=keep_hashes,
                                   keep_ids=keep_ids, now=now)
-        conn.commit()
+        if _job_conn is None:
+            conn.commit()
     finally:
-        conn.close()
-    _register_job(job_id, "completed", 100, inserted_count, skipped_dup, 0, source_type, zone)
+        if _job_conn is None:
+            conn.close()
+    if _job_conn is None:
+        _register_job(job_id, "completed", 100, inserted_count, skipped_dup, 0, source_type, zone)
     return {
         "ok": True,
         "result": "ingest_path",

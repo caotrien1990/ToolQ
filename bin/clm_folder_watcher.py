@@ -784,7 +784,16 @@ def ingest_file(
     writer="A",
     content: str | None = None,
 ) -> int:
-    """Insert or revive file chunks. Returns inserted/revived count."""
+    """Insert or revive file chunks. Flagged contract queues durable jobs instead."""
+    from clm_lib.input_contract import contract_enabled
+    if contract_enabled():
+        from clm_lib.input_pipeline import submit
+        result = submit(conn, {"source_type": "file", "path": path, "zone": zone,
+                               "subzone": subzone, "project": project, "writer": writer},
+                        snapshot=content.encode("utf-8") if content is not None else None)
+        if not result["ok"]:
+            raise ValueError(result["error"])
+        return 0  # Caller commits this transaction; contract job is still queued.
     if content is None:
         content = _read_file(path)
     if content is None:
@@ -1546,6 +1555,9 @@ def replace_file_atomic(
       - chunk moi (prompt_sha chua co) -> INSERT (se duoc distill sau).
       - chunk cu khong con trong ban moi -> soft-delete (cascade distilled/rag).
     Tat ca trong 1 savepoint. Returns so chunk moi insert."""
+    from clm_lib.input_contract import contract_enabled
+    if contract_enabled():
+        return ingest_file(conn, path, zone, subzone, project, content=content)
     from clm_lib.routes_write import _retire_stale_file_chunks
     conn.execute("SAVEPOINT folder_watcher_replace")
     try:
@@ -1910,6 +1922,28 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
             stats[key] = 0
             stats["errors"].append(label + ": " + str(exc)[:120])
     return stats
+def _process_contract_file(conn: sqlite3.Connection, db_path: Path, path: str,
+                           zone: str, subzone, project: str) -> dict:
+    """Capture first, commit a durable job, then atomically write its receipt."""
+    from clm_lib import input_pipeline
+    from clm_lib.routes_write import _handle_ingest_path_legacy
+    if conn.in_transaction:
+        raise RuntimeError("INPUT_COMMIT_QUEUED_BEFORE_RUN")
+    job = input_pipeline.submit(conn, {"source_type": "file", "path": path,
+                                       "zone": zone, "subzone": subzone,
+                                       "project": project, "writer": "A"})
+    conn.commit()
+    if job["state"] != "queued":
+        return job
+    def consume(payload):
+        snapshot = {"ok": True, "content": payload["content"],
+                    "source_path": payload["source_path"],
+                    "symbol_chunks": payload.get("symbol_chunks")}
+        return _handle_ingest_path_legacy(payload, _validated_file=snapshot,
+                                         _job_conn=conn, _db_target=db_path)
+    return input_pipeline.run_job(conn, job["job_id"], consume)
+
+
 def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None) -> dict:
     """Process one watched_folders row. Returns stats."""
     path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
@@ -1945,8 +1979,14 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         return stats
 
     try:
+        from clm_lib.input_contract import contract_enabled
+        contract_on = contract_enabled()
         if not dry_run:
-            ensure_schema(folder_db)
+            if contract_on:
+                from clm_lib.input_pipeline import require_schema
+                require_schema(folder_db)
+            else:
+                ensure_schema(folder_db)
             folder_db.commit()  # schema_versions INSERT must not lock the inventory/vision pass
         else:
             folder_db.execute("PRAGMA query_only=ON")
@@ -2060,6 +2100,17 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             # thanh bo qua vinh vien, tuc fail-CLOSED, nguoc han thiet ke. Test
             # C bat duoc ("OFF: decode tang +0" thay vi +2).
             _ext = os.path.splitext(fp)[1].lower()
+            if contract_on and not dry_run:
+                _flush()
+                result = _process_contract_file(folder_db, db_path, fp, zone, subzone, project)
+                if result["state"] == "done":
+                    if not result.get("duplicate"):
+                        stats["inserted"] += int((result.get("receipt") or {}).get("inserted") or 0)
+                elif result["state"] == "running":
+                    stats["errors"].append(f"input job owned by another worker: {result['job_id']}")
+                else:
+                    stats["errors"].append(f"input {result['state']}: {fp}: {result.get('error')}")
+                continue
             if _sig_on and _ext in VISION_EXT:
                 _sig = sig_state.get(fp)
                 if fp in db_state and _source_unchanged(_sig, fp_size, fp_mtime):
@@ -2404,7 +2455,12 @@ def main() -> int:
     # bao loi ro rang o dung cho, chu khong phai o day.
     try:
         if not args.dry_run:
-            ensure_schema(conn)
+            from clm_lib.input_contract import contract_enabled
+            if contract_enabled():
+                from clm_lib.input_pipeline import require_schema
+                require_schema(conn)
+            else:
+                ensure_schema(conn)
         # FixQ-2607b: ensure_schema() ends on an uncommitted INSERT (schema_versions),
         # so the main conn held the WAL single-writer lock across the whole folder loop,
         # blocking every per-folder folder_db write for 30s -> "database is locked".

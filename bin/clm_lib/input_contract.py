@@ -208,6 +208,8 @@ def payload_hash(raw: bytes, source_path: str = "") -> str:
 def apply_schema(conn: sqlite3.Connection) -> None:
     """Isolated-DB only. Do not call against live librarian.db while P5 writes."""
     conn.executescript(INGEST_JOBS_SQL)
+    from .input_pipeline import apply_schema as apply_request_schema
+    apply_request_schema(conn)
 
 
 def enqueue_job(
