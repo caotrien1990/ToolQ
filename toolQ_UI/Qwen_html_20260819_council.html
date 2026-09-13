@@ -3420,9 +3420,9 @@ function _p4num(v){return (typeof v==='number'&&isFinite(v))?v:null}
 function _p4pct(ratio){const n=_p4num(ratio);return n==null?'—':(n*100).toFixed(1)+'%'}
 function _p4n(v){const n=_p4num(v);return n==null?'—':String(n)}
 function _p4s(v){return (v==null||v==='')?'—':String(v)}
-function _p4stale(ts){if(!ts)return ' · ts —';const d=new Date(ts);return isNaN(d.getTime())?' · ts '+esc(String(ts)):' · '+ago(d)}
+function _p4stale(ts){if(!ts)return ' · thời điểm: unknown';const d=new Date(ts),age=Date.now()-d.getTime();return !Number.isFinite(age)?' · thời điểm: invalid':' · '+esc(d.toISOString())+' · '+(age<0?'clock skew':age>300000?'stale · ':'')+ago(d)}
 async function loadCoverage(){
-  const box=$('#covBody');if(!box)return;box.innerHTML='<div class="sub">đang tải /maintenance_diagnostics + /ops_progress…</div>';
+  const box=$('#covBody');if(!box)return;box.innerHTML='<div class="sub">đang tải snapshot quan sát + /ops_progress…</div>';
   try{
     /* STAB-275b: _stabDiag dedupe 60s + retry + stale-cache — xem comment loadDistill */
     const [{diag,cached,err},ops]=await Promise.all([
@@ -3455,23 +3455,27 @@ async function loadCoverage(){
    foreign_key_check + JOIN COUNT trên DB 5.4GB D: HDD) → Coverage/Distill trống.
    Dùng chung diag đã fetch trong 60s (dedupe Coverage↔Distill↔Diag), retry 1 lần,
    stale-while-revalidate: render cache cũ + nhãn "cache" thay vì màn hình lỗi. */
-let _diagShared=null;let _diagSharedAt=0;
+let _diagShared=null;let _diagSharedAt=0;let _diagPending=null;let _traceRequest=0;let _provenanceRequest=0;
 async function _stabDiag(){
   if(_diagShared&&Date.now()-_diagSharedAt<60000)return {diag:_diagShared,cached:false};
-  try{
-    const d=await _stabFetch(()=>TQ.api.post('/maintenance_diagnostics',{samples:20},180000),2,5000);
-    _diagShared=d;_diagSharedAt=Date.now();
-    d.__ts_local=Date.now();_stabCacheSet('toolq.cache.diag',d);
-    return {diag:d,cached:false};
-  }catch(e){
-    const c=_stabCacheGet('toolq.cache.diag');
-    if(c&&c.status)return {diag:c,cached:true,err:e};
-    throw e;
-  }
+  if(_diagPending)return _diagPending;
+  _diagPending=(async()=>{
+    try{
+      const d=await TQ.api.post('/observability',{},10000);
+      if(!d||d.result!=='observability')throw new Error('observability payload invalid');
+      _diagShared=d;_diagSharedAt=Date.now();
+      d.__ts_local=Date.now();_stabCacheSet('toolq.cache.observe.v1',d);
+      return {diag:d,cached:false};
+    }catch(e){
+      const c=_stabCacheGet('toolq.cache.observe.v1');
+      if(c&&c.result==='observability')return {diag:c,cached:true,err:e};
+      throw e;
+    }finally{_diagPending=null}
+  })();
+  return _diagPending;
 }
 async function loadDistill(){
   const box=$('#dstBody');if(!box)return;
-  const c0=_stabCacheGet('toolq.cache.diag');
   box.innerHTML='<div class="sub">đang tải funnel…</div>';
   try{
     const {diag,cached,err}=await _stabDiag();
@@ -3481,7 +3485,7 @@ async function loadDistill(){
     function row(k,m){m=m||{};return '<tr><td>'+esc(k)+'</td><td>'+_p4n(m.numerator)+' / '+_p4n(m.denominator)+'</td><td>'+_p4pct(m.ratio)+'</td><td>'+esc(_p4s(m.status))+'</td></tr>'}
     box.innerHTML='<div class="sub">'+(cached?'<b style="color:var(--amber,#f5b453)">⚠ cache'+(diag.__ts_local?' '+ago(new Date(diag.__ts_local)):'')+' — live thất bại: '+esc(TQ.api.err(err))+'</b><br>':'')+'status '+esc(_p4s(diag.status))+_p4stale(ts)+'</div>'
       +'<table class="tbl" style="margin-top:10px"><thead><tr><th>funnel</th><th>n/d</th><th>ratio</th><th>status</th></tr></thead><tbody>'
-      +row('raw→distilled',cov.raw_to_distilled)+row('distilled→rag',cov.distilled_to_rag)+row('rag→vector',cov.rag_to_vector)
+      +row('raw→distilled',cov.raw_to_distilled)+row('distilled→rag',cov.distilled_to_rag)+row('rag→vector',cov.rag_to_vector)+row('point verify status (không phải faithfulness)',cov.point_verify_status)
       +'</tbody></table>'
       +'<div class="cm" style="margin:12px 0 6px">review apply rate</div>'
       +'<table class="tbl"><tbody><tr><td>accepted (applied)</td><td style="text-align:right">'+_p4n((r.accepted_only||{}).count)+'</td></tr>'
@@ -3495,44 +3499,54 @@ async function runTrace(){
   const box=$('#trBody');if(!box)return;
   const q=(($('#trQ')&&$('#trQ').value)||'').trim();
   if(!q){box.innerHTML='<div class="sub">nhập câu hỏi — không hardcode query.</div>';return}
+  const request=++_traceRequest;
   box.innerHTML='<div class="sub">POST /pre_search…</div>';
   try{
-    const r=await TQ.api.post('/pre_search',{q:q,query:q,prompt:q,top_k:5,agent_id:'ui-p4'},20000);
-    const tr=r.trace||r;
+    const r=await TQ.api.post('/pre_search',{q:q,query:q,prompt:q,top_k:5,agent_id:'ui-p4'},22000);
+    if(request!==_traceRequest)return;
+    const tr=r.retrieval_trace||r.trace||{};
     const ch=tr.channels||tr.channel||{};
     const stage=tr.retrieve_stage||'—';
     const bud=tr.stage_budget||tr.query_budget_ms||'—';
-    const lat=tr.latency_ms||tr.elapsed_ms||r.elapsed_ms;
-    const rows=Object.keys(ch).length?Object.entries(ch).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+_p4s(typeof v==='object'?JSON.stringify(v).slice(0,180):v)+'</td></tr>').join(''):'<tr><td colspan="2">channel — (payload không có)</td></tr>';
-    box.innerHTML='<div class="sub">stage '+esc(String(stage))+' · budget '+esc(typeof bud==='object'?JSON.stringify(bud):String(bud))+' · latency '+_p4n(lat)+' ms'+_p4stale(r.ts||tr.ts)+'</div>'
+    const lat=tr.latency_ms??tr.elapsed_ms??r.elapsed_ms;
+    const faults=[...(tr.semantic_errors||[]),...(tr.sparse_errors||[]),...(tr.deadline_events||[])];
+    const state=r.partial?'partial':r.degraded||faults.length?'degraded':r.ok===true?'completed':'failed';
+    const rows=Object.keys(ch).length?Object.entries(ch).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td>'+esc(_p4s(typeof v==='object'?JSON.stringify(v).slice(0,180):v))+'</td></tr>').join(''):'<tr><td colspan="2">channel — (payload không có)</td></tr>';
+    box.innerHTML='<div class="sub">'+esc(state)+' · stage '+esc(String(stage))+' · budget '+esc(typeof bud==='object'?JSON.stringify(bud):String(bud))+' · latency '+_p4n(lat)+' ms'+_p4stale(r.generated_at||r.ts||tr.ts)+'</div>'
       +'<table class="tbl" style="margin-top:10px"><thead><tr><th>channel</th><th>payload</th></tr></thead><tbody>'+rows+'</tbody></table>'
-      +'<pre style="margin-top:10px;font:11px var(--mono);white-space:pre-wrap;max-height:280px;overflow:auto">'+esc(JSON.stringify({retrieve_stage:tr.retrieve_stage,stage_budget:tr.stage_budget,query_budget_ms:tr.query_budget_ms,deadline_events:tr.deadline_events,hits:(r.hits||[]).length,ok:r.ok},null,2))+'</pre>';
-  }catch(e){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(TQ.api.err(e))+'</div>'}
+      +'<pre style="margin-top:10px;font:11px var(--mono);white-space:pre-wrap;max-height:280px;overflow:auto">'+esc(JSON.stringify({retrieve_stage:tr.retrieve_stage,stage_budget:tr.stage_budget,query_budget_ms:tr.query_budget_ms,deadline_events:tr.deadline_events,hits:(r.hits||[]).length,ok:r.ok,degraded_layers:faults,semantic_errors:tr.semantic_errors,sparse_errors:tr.sparse_errors},null,2))+'</pre>';
+  }catch(e){if(request!==_traceRequest)return;box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(TQ.api.err(e))+'</div>'}
 }
 async function loadProvenance(){
-  const tb=$('#prvList');if(!tb)return;tb.innerHTML='<tr><td colspan="4" class="sub">đang tải /browse…</td></tr>';
+  const tb=$('#prvList');if(!tb)return;
+  const request=++_provenanceRequest;
+  tb.innerHTML='<tr><td colspan="4" class="sub">đang tải /provenance…</td></tr>';
   try{
-    const r=await _stabFetch(()=>TQ.api.post('/browse',{limit:30},90000),2,3000); /* STAB-275b retry */
-    const rows=r.recent_distilled||[];
+    const r=await TQ.api.post('/provenance',{limit:30},5000);
+    if(request!==_provenanceRequest)return;
+    const rows=r.items||[];
+    $('#prvBody').innerHTML='<div class="sub">'+esc(r.partial?'partial':r.ok?'measured':'failed')+_p4stale(r.generated_at)+' · resolved '+_p4n((r.measured||{}).resolved)+' / '+_p4n((r.measured||{}).sample)+' · failed '+_p4n((r.measured||{}).failed)+'</div>';
     if(!rows.length){tb.innerHTML='<tr><td colspan="4">—</td></tr>';return}
     tb.innerHTML=rows.map((p,i)=>'<tr data-pi="'+i+'" style="cursor:pointer"><td>'+esc(_p4s(p.id))+'</td><td>'+esc(_p4s(p.subject||p.point))+'</td><td>'+esc(_p4s(p.source_path))+'</td><td>'+esc(_p4s(p.verify_status))+'</td></tr>').join('');
     window.__p4prv=rows;
     $$('#prvList tr[data-pi]').forEach(el=>el.onclick=()=>{
       const p=window.__p4prv[+el.dataset.pi]||{};
-      $('#prvBody').innerHTML='<div class="sub">id '+esc(_p4s(p.id))+' · raw_turn '+esc(_p4s(p.raw_turn_id))+'</div>'
+      $('#prvBody').innerHTML='<div class="sub">id '+esc(_p4s(p.id))+' · raw_turn '+esc(_p4s(p.raw_turn_id))+' · '+esc(p.reason||'unknown')+_p4stale(r.generated_at)+'</div>'
         +'<table class="tbl" style="margin-top:8px"><tbody>'
         +'<tr><td>source_path</td><td>'+esc(_p4s(p.source_path))+'</td></tr>'
         +'<tr><td>source_type</td><td>'+esc(_p4s(p.source_type))+'</td></tr>'
-        +'<tr><td>line</td><td>'+_p4s(p.source_line_start)+'–'+_p4s(p.source_line_end)+'</td></tr>'
+        +'<tr><td>line</td><td>'+esc(_p4s(p.source_line_start))+'–'+esc(_p4s(p.source_line_end))+'</td></tr>'
         +'<tr><td>verify_status</td><td>'+esc(_p4s(p.verify_status))+'</td></tr>'
         +'<tr><td>rag_indexed</td><td>'+esc(_p4s(p.rag_indexed))+'</td></tr>'
         +'<tr><td>vector_eligible</td><td>'+esc(_p4s(p.vector_eligible))+'</td></tr>'
         +'<tr><td>zone</td><td>'+esc(_p4s(p.zone))+'</td></tr>'
         +'<tr><td>project</td><td>'+esc(_p4s(p.project))+'</td></tr>'
-        +'<tr><td>bbox / page / image_id</td><td>'+_p4s(p.bbox)+' / '+_p4s(p.page)+' / '+_p4s(p.image_id)+'</td></tr>'
+        +'<tr><td>source SHA256 (file)</td><td>'+esc(_p4s(p.source_sha256))+'</td></tr>'
+        +'<tr><td>content SHA256</td><td>'+esc(_p4s(p.content_sha256))+'</td></tr>'
+        +'<tr><td>bbox / page / image_id</td><td>'+esc(_p4s(p.bbox))+' / '+esc(_p4s(p.page))+' / '+esc(_p4s(p.image_id))+'</td></tr>'
         +'</tbody></table><div class="sub" style="margin-top:8px">field thiếu = — · không mutate</div>';
     });
-  }catch(e){tb.innerHTML='<tr><td colspan="4" style="color:var(--red)">'+esc(TQ.api.err(e))+'</td></tr>'}
+  }catch(e){if(request!==_provenanceRequest)return;tb.innerHTML='<tr><td colspan="4" style="color:var(--red)">'+esc(TQ.api.err(e))+'</td></tr>'}
 }
 function initP4(){
   const cov=$('#covBtn');if(cov)cov.onclick=loadCoverage;

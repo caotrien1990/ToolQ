@@ -793,6 +793,8 @@ from clm_lib.sparse import sparse_query
 from clm_lib.routes_read import (
     handle_health,
     handle_maintenance_diagnostics,
+    handle_observability,
+    handle_provenance,
     handle_help,
     handle_filter_preview,
     handle_pre_search,
@@ -3044,6 +3046,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/browse", "/api/browse"):
                 self._send(200, handle_browse(body))
+                return
+            if path in ("/observability", "/api/observability"):
+                self._send(200, handle_observability(body))
+                return
+            if path in ("/provenance", "/api/provenance"):
+                self._send(200, handle_provenance(body))
                 return
             if path in ("/maintenance_diagnostics", "/api/maintenance_diagnostics"):
                 self._send(200, handle_maintenance_diagnostics(body))

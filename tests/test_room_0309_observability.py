@@ -1,0 +1,144 @@
+"""Unknown stays unknown; typed provenance never scans counts or writes the corpus."""
+import importlib.util
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(os.environ["TOOLQ_OBSERVE_SOURCE"])
+spec = importlib.util.spec_from_file_location("observe_isolated", ROOT / "bin/clm_lib/observability.py")
+assert spec and spec.loader
+obs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(obs)
+
+
+def test_missing_snapshot_does_not_create_db_or_fake_zero(tmp_path):
+    result = obs.snapshot(tmp_path)
+    assert result["status"] == "unknown" and result["stale"]
+    assert result["counts"] == {} and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stamp,stale", [
+    ("2026-09-13T00:00:00+00:00", False),
+    ("2026-09-12T00:00:00+00:00", True),
+    ("2026-09-14T00:00:00+00:00", True),
+    ("2026-09-13T00:00:00", True),
+    (None, True),
+])
+def test_snapshot_timestamp_and_unknowns(tmp_path,stamp,stale):
+    folder = tmp_path / "metrics"
+    folder.mkdir()
+    (folder / "metrics.json").write_text(json.dumps({
+        "measurement_contract":"S2.3-R4","ts_utc":stamp,"db":{"raw_turns":{"rowcount":None}},
+        "coverage":{"_vector_chunks":3,"_total_chunks":4,"_verified_points":True,"_total_points":4}
+    }),encoding="utf-8")
+    result = obs.snapshot(tmp_path,now=datetime(2026,9,13,tzinfo=timezone.utc))
+    assert result["stale"] is stale
+    assert result["counts"]["raw_turns"] is None
+    assert result["coverage"]["rag_to_vector"]["ratio"] == .75
+    assert result["coverage"]["point_verify_status"]["ratio"] is None
+    assert result["coverage"]["raw_to_distilled"]["ratio"] is None
+
+
+@pytest.fixture
+def conn():
+    c = sqlite3.connect(":memory:")
+    c.executescript("""
+        CREATE TABLE raw_turns(id INTEGER PRIMARY KEY,source_path TEXT,deleted_at TEXT,prompt_sha256 TEXT,user_prompt TEXT);
+        CREATE TABLE distilled_points(id INTEGER PRIMARY KEY,raw_turn_id INTEGER,subject TEXT,deleted_at TEXT);
+        CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY,point_id INTEGER,raw_turn_id INTEGER,deleted_at TEXT);
+        INSERT INTO raw_turns VALUES(1,'file.py',NULL,'content-hash','private text');
+        INSERT INTO raw_turns VALUES(2,'old.py','deleted','other','old text');
+        INSERT INTO distilled_points VALUES(1,1,'live',NULL),(2,2,'dead raw',NULL),(3,999,'orphan',NULL);
+        INSERT INTO rag_chunks VALUES(1,1,1,NULL),(2,2,1,NULL);
+    """)
+    c.commit()
+    yield c
+    c.close()
+
+
+def test_typed_lineage_reports_real_denominator(conn):
+    before = conn.total_changes
+    sql = []
+    conn.set_trace_callback(sql.append)
+    result = obs.provenance(conn,{"refs":[{"kind":kind,"id":ident} for kind,ident in [
+        ("point",1),("point",2),("point",3),("point",999),("chunk",1),("chunk",2)]]})
+    assert result["ok"] and result["measured"] == {"sample":6,"resolved":2,"failed":4}
+    assert result["items"][0]["source_path"] == "file.py"
+    assert result["items"][0]["source_sha256"] is None
+    assert result["items"][0]["content_sha256"] == "content-hash"
+    assert "private text" not in json.dumps(result)
+    assert conn.total_changes == before and not conn.in_transaction
+    assert not any("COUNT(" in statement.upper() or "SELECT *" in statement.upper() for statement in sql)
+
+
+@pytest.mark.parametrize("refs",[[{"kind":"point","id":True}],[{"kind":"point","id":1.5}],
+    [{"kind":"point","id":2**80}],[{"kind":"raw_turns;DROP","id":1}],[{"kind":"point","id":1}]*31])
+def test_bad_refs_fail_closed(conn,refs):
+    assert obs.provenance(conn,{"refs":refs})["ok"] is False
+    assert conn.execute("SELECT id FROM raw_turns WHERE id=1").fetchone() == (1,)
+
+
+def test_keyset_page_and_caller_transaction_preserved(conn):
+    conn.execute("BEGIN")
+    result = obs.provenance(conn,{"limit":2})
+    assert [i["id"] for i in result["items"]] == [3,2]
+    assert result["next_before_id"] == 2 and conn.in_transaction
+    assert obs.provenance(conn,{"before_id":2})["items"][0]["id"] == 1
+
+
+def test_routes_wired_without_diagnostics_fallback():
+    api = (ROOT / "bin/clm_librarian_api.py").read_text(encoding="utf-8-sig")
+    assert 'self._send(200, handle_observability(body))' in api
+    assert 'self._send(200, handle_provenance(body))' in api
+
+def test_real_http_handlers_on_clone_only(tmp_path,monkeypatch):
+    import sys
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from typing import Any
+    import clm_lib
+    repo = next(p for p in ROOT.parents if (p / ".git").exists()) if not (ROOT / ".git").exists() else ROOT
+    clm_lib.__path__.append(str(repo / "bin/clm_lib"))
+    api_spec = importlib.util.spec_from_file_location("observe_http_api", ROOT / "bin/clm_librarian_api.py")
+    assert api_spec and api_spec.loader
+    api: Any = importlib.util.module_from_spec(api_spec)
+    sys.modules[api_spec.name] = api
+    api_spec.loader.exec_module(api)
+    from clm_lib import routes_read
+    assert Path(routes_read.__file__).resolve() == (ROOT / "bin/clm_lib/routes_read.py").resolve()
+    db = tmp_path / "http-clone.db"
+    with sqlite3.connect(db) as c:
+        api.ensure_schema(c)
+        c.execute("INSERT INTO raw_turns(id,writer,session_id,source_path,content_hash,created_at) VALUES(1,'A','test','file.py','h','now')")
+        c.execute("INSERT INTO distilled_points(id,raw_turn_id,point,created_at) VALUES(1,1,'known','now')")
+    monkeypatch.setattr(api,"HOME",tmp_path)
+    monkeypatch.setattr(api,"log_event",lambda *a,**k:None)
+    monkeypatch.setattr(routes_read,"_active_api_module",lambda:api)
+    def readonly():
+        c = sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)
+        c.execute("PRAGMA query_only=ON")
+        return c
+    monkeypatch.setattr(routes_read,"connect_readonly",readonly,raising=False)
+    server = ThreadingHTTPServer(("127.0.0.1",0),api.Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        def post(route,body):
+            req=urllib.request.Request("http://127.0.0.1:"+str(server.server_port)+route,
+                data=json.dumps(body).encode(),headers={"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=3) as response:
+                return json.load(response)
+        observed=post("/observability",{})
+        assert observed["result"]=="observability" and observed["status"]=="unknown"
+        resolved=post("/provenance",{"refs":[{"kind":"point","id":1}]})
+        assert resolved["measured"]=={"sample":1,"resolved":1,"failed":0}
+        assert resolved["items"][0]["source_path"]=="file.py"
+    finally:
+        server.shutdown()
+        thread.join(3)
+        server.server_close()

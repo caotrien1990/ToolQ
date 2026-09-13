@@ -1536,6 +1536,24 @@ def _finalize_hit_ranking(
     return selected
 
 
+def handle_observability(body: dict[str, Any]) -> dict[str, Any]:
+    api = _bind_api_globals()
+    from pathlib import Path
+    from clm_lib.observability import snapshot
+    return snapshot(Path(api.HOME))
+
+
+def handle_provenance(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    from clm_lib.observability import provenance
+    conn = connect_readonly()
+    try:
+        conn.execute("PRAGMA busy_timeout=750")
+        return provenance(conn, body)
+    finally:
+        conn.close()
+
+
 def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
     """Read-only integrity, zone, coverage, and review diagnostics."""
     _bind_api_globals()
