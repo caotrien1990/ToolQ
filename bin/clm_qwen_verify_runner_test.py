@@ -234,8 +234,8 @@ def test_verify_idempotent() -> None:
         check("A33 first apply sees 3", first["candidates"] == 3, str(first))
         # ve=0 rows remain selectable after first apply (re-verify contract).
         check("A33 second apply still sees ve=0 rows", second["candidates"] == 2, str(second))
-        check("A33 score rows include reverify", score_rows == 5, str(score_rows))
-        check("A33 transition rows include reverify", transitions == 5, str(transitions))
+        check("A33 same-run replay adds no scores", score_rows == 3, str(score_rows))
+        check("A33 same-run replay adds no transitions", transitions == 3, str(transitions))
 
 def test_apply_writes_scores_and_transitions_on_test_db() -> None:
     print("[T3] apply writes qwen state")
@@ -300,7 +300,7 @@ def test_local_qwen_parser_and_fake_llama() -> None:
         ("reject null score", '{"score":null,"verdict":"semantic_verified","reason":"bad"}', "score_missing"),
         ("reject bool score", '{"score":true,"verdict":"semantic_verified","reason":"bad"}', "score_not_numeric"),
         ("reject non json", 'not json', "invalid_verify_json"),
-        ("reject nan", '{"score":"NaN","verdict":"semantic_verified","reason":"bad"}', "score_out_of_range"),
+        ("reject numeric string", '{"score":"NaN","verdict":"semantic_verified","reason":"bad"}', "score_not_numeric"),
         ("reject multiple objects", 'first {"score":0.9,"verdict":"semantic_verified","reason":"a"} second {"score":0.1,"verdict":"rejected","reason":"b"}', "multiple_verify_json_objects"),
     ):
         rejected = False

@@ -8,6 +8,7 @@ heuristics cannot masquerade as real Qwen verification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sqlite3
@@ -45,10 +46,11 @@ def utc_now() -> str:
 
 def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
-        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
         con.execute("PRAGMA query_only=ON")
     else:
-        con = sqlite3.connect(path)
+        con = sqlite3.connect(path, timeout=60.0)
+        con.execute("PRAGMA busy_timeout=60000")
     con.row_factory = sqlite3.Row
     return con
 
@@ -154,13 +156,15 @@ def claim_faithfulness_consensus(
 ) -> dict[str, Any]:
     claim_counts: dict[str, dict[str, int]] = {}
     for vote in votes:
+        seen_claims: set[str] = set()
         for claim in vote.get("claims", []) or []:
             claim_id = clean_text(claim.get("claim_id") or claim.get("id") or "", 120)
-            if not claim_id:
+            if not claim_id or claim_id in seen_claims:
                 continue
+            seen_claims.add(claim_id)
             bucket = claim_counts.setdefault(claim_id, {"grounded": 0, "total": 0})
             bucket["total"] += 1
-            if bool(claim.get("grounded")):
+            if claim.get("grounded") is True:
                 bucket["grounded"] += 1
     summaries = [
         {
@@ -184,6 +188,9 @@ def consensus_verify_decision(
     required_votes: int = CONSENSUS_REQUIRED_VOTES,
     min_total_votes: int = CONSENSUS_MIN_TOTAL_VOTES,
 ) -> dict[str, Any]:
+    for vote in votes:
+        validated_score(vote.get("score"))
+        validated_verdict(vote.get("verdict"))
     semantic_votes = sum(1 for vote in votes if vote.get("verdict") == "semantic_verified")
     quarantine_votes = sum(1 for vote in votes if vote.get("verdict") == "quarantine")
     rejected_votes = sum(1 for vote in votes if vote.get("verdict") == "rejected")
@@ -197,7 +204,7 @@ def consensus_verify_decision(
         verdict = "rejected"
     else:
         verdict = "needs_review"
-    scores = [float(vote.get("score", 0.0) or 0.0) for vote in votes]
+    scores = [validated_score(vote.get("score")) for vote in votes]
     return {
         "verdict": verdict,
         "vector_eligible": vector_eligible_for_verdict(verdict),
@@ -230,6 +237,7 @@ def select_candidates(con: sqlite3.Connection, limit: int, zone: str | None = No
         WHERE dp.vector_eligible = 0
           AND COALESCE(dp.deleted_at, '') = ''
           AND COALESCE(dp.verify_status, '') NOT IN ('rejected', 'quarantine')
+          AND COALESCE(dp.qwen_verify_status, '') != 'rejected'
     """.format(join="JOIN raw_turns rt ON rt.id = dp.raw_turn_id" if zone else "")
     params: list[Any] = []
     if zone:
@@ -359,6 +367,35 @@ def extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
+def validated_score(raw_score: Any) -> float:
+    """JSON numbers only: bool/string/non-finite values are judge failures."""
+    if raw_score is None:
+        raise ValueError("score_missing")
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        raise ValueError("score_not_numeric")
+    score = float(raw_score)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError("score_out_of_range")
+    return score
+
+
+def validated_verdict(value: Any) -> str:
+    if not isinstance(value, str) or value not in VALID_VERDICTS:
+        raise ValueError("invalid_verify_verdict")
+    return value
+
+
+def judge_decision(score: Any, verdict: Any, scorer: str, text: str) -> tuple[float, str]:
+    score = validated_score(score)
+    # Mock is explicit harness-only. Real judges cannot infer a missing verdict.
+    verdict = verdict_for_score(score, text) if scorer == "confidence_mock" and verdict is None else validated_verdict(verdict)
+    if looks_like_mojibake(text):
+        verdict = "quarantine"
+    elif verdict == "semantic_verified" and score < SEMANTIC_THRESHOLD:
+        verdict = "needs_review"
+    return score, verdict
+
+
 def parse_verify_json(content: str) -> tuple[float, str, str]:
     try:
         parsed = extract_json_object(content)
@@ -366,20 +403,8 @@ def parse_verify_json(content: str) -> tuple[float, str, str]:
         raise
     if not isinstance(parsed, dict):
         raise ValueError("invalid_verify_json_object")
-    raw_score = parsed.get("score")
-    if raw_score is None:
-        raise ValueError("score_missing")
-    if isinstance(raw_score, bool):
-        raise ValueError("score_not_numeric")
-    try:
-        score = float(raw_score)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("score_not_numeric") from exc
-    if not math.isfinite(score) or score < 0.0 or score > 1.0:
-        raise ValueError("score_out_of_range")
-    verdict = str(parsed.get("verdict") or "").strip()
-    if verdict not in VALID_VERDICTS:
-        verdict = verdict_for_score(score, "")
+    score = validated_score(parsed.get("score"))
+    verdict = validated_verdict(parsed.get("verdict"))
     reason = clean_text(parsed.get("reason") or "qwen_verify", 500)
     return score, verdict, reason
 
@@ -508,13 +533,13 @@ def build_decisions_with_metrics(rows: list[sqlite3.Row], scorer: str, args: arg
         started = time.perf_counter()
         try:
             score, model_version, scorer_verdict = score_row(row, scorer, args)
+            text = "\n".join(str(row[k] or "") for k in ("subject", "subtopic", "point", "evidence_snippet"))
+            score, verdict = judge_decision(score, scorer_verdict, scorer, text)
         except Exception as exc:
             error_count += 1
-            errors.append({"id": int(row["id"]), "error": str(exc)})
+            errors.append({"id": int(row["id"]), "error": str(exc), "retryable": True})
             continue
         latencies_ms.append((time.perf_counter() - started) * 1000.0)
-        text = "\n".join(str(row[k] or "") for k in ("subject", "subtopic", "point", "evidence_snippet"))
-        verdict = "quarantine" if looks_like_mojibake(text) else verdict_for_score(score, text)
         if verdict not in VALID_VERDICTS:
             error_count += 1
             errors.append({"id": int(row["id"]), "error": f"bad_verdict:{verdict}"})
@@ -530,6 +555,7 @@ def build_decisions_with_metrics(rows: list[sqlite3.Row], scorer: str, args: arg
                 "scorer": scorer,
                 "previous_verify_status": row["qwen_verify_status"],
                 "legacy_verify_status": row["verify_status"],
+                "point_snapshot": point_snapshot(row),
             }
         )
     scores = [float(item["score"]) for item in decisions]
@@ -544,9 +570,30 @@ def build_decisions_with_metrics(rows: list[sqlite3.Row], scorer: str, args: arg
     return decisions, {"calibration": calibration, "latency": latency, "error_count": error_count, "errors": errors}
 
 
+def point_snapshot(row: sqlite3.Row) -> str:
+    """Fence a verdict against edits made while inference ran outside the write lock."""
+    fields = ("raw_turn_id", "subject", "subtopic", "point", "evidence_snippet",
+              "confidence", "verify_status", "qwen_verify_status", "vector_eligible", "verify_source")
+    body = {key: row[key] for key in fields}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def validate_decisions(decisions: list[dict[str, Any]]) -> None:
+    """Validate again at the write boundary, including direct library callers."""
+    for item in decisions:
+        score = validated_score(item.get("score"))
+        verdict = validated_verdict(item.get("verdict"))
+        eligible = item.get("vector_eligible")
+        if type(eligible) is not int or eligible != vector_eligible_for_verdict(verdict):
+            raise ValueError("verdict_vector_eligibility_mismatch")
+        if verdict == "semantic_verified" and score < SEMANTIC_THRESHOLD:
+            raise ValueError("semantic_score_below_threshold")
+
+
 def write_decisions(con: sqlite3.Connection, decisions: list[dict[str, Any]], run_id: str) -> None:
+    validate_decisions(decisions)
     now = utc_now()
-    con.execute("BEGIN")
+    con.execute("BEGIN IMMEDIATE")
     try:
         evidence_exists = con.execute(
             "SELECT 1 FROM harness_evidence WHERE run_id=? AND check_name=? LIMIT 1",
@@ -555,14 +602,19 @@ def write_decisions(con: sqlite3.Connection, decisions: list[dict[str, Any]], ru
         for item in decisions:
             pid = int(item["distilled_point_id"])
             current = con.execute(
-                "SELECT qwen_verify_status, vector_eligible, verify_status FROM distilled_points WHERE id=?",
+                "SELECT raw_turn_id, subject, subtopic, point, evidence_snippet, confidence, "
+                "qwen_verify_status, vector_eligible, verify_status, verify_source, deleted_at "
+                "FROM distilled_points WHERE id=?",
                 (pid,),
             ).fetchone()
             # CAS matches select_candidates: ve=0 and verify_status not terminal.
             if (
                 not current
+                or bool(current["deleted_at"])
+                or (item.get("point_snapshot") is not None and item["point_snapshot"] != point_snapshot(current))
                 or int(current["vector_eligible"] or 0) != 0
                 or (current["verify_status"] or "") in ("rejected", "quarantine")
+                or (current["qwen_verify_status"] or "") == "rejected"
             ):
                 continue
             already = con.execute(
@@ -645,7 +697,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         for item in decisions:
             counts[item["verdict"]] = counts.get(item["verdict"], 0) + 1
         return {
-            "ok": True,
+            "ok": metrics["error_count"] == 0,
+            "partial": bool(decisions) and metrics["error_count"] > 0,
             "mode": "apply" if args.apply else "dry_run",
             "db": str(db),
             "run_id": args.run_id,

@@ -10,9 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
-import sys
 import time as time_mod
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,10 +39,11 @@ def utc_now() -> str:
 
 def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
-        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
         con.execute("PRAGMA query_only=ON")
     else:
-        con = sqlite3.connect(path)
+        con = sqlite3.connect(path, timeout=60.0)
+        con.execute("PRAGMA busy_timeout=60000")
     con.row_factory = sqlite3.Row
     return con
 
@@ -85,6 +84,8 @@ def collect_repair_rows(con: sqlite3.Connection, raw_ids: list[int]) -> list[sql
         FROM distilled_points
         WHERE raw_turn_id IN ({placeholders})
           AND qwen_verify_status IS NULL
+          AND COALESCE(vector_eligible, 0) = 0
+          AND COALESCE(verify_status, '') NOT IN ('rejected', 'quarantine')
           AND COALESCE(verify_source, '') IN ('legacy_heuristic','qsleep_repair')
           AND COALESCE(deleted_at, '') = ''
         ORDER BY id ASC
@@ -105,15 +106,26 @@ def write_repair_decisions(
     run_id: str,
 ) -> None:
     """Write repair decisions setting verify_source='qsleep_repair'."""
+    if V is None:
+        raise RuntimeError("verify_runner_unavailable")
+    V.validate_decisions(decisions)
     now = utc_now()
-    con.execute("BEGIN")
+    con.execute("BEGIN IMMEDIATE")
     try:
         for item in decisions:
             pid = int(item["distilled_point_id"])
             current = con.execute(
-                "SELECT qwen_verify_status, vector_eligible FROM distilled_points WHERE id=?", (pid,)
+                "SELECT raw_turn_id, subject, subtopic, point, evidence_snippet, confidence, "
+                "qwen_verify_status, vector_eligible, verify_status, verify_source, deleted_at "
+                "FROM distilled_points WHERE id=?", (pid,)
             ).fetchone()
-            if not current or current["qwen_verify_status"] is not None or int(current["vector_eligible"]) != 0:
+            if (
+                not current or current["qwen_verify_status"] is not None
+                or int(current["vector_eligible"] or 0) != 0
+                or bool(current["deleted_at"])
+                or (current["verify_status"] or "") in ("rejected", "quarantine")
+                or (item.get("point_snapshot") is not None and item["point_snapshot"] != V.point_snapshot(current))
+            ):
                 continue
             con.execute(
                 "INSERT INTO qwen_semantic_scores(distilled_point_id, score, verdict, evidence_summary, scored_at, model_version, migration_batch_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -144,15 +156,18 @@ def repair_rows(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     """Re-verify each row. Errors are isolated (skip, continue)."""
+    if V is None:
+        raise RuntimeError("verify_runner_unavailable")
     decisions: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     for row in rows:
         try:
             score, model_version, scorer_verdict = V.score_row(row, scorer, args)
+            text = "\n".join(str(row[k] or "") for k in ("subject", "subtopic", "point", "evidence_snippet"))
+            score, verdict = V.judge_decision(score, scorer_verdict, scorer, text)
         except Exception as exc:
-            errors.append({"id": int(row["id"]), "raw_turn_id": int(row["raw_turn_id"]), "error": str(exc)})
+            errors.append({"id": int(row["id"]), "raw_turn_id": int(row["raw_turn_id"]), "error": str(exc), "retryable": True})
             continue
-        verdict = verdict_for_score(score)
         decisions.append({
             "distilled_point_id": int(row["id"]),
             "raw_turn_id": int(row["raw_turn_id"]),
@@ -162,6 +177,7 @@ def repair_rows(
             "model_version": model_version,
             "scorer": scorer,
             "verify_source": "qsleep_repair",
+            "point_snapshot": V.point_snapshot(row),
         })
     attempted = len(rows)
     repaired_ok = len(decisions)
@@ -193,6 +209,10 @@ def update_ledger(ledger_path: Path, group: dict[str, Any], decisions: list[dict
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    if args.apply and args.scorer == "confidence_mock" and not getattr(args, "allow_mock_apply", False):
+        raise RuntimeError("mock_apply_requires_allow_mock_apply")
+    if args.apply and args.scorer != "confidence_mock" and not getattr(args, "allow_local_llm", False):
+        raise RuntimeError("local_llm_requires_allow_local_llm")
     ledger_path = Path(args.ledger) if args.ledger else DEFAULT_LEDGER
     db_path = Path(args.db)
     run_id = f"{REPAIR_RUN_ID_PREFIX}_{int(time_mod.time())}"
@@ -211,7 +231,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raw_ids = group.get("raw_ids") or []
         if not raw_ids:
             continue
-        grp_start = time_mod.perf_counter()
         rows = collect_repair_rows(con, raw_ids)
         if not rows:
             by_group.append({"raw_ids": raw_ids, "rows_found": 0, "skipped": True})
@@ -246,7 +265,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     con.close()
 
     return {
-        "ok": True, "mode": "apply" if args.apply else "dry_run", "run_id": run_id,
+        "ok": total_errors == 0, "partial": total_errors > 0 and total_repaired > 0,
+        "mode": "apply" if args.apply else "dry_run", "run_id": run_id,
         "db": str(db_path), "groups_found": len(groups),
         "total_attempted": total_attempted, "total_repaired": total_repaired,
         "total_errors": total_errors, "repair_success_rate": round(rate, 4),
@@ -265,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qwen-server-timeout-sec", type=int, default=120)
     parser.add_argument("--max-tokens", type=int, default=160)
     parser.add_argument("--allow-local-llm", action="store_true")
+    parser.add_argument("--allow-mock-apply", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
     if not args.apply:
