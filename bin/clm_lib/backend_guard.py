@@ -34,9 +34,11 @@ re-export -- duplicating the policy into a second file is forbidden, because
 two copies mean two policies and the "one decision point" guarantee is lost.
 """
 
+import ipaddress
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CLOUD_ALLOWED_CONTEXTS = frozenset({"ask", "pre_search", "query"})
 
@@ -142,9 +144,27 @@ def read_ledger_backend(target, ledger=None, env=None):
 
 
 def url_is_cloud(url):
-    """V7: anything pointed at the generation gateway is a cloud route."""
+    """Non-loopback, gateway and ambiguous targets cannot claim a local route.
+
+    This classifies a destination, not the backend's model identity. A loopback
+    gateway may still forward remotely; precision apply needs separate provenance.
+    """
     u = str(url or "")
-    return ":8090" in u
+    if not u:
+        return False
+    if any(ord(c) <= 32 or ord(c) == 127 for c in u) or "\\" in u:
+        return True
+    try:
+        parts = urlsplit(u)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.fragment or parts.port == 8090 or parts.port == 0):
+            return True
+        if parts.hostname.lower() == "localhost":
+            return False
+        return not ipaddress.ip_address(parts.hostname).is_loopback
+    except ValueError:
+        return True
 
 
 def resolve_backend(call_context, target="qnight", backend_override="", url_override="",
@@ -174,10 +194,10 @@ def resolve_backend(call_context, target="qnight", backend_override="", url_over
     for name in BACKEND_ENV_NAMES:
         cand = normalize_backend(env.get(name))
         if cand:
-            env_be = cand
+            if not env_be:
+                env_be = cand
             if cand in CLOUD_BACKENDS:
                 signals.append("V3:%s=%s" % (name, cand))
-            break
 
     ledger_be, ledger_model = read_ledger_backend(tgt, ledger=ledger, env=env)
     if ledger_be in CLOUD_BACKENDS:
@@ -190,10 +210,10 @@ def resolve_backend(call_context, target="qnight", backend_override="", url_over
     for name in URL_ENV_NAMES:
         cand = str(env.get(name) or "")
         if cand:
-            env_url = cand
+            if not env_url:
+                env_url = cand
             if url_is_cloud(cand):
                 signals.append("V7:%s" % name)
-            break
 
     backend = ov or env_be or ledger_be
     if not backend:
