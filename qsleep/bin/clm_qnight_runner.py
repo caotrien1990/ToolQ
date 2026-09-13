@@ -384,6 +384,7 @@ _PHASE_STALE_SEC = {
     "p2_dedup": 3600,
     "p3_rerank": 3600,
     "p4_purge": 3600,
+    "p4_precision": 120,
 }
 _DEFAULT_STALE_SEC = 1800
 # Fix-K 2026-08-20: nguong coi qsleep_progress.json la orphan khi ban ghi KHONG co pid
@@ -1876,6 +1877,16 @@ def run_qsleep_loop(max_clusters):
         result["ok"] = True
     return result
 
+def _precision_job(env, home, python_exe):
+    # Provision the separate queue offline before enabling; never migrate the corpus.
+    if env.get("CLM_QS_PRECISION", "").strip() != "1":
+        return []
+    return [("p4_precision", [python_exe, str(home / "bin" / "clm_qsleep_precision.py"),
+                              "--db", str(home / "librarian.db"),
+                              "--queue", str(home / "qsleep" / "ledger" / "qs_precision.sqlite"),
+                              "--limit", "512"])]
+
+
 def main():
     run_lock = acquire_singleton_lock("qnight", stale_after_s=24 * 60 * 60)
     if run_lock is None:
@@ -1912,6 +1923,7 @@ def main():
         ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
                       ("report" if args.no_auto_apply else "delete")]),
     ]
+    jobs.extend(_precision_job(os.environ, HOME, PY))
     if args.p5_only:
         # Coverage poll: skip p1-p4 so a 585k metadata backlog cannot eat the
         # 21600s budget before p5_embed. maintenance + p5 still run below.
