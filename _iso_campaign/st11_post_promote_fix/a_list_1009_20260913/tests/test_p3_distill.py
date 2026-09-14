@@ -15,3 +15,14 @@ def test_poison_judge_is_retryable_and_later_candidate_runs():
     rows=distill("fact one\nfact two",judge)["decisions"]
     assert rows[0]["status"]=="judge_failed" and rows[0]["retryable"]
     assert rows[1]["status"]=="review"
+
+def test_frontmatter_is_not_adjudicated_and_original_line_is_preserved():
+    source = "\ufeff\n---\nname: private header\n---\nPort 8082"
+    rows = distill(source, lambda row: {"verdict": "accept", "grounded": True})["decisions"]
+    assert [r["text"] for r in rows] == ["Port 8082"]
+    assert rows[0]["line"] == 5 and rows[0]["evidence"] == "Port 8082"
+
+def test_unclosed_frontmatter_is_content_not_silently_discarded():
+    rows = distill("---\nname: real fact\nPort 8082",
+                   lambda row: {"verdict": "accept", "grounded": True})["decisions"]
+    assert [r["text"] for r in rows] == ["name: real fact", "Port 8082"]
