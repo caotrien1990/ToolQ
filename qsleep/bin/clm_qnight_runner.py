@@ -300,7 +300,32 @@ def _phase_failed(result):
 def _normalize_phase_result(result):
     """Normalize every phase result before pause, failure, apply, or completion gates."""
     if isinstance(result, dict):
-        return dict(result)
+        normalized = dict(result)
+        if os.environ.get("CLM_P3_DELTA", "0") == "1":
+            from clm_lib.p3_candidates import qnight_checkpoint
+            from clm_lib.p3_delta import Identity
+            context = normalized.get("p3_checkpoint")
+            try:
+                if not isinstance(context, dict):
+                    raise ValueError("checkpoint_context_missing")
+                before = Identity(**context["before"])
+                after = Identity(**context["after"])
+                decision = qnight_checkpoint(
+                    before, after, watermark=context["watermark"],
+                    observed=context["observed"], remaining=normalized.get("remaining"),
+                    errors=normalized["errors"], deferred=context["deferred"],
+                    pass_local=normalized.get("pass_local"))
+                normalized["p3_checkpoint_result"] = decision
+                normalized["drained"] = decision["drained"]
+                normalized["incomplete"] = decision["incomplete"]
+                # A proposal only; existing durable checkpoint ownership stays with caller.
+                normalized["p3_watermark"] = decision["watermark"]
+            except (KeyError, TypeError, ValueError) as exc:
+                normalized.update(drained=False, incomplete=True)
+                normalized["p3_checkpoint_result"] = {
+                    "status": "DEFERRED", "executed": False,
+                    "reason": "checkpoint_context_invalid:" + type(exc).__name__}
+        return normalized
     text = str(result or "").strip()
     lowered = text.lower()
     if not text:

@@ -639,6 +639,13 @@ def score_line(line: str) -> int:
     return score
 
 
+def distill_candidate_preview(turn: RawTurn, judge):
+    """Explicit candidate-only entry; no database writer or live queue consumption."""
+    from clm_lib.p3_hooks import distill_candidate
+    body = turn.user_prompt if (turn.source_type or "").lower() == "file" else turn.assistant_response
+    return distill_candidate(body, judge)
+
+
 def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
     combined = f"{turn.user_prompt}\n{turn.assistant_response}"
     subject = detect_subject(combined)
@@ -1030,6 +1037,25 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
 
 
 def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int]:
+    # Explicit candidate mode must branch before any SQL, including load_raw_turns.
+    # Turn and judge are supplied by the trusted in-process caller, never JSON/CLI.
+    if os.environ.get("CLM_P3_DISTILL", "0") == "1":
+        turns = getattr(args, "p3_turns", None)
+        judge = getattr(args, "p3_judge", None)
+        sink = getattr(args, "p3_candidate_sink", None)
+        if (not isinstance(turns, (list, tuple)) or len(turns) > 100 or
+                not all(isinstance(turn, RawTurn) for turn in turns) or
+                not callable(judge) or not callable(sink)):
+            raise ValueError("P3_DISTILL_CANDIDATE_DEPENDENCIES_REQUIRED")
+        if conn.in_transaction:
+            raise ValueError("P3_DISTILL_MODEL_IN_TRANSACTION")
+        candidate_stats = {"raw_seen": len(turns), "points_created": 0,
+                           "chunks_indexed": 0, "candidates_emitted": 0}
+        for turn in turns:
+            candidate = distill_candidate_preview(turn, judge)
+            sink(turn.id, candidate)
+            candidate_stats["candidates_emitted"] += len(candidate.get("decisions", []))
+        return candidate_stats
     raw_turns = load_raw_turns(conn, args.limit, args.include_distilled)
     run_id = None
     if not args.dry_run:

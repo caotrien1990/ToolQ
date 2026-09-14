@@ -2615,6 +2615,21 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
                 "error": "backend must be auto, local, api, or cli",
                 "model_target": model_target}
+    if os.environ.get("CLM_P3_BACKGROUND", "0") == "1":
+        from clm_lib.p3_ask_adapter import AskAdapter, run as run_p3_ask
+        from clm_lib.admission import AdmissionRejected, get_pool
+        adapter = getattr(_active_api_module(), "P3_ASK_ADAPTER", None)
+        if not isinstance(adapter, AskAdapter):
+            return {"ok": True, "result": "p3_background", "status": "DEFERRED",
+                    "executed": False, "reason": "trusted_async_adapter_unavailable"}
+        if backend not in ("auto", "local"):
+            return {"ok": False, "error_name": "P3_BACKGROUND_LOCAL_ONLY"}
+        try:
+            return run_p3_ask(adapter, body, get_pool())
+        except AdmissionRejected as exc:
+            return {"ok": False, "error_name": exc.error_name, "admission": exc.as_dict()}
+        except ValueError as exc:
+            return {"ok": False, "error_name": "P3_ASK_ADAPTER_INVALID", "error": str(exc)}
     from clm_lib.ask_planner import run_planned_retrieval
     planned = run_planned_retrieval(
         question, body,

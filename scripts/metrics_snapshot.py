@@ -484,6 +484,14 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         "disk_context": collect_disk_context(db_path), "cleanliness": collect_cleanliness(),
     }
 
+def scheduled_snapshot(*, acquire_window=None, build=None, publish=None,
+                       p5_active=None):
+    """Scheduler-only adapter. Unknown P5/coordinator never opens a database."""
+    from clm_lib.p3_hooks import scheduled_snapshot as guarded_snapshot
+    return guarded_snapshot(scheduled=True, acquire_window=acquire_window,
+                            build=build, publish=publish, p5_active=p5_active)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Export metrics.json for Phase 0 baseline")
     parser.add_argument("--out", default=DEFAULT_OUT, help="Output path for metrics.json")
@@ -495,6 +503,13 @@ def main():
     parser.add_argument("--probe-runtime", action="store_true", help="Read local health endpoints explicitly")
     args = parser.parse_args()
 
+    # Live publication needs a real scheduler-held exclusive writer window.
+    # CLI has no coordinator capability; never scan or publish live by accident.
+    if (Path(args.db).resolve() == Path(DEFAULT_DB).resolve() or
+            Path(args.out).resolve() == Path(DEFAULT_OUT).resolve()):
+        print(json.dumps({"status": "DEFERRED", "executed": False,
+                          "reason": "exclusive_writer_coordinator_unavailable"}))
+        return
     metrics = build_metrics(args.db, probe_runtime=args.probe_runtime)
 
     # Ensure output dir
