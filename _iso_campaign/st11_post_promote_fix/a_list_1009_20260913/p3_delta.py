@@ -19,8 +19,9 @@ def summarize(before: Identity, after: Identity, *, watermark: int, observed: in
         (before.corpus_epoch,before.vector_epoch,before.source_sha256,before.policy,
          after.corpus_epoch,after.vector_epoch,after.source_sha256,after.policy))
     stable=identity_known and before==after and observed>=watermark
-    drained=stable and remaining==0 and errors==0 and deferred==0 and pass_local is True
-    return {"drained":drained,"incomplete":not drained,"pass_local":pass_local,
-            "watermark":observed if stable and errors==0 and deferred==0 else watermark,
+    checkpoint_ok=stable and errors==0 and deferred==0 and pass_local is True
+    drained=checkpoint_ok and remaining==0
+    return {"drained":drained,"incomplete":not drained,"pass_local":pass_local is True,
+            "watermark":observed if checkpoint_ok else watermark,
             "reason":"drained" if drained else "identity_changed" if not stable else
                      "remaining_unknown" if remaining is None else "backlog_or_failures"}
