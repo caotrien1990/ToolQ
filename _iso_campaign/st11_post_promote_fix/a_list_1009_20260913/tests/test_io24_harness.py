@@ -29,3 +29,17 @@ def test_foreign_directory_cannot_be_used(tmp_path):
     with pytest.raises(ValueError, match="OWNER_MISMATCH"):
         benchmark(tmp_path)
     assert list(tmp_path.glob("*.bin")) == []
+
+def test_directory_with_canonical_db_is_rejected_without_open(tmp_path):
+    (tmp_path / "librarian.db").write_bytes(b"sentinel-not-a-database")
+    with pytest.raises(ValueError, match="CANONICAL_DIRECTORY_FORBIDDEN"):
+        benchmark(tmp_path)
+    assert (tmp_path / "librarian.db").read_bytes() == b"sentinel-not-a-database"
+    assert not list(tmp_path.glob("*.bin"))
+
+
+def test_oversized_marker_rejected_before_artifact(tmp_path):
+    (tmp_path / ".io24-owner.json").write_text("x" * 4097)
+    with pytest.raises(ValueError, match="OWNER_MARKER_INVALID"):
+        benchmark(tmp_path)
+    assert not list(tmp_path.glob("*.bin"))
