@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
+import os
 from dataclasses import dataclass
 from typing import Any
+from urllib import request as urlrequest
 
 from clm_lib.p3_candidates import adaptive_stage, ask_background
 
@@ -49,3 +52,49 @@ def run(adapter: AskAdapter, body: dict[str, Any], admission):
         return {**result, "result": "p3_background", "adaptive": decision}
     finally:
         ticket.release()
+
+
+def install_trusted_p3_ask_adapter():
+    """Flag-gated in-process factory. HTTP cannot assign this attribute."""
+    if os.environ.get("CLM_P3_BACKGROUND", "0") != "1":
+        return None
+    from clm_lib.backend_guard import LOCAL_QWEN_URL, url_is_cloud
+    if url_is_cloud(LOCAL_QWEN_URL):
+        return None
+
+    async def pre_search(body, outputs, cap):
+        from clm_lib import routes_read
+        return await asyncio.to_thread(routes_read.ask_prepare, dict(body))
+
+    async def llm(body, outputs, cap):
+        prepared = outputs.get("pre_search") or {}
+        if not isinstance(prepared, dict) or prepared.get("result") != "prepared":
+            return prepared
+
+        def _call():
+            payload = {
+                "model": "qwen-local",
+                "messages": [
+                    {"role": "system", "content": prepared.get("sys_prompt") or ""},
+                    {"role": "user", "content": prepared.get("user_prompt") or ""},
+                ],
+                "temperature": 0.3,
+                "max_tokens": 2048,
+                "chat_template_kwargs": {"enable_thinking": True},
+            }
+            timeout = max(1.0, min(float(cap or 0), 180.0))
+            req = urlrequest.Request(
+                LOCAL_QWEN_URL,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlrequest.urlopen(req, timeout=timeout) as fh:
+                resp = json.loads(fh.read().decode("utf-8"))
+            choice = ((resp.get("choices") or [{}])[0]) or {}
+            msg = choice.get("message") or {}
+            return (msg.get("content") or "").strip()
+
+        return await asyncio.to_thread(_call)
+
+    return AskAdapter(LOCAL_QWEN_URL, (("pre_search", pre_search), ("llm", llm)))

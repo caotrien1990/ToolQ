@@ -374,6 +374,12 @@ html.rm *{animation:none!important;transition:none!important}
 
 <div id="shell">
 <nav id="rail" aria-label="Điều hướng chính">
+  <div id="p3Primary" hidden>
+    <div class="rt">Làm việc với thư viện</div>
+    <button class="btn" data-go="ingest">Nạp</button>
+    <button class="btn" data-go="ask">Hỏi</button>
+    <button class="btn" data-go="recent">Thư viện</button>
+  </div>
   <div class="rt">chính</div>
   <a data-go="overview"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></svg>Tổng quan<kbd>0</kbd></a>
   <a data-go="ask"><svg class="i" viewBox="0 0 24 24"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 13.5z"/></svg>Hỏi Thủ thư<kbd>1</kbd></a>
@@ -3586,6 +3592,14 @@ async function loadProvenance(){
     });
   }catch(e){if(request!==_provenanceRequest)return;tb.innerHTML='<tr><td colspan="4" style="color:var(--red)">'+esc(TQ.api.err(e))+'</td></tr>'}
 }
+function initP3Primary(){
+  const panel=document.getElementById('p3Primary');
+  if(!panel)return;
+  let enabled=false;
+  try{enabled=localStorage.getItem('CLM_P3_UI')==='1'}catch(e){}
+  panel.hidden=!enabled;
+}
+initP3Primary();
 function initP4(){
   const cov=$('#covBtn');if(cov)cov.onclick=loadCoverage;
   const dst=$('#dstBtn');if(dst)dst.onclick=loadDistill;

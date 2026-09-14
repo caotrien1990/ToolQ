@@ -3284,11 +3284,14 @@ class ToolQHTTPServer(ThreadingHTTPServer):
 
 
 def main() -> int:
+    global P3_ASK_ADAPTER
     database_status = _prepare_startup_database()
+    from clm_lib.p3_ask_adapter import install_trusted_p3_ask_adapter
+    P3_ASK_ADAPTER = install_trusted_p3_ask_adapter()
     httpd = ToolQHTTPServer((DEFAULT_HOST, DEFAULT_PORT), Handler)
     print(
         f"clm-librarian-api listening on http://{DEFAULT_HOST}:{DEFAULT_PORT} "
-        f"database={database_status}",
+        f"database={database_status} p3_ask_adapter={'on' if P3_ASK_ADAPTER is not None else 'off'}",
         flush=True,
     )
     httpd.serve_forever()
