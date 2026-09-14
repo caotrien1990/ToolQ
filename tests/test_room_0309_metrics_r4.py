@@ -20,7 +20,9 @@ def test_missing_is_unknown():
     with sqlite3.connect(":memory:") as conn:
         assert all(v is None for v in metrics.collect_orphans(conn).values())
         assert metrics.collect_coverage(conn)["vector_pct"] is None
-        assert metrics.collect_quality(conn)["suspect_ratio"] is None
+        quality = metrics.collect_quality(conn)["suspect_ratio"]
+        assert quality["status"] == "unknown"
+        assert all(quality[key] is None for key in ("numerator", "denominator", "ratio"))
         assert metrics._table_rowcount(conn, "missing") is None
         assert metrics.collect_context(conn)["corpus_epoch"] is None
     assert metrics.collect_admission()["queue_depth"] is None
