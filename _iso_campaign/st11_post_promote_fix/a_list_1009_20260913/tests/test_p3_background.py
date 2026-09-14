@@ -32,3 +32,26 @@ def test_background_stage_outputs_and_remaining_caps():
         result=await run_local("http://localhost:8088",[("pre_search",retrieve),("llm",answer)],stage="S2")
         assert result["outputs"]["llm"]=="grounded" and result["stage"]=="S2"
     asyncio.run(scenario())
+
+def test_late_success_after_suppressed_cancellation_is_not_accepted():
+    async def scenario():
+        finished = asyncio.Event()
+        calls = []
+        async def late(previous, cap):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(.005)
+                return "expired result"
+            finally:
+                finished.set()
+        async def later(previous, cap):
+            calls.append("later")
+        out = await run_local("http://127.0.0.1:8088",
+                              [("pre_search", late), ("llm", later)],
+                              stage="S2", total_s=.02)
+        assert out["state"] == "degraded"
+        assert out["reason"] == "stage_s2_pre_search_budget_exhausted"
+        assert "pre_search" not in out["partial"]
+        assert not calls and finished.is_set()
+    asyncio.run(scenario())

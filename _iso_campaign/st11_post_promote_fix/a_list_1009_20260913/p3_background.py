@@ -1,4 +1,10 @@
-"""P3-ASK-NEN isolated async local pipeline. No production worker registration."""
+"""Isolated local pipeline for trusted, cancellation-cooperative async adapters.
+
+A callback that blocks the event loop or never cooperates with cancellation
+cannot have a hard wall deadline here. Such adapters require process isolation.
+Expired values are always discarded, including values returned during cleanup.
+No production worker registration.
+"""
 from __future__ import annotations
 import asyncio
 import math
@@ -27,7 +33,10 @@ async def run_local(url: str, steps: list[tuple[str, Callable[[dict[str, Any], f
             if cap <= 0:
                 raise TimeoutError()
             tick=time.monotonic()
-            outputs[name]=await asyncio.wait_for(operation(dict(outputs),cap),timeout=cap)
+            value=await asyncio.wait_for(operation(dict(outputs),cap),timeout=cap)
+            if time.monotonic() >= min(deadline,tick+cap):
+                raise TimeoutError()
+            outputs[name]=value
             trace.append({"layer":name,"elapsed_ms":(time.monotonic()-tick)*1000})
         except TimeoutError:
             return {"ok":True,"state":"degraded","stage":budget.stage,
