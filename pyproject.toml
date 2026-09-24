@@ -18,6 +18,8 @@ dependencies = [
     # Pure-Python, no binary wheel; enough for text-layer PDFs. Scan/image PDFs
     # fall through to the vision path.
     "pypdf>=4.0",
+    # Writer ownership uses process birth times to reject stale or reused PIDs.
+    "psutil>=7.2.2",
 ]
 
 [project.optional-dependencies]

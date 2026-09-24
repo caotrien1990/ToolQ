@@ -103,7 +103,7 @@ def test_semantic_python_prefers_project_venv_with_numpy(monkeypatch, tmp_path):
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
 
     assert runner._semantic_python() == str(semantic_python)
-    assert calls == [[str(semantic_python), "-c", "import numpy"]]
+    assert calls == [[str(semantic_python), "-c", "import numpy, psutil"]]
 
 
 def test_semantic_python_override_fails_loud_without_numpy(monkeypatch, tmp_path):
@@ -115,7 +115,7 @@ def test_semantic_python_override_fails_loud_without_numpy(monkeypatch, tmp_path
         lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="missing numpy"),
     )
 
-    with pytest.raises(RuntimeError, match="cannot import numpy"):
+    with pytest.raises(RuntimeError, match="cannot import numpy, psutil"):
         runner._semantic_python()
 
 
@@ -595,7 +595,7 @@ def test_semantic_python_env_override_honors_configured_path(monkeypatch, tmp_pa
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
 
     assert runner._semantic_python() == str(configured)
-    assert calls == [[str(configured), "-c", "import numpy"]]
+    assert calls == [[str(configured), "-c", "import numpy, psutil"]]
 
 
 def test_semantic_python_env_override_numpy_probe_fails(monkeypatch, tmp_path):
@@ -607,7 +607,7 @@ def test_semantic_python_env_override_numpy_probe_fails(monkeypatch, tmp_path):
         runner.subprocess, "run",
         lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="ModuleNotFoundError: No module named 'numpy'"),
     )
-    with pytest.raises(RuntimeError, match="cannot import numpy"):
+    with pytest.raises(RuntimeError, match="cannot import numpy, psutil"):
         runner._semantic_python()
 
 
@@ -635,7 +635,7 @@ def test_semantic_python_default_venv_bge_m3_when_env_unset(monkeypatch, tmp_pat
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
 
     assert runner._semantic_python() == str(default_python)
-    assert calls == [[str(default_python), "-c", "import numpy"]]
+    assert calls == [[str(default_python), "-c", "import numpy, psutil"]]
 
 
 def test_main_p5_embed_carries_semantic_python_in_command0():
@@ -878,3 +878,22 @@ def test_embed_slot_public_force_still_marks_flag(monkeypatch, tmp_path, capsys)
     assert indexed["seen"] is not None
     assert indexed["seen"]["pid"] == os.getpid()
     assert indexed["seen"]["job"] == "embed"
+
+
+def test_semantic_python_rejects_missing_psutil(monkeypatch, tmp_path):
+    """NumPy alone cannot establish the process identity used by writer admission."""
+    candidate = tmp_path / "python.exe"
+    candidate.touch()
+    monkeypatch.setenv("QNIGHT_SEMANTIC_PYTHON", str(candidate))
+    calls = []
+
+    def probe(command, **kwargs):
+        calls.append(command)
+        missing = "psutil" in command[-1]
+        return SimpleNamespace(returncode=1 if missing else 0, stdout="",
+                               stderr="No module named 'psutil'" if missing else "")
+
+    monkeypatch.setattr(runner.subprocess, "run", probe)
+    with pytest.raises(RuntimeError, match="numpy.*psutil"):
+        runner._semantic_python()
+    assert len(calls) == 1

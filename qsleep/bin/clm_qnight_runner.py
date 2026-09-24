@@ -167,7 +167,7 @@ def _semantic_python():
     for _attempt in range(2):
         try:
             probe = subprocess.run(
-                [str(candidate), "-c", "import numpy"],
+                [str(candidate), "-c", "import numpy, psutil"],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 timeout=90, creationflags=_hidden_process_flags(),
             )
@@ -175,9 +175,9 @@ def _semantic_python():
             last_err = exc
             continue
         if probe.returncode != 0:
-            raise RuntimeError(f"Semantic Python cannot import numpy: {candidate}")
+            raise RuntimeError(f"Semantic Python cannot import numpy, psutil: {candidate}")
         return str(candidate)
-    raise RuntimeError(f"Semantic Python numpy probe timed out: {candidate} ({last_err})")
+    raise RuntimeError(f"Semantic Python numpy, psutil probe timed out: {candidate} ({last_err})")
 
 
 def _hidden_process_flags():
