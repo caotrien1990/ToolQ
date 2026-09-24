@@ -301,6 +301,11 @@ def test_cache_full_skips_online_rerank(routes_read, mem_conn, monkeypatch):
 
 
 def test_cache_partial_invokes_online_within_query_budget(routes_read, mem_conn, monkeypatch):
+    # The budget is pinned here, not inherited. The default moved from 12 s to 20 s,
+    # and at 20 s the budget-derived timeout equals the 15 s cap, so the test could
+    # no longer tell a budget-bound call from the old fixed 15 s.
+    monkeypatch.setenv("CLM_QUERY_DEADLINE_MS", "12000")
+    monkeypatch.delenv("CLM_STAGE_BUDGET", raising=False)
     hits = _make_fake_hits(3)
     _install_stub_channels(routes_read, monkeypatch, hits)
     _install_chunk_text_table(mem_conn, hits)
@@ -323,11 +328,11 @@ def test_cache_partial_invokes_online_within_query_budget(routes_read, mem_conn,
         mem_conn, "q", top_k=3, zones=[], subzones=None, candidate_k=10, trace=trace
     )
     # FixQ-2612 (ISSUE-10): the reranker no longer gets a fixed 15 s. It gets
-    # whatever remains of the whole-query budget (default 12 s) minus a reserve
+    # whatever remains of the whole-query budget (12 s here) minus a 1 s reserve
     # for response assembly. The contract under test is that the call is bounded
     # and strictly inside the budget, so the caller never waits longer than the
     # deadline it was promised.
-    assert 0.0 < captured["timeout"] < 12.0
+    assert 0.0 < captured["timeout"] <= 11.0
     assert captured["ndocs"] == 3
     assert trace["reranker"]["applied"] is True
     assert trace["reranker"]["source"] == "online_success"

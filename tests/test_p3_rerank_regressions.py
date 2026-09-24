@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import io
 import json
 import sqlite3
@@ -17,6 +18,18 @@ if str(P3_BIN) not in sys.path:
     sys.path.insert(0, str(P3_BIN))
 
 import clm_qtask_rerank as rerank
+
+# The URL QNight passes rank_qwen (the --model-url default). rank_qwen refuses a
+# non-loopback target before dispatch, so a fixture must use the URL production uses.
+LOCAL_URL = rerank.DEFAULT_URL
+
+
+def _headers(values=()):
+    # urllib hands HTTPError an HTTPMessage (case-insensitive, None when absent); a dict fakes neither.
+    message = http.client.HTTPMessage()
+    for name, value in dict(values).items():
+        message[name] = value
+    return message
 
 
 class _Response:
@@ -63,7 +76,7 @@ def test_rank_qwen_completes_partial_order_as_full_permutation(monkeypatch):
         (11, "second", "Z3", None),
         (12, "third", "Z3", None),
     ]
-    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+    ranked = rerank.rank_qwen(LOCAL_URL, "query", frags)
     assert ranked == {12: 1, 10: 2, 11: 3}
     assert sorted(ranked.values()) == [1, 2, 3]
 
@@ -72,7 +85,7 @@ def test_rank_qwen_rejects_response_without_rank_array(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", lambda _req, timeout: _Response("not a ranking"))
     with pytest.raises(rerank.P3Error) as caught:
         rerank.rank_qwen(
-            "http://gateway.invalid",
+            LOCAL_URL,
             "query",
             [(10, "first", "Z3", None), (11, "second", "Z3", None)],
         )
@@ -217,7 +230,7 @@ def test_rank_qwen_retries_transient_http_then_succeeds(monkeypatch, status):
                 url="http://test",
                 code=status,
                 msg="transient",
-                hdrs={},
+                hdrs=_headers(),
                 fp=None
             )
         return _make_success_response()
@@ -230,7 +243,7 @@ def test_rank_qwen_retries_transient_http_then_succeeds(monkeypatch, status):
         (11, "second", "Z3", None),
         (12, "third", "Z3", None),
     ]
-    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+    ranked = rerank.rank_qwen(LOCAL_URL, "query", frags)
 
     assert ranked is not None
     assert len(calls) == 3
@@ -248,7 +261,7 @@ def test_rank_qwen_does_not_retry_client_errors(monkeypatch, status):
             url="http://test",
             code=status,
             msg="client error",
-            hdrs={},
+            hdrs=_headers(),
             fp=None
         )
 
@@ -256,7 +269,7 @@ def test_rank_qwen_does_not_retry_client_errors(monkeypatch, status):
 
     with pytest.raises(rerank.P3Error) as exc_info:
         rerank.rank_qwen(
-            "http://gateway.invalid",
+            LOCAL_URL,
             "query",
             [(10, "first", "Z3", None), (11, "second", "Z3", None)],
         )
@@ -275,7 +288,7 @@ def test_rank_qwen_persistent_401_eventually_raises(monkeypatch):
             url="http://test",
             code=401,
             msg="unauthorized",
-            hdrs={},
+            hdrs=_headers(),
             fp=None
         )
 
@@ -284,7 +297,7 @@ def test_rank_qwen_persistent_401_eventually_raises(monkeypatch):
 
     with pytest.raises(rerank.P3Error) as exc_info:
         rerank.rank_qwen(
-            "http://gateway.invalid",
+            LOCAL_URL,
             "query",
             [(10, "first", "Z3", None), (11, "second", "Z3", None)],
         )
@@ -305,7 +318,7 @@ def test_rank_qwen_respects_retry_after_header(monkeypatch):
                 url="http://test",
                 code=429,
                 msg="rate limited",
-                hdrs={"Retry-After": "7"},
+                hdrs=_headers({"Retry-After": "7"}),
                 fp=None
             )
         return _make_success_response()
@@ -321,7 +334,7 @@ def test_rank_qwen_respects_retry_after_header(monkeypatch):
         (11, "second", "Z3", None),
         (12, "third", "Z3", None),
     ]
-    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+    ranked = rerank.rank_qwen(LOCAL_URL, "query", frags)
 
     assert ranked is not None
     assert len(calls) == 2
@@ -341,7 +354,7 @@ def test_rank_qwen_retry_after_clamped_to_60(monkeypatch):
                 url="http://test",
                 code=429,
                 msg="rate limited",
-                hdrs={"Retry-After": "120"},
+                hdrs=_headers({"Retry-After": "120"}),
                 fp=None
             )
         return _make_success_response()
@@ -357,7 +370,7 @@ def test_rank_qwen_retry_after_clamped_to_60(monkeypatch):
         (11, "second", "Z3", None),
         (12, "third", "Z3", None),
     ]
-    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+    ranked = rerank.rank_qwen(LOCAL_URL, "query", frags)
 
     assert ranked is not None
     assert len(sleeps) == 1
@@ -376,7 +389,7 @@ def test_rank_qwen_retry_after_invalid_falls_back(monkeypatch):
                 url="http://test",
                 code=429,
                 msg="rate limited",
-                hdrs={"Retry-After": "invalid"},
+                hdrs=_headers({"Retry-After": "invalid"}),
                 fp=None
             )
         return _make_success_response()
@@ -392,9 +405,19 @@ def test_rank_qwen_retry_after_invalid_falls_back(monkeypatch):
         (11, "second", "Z3", None),
         (12, "third", "Z3", None),
     ]
-    ranked = rerank.rank_qwen("http://gateway.invalid", "query", frags)
+    ranked = rerank.rank_qwen(LOCAL_URL, "query", frags)
 
     assert ranked is not None
     assert len(sleeps) == 1
     # First retry uses min(12, 3 * (0 + 1)) = 3.0
     assert sleeps[0] == 3.0
+
+
+def test_rank_qwen_refuses_nonlocal_url_before_any_request(monkeypatch):
+    def no_dispatch(*_args, **_kwargs):
+        raise AssertionError("request sent to a non-local target")
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_dispatch)
+    with pytest.raises(RuntimeError, match="CLOUD_NOT_ALLOWED_FOR_PIPELINE"):
+        rerank.rank_qwen("http://gateway.invalid", "query",
+                         [(10, "first", "Z3", None), (11, "second", "Z3", None)])
