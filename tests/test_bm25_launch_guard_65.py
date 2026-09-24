@@ -18,7 +18,7 @@ SOURCE = ROOT / "bin" / "clm_lib" / "routes_write.py"
 
 def _functions(tmp_path):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
-    wanted = {"handle_ops_bm25", "_writer_launch_conflict", "_load_qsleep_module"}
+    wanted = {"handle_ops_bm25", "handle_qjobs_run", "_writer_launch_conflict", "_load_qsleep_module"}
     globals_wanted = {"_QSLEEP_MODULES", "_QSLEEP_MODULE_LOCK"}
     nodes = []
     for node in tree.body:
@@ -41,9 +41,10 @@ def _functions(tmp_path):
 
 
 def _unit(tmp_path, monkeypatch, *, job=False, running=False, busy=None,
-          unreadable=False, broken=None, state=True):
+          unreadable=False, broken=None, state=True, job_name="bm25", state_payload=None):
     ns = _functions(tmp_path)
     events = []
+    payload = {"current": "metadata"} if state_payload is None else state_payload
     if state:
         path = tmp_path / "qsleep" / "ledger" / "qnight_state.json"
         path.parent.mkdir(parents=True)
@@ -55,7 +56,7 @@ def _unit(tmp_path, monkeypatch, *, job=False, running=False, busy=None,
 
     def other_job_running(name, *, ledger, lock_dir):
         events.append("other")
-        assert name == "bm25"
+        assert name == job_name
         assert ledger == tmp_path / "qsleep" / "ledger"
         assert lock_dir == tmp_path / "locks"
         return busy
@@ -67,8 +68,8 @@ def _unit(tmp_path, monkeypatch, *, job=False, running=False, busy=None,
         if name == "_qn_state_io":
             assert rel == "qsleep/state_io.py"
             return SimpleNamespace(
-                read_json=lambda path: None if unreadable else {},
-                apply_derived=lambda raw: {"running": running, "current": "metadata"})
+                read_json=lambda path: None if unreadable else payload,
+                apply_derived=lambda raw: {"running": running, **raw})
         assert name == "_qn_common_api"
         assert rel == "qsleep/bin/clm_qnight_common.py"
         return SimpleNamespace(other_job_running=other_job_running)
@@ -228,3 +229,111 @@ def test_messageless_exception_still_carries_display_text(tmp_path, monkeypatch)
     out = ns["handle_ops_bm25"]({})
     assert out["error_name"] == "QNIGHT_STATE_UNAVAILABLE"
     assert out["error"].strip()
+
+
+def _qjobs_unit(tmp_path, monkeypatch, *, job_name="metadata", **kwargs):
+    ns, events = _unit(tmp_path, monkeypatch, job_name=job_name, **kwargs)
+
+    def spawn_env():
+        events.append("env")
+        return "local", {}, True
+
+    def model_gate(mm):
+        events.append("model")
+        return None
+
+    ns["_qnight_spawn_env"] = spawn_env
+    ns["_local_model_required_error"] = model_gate
+    return ns, events
+
+
+@pytest.mark.parametrize("job_name", ["metadata", "dedup", "rerank", "purge"])
+@pytest.mark.parametrize("conflict", ["job", "qnight", "writer"])
+def test_qjobs_admission_refuses_before_env_and_model(tmp_path, monkeypatch, job_name, conflict):
+    # Another PID of the same job must remain busy, not be treated as this caller.
+    busy = f"{job_name}(pid=42)" if conflict == "writer" else None
+    ns, events = _qjobs_unit(tmp_path, monkeypatch, job_name=job_name,
+                            job=conflict == "job", running=conflict == "qnight", busy=busy)
+    out = ns["handle_qjobs_run"]({"job": job_name})
+    assert out["ok"] is False and out.get("started") is not True
+    assert out["error_name"] == ("QNIGHT_RUNNING" if conflict == "qnight" else "JOB_RUNNING")
+    assert out["error"].strip()
+    if busy:
+        assert out["busy_job"] == busy
+    expected = ["job"]
+    if conflict != "job":
+        expected.append("_qn_state_io")
+    if conflict == "writer":
+        expected.extend(["_qn_common_api", "other"])
+    assert events == expected
+    assert "env" not in events and "model" not in events and "spawn" not in events
+
+
+@pytest.mark.parametrize("kwargs,error", [
+    ({"unreadable": True}, "QNIGHT_STATE_UNAVAILABLE"),
+    ({"broken": "_qn_state_io"}, "QNIGHT_STATE_UNAVAILABLE"),
+    ({"broken": "_qn_common_api"}, "WRITER_STATE_UNAVAILABLE"),
+])
+def test_qjobs_unavailable_predicate_fails_closed(tmp_path, monkeypatch, kwargs, error):
+    ns, events = _qjobs_unit(tmp_path, monkeypatch, **kwargs)
+    out = ns["handle_qjobs_run"]({"job": "metadata"})
+    assert out["ok"] is False and out["error_name"] == error
+    assert out["error"].strip()
+    assert "env" not in events and "model" not in events and "spawn" not in events
+
+
+@pytest.mark.parametrize("payload,current", [
+    ({"phase": "p3"}, "p3"),
+    ({"current": "", "phase": "p3"}, "p3"),
+    ({"current": "p2", "phase": "p3"}, "p2"),
+])
+def test_qnight_current_uses_phase_fallback(tmp_path, monkeypatch, payload, current):
+    ns, events = _unit(tmp_path, monkeypatch, running=True, state_payload=payload)
+    out = ns["handle_ops_bm25"]({})
+    assert out["error_name"] == "QNIGHT_RUNNING" and out["current"] == current
+    assert events == ["job", "_qn_state_io"]
+
+
+@pytest.mark.parametrize("body,suffix", [
+    ({"job": "purge", "mode": "apply", "release_after": True}, ["--mode", "apply", "--release-after"]),
+    ({"job": "dedup", "llm": False, "release_after": True}, ["--no-llm", "--release-after"]),
+])
+def test_qjobs_idle_preserves_launch_arguments(tmp_path, monkeypatch, body, suffix):
+    ns, events = _qjobs_unit(tmp_path, monkeypatch, job_name=body["job"])
+    calls = []
+
+    def spawn(*args, **kwargs):
+        events.append("spawn")
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    out = ns["handle_qjobs_run"](body)
+    assert out == {"ok": True, "result": "qjobs_run", "job": body["job"], "started": True}
+    assert events == ["job", "_qn_state_io", "_qn_common_api", "other", "env", "spawn"]
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    binp = tmp_path / "qsleep" / "bin"
+    assert args[0] == [sys.executable, str(binp / f"clm_qtask_{body['job']}.py"), *suffix]
+    assert kwargs["cwd"] == str(binp) and kwargs["env"] == {}
+
+
+@pytest.mark.parametrize("job_name", ["metadata", "rerank"])
+def test_qjobs_idle_still_obeys_model_gate(tmp_path, monkeypatch, job_name):
+    ns, events = _qjobs_unit(tmp_path, monkeypatch, job_name=job_name)
+    gate = {"ok": False, "error_name": "MODEL_DOWN", "error": "model unavailable"}
+
+    def model_gate(mm):
+        events.append("model")
+        return gate
+
+    ns["_local_model_required_error"] = model_gate
+    assert ns["handle_qjobs_run"]({"job": job_name}) is gate
+    assert events == ["job", "_qn_state_io", "_qn_common_api", "other", "env", "model"]
+
+
+@pytest.mark.parametrize("body", [{"job": "unknown"}, {}, None])
+def test_qjobs_bad_job_precedes_admission(tmp_path, monkeypatch, body):
+    ns, events = _qjobs_unit(tmp_path, monkeypatch)
+    out = ns["handle_qjobs_run"](body)
+    assert out["ok"] is False and out["error_name"] == "BAD_JOB"
+    assert events == []

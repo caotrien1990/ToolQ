@@ -1895,7 +1895,7 @@ def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
                 raise ValueError("QNight state is unreadable")
             derived = state_io.apply_derived(state)
             if derived["running"]:
-                current = derived.get("current")
+                current = derived.get("current") or derived.get("phase")
                 return refuse("QNIGHT_RUNNING",
                               f"QNight pass dang chay ({current or 'p-job'}) — {wait}",
                               current=current)
@@ -2007,24 +2007,9 @@ def handle_qjobs_run(body):
         # fail with "database is locked". job_running() covers qsleep.lock (pid-
         # alive) + cluster leases + bm25; qnight_state.running covers an in-flight
         # qnight pass (p1..p5) whose embedded qsleep may not have set qsleep.lock.
-        if _mm.job_running():
-            return {"ok": False, "result": "error", "error_name": "JOB_RUNNING",
-                    "error": "mot QSleep/BM25 job dang chay — doi xong roi chay lai (tranh DB lock contention)"}
-        try:
-            import importlib.util as _ilu
-            _sio_p = HOME / "qsleep" / "state_io.py"
-            _spec = _ilu.spec_from_file_location("_qn_state_io", _sio_p)
-            _sio = _ilu.module_from_spec(_spec)
-            assert _spec is not None and _spec.loader is not None
-            _spec.loader.exec_module(_sio)
-            _qn = _sio.apply_derived(_sio.read_json(HOME / "qsleep" / "ledger" / "qnight_state.json"))
-            _qn_running = bool(_qn.get("running"))
-            _qn_current = str(_qn.get("current") or _qn.get("phase") or "")
-        except Exception:
-            _qn_running, _qn_current = False, ""
-        if _qn_running:
-            return {"ok": False, "result": "error", "error_name": "QNIGHT_RUNNING",
-                    "error": f"QNight pass dang chay ({_qn_current or 'p-job'}) — doi xong roi chay lai (tranh DB lock contention)"}
+        conflict = _writer_launch_conflict(_mm, job)
+        if conflict:
+            return conflict
         _be, _env, _need_llama = _qnight_spawn_env()
         if needs_model and _need_llama:
             _gate = _local_model_required_error(_mm)
