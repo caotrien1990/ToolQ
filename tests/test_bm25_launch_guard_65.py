@@ -199,3 +199,32 @@ def test_loader_restores_path_after_failure_and_retries(tmp_path, monkeypatch):
     module = load("qsleep/state_io.py", "_qn_state_io")
     assert module is load("qsleep/state_io.py", "_qn_state_io")
     assert len(attempts) == 2 and sys.path == before
+
+
+@pytest.mark.parametrize("kwargs,error_name", [
+    ({"job": True}, "JOB_RUNNING"),
+    ({"running": True}, "QNIGHT_RUNNING"),
+    ({"busy": "metadata"}, "JOB_RUNNING"),
+    ({"unreadable": True}, "QNIGHT_STATE_UNAVAILABLE"),
+    ({"broken": "_qn_state_io"}, "QNIGHT_STATE_UNAVAILABLE"),
+    ({"broken": "_qn_common_api"}, "WRITER_STATE_UNAVAILABLE"),
+])
+def test_every_refusal_carries_display_text(tmp_path, monkeypatch, kwargs, error_name):
+    # The ops UI renders ``error`` (TQ.api.err); a refusal without it shows "[object Object]".
+    ns, _ = _unit(tmp_path, monkeypatch, **kwargs)
+    out = ns["handle_ops_bm25"]({})
+    assert out["error_name"] == error_name
+    assert isinstance(out.get("error"), str) and out["error"].strip()
+
+
+def test_messageless_exception_still_carries_display_text(tmp_path, monkeypatch):
+    # str(ImportError()) == "": the text must not depend on the exception having one.
+    ns, _ = _unit(tmp_path, monkeypatch)
+
+    def load(rel, name):
+        raise ImportError()
+
+    ns["_load_qsleep_module"] = load
+    out = ns["handle_ops_bm25"]({})
+    assert out["error_name"] == "QNIGHT_STATE_UNAVAILABLE"
+    assert out["error"].strip()

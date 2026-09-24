@@ -1869,8 +1869,15 @@ def _load_qsleep_module(rel: str, name: str) -> Any:
 
 def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
     """Ask the same admission predicates as the worker before detached launch."""
+    def refuse(error_name: str, error: str, **extra: Any) -> dict[str, Any]:
+        # The ops UI renders ``error`` verbatim (TQ.api.err); a refusal without
+        # it shows "[object Object]", so the text is a required argument here.
+        return {"ok": False, "result": "error", "error_name": error_name,
+                "error": error, **extra}
+
+    wait = "doi xong roi chay lai (tranh DB lock contention)"
     if mm.job_running():
-        return {"ok": False, "result": "error", "error_name": "JOB_RUNNING"}
+        return refuse("JOB_RUNNING", f"mot QSleep/BM25 job dang chay — {wait}")
 
     ledger = HOME / "qsleep" / "ledger"
     state_path = ledger / "qnight_state.json"
@@ -1888,21 +1895,20 @@ def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
                 raise ValueError("QNight state is unreadable")
             derived = state_io.apply_derived(state)
             if derived["running"]:
-                return {"ok": False, "result": "error", "error_name": "QNIGHT_RUNNING",
-                        "current": derived.get("current")}
+                current = derived.get("current")
+                return refuse("QNIGHT_RUNNING",
+                              f"QNight pass dang chay ({current or 'p-job'}) — {wait}",
+                              current=current)
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": "QNIGHT_STATE_UNAVAILABLE",
-                "error": str(exc)[:160]}
+        return refuse("QNIGHT_STATE_UNAVAILABLE", f"{type(exc).__name__}: {exc}"[:160])
 
     try:
         common = _load_qsleep_module("qsleep/bin/clm_qnight_common.py", "_qn_common_api")
         busy = common.other_job_running(job, ledger=ledger, lock_dir=HOME / "locks")
         if busy:
-            return {"ok": False, "result": "error", "error_name": "JOB_RUNNING",
-                    "busy_job": busy}
+            return refuse("JOB_RUNNING", f"writer '{busy}' dang chay — {wait}", busy_job=busy)
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": "WRITER_STATE_UNAVAILABLE",
-                "error": str(exc)[:160]}
+        return refuse("WRITER_STATE_UNAVAILABLE", f"{type(exc).__name__}: {exc}"[:160])
     return None
 
 
