@@ -10,6 +10,8 @@ import datetime
 import json
 import os
 import threading
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +69,49 @@ def validate_base_url(url: str) -> str:
     return url
 
 
+@contextmanager
+def rollback_on_error(paths, *, harden=None):
+    """Return each path to its entry bytes, or its absence, if the body raises.
+
+    Only a file the body changed is rewritten. This covers in-process exceptions,
+    not power loss or writers in another process. A restore that fails raises
+    RuntimeError naming the files, and a restore that wrote its copy but could not
+    publish it leaves the entry bytes in a ``.rollback-*`` file beside the target.
+    """
+    snapshots = {}
+    for path in paths:
+        try:
+            snapshots[path] = path.read_bytes()
+        except FileNotFoundError:
+            snapshots[path] = None
+    try:
+        yield
+    except BaseException:
+        failed = []
+        for path, before in snapshots.items():
+            try:
+                try:
+                    now = path.read_bytes()
+                except FileNotFoundError:
+                    now = None
+                if now == before:
+                    continue
+                if before is None:
+                    path.unlink()
+                    continue
+                tmp = path.with_name(path.name + ".rollback-" + uuid.uuid4().hex)
+                tmp.write_bytes(before)
+                if harden is not None:
+                    harden(tmp)
+                os.replace(tmp, path)
+            except Exception as exc:
+                failed.append((path.name, exc))
+        if failed:
+            names = ", ".join(name for name, _ in failed)
+            raise RuntimeError(f"{names}: rollback failed; recovery required") from failed[0][1]
+        raise
+
+
 class ConfigStore:
     """Atomic JSON config under <home>/state/config.json."""
 
@@ -108,6 +153,12 @@ class ConfigStore:
             tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.path)
             return cfg
+
+    @contextmanager
+    def transaction(self):
+        """Hold the store; restore config.json if the body raises."""
+        with self._lock, rollback_on_error((self.path,)):
+            yield
 
     def state_version(self) -> int:
         return int(self.load().get("state_version", 0))

@@ -18,9 +18,11 @@ import json
 import os
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .config import rollback_on_error
 from .errors import QAgentError, SECRET_NOT_CONFIGURED, SECRET_UNDECRYPTABLE
 
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
@@ -147,12 +149,26 @@ class SecretStore:
                 "decryptable": decryptable,
             }
 
-    def delete(self) -> bool:
-        with self._lock:
+    @contextmanager
+    def transaction(self):
+        """Hold the store; restore both encrypted files if the body raises.
+
+        Snapshots contain encrypted bytes only, and a restored copy is hardened
+        before it is published. This protects in-process failures, not power loss
+        or writers in another process.
+        """
+        with self._lock, rollback_on_error((self.path, self.meta_path), harden=self._apply_acl):
+            yield
+
+    @contextmanager
+    def deletion(self):
+        """Delete with exception rollback while the caller commits its config."""
+        with self.transaction():
             existed = self.path.exists()
-            for p in (self.path, self.meta_path):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            for path in (self.path, self.meta_path):
+                path.unlink(missing_ok=True)
+            yield existed
+
+    def delete(self) -> bool:
+        with self.deletion() as existed:
             return existed

@@ -159,11 +159,9 @@ class QAgentAPIHandler(BaseHTTPRequestHandler):
                 svc.preflight()  # config change re-evaluates readiness
                 return 200, {"provider": saved}
             if method == "DELETE":
-                deleted = svc.secret_store.delete()
-                cfg = svc.config_store.save({"base_url": "", "model": ""})
+                cleared = svc.provider.delete_config_transactional()
                 svc.preflight()
-                return 200, {"deleted_secret": deleted,
-                             "state_version_after": cfg["state_version"]}
+                return 200, cleared
 
         if method == "GET" and path == "/api/v2/provider/models":
             return 200, {"models": svc.provider.list_models(body.get("target"))}

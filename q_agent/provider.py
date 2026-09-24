@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
@@ -314,6 +315,7 @@ class ProviderService:
         self.breaker = cb.CircuitBreaker()  # legacy/default provider
         self._breakers = {target: cb.CircuitBreaker() for target in self.TARGETS}
         self._sleep = sleep
+        self._configuration_lock = threading.RLock()
         # Upstream probe cache. upstream_ok: True/False/None(unknown-at-startup).
         # Lock-guarded; status() reads the cache without performing any I/O.
         self._upstream_lock = threading.Lock()
@@ -753,21 +755,40 @@ class ProviderService:
         gen = trial.generation_probe(model)
         if not gen.ok:
             gen.raise_for_kind()
-        # Persist target config and a target-owned DPAPI secret only after all probes pass.
-        secret_store.protect(key)
-        new_cfg = cfg_store.save({"base_url": base_url, "model": model})
-        self._breaker(target).record_success()
-        # Only qnight owns the gateway/default slot. Qsleep has an independent
-        # audit model and must never overwrite qnight/default credentials or model.
-        synced_default = False
-        default_state_version = None
+        # Serialize provider writes with DELETE, including qnight's default mirror.
+        # Every file this PUT writes returns to its entry bytes if a later write raises,
+        # so a new key never outlives a config that still names the old host. Store
+        # locks follow DELETE's order: config before secret.
+        stores = [cfg_store, secret_store]
         if target == 'qnight':
-            self.secret_store.protect(key)
-            default_cfg = self.config_store.save({'base_url': base_url, 'model': model})
-            self.breaker.record_success()
-            synced_default = True
-            default_state_version = default_cfg['state_version']
-        return {'saved': True, 'target': target or 'default', 'model': model,
-                'base_url': base_url, 'state_version': new_cfg['state_version'],
-                'secret': secret_store.metadata(), 'synced_default': synced_default,
-                'default_state_version': default_state_version}
+            stores += [self.config_store, self.secret_store]
+        with self._configuration_lock:
+            with ExitStack() as rollback:
+                for store in stores:
+                    rollback.enter_context(store.transaction())
+                secret_store.protect(key)
+                new_cfg = cfg_store.save({"base_url": base_url, "model": model})
+                # Only qnight owns the gateway/default slot.
+                synced_default = False
+                default_state_version = None
+                if target == 'qnight':
+                    self.secret_store.protect(key)
+                    default_cfg = self.config_store.save({'base_url': base_url, 'model': model})
+                    synced_default = True
+                    default_state_version = default_cfg['state_version']
+            # A breaker moves only once every file it vouches for is committed.
+            self._breaker(target).record_success()
+            if synced_default:
+                self.breaker.record_success()
+            return {'saved': True, 'target': target or 'default', 'model': model,
+                    'base_url': base_url, 'state_version': new_cfg['state_version'],
+                    'secret': secret_store.metadata(), 'synced_default': synced_default,
+                    'default_state_version': default_state_version}
+
+    def delete_config_transactional(self) -> dict[str, Any]:
+        """Clear the default provider, restoring encrypted secrets if save fails."""
+        # Hold ConfigStore's mutation lock through rollback as well as save.
+        with self._configuration_lock, self.config_store._lock:
+            with self.secret_store.deletion() as deleted:
+                cfg = self.config_store.save({"base_url": "", "model": ""})
+            return {"deleted_secret": deleted, "state_version_after": cfg["state_version"]}
