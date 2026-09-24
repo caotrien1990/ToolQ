@@ -16,6 +16,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -1840,6 +1841,71 @@ def _local_model_required_error(mm) -> dict | None:
             "retryable": state == "loading", "service": service}
 
 
+_QSLEEP_MODULES: dict[tuple[str, str], Any] = {}
+_QSLEEP_MODULE_LOCK = threading.Lock()
+
+
+def _load_qsleep_module(rel: str, name: str) -> Any:
+    """Load installed code once without leaking its import paths into the API."""
+    import importlib.util
+
+    key = (rel, name)
+    with _QSLEEP_MODULE_LOCK:
+        if key in _QSLEEP_MODULES:
+            return _QSLEEP_MODULES[key]
+        path = Path(__file__).resolve().parents[2] / rel
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load QSleep module: {rel}")
+        module = importlib.util.module_from_spec(spec)
+        previous_path = list(sys.path)
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path[:] = previous_path
+        _QSLEEP_MODULES[key] = module
+        return module
+
+
+def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
+    """Ask the same admission predicates as the worker before detached launch."""
+    if mm.job_running():
+        return {"ok": False, "result": "error", "error_name": "JOB_RUNNING"}
+
+    ledger = HOME / "qsleep" / "ledger"
+    state_path = ledger / "qnight_state.json"
+    try:
+        try:
+            state_path.stat()
+        except FileNotFoundError:
+            state_present = False
+        else:
+            state_present = True
+        if state_present:
+            state_io = _load_qsleep_module("qsleep/state_io.py", "_qn_state_io")
+            state = state_io.read_json(state_path)
+            if state is None:
+                raise ValueError("QNight state is unreadable")
+            derived = state_io.apply_derived(state)
+            if derived["running"]:
+                return {"ok": False, "result": "error", "error_name": "QNIGHT_RUNNING",
+                        "current": derived.get("current")}
+    except Exception as exc:
+        return {"ok": False, "result": "error", "error_name": "QNIGHT_STATE_UNAVAILABLE",
+                "error": str(exc)[:160]}
+
+    try:
+        common = _load_qsleep_module("qsleep/bin/clm_qnight_common.py", "_qn_common_api")
+        busy = common.other_job_running(job, ledger=ledger, lock_dir=HOME / "locks")
+        if busy:
+            return {"ok": False, "result": "error", "error_name": "JOB_RUNNING",
+                    "busy_job": busy}
+    except Exception as exc:
+        return {"ok": False, "result": "error", "error_name": "WRITER_STATE_UNAVAILABLE",
+                "error": str(exc)[:160]}
+    return None
+
+
 def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     """Run BM25-assist scorer (standalone, ngoai QSleep) detached; set bm25.running flag (watcher skip)."""
@@ -1847,6 +1913,9 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
     try:
         ensure_bin_path()
         import mode_manager as _mm
+        conflict = _writer_launch_conflict(_mm, "bm25")
+        if conflict is not None:
+            return conflict
         _be, _env, _need_llama = _qnight_spawn_env()
         if _need_llama:
             _gate = _local_model_required_error(_mm)
