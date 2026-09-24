@@ -1,6 +1,9 @@
 """Unit tests for RRF fusion (P2 wire)."""
-import sys, os
-sys.path.insert(0, r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ\bin")
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bin"))
 from clm_semantic_embed import rrf_fuse
 
 def test_rrf_basic_two_lists():
