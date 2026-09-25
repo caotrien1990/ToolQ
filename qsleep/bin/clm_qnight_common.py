@@ -33,36 +33,24 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _interactive_hold():
+    # The ONE gate reader (see loop_orchestrator._interactive_hold). Appended so no
+    # module that already resolves changes; no raw fallback: it read Infinity as live.
+    _bin = str(Path(__file__).resolve().parents[2] / "bin")
+    if _bin not in sys.path:
+        sys.path.append(_bin)
+    from clm_lib import interactive_hold
+    return interactive_hold
+
+
 def interactive_gate_active(gate_path=INTERACTIVE_GATE):
-    """True khi /query|/ask|/pre_search dang giu hold (until con o tuong lai). Fail-open."""
-    try:
-        from clm_lib.interactive_hold import active
-        return active(Path(gate_path))
-    except Exception:
-        try:
-            p = Path(gate_path)
-            if not p.exists():
-                return False
-            until = float(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
-            return time.time() < until
-        except Exception:
-            return False
+    """True khi /query|/ask|/pre_search dang giu hold (until con o tuong lai)."""
+    return _interactive_hold().active(Path(gate_path))
 
 
 def wait_interactive_hold(max_wait=0.0, gate_path=INTERACTIVE_GATE):
     """Cho hold het. Khong ghi qnight_pause.json. max_wait<=0 = khong tran."""
-    try:
-        from clm_lib.interactive_hold import wait_clear
-        return wait_clear(path=Path(gate_path), max_wait=max_wait)
-    except Exception:
-        waited = 0.0
-        bounded = bool(max_wait and max_wait > 0)
-        while interactive_gate_active(gate_path):
-            if bounded and waited >= max_wait:
-                break
-            time.sleep(1.0)
-            waited += 1.0
-        return waited
+    return _interactive_hold().wait_clear(path=Path(gate_path), max_wait=max_wait)
 
 
 def qpause_requested(pause_signal=PAUSE_SIGNAL):

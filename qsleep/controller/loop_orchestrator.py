@@ -39,48 +39,31 @@ HERMES_BASE = ['hermes', 'chat', '-p', 'qsleep', '-Q', '-t', 'file']
 # clm_qnight_common.interactive_gate_active). Trước MỖI LLM call của distill, nếu
 # gate còn hiệu lực thì distill NHƯỜNG — không gửi request tới Qwen :8088 -> CPU +
 # Qwen rảnh cho interactive. Granularity per-call (~1 item) thay vì per-group.
-_INTERACTIVE_GATE = (Path(os.environ.get('CLAUDE_MEM_HOME')
-                     or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
-                     / "qsleep" / "ledger" / "interactive_gate.json")
+# ONE gate reader: clm_lib.interactive_hold. Under kick_qsleep bin was reached only
+# because queue_builder is imported later, and interactive_hold imported psutil at the
+# top (PATH python has none), so a raw parser took over here: `until: Infinity` read
+# as a live hold and parked distill forever, and it bypassed conftest's gate remap.
+# bin is APPENDED, so no module that already resolves changes; ImportError fails loud.
+_QBACKEND_BIN = Path(__file__).resolve().parents[2] / "bin"
 
 
-def _interactive_gate_active() -> bool:
-    try:
-        p = _INTERACTIVE_GATE
-        if not p.exists():
-            return False
-        until = float(json.loads(p.read_text(encoding="utf-8")).get("until") or 0)
-        return time.time() < until
-    except Exception:
-        return False
+def _interactive_hold():
+    if str(_QBACKEND_BIN) not in sys.path:
+        sys.path.append(str(_QBACKEND_BIN))
+    from clm_lib import interactive_hold
+    return interactive_hold
 
 
 def _yield_to_interactive(run_dir, phase):
     """Cho hold het (TTL failsafe van ap dung). Khong resume giua Ask dai."""
-    waited = 0.0
-    logged = False
+    ih = _interactive_hold()
+    if not ih.active(ih.GATE_PATH):
+        return 0.0
     try:
-        from clm_lib.interactive_hold import wait_clear
-        if _interactive_gate_active():
-            try:
-                _log_event(run_dir, 'interactive_yield', phase=phase)
-                logged = True
-            except Exception:
-                pass
-            waited = float(wait_clear(path=_INTERACTIVE_GATE) or 0.0)
-        return waited
+        _log_event(run_dir, 'interactive_yield', phase=phase)
     except Exception:
         pass
-    while _interactive_gate_active():
-        if not logged:
-            try:
-                _log_event(run_dir, 'interactive_yield', phase=phase)
-            except Exception:
-                pass
-            logged = True
-        time.sleep(2.0)
-        waited += 2.0
-    return waited
+    return float(ih.wait_clear(path=ih.GATE_PATH) or 0.0)
 
 
 def _hidden_process_flags():
