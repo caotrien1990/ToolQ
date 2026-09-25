@@ -709,6 +709,7 @@ def index(
         "retrieval_only_indexed": 0,
         "merged": 0,
         "errors": 0,
+        "hold_deferred": 0,
         "contradictions_flagged": 0,
         "commit_failures": 0,
         "dry_run": not apply,
@@ -756,9 +757,15 @@ def index(
                     break
                 try:
                     from clm_lib.interactive_hold import mark_writer_busy
-                    mark_writer_busy()
-                except Exception:
-                    pass
+                    if mark_writer_busy() is not True:
+                        stats["hold_deferred"] = int(stats["hold_deferred"]) + 1
+                        continue
+                except Exception as exc:
+                    stats["errors"] = int(stats["errors"]) + 1
+                    stats["error_name"] = "WRITER_GATE_UNAVAILABLE"
+                    stats["error"] = f"WRITER_GATE_UNAVAILABLE: {type(exc).__name__}: {exc}"
+                    print(f"[WARN] {stats['error']}", file=sys.stderr)
+                    break
                 savepoint_delay = 0.25
                 for _sp_i in range(4):
                     try:

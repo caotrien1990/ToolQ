@@ -897,3 +897,105 @@ def test_semantic_python_rejects_missing_psutil(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="numpy.*psutil"):
         runner._semantic_python()
     assert len(calls) == 1
+
+
+@pytest.fixture
+def writer_gate_case(monkeypatch, tmp_path):
+    """Own the complete hold seam so admission tests never inspect live process state."""
+    db = tmp_path / "writer_gate.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    semantic.ensure_table(conn)
+    for n in range(3):
+        _seed_lineage(conn, point_text=f"gate fact {n}", observation_count=1,
+                      salt=f"writer_gate_{n}")
+    conn.commit()
+    calls = []
+    state = SimpleNamespace(allowed=True, error=None)
+
+    def mark_writer_busy():
+        if state.error is not None:
+            raise state.error
+        return state.allowed
+
+    fake = SimpleNamespace(active=lambda: False, wait_clear=lambda *a, **k: None,
+                           mark_writer_idle=lambda *a, **k: None,
+                           clear_writer_idle=lambda *a, **k: None,
+                           mark_writer_busy=mark_writer_busy)
+    monkeypatch.setitem(sys.modules, "clm_lib.interactive_hold", fake)
+    monkeypatch.setenv("CLM_EMBED_HEARTBEAT_FLAG", "")
+
+    def embed(text, *args, **kwargs):
+        calls.append(text)
+        vec = np.zeros(semantic.DIM, dtype=np.float32)
+        vec[len(calls) - 1] = 1.0
+        return vec
+
+    monkeypatch.setattr(semantic, "embed_text", embed)
+    case = SimpleNamespace(conn=conn, db=db, calls=calls, gate=state)
+    try:
+        yield case
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("admission unavailable"), RuntimeError()],
+                         ids=["message", "empty_message"])
+def test_writer_gate_exception_stops_batch(writer_gate_case, capsys, error):
+    """One broken admission gate must fail the batch before any write or later HTTP call."""
+    case = writer_gate_case
+    case.gate.error = error
+    stats = semantic.index(case.conn, apply=True, limit=3)
+    assert stats["errors"] == 1
+    assert stats["error_name"] == "WRITER_GATE_UNAVAILABLE"
+    assert stats["error"] == f"WRITER_GATE_UNAVAILABLE: RuntimeError: {error}"
+    assert stats["ok"] is False
+    assert len(case.calls) == 1
+    assert stats["remaining"] == 3
+    assert stats["incomplete"] is True and stats["drained"] is False
+    assert case.conn.execute("SELECT COUNT(*) FROM vector_chunks_semantic").fetchone()[0] == 0
+    assert capsys.readouterr().err.splitlines() == [f"[WARN] {stats['error']}"]
+
+
+def test_writer_gate_refusal_defers_pending_rows(writer_gate_case):
+    """A hold is a counted deferral, not a writer failure or a drained batch."""
+    case = writer_gate_case
+    case.gate.allowed = False
+    stats = semantic.index(case.conn, apply=True, limit=3)
+    assert stats["hold_deferred"] == 3
+    assert stats["errors"] == 0 and stats["ok"] is True
+    assert len(case.calls) == 3
+    assert stats["pending_total"] == stats["remaining"] == 3
+    assert stats["incomplete"] is True and stats["drained"] is False
+    assert case.conn.execute("SELECT COUNT(*) FROM vector_chunks_semantic").fetchone()[0] == 0
+
+
+def test_writer_gate_admitted_rows_are_written(writer_gate_case):
+    """Positive control: isolated admission permits ordinary embedding writes."""
+    case = writer_gate_case
+    stats = semantic.index(case.conn, apply=True, limit=3)
+    assert stats["inserted"] == 3
+    assert stats["hold_deferred"] == stats["errors"] == 0
+    assert stats["ok"] is True and stats["drained"] is True
+    assert stats["remaining"] == 0
+    assert len(case.calls) == 3
+    assert case.conn.execute("SELECT COUNT(*) FROM vector_chunks_semantic").fetchone()[0] == 3
+
+
+def test_writer_gate_cli_failure_preserves_runner_contract(writer_gate_case, monkeypatch, capsys, tmp_path):
+    """The CLI must expose the failed gate to QNight instead of returning success."""
+    case = writer_gate_case
+    case.gate.error = RuntimeError("cli admission unavailable")
+    monkeypatch.setattr(semantic, "_acquire_embed_slot", lambda **kw: (tmp_path / "embed.running", ""))
+    monkeypatch.setattr(semantic, "_release_embed_slot", lambda flag: None)
+    rc = semantic.main(["--index", "--apply", "--db", str(case.db), "--limit", "3"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 1
+    assert payload["error_name"] == "WRITER_GATE_UNAVAILABLE"
+    assert {"errors", "pending_total", "remaining", "incomplete", "drained"} <= payload.keys()
+    assert payload["ok"] is False and payload["errors"] == 1
+    assert payload["pending_total"] == payload["remaining"] == 3
+    assert payload["incomplete"] is True and payload["drained"] is False
+    assert len(case.calls) == 1
+    assert case.conn.execute("SELECT COUNT(*) FROM vector_chunks_semantic").fetchone()[0] == 0
