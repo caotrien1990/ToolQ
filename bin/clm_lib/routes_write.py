@@ -625,8 +625,11 @@ def handle_librarian_adjudication(body: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
 
+# Bound per-request writer work independently of the HTTP byte limit.
+MAX_CAPTURE_TURNS = 1000
+
+
 def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
-    _bind_api_globals()
     """[A] orchestrator memory capture -> raw_turns (writer='A').
 
     Body: {writer:'A', session_id, project?, turns:[{user_prompt, assistant_response,
@@ -634,6 +637,7 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     Dedup qua content_hash (UNIQUE). source_path sentinel 'A:capture' -> file-scan capturer
     KHONG re-ingest. Async: chi INSERT raw_turns(status='captured'); distill chay rieng.
     """
+    _bind_api_globals()
     import hashlib as _hl
     from datetime import datetime as _dt, timezone as _tz
 
@@ -649,6 +653,49 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     turns = body.get("turns")
     if not isinstance(turns, list) or not turns:
         return {"ok": False, "result": "error", "error": "turns[] required", "error_name": "MissingField"}
+    if len(turns) > MAX_CAPTURE_TURNS:
+        return {"ok": False, "result": "error", "error_name": "TooManyTurns",
+                "error": f"turns[] exceeds {MAX_CAPTURE_TURNS}; split capture into smaller batches",
+                "max_turns": MAX_CAPTURE_TURNS, "received_turns": len(turns)}
+    # Normalize the whole batch before opening a writer; invalid input is not a DB failure.
+    valid_turns = []
+    invalid = []
+    skipped_invalid = 0
+    for i, t in enumerate(turns):
+        reason = ""
+        up_raw = ar_raw = ""
+        turn_index = i
+        if not isinstance(t, dict):
+            reason = "not_object"
+        else:
+            up_raw = str(t.get("user_prompt") or "")
+            ar_raw = str(t.get("assistant_response") or "")
+            if not up_raw.strip() and not ar_raw.strip():
+                reason = "empty_content"
+            else:
+                value = t.get("turn_index", i)
+                # Keep integer strings accepted by the capture API, but never truncate floats
+                # or let bool masquerade as int. SQLite INTEGER is signed 64-bit.
+                if isinstance(value, bool) or not isinstance(value, (int, str)):
+                    reason = "turn_index_not_int"
+                else:
+                    try:
+                        turn_index = int(value)
+                    except (ValueError, TypeError, OverflowError):
+                        reason = "turn_index_not_int"
+                    else:
+                        if not -(2**63) <= turn_index < 2**63:
+                            reason = "turn_index_not_int"
+        if reason:
+            skipped_invalid += 1
+            if len(invalid) < 20:
+                invalid.append({"index": i, "reason": reason})
+            continue
+        valid_turns.append((t, up_raw, ar_raw, turn_index))
+    if not valid_turns:
+        return {"ok": False, "result": "error", "error_name": "InvalidTurns",
+                "error": "turns[] contains no valid turns", "inserted": 0, "inserted_ids": [],
+                "skipped_invalid": skipped_invalid, "invalid": invalid}
     project = body.get("project")
     inserted = []
     skipped = 0
@@ -656,13 +703,7 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     conn = connect()
     try:
         # Schema migrations run once at service startup; capture only inserts.
-        for i, t in enumerate(turns):
-            if not isinstance(t, dict):
-                continue
-            up_raw = str(t.get("user_prompt") or "")
-            ar_raw = str(t.get("assistant_response") or "")
-            if not up_raw and not ar_raw:
-                continue
+        for t, up_raw, ar_raw, turn_index in valid_turns:
             sid_u = str(t.get("source_user_id") or "")
             sid_a = str(t.get("source_assistant_id") or "")
             # Hash from raw text BEFORE redaction for dedup stability
@@ -679,7 +720,7 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
                 "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
                 "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
                 "VALUES(?,?,?, 'A:capture',0,0, ?,?,?, ?,?, ?,?,?,?,?, ?,'captured',?,'Z2','capture')",
-                (writer, session_id, project, sid_u, sid_a, int(t.get("turn_index", i)),
+                (writer, session_id, project, sid_u, sid_a, turn_index,
                  t.get("user_timestamp"), t.get("assistant_timestamp"),
                  up, ar, ph, rh, ch, redacted_flag, _dt.now(_tz.utc).isoformat()))
             if cur.rowcount:
@@ -707,7 +748,8 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
         conn.close()
     return {"ok": True, "result": "capture", "writer": writer, "session_id": session_id,
             "inserted_ids": inserted, "inserted": len(inserted), "skipped_dup": skipped,
-            "skipped_deleted": skipped_deleted}
+            "skipped_deleted": skipped_deleted,
+            "skipped_invalid": skipped_invalid, "invalid": invalid}
 
 def handle_ingest_path(body: dict[str, Any]) -> dict[str, Any]:
     from clm_lib.input_contract import contract_enabled
@@ -1388,10 +1430,10 @@ def _begin_immediate_with_retry(conn: Any, attempts: int = 3) -> None:
 
 
 def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
-    _bind_api_globals()
     """P2 APPLY (human-gated): duyet 1 candidate -> INSERT distilled_point (verify_status='human_approved').
     FK-safe: raw_turn_id = source_ref dau tien ton tai trong raw_turns (khong thi tu choi). Reversible.
     candidate_only invariant giu: CHI human goi endpoint nay moi ghi."""
+    _bind_api_globals()
     qid = str(body.get("queue_id") or "") if isinstance(body, dict) else ""
     actor = str((body.get("actor") if isinstance(body, dict) else None) or "human")
     if not qid:
@@ -1746,8 +1788,8 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
         conn.close()
 
 def handle_review_reject(body: dict[str, Any]) -> dict[str, Any]:
-    _bind_api_globals()
     """P2 reject: mark a review_queue item rejected (no memory write)."""
+    _bind_api_globals()
     qid = str(body.get("queue_id") or "") if isinstance(body, dict) else ""
     actor = str((body.get("actor") if isinstance(body, dict) else None) or "human")
     if not qid:
@@ -1913,8 +1955,8 @@ def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
 
 
 def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
-    _bind_api_globals()
     """Run BM25-assist scorer (standalone, ngoai QSleep) detached; set bm25.running flag (watcher skip)."""
+    _bind_api_globals()
     import subprocess as _sp
     try:
         ensure_bin_path()
@@ -1952,8 +1994,8 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
-    _bind_api_globals()
     """QPause: kill model + rollback in-flight lease -> pending (resume-able). KHONG ghi shutdown state."""
+    _bind_api_globals()
     import sys as _sys
     try:
         ensure_bin_path()
@@ -1989,8 +2031,8 @@ def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_qjobs_run(body):
-    _bind_api_globals()
     """Launch 1 P-job generator detached. body: {job, mode?, llm?, release_after?}"""
+    _bind_api_globals()
     import subprocess as _sp, sys as _sys
     job = str(body.get("job") or "").strip().lower() if isinstance(body, dict) else ""
     scripts = {"metadata": "clm_qtask_metadata.py", "dedup": "clm_qtask_dedup.py",
@@ -2055,10 +2097,10 @@ def handle_qjobs_run_qnight(body):
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_qjobs_pause(body):
-    _bind_api_globals()
     """Require allowlisted source. Empty/default qjobs_pause used to latch
     forever (12:50 2026-09-05). InteractiveHold never writes this file.
     a_council_auto does not overwrite a manual/ops source."""
+    _bind_api_globals()
     try:
         raw_src = ""
         if isinstance(body, dict) and body.get("source") is not None:
@@ -2090,9 +2132,9 @@ def handle_qjobs_pause(body):
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
 
 def handle_qjobs_resume(body):
-    _bind_api_globals()
     """Combo-3: nhan optional 'only_source' â€” chi xoa pause neu source khop (de [A]
     auto-resume khong xoa nham pause tay cua Anh). Khong only_source = xoa nhu cu."""
+    _bind_api_globals()
     try:
         only = ""
         if isinstance(body, dict) and body.get("only_source"):
@@ -2175,7 +2217,6 @@ def _apply_all_generation_mismatch(body):
 
 
 def handle_qjobs_apply_all(body):
-    _bind_api_globals()
     """Bulk-apply pending candidates of one type via handle_review_apply (reversible,
     logged). Deterministic types (metadata_enrich|dedup_merge|purge_candidate) apply
     directly. redistill_candidate is CLOSED-LOOP self-adjudicated first: Q reranks the
@@ -2185,6 +2226,7 @@ def handle_qjobs_apply_all(body):
     Deadlock-safe: the scoring reads and the auto-reject writes each finish and CLOSE
     their connection BEFORE any handle_review_apply write runs, so two write
     connections to the SQLite file are never open at the same time."""
+    _bind_api_globals()
     if _qpause_requested():
         return {
             "ok": False,
