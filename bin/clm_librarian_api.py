@@ -62,6 +62,7 @@ except (OSError, ValueError):
     pass
 
 
+from clm_text_integrity import utf8_roundtrip_ok
 from clm_lib.config import (
     ACTOR_MAX_CHARS,
     ANGRY_LEXICAL_BONUS,
@@ -2458,9 +2459,24 @@ class Handler(BaseHTTPRequestHandler):
             return number
         def invalid_constant(value):
             raise ValueError("invalid JSON numeric constant: " + value)
-        parsed = json.loads(raw.decode("utf-8"), parse_constant=invalid_constant, parse_float=finite_float)
-        if not isinstance(parsed, dict):
-            raise ValueError(f"JSON body must be an object, got {type(parsed).__name__}")
+        def clean_json(value: Any) -> Any:
+            if isinstance(value, str):
+                if utf8_roundtrip_ok(value):
+                    return value
+                return "".join("\ufffd" if "\ud800" <= char <= "\udfff" else char for char in value)
+            if isinstance(value, list):
+                return [clean_json(item) for item in value]
+            if isinstance(value, dict):
+                return {clean_json(key): clean_json(item) for key, item in value.items()}
+            return value
+
+        try:
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=invalid_constant, parse_float=finite_float)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"JSON body must be an object, got {type(parsed).__name__}")
+            parsed = clean_json(parsed)
+        except RecursionError as exc:
+            raise ValueError("JSON body nested too deeply") from exc
         self.close_connection = was_closing
         return parsed
 
