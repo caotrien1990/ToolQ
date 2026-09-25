@@ -5,20 +5,26 @@
 // ESM/CJS polyglot bootstrap. In CommonJS `require` is defined; in ESM it is
 // undefined and we use dynamic import(). Both branches use only syntax that
 // parses in either module kind (no top-level await, no import.meta).
-let execFileSync, existsSync, resolve;
+let execFileSync, existsSync, mkdtempSync, rmSync, tmpdir, join, resolve;
 function bootstrap() {
   try {
     execFileSync = require("node:child_process").execFileSync;
     existsSync = require("node:fs").existsSync;
+    mkdtempSync = require("node:fs").mkdtempSync;
+    rmSync = require("node:fs").rmSync;
+    tmpdir = require("node:os").tmpdir;
+    join = require("node:path").join;
     resolve = require("node:path").resolve;
     return Promise.resolve();
   } catch (_e) {
     return import("node:child_process")
       .then((m) => { execFileSync = m.execFileSync; })
       .then(() => import("node:fs"))
-      .then((m) => { existsSync = m.existsSync; })
+      .then((m) => { existsSync = m.existsSync; mkdtempSync = m.mkdtempSync; rmSync = m.rmSync; })
+      .then(() => import("node:os"))
+      .then((m) => { tmpdir = m.tmpdir; })
       .then(() => import("node:path"))
-      .then((m) => { resolve = m.resolve; });
+      .then((m) => { join = m.join; resolve = m.resolve; });
   }
 }
 
@@ -100,7 +106,7 @@ function main() {
     }
   }
 
-  function run(label, cmd, args, timeoutMs) {
+  function run(label, cmd, args, timeoutMs, cwd) {
     log("Running " + label + "...");
     try {
       let executable = cmd;
@@ -117,7 +123,7 @@ function main() {
         executableArgs = ["/d", "/c", cmd, ...args];
       }
       execFileSync(executable, executableArgs, {
-        cwd: root,
+        cwd: cwd || root,
         encoding: "utf-8",
         timeout: timeoutMs,
         stdio: ["ignore", "inherit", "inherit"],
@@ -176,12 +182,40 @@ function main() {
     existsSync(resolve(root, "requirements.txt"))
   ) {
     const stagedPythonFiles = changedFiles.filter((path) => path.toLowerCase().endsWith(".py"));
-    if (stagedPythonFiles.length > 0 && hasCmd("pyright")) {
-      if (!run("pyright (staged Python files)", "pyright", stagedPythonFiles, 60000)) errors++;
-    } else if (stagedPythonFiles.length > 0 && hasCmd("mypy")) {
-      if (!run("mypy (staged Python files)", "mypy", stagedPythonFiles, 60000)) errors++;
+    const hasRuff = hasCmd("ruff");
+    if (stagedPythonFiles.length > 0 || hasRuff) {
+      // Check the tree being committed, not the working tree. After a partial
+      // stage (git add -p, git apply --cached) WT != index: a WT check blocks on
+      // hunks this commit leaves out and passes staged content nobody checked.
+      // checkout-index reads GIT_INDEX_FILE, so `git commit -a` / `<paths>` hold too.
+      let snapshot = "";
+      try {
+        snapshot = mkdtempSync(join(tmpdir(), "shazam-index-"));
+        execFileSync("git", ["checkout-index", "-a", "--prefix=" + snapshot.replace(/\\/g, "/") + "/"], {
+          cwd: root,
+          encoding: "utf-8",
+          timeout: 60000,
+          stdio: ["ignore", "ignore", "inherit"],
+        });
+      } catch (err) {
+        log("Failed to materialize the staged tree: " + (err && err.message ? err.message : String(err)));
+        if (snapshot) rmSync(snapshot, { recursive: true, force: true });
+        process.exit(1);
+      }
+      log("Python checks run on the staged tree at " + snapshot);
+      try {
+        // The snapshot holds no untracked venv: resolve pyrightconfig's venvPath
+        // against the worktree, or pyright falls back to whatever Python is on PATH.
+        if (stagedPythonFiles.length > 0 && hasCmd("pyright")) {
+          if (!run("pyright (staged tree)", "pyright", ["--venvpath", root, ...stagedPythonFiles], 60000, snapshot)) errors++;
+        } else if (stagedPythonFiles.length > 0 && hasCmd("mypy")) {
+          if (!run("mypy (staged tree)", "mypy", stagedPythonFiles, 60000, snapshot)) errors++;
+        }
+        if (hasRuff && !run("ruff check", "ruff", ["check", "."], 60000, snapshot)) errors++;
+      } finally {
+        rmSync(snapshot, { recursive: true, force: true });
+      }
     }
-    if (hasCmd("ruff") && !run("ruff check", "ruff", ["check", "."], 60000)) errors++;
   }
 
   // -- Summary ------------------------------------------------------------

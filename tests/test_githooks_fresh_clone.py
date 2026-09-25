@@ -162,3 +162,61 @@ def test_setup_cmd_shim_matches_bash(tmp_path: Path) -> None:
     configured = _git(["config", "--local", "core.hooksPath"], cwd=clone_dir)
     assert configured.stdout.strip() == ".githooks"
     assert "OK" in result.stdout
+
+
+# The hook must judge the tree being committed, not the working tree. With
+# hundreds of foreign WT changes every commit here is a partial stage: a WT
+# check blocked a commit on a hunk it left out (P3a, 2026-09-25) and passed a
+# staged hunk it never read. The venv case pins `--venvpath`: the snapshot has
+# no untracked venv, so without it pyright silently types against PATH Python.
+_CLEAN = "def f() -> int:\n    return 1\n"
+_BROKEN = "def f() -> int:\n    return 'x'\n"
+_VENV_TYPED = "from probe_pkg import g\n\nx: str = g()\n"
+
+
+def _hook_node() -> str:
+    node = shutil.which("node")
+    if node is None or shutil.which("pyright") is None:
+        pytest.skip("node and pyright required to run the pre-commit hook")
+    assert node is not None  # pytest.skip raises, so this is unreachable
+    return node
+
+
+@pytest.mark.parametrize(
+    ("staged", "worktree", "expected_rc"),
+    [
+        pytest.param(_CLEAN, _BROKEN, 0, id="worktree-only-error-is-not-committed"),
+        pytest.param(_BROKEN, _CLEAN, 1, id="staged-error-is-committed"),
+        pytest.param(_VENV_TYPED, _VENV_TYPED, 1, id="staged-error-typed-by-untracked-venv"),
+    ],
+)
+def test_pre_commit_checks_the_staged_tree(
+    tmp_path: Path, staged: str, worktree: str, expected_rc: int
+) -> None:
+    node = _hook_node()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(["init", "-q", "-b", "master"], cwd=repo)
+    (repo / "pyproject.toml").write_text('[project]\nname = "hookprobe"\n', encoding="utf-8")
+    (repo / "pyrightconfig.json").write_text(
+        '{"venvPath": ".", "venv": "venvprobe", "reportMissingImports": "none"}', encoding="utf-8"
+    )
+    site = repo / "venvprobe" / "lib" / "site-packages" / "probe_pkg"
+    site.mkdir(parents=True)
+    (site / "__init__.py").write_text("def g() -> int:\n    return 1\n", encoding="utf-8")
+    _git(["add", "pyproject.toml", "pyrightconfig.json"], cwd=repo)
+    _git(
+        ["-c", "core.hooksPath=/dev/null-definitely-not-real", "-c", "user.name=probe",
+         "-c", "user.email=probe@invalid", "commit", "-q", "-m", "init"],
+        cwd=repo,
+    )
+    mod = repo / "mod.py"
+    mod.write_text(staged, encoding="utf-8")
+    _git(["add", "mod.py"], cwd=repo)
+    mod.write_text(worktree, encoding="utf-8")
+
+    result = subprocess.run(
+        [node, str(PRE_COMMIT)], cwd=str(repo), capture_output=True, text=True, timeout=180
+    )
+
+    assert result.returncode == expected_rc, f"{result.stdout}\n{result.stderr}"
