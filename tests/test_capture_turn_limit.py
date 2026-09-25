@@ -178,3 +178,145 @@ def test_routes_docstrings_precede_api_binding():
         if has_binding and strings and node.body[0] is not strings[0]:
             misplaced.append(node.name)
     assert misplaced == [], f"docstring must precede binding: {misplaced}"
+
+
+@pytest.mark.parametrize("field", ["session_id", "project"])
+@pytest.mark.parametrize("value", [{"bad": 1}, ["bad"], True, float("nan")],
+                         ids=["object", "array", "bool", "nan"])
+def test_capture_body_field_invalid_refuses_before_connect(env, monkeypatch, field, value):
+    mod, db, _, opened = env
+    before = inspect(db, "SELECT count(*) FROM raw_turns")
+
+    def forbidden():
+        raise AssertionError("invalid request field opened the writer")
+
+    monkeypatch.setattr(mod, "connect", forbidden)
+    body = {"session_id": "invalid-field", "turns": [{"user_prompt": "valid"}], field: value}
+    result = mod.handle_capture(body)
+    assert result["ok"] is False and result["error_name"] == "InvalidField"
+    assert result["field"] == field and result["error"]
+    assert opened == [] and inspect(db, "SELECT count(*) FROM raw_turns") == before
+
+
+@pytest.mark.parametrize("field", [
+    "user_prompt", "assistant_response", "turn_index", "source_user_id",
+    "source_assistant_id", "user_timestamp", "assistant_timestamp",
+])
+@pytest.mark.parametrize("value", [{"bad": 1}, ["bad"], True, float("nan")],
+                         ids=["object", "array", "bool", "nan"])
+def test_capture_invalid_turn_field_preserves_valid_row(env, field, value):
+    mod, db, _, _ = env
+    result = mod.handle_capture({"session_id": "field-matrix", "turns": [
+        {"user_prompt": "good"}, {"user_prompt": "bad", field: value},
+    ]})
+    reason = "turn_index_not_int" if field == "turn_index" else field + "_invalid"
+    assert result["ok"] is True and result["inserted"] == 1
+    assert result["skipped_invalid"] == 1
+    assert result["invalid"] == [{"index": 1, "reason": reason}]
+    assert inspect(db, "SELECT user_prompt FROM raw_turns WHERE session_id='field-matrix'") == [("good",)]
+
+
+@pytest.mark.parametrize("field", [
+    "user_timestamp", "assistant_timestamp", "source_user_id", "source_assistant_id",
+])
+@pytest.mark.parametrize("value", [2**64, -(2**63)-1, float("inf"), -float("inf"), False],
+                         ids=["overflow", "underflow", "posinf", "neginf", "false"])
+def test_capture_optional_scalar_out_of_domain_is_reported(env, field, value):
+    mod, db, _, _ = env
+    result = mod.handle_capture({"session_id": "scalar-domain", "turns": [
+        {"user_prompt": "good"}, {"user_prompt": "bad", field: value},
+    ]})
+    assert result["ok"] is True and result["inserted"] == 1
+    assert result["skipped_invalid"] == 1
+    assert result["invalid"] == [{"index": 1, "reason": field + "_invalid"}]
+    assert inspect(db, "SELECT user_prompt FROM raw_turns WHERE session_id='scalar-domain'") == [("good",)]
+
+
+@pytest.mark.parametrize("value", [
+    None, 0, 42, -7, 1.2345678901234567, 1e20, "00123", 2**63-1, -(2**63), -0.0,
+], ids=["none", "zero", "int", "negative", "float", "exponent", "string", "intmax", "intmin", "negative-zero"])
+def test_capture_optional_scalar_keeps_head_storage_and_dedup(env, value):
+    import sqlite3
+
+    mod, db, _, _ = env
+    # HEAD 596f9762 binds timestamps unchanged into TEXT-affinity columns.
+    # SQLite builds can render the same REAL differently; use this interpreter's
+    # SQLite as the reference, rather than replacing that conversion with str().
+    reference = sqlite3.connect(":memory:")
+    try:
+        reference.execute("CREATE TABLE expected (stamp TEXT)")
+        reference.execute("INSERT INTO expected VALUES (?)", (value,))
+        stamp = reference.execute("SELECT stamp FROM expected").fetchone()[0]
+    finally:
+        reference.close()
+    body = {"session_id": "storage", "turns": [{
+        "user_prompt": "valid", "source_user_id": value, "source_assistant_id": value,
+        "user_timestamp": value, "assistant_timestamp": value,
+    }]}
+    result = mod.handle_capture(body)
+    assert result["ok"] is True and result["inserted"] == 1 and result["invalid"] == []
+    assert inspect(db, "SELECT source_user_id,source_assistant_id,user_timestamp,assistant_timestamp "
+                   "FROM raw_turns WHERE session_id='storage'") == [(str(value or ""), str(value or ""), stamp, stamp)]
+    retry = mod.handle_capture(body)
+    assert retry["ok"] is True and retry["inserted"] == 0 and retry["skipped_dup"] == 1
+
+
+@pytest.mark.parametrize("project", [None, "", " project "])
+@pytest.mark.parametrize("prompt", [None, "question"])
+def test_capture_nullable_text_and_project_preserve_storage(env, project, prompt):
+    mod, db, _, _ = env
+    result = mod.handle_capture({"session_id": "  nullable  ", "project": project, "turns": [
+        {"user_prompt": prompt, "assistant_response": "answer"},
+    ]})
+    assert result["ok"] is True and result["inserted"] == 1
+    assert inspect(db, "SELECT session_id,project,user_prompt,assistant_response FROM raw_turns "
+                   "WHERE session_id='nullable'") == [("nullable", project, prompt or "", "answer")]
+
+
+@pytest.mark.parametrize("session", ["", " \t\n"])
+def test_capture_empty_session_keeps_missing_field(env, monkeypatch, session):
+    mod, _, _, _ = env
+    monkeypatch.setattr(mod, "connect", lambda: pytest.fail("empty session opened writer"))
+    result = mod.handle_capture({"session_id": session, "turns": [{"user_prompt": "valid"}]})
+    assert result["ok"] is False and result["error_name"] == "MissingField"
+
+
+@pytest.mark.parametrize("turn,reason", [
+    ({"user_prompt": {}, "assistant_response": []}, "user_prompt_invalid"),
+    ({"user_prompt": None, "assistant_response": {}, "turn_index": []}, "assistant_response_invalid"),
+    ({"user_prompt": "", "turn_index": [], "user_timestamp": {}}, "empty_content"),
+    ({"user_prompt": "valid", "turn_index": [], "user_timestamp": {}}, "turn_index_not_int"),
+    ({"user_prompt": "valid", "user_timestamp": {}, "assistant_timestamp": []}, "user_timestamp_invalid"),
+    ({"user_prompt": "valid", "assistant_timestamp": [], "source_user_id": {}}, "assistant_timestamp_invalid"),
+    ({"user_prompt": "valid", "source_user_id": {}, "source_assistant_id": []}, "source_user_id_invalid"),
+], ids=["prompt-first", "response-first", "empty-first", "index-first", "timestamp-first", "assistant-time-first", "source-first"])
+def test_capture_invalid_field_precedence_and_no_connection(env, monkeypatch, turn, reason):
+    mod, _, _, _ = env
+    monkeypatch.setattr(mod, "connect", lambda: pytest.fail("invalid-only batch opened writer"))
+    result = mod.handle_capture({"session_id": "precedence", "turns": [turn]})
+    assert result["ok"] is False and result["error_name"] == "InvalidTurns"
+    assert result["skipped_invalid"] == 1
+    assert result["invalid"] == [{"index": 0, "reason": reason}]
+
+
+def test_capture_writer_uses_normalized_snapshot(env, monkeypatch):
+    mod, db, _, _ = env
+    body = {"session_id": "snapshot", "project": "original", "turns": [{
+        "user_prompt": "question", "assistant_response": "answer", "turn_index": 0,
+        "source_user_id": "u", "source_assistant_id": "a",
+        "user_timestamp": 42, "assistant_timestamp": 43,
+    }]}
+    connect = mod.connect
+
+    def change_input_after_validation():
+        body["project"] = {"bad": 1}
+        body["session_id"] = {"bad": 1}
+        body["turns"][0].update({key: {"bad": 1} for key in body["turns"][0]})
+        return connect()
+
+    monkeypatch.setattr(mod, "connect", change_input_after_validation)
+    result = mod.handle_capture(body)
+    assert result["ok"] is True and result["inserted"] == 1
+    assert inspect(db, "SELECT project,user_prompt,assistant_response,turn_index,source_user_id,"
+                   "source_assistant_id,user_timestamp,assistant_timestamp FROM raw_turns "
+                   "WHERE session_id='snapshot'") == [("original", "question", "answer", 0, "u", "a", "42", "43")]

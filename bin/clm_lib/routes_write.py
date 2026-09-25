@@ -639,6 +639,7 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     """
     _bind_api_globals()
     import hashlib as _hl
+    from math import isfinite
     from datetime import datetime as _dt, timezone as _tz
 
     def _sha(x: str) -> str:
@@ -647,7 +648,13 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
     writer = str(body.get("writer") or "A")
     if writer != "A":
         return {"ok": False, "result": "error", "error": "endpoint only accepts writer=A", "error_name": "BadWriter"}
-    session_id = str(body.get("session_id") or "").strip()
+    session_id = body.get("session_id", "")
+    project = body.get("project")
+    for field, value, nullable in (("session_id", session_id, False), ("project", project, True)):
+        if not isinstance(value, str) and not (nullable and value is None):
+            return {"ok": False, "result": "error", "error_name": "InvalidField",
+                    "field": field, "error": f"{field} must be a string" + (" or null" if nullable else "")}
+    session_id = session_id.strip()
     if not session_id:
         return {"ok": False, "result": "error", "error": "session_id required", "error_name": "MissingField"}
     turns = body.get("turns")
@@ -657,6 +664,16 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error_name": "TooManyTurns",
                 "error": f"turns[] exceeds {MAX_CAPTURE_TURNS}; split capture into smaller batches",
                 "max_turns": MAX_CAPTURE_TURNS, "received_turns": len(turns)}
+
+    def _valid_optional_scalar(value: Any) -> bool:
+        if value is None or isinstance(value, str):
+            return True
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return -(2**63) <= value < 2**63
+        return isinstance(value, float) and isfinite(value)
+
     # Normalize the whole batch before opening a writer; invalid input is not a DB failure.
     valid_turns = []
     invalid = []
@@ -665,12 +682,17 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
         reason = ""
         up_raw = ar_raw = ""
         turn_index = i
+        optional = {}
         if not isinstance(t, dict):
             reason = "not_object"
         else:
-            up_raw = str(t.get("user_prompt") or "")
-            ar_raw = str(t.get("assistant_response") or "")
-            if not up_raw.strip() and not ar_raw.strip():
+            up_raw = t.get("user_prompt")
+            ar_raw = t.get("assistant_response")
+            if up_raw is not None and not isinstance(up_raw, str):
+                reason = "user_prompt_invalid"
+            elif ar_raw is not None and not isinstance(ar_raw, str):
+                reason = "assistant_response_invalid"
+            elif not (up_raw or "").strip() and not (ar_raw or "").strip():
                 reason = "empty_content"
             else:
                 value = t.get("turn_index", i)
@@ -686,26 +708,33 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
                     else:
                         if not -(2**63) <= turn_index < 2**63:
                             reason = "turn_index_not_int"
+            if not reason:
+                for field in ("user_timestamp", "assistant_timestamp", "source_user_id", "source_assistant_id"):
+                    value = t.get(field)
+                    if not _valid_optional_scalar(value):
+                        reason = f"{field}_invalid"
+                        break
+                    optional[field] = value
         if reason:
             skipped_invalid += 1
             if len(invalid) < 20:
                 invalid.append({"index": i, "reason": reason})
             continue
-        valid_turns.append((t, up_raw, ar_raw, turn_index))
+        # Snapshot only validated scalars; never read the request again while writing.
+        valid_turns.append((up_raw or "", ar_raw or "", turn_index,
+                            str(optional["source_user_id"] or ""), str(optional["source_assistant_id"] or ""),
+                            optional["user_timestamp"], optional["assistant_timestamp"]))
     if not valid_turns:
         return {"ok": False, "result": "error", "error_name": "InvalidTurns",
                 "error": "turns[] contains no valid turns", "inserted": 0, "inserted_ids": [],
                 "skipped_invalid": skipped_invalid, "invalid": invalid}
-    project = body.get("project")
     inserted = []
     skipped = 0
     skipped_deleted = 0
     conn = connect()
     try:
         # Schema migrations run once at service startup; capture only inserts.
-        for t, up_raw, ar_raw, turn_index in valid_turns:
-            sid_u = str(t.get("source_user_id") or "")
-            sid_a = str(t.get("source_assistant_id") or "")
+        for up_raw, ar_raw, turn_index, sid_u, sid_a, user_timestamp, assistant_timestamp in valid_turns:
             # Hash from raw text BEFORE redaction for dedup stability
             ph = _sha(up_raw)
             rh = _sha(ar_raw)
@@ -721,7 +750,7 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
                 "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
                 "VALUES(?,?,?, 'A:capture',0,0, ?,?,?, ?,?, ?,?,?,?,?, ?,'captured',?,'Z2','capture')",
                 (writer, session_id, project, sid_u, sid_a, turn_index,
-                 t.get("user_timestamp"), t.get("assistant_timestamp"),
+                 user_timestamp, assistant_timestamp,
                  up, ar, ph, rh, ch, redacted_flag, _dt.now(_tz.utc).isoformat()))
             if cur.rowcount:
                 raw_id = int(cur.lastrowid)
