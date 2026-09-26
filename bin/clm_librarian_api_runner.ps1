@@ -6,15 +6,38 @@ $LogDir = Join-Path $ClaudeMemHome "logs"
 $LogPath = Join-Path $LogDir "librarian-api-service.log"
 $CrashPath = Join-Path $LogDir "librarian-api-crash.log"
 
-function Test-ApiHealthy([int]$ExpectedPid = 0) {
+. (Join-Path $PSScriptRoot "clm_port_identity.ps1")
+
+function Test-ApiOwnerCompatible($Identity) {
+  if ($null -eq $Identity -or -not $Identity.known -or [string]::IsNullOrWhiteSpace($Identity.command_line)) { return $false }
+  if ([string]$Identity.process_name -notlike "python*.exe") { return $false }
+  # Match a whole command-line argument, not a prefix such as api.py.bak.
+  foreach ($argument in [regex]::Matches([string]$Identity.command_line, '"([^"]*)"|(\S+)')) {
+    $value = if ($argument.Groups[1].Success) { $argument.Groups[1].Value } else { $argument.Groups[2].Value }
+    if ([string]::Equals($value, $ScriptPath, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  }
+  return $false
+}
+
+function Test-ApiHealthy([int]$ExpectedPid = 0, [int]$TimeoutSec = 2) {
+  $script:LastApiHealthError = ""
   try {
-    $health = Invoke-RestMethod -Uri "http://127.0.0.1:8082/health" -TimeoutSec 2 -ErrorAction Stop
-    if ($health.ok -isnot [bool] -or -not $health.ok -or $health.service -cne "clm-librarian-api") { return $false }
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:8082/health" -TimeoutSec $TimeoutSec -ErrorAction Stop
+    if ($health.ok -isnot [bool] -or -not $health.ok -or $health.service -cne "clm-librarian-api") {
+      $script:LastApiHealthError = "HEALTH_IDENTITY_MISMATCH"; return $false
+    }
     $sourceRoot = [IO.Path]::GetFullPath($ClaudeMemHome).TrimEnd('\') + '\'
-    if (-not ([string]$health.source_path).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    if ($ExpectedPid -gt 0 -and [string]$health.generation -cne [string]$ExpectedPid) { return $false }
+    if (-not ([string]$health.source_path).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) {
+      $script:LastApiHealthError = "HEALTH_SOURCE_MISMATCH"; return $false
+    }
+    if ($ExpectedPid -gt 0 -and [string]$health.generation -cne [string]$ExpectedPid) {
+      $script:LastApiHealthError = "HEALTH_GENERATION_MISMATCH expected=$ExpectedPid actual=$($health.generation)"; return $false
+    }
     return $true
-  } catch { return $false }
+  } catch {
+    $script:LastApiHealthError = $_.Exception.Message
+    return $false
+  }
 }
 
 $launchLock = $null
@@ -48,25 +71,43 @@ try {
     Write-Log "api already healthy; no new process"
     exit 0
   }
-  $listener = @($null)
-  try { $listener = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue) } catch {}
-  if ($listener.Count -gt 0) {
-    # Port occupied but health check above already failed → zombie holding port.
-    # Kill the occupying process so we can start a fresh server.
-    $zombiePid = $listener[0].OwningProcess
-    Write-Crash "port 8082 occupied by PID $zombiePid (health failed); killing zombie"
+  $owner = Get-PortOwnerProcessIdentity 8082
+  if ($owner.reason -ne "NO_LISTENER") {
+    if (-not (Test-ApiOwnerCompatible $owner)) {
+      Write-Crash "port 8082 owner refused pid=$($owner.pid) name=$($owner.process_name) start_utc=$($owner.process_start_utc) command_line=$($owner.command_line) reason=$($owner.reason); not matching ToolQ API"
+      exit 4
+    }
+    # A single slow HDD/DB health read is not evidence that the API is hung.
+    $RecoveryTimeoutSeconds = 90
+    $RecoveryProbeTimeoutSeconds = 10
+    $recoveryDeadline = (Get-Date).ToUniversalTime().AddSeconds($RecoveryTimeoutSeconds)
+    $recoveryProbes = 0
+    do {
+      $recoveryProbes++
+      if (Test-ApiHealthy -ExpectedPid $owner.pid -TimeoutSec $RecoveryProbeTimeoutSeconds) {
+        Write-Log "api pid=$($owner.pid) healthy after $recoveryProbes probes; no new process"
+        exit 0
+      }
+      Start-Sleep -Milliseconds 500
+    } while ((Get-Date).ToUniversalTime() -lt $recoveryDeadline)
+
+    $currentOwner = Get-PortOwnerProcessIdentity 8082
+    if (-not (Test-ApiOwnerCompatible $currentOwner) -or $currentOwner.generation -cne $owner.generation) {
+      Write-Crash "port 8082 owner changed; no kill pid=$($owner.pid) generation_before=$($owner.generation) generation_after=$($currentOwner.generation) reason=$($currentOwner.reason)"
+      exit 4
+    }
+    Write-Crash "api persistent health failure pid=$($owner.pid) name=$($owner.process_name) start_utc=$($owner.process_start_utc) command_line=$($owner.command_line) probes=$recoveryProbes last_error=$script:LastApiHealthError; killing verified owner"
     try {
-      Stop-Process -Id $zombiePid -Force -ErrorAction SilentlyContinue
+      Stop-Process -Id $owner.pid -Force -ErrorAction SilentlyContinue
       Start-Sleep -Seconds 2
     } catch {}
-    # Verify port freed
     $recheck = @($null)
     try { $recheck = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue) } catch {}
     if ($recheck.Count -gt 0) {
-      Write-Crash "port 8082 still occupied after killing PID $zombiePid; exit"
+      Write-Crash "port 8082 still occupied after killing PID $($owner.pid); exit"
       exit 4
     }
-    Write-Log "zombie PID $zombiePid killed; port 8082 freed"
+    Write-Log "verified API pid=$($owner.pid) killed; port 8082 freed"
   }
   if (-not (Test-Path -LiteralPath $ScriptPath)) {
     Write-Crash "FATAL missing script: $ScriptPath"
@@ -151,8 +192,10 @@ try {
 
   Write-Log "api process launched pid=$($proc.Id) home=$ClaudeMemHome script=$ScriptPath"
 
-  # Confirm the child's health identity; being alive is not readiness.
-  $deadline = (Get-Date).ToUniversalTime().AddSeconds(25)
+  # HDD contention can delay imports and the first read-only DB probe well past
+  # the historical 25s fence. Match the independently verified Q_S health gate.
+  $StartupTimeoutSeconds = 90
+  $deadline = (Get-Date).ToUniversalTime().AddSeconds($StartupTimeoutSeconds)
   do {
     if ($proc.HasExited) {
       $childCode = [int]$proc.ExitCode
@@ -171,7 +214,7 @@ try {
     }
     Start-Sleep -Milliseconds 500
   } while ((Get-Date).ToUniversalTime() -lt $deadline)
-  Write-Crash "api startup health timeout pid=$($proc.Id); killing zombie process"
+  Write-Crash "api startup readiness timeout=${StartupTimeoutSeconds}s pid=$($proc.Id); killing unready child"
   try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
   exit 5
 }

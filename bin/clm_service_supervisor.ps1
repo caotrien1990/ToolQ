@@ -40,50 +40,15 @@ function Write-Sup([string]$m) {
 
 $ExpectedQwenModel = "Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 
-# PID currently listening on a port, or "none".
-function Get-PortOwnerPid([int]$Port) {
-  try {
-    $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-         Select-Object -First 1
-    if ($c) { return [string]$c.OwningProcess }
-  } catch { }
-  return "none"
-}
+. (Join-Path $PSScriptRoot "clm_port_identity.ps1")
 
-# Stable owner identity used by loading/recovery TOCTOU checks.
+# Capture is shared; the expected Qwen model is supervisor policy.
 function Get-PortOwnerIdentity([int]$Port) {
-  $pidText = Get-PortOwnerPid $Port
-  $result = [ordered]@{
-    known = $false; pid = $null; process_name = ""; process_start_utc = ""
-    command_line = ""; model = ""; generation = ""; reason = "NO_LISTENER"
+  $result = Get-PortOwnerProcessIdentity $Port
+  if ($result.known -and $result.command_line -and $result.command_line.IndexOf($ExpectedQwenModel, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    $result.model = $ExpectedQwenModel
   }
-  if ($pidText -eq "none") { return [pscustomobject]$result }
-  $pidValue = 0
-  if (-not [int]::TryParse($pidText, [ref]$pidValue)) {
-    $result.reason = "PID_INVALID"; return [pscustomobject]$result
-  }
-  $result.pid = $pidValue
-  try {
-    $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $pidValue) -ErrorAction Stop
-    if (-not $proc) { $result.reason = "OWNER_UNREADABLE"; return [pscustomobject]$result }
-    $started = $proc.CreationDate
-    if ($started -isnot [datetime]) {
-      $started = [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$started)
-    }
-    $startedUtc = ([datetime]$started).ToUniversalTime().ToString("o")
-    $result.known = $true
-    $result.process_name = [string]$proc.Name
-    $result.process_start_utc = $startedUtc
-    $result.command_line = [string]$proc.CommandLine
-    $result.generation = ("{0}:{1}" -f $pidValue, $startedUtc)
-    $result.reason = "OWNER_IDENTIFIED"
-    if ($result.command_line -and $result.command_line.IndexOf($ExpectedQwenModel, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-      $result.model = $ExpectedQwenModel
-    }
-  } catch {
-    $result.reason = "OWNER_UNREADABLE"
-  }
-  return [pscustomobject]$result
+  return $result
 }
 
 function Test-QwenOwnerCompatible($Identity) {
