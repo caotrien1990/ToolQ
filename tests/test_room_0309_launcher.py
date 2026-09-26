@@ -1,6 +1,7 @@
 """Run the launcher's real script with every process/HTTP effect stubbed in TEMP."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -25,17 +26,35 @@ $env:CLAUDE_MEM_HOME='ROOT'
 $script:started=$false;$script:killed=$false
 $script:probes=0;$script:identityReads=0;$script:seconds=0.0
 function Get-Command { [pscustomobject]@{Source='fake-python.exe'} }
-function Get-NetTCPConnection {
- if ('MODE' -notin @('ready','unready','exited') -and -not $script:killed) {
-  $owner=123
-  if ('MODE' -eq 'pid-changed' -and $script:identityReads -gt 0) {$owner=124}
-  [pscustomobject]@{OwningProcess=$owner}
+$script:releaseReads=0;$script:eventIndex=0
+$script:lastPortPid=$null;$script:lastPortRead=0
+function Get-FixturePortPid {
+ if ('MODE' -in @('ready','unready','exited')) {return $null}
+ if ($script:killed) {
+  if ('MODE' -in @('slow-exit','unreadable-exit')) {
+   if ($script:releaseReads -le 3) {return 123}; return $null
+  }
+  if ('MODE' -in @('never-exits','kill-denied','reused-after-kill')) {return 123}
+  if ('MODE' -eq 'replaced-after-kill') {return 124}
+  if ('MODE' -eq 'invalid-after-kill') {return 'invalid-pid'}
+  return $null
  }
+ if ('MODE' -eq 'vanished-in-window' -and $script:identityReads -gt 0) {return $null}
+ if ('MODE' -eq 'pid-changed' -and $script:identityReads -gt 0) {return 124}
+ return 123
+}
+function Get-NetTCPConnection {
+ if ($script:killed) {$script:releaseReads++}
+ $owner=Get-FixturePortPid
+ $script:eventIndex++;$script:lastPortRead=$script:eventIndex;$script:lastPortPid=$owner
+ $entry=[ordered]@{pid=$owner;at=$script:seconds;after_kill=$script:killed;sequence=$script:eventIndex}
+ [IO.File]::AppendAllText((Join-Path $env:CLAUDE_MEM_HOME 'port_reads.jsonl'),(($entry|ConvertTo-Json -Compress)+[char]10))
+ if ($null -ne $owner) {[pscustomobject]@{OwningProcess=$owner}}
 }
 function Get-CimInstance {
  param($ClassName,$Filter,$ErrorAction)
  $script:identityReads++
- if ('MODE' -eq 'unreadable') {throw 'access denied'}
+ if ('MODE' -eq 'unreadable' -or ('MODE' -eq 'unreadable-exit' -and $script:killed)) {throw 'access denied'}
  $name='python.exe';$started=[datetime]::Parse('2026-09-06T00:00:00Z')
  $api=Join-Path $env:CLAUDE_MEM_HOME 'bin\clm_librarian_api.py'
  $command='python.exe "'+$api+'"'
@@ -44,6 +63,7 @@ function Get-CimInstance {
  if ('MODE' -eq 'foreign-suffix') {$command='python.exe "'+$api+'.bak"'}
  if ('MODE' -eq 'empty-command' -or ('MODE' -eq 'command-lost' -and $script:identityReads -gt 1)) {$command=''}
  if ('MODE' -eq 'generation-changed' -and $script:identityReads -gt 1) {$started=$started.AddSeconds(1)}
+ if ('MODE' -eq 'reused-after-kill' -and $script:killed) {$started=$started.AddSeconds(1)}
  if ('MODE' -eq 'uppercase') {$name='PYTHON3.11.EXE';$command=$command.ToUpperInvariant()}
  [pscustomobject]@{Name=$name;CreationDate=$started;CommandLine=$command}
 }
@@ -68,17 +88,29 @@ function Stop-Process {
  param($Id,[switch]$Force,$ErrorAction)
  $crash=Join-Path $env:CLAUDE_MEM_HOME 'logs/librarian-api-crash.log'
  $before=if (Test-Path -LiteralPath $crash) {[IO.File]::ReadAllText($crash)} else {''}
- $entry=[ordered]@{pid=$Id;at=$script:seconds;crash_before_kill=$before}
+ $entry=[ordered]@{pid=$Id;at=$script:seconds;crash_before_kill=$before;error_action=[string]$ErrorAction}
  [IO.File]::AppendAllText((Join-Path $env:CLAUDE_MEM_HOME 'kills.jsonl'),(($entry|ConvertTo-Json -Compress)+[char]10))
  $script:killed=$true
+ if ($ErrorAction -eq 'Stop') {
+  if ('MODE' -eq 'kill-denied') {throw 'fixture kill denied'}
+  if ('MODE' -eq 'kill-raced-exit') {throw 'fixture process already exited'}
+ }
 }
 function Start-Process {
  param($FilePath,$ArgumentList,$WorkingDirectory,$WindowStyle,$RedirectStandardOutput,$RedirectStandardError,[switch]$PassThru)
+ $script:eventIndex++
+ $entry=[ordered]@{at=$script:seconds;sequence=$script:eventIndex;port_pid=(Get-FixturePortPid);observed_pid=$script:lastPortPid;observed_sequence=$script:lastPortRead}
+ [IO.File]::AppendAllText((Join-Path $env:CLAUDE_MEM_HOME 'spawn_state.jsonl'),(($entry|ConvertTo-Json -Compress)+[char]10))
  $script:started=$true
  [IO.File]::AppendAllText((Join-Path $env:CLAUDE_MEM_HOME 'spawns.txt'),("$FilePath $ArgumentList"+[char]10))
  return [pscustomobject]@{Id=456;HasExited=('MODE' -eq 'exited');ExitCode=17}
 }
-function Start-Sleep {param($Seconds=0,$Milliseconds=0);$script:seconds += $Seconds + $Milliseconds/1000.0}
+function Start-Sleep {
+ param($Seconds=0,$Milliseconds=0)
+ $script:seconds += $Seconds + $Milliseconds/1000.0
+ # Bound deadline mutants with virtual time, never wall-clock waiting.
+ if ($script:seconds -gt 360) {throw 'fixture virtual-time budget exhausted'}
+}
 function Get-Date {
  param($Format)
  $d=[datetime]::Parse('2026-09-06T00:00:00Z').AddSeconds($script:seconds)
@@ -94,7 +126,7 @@ exit $LASTEXITCODE
     env["CLM_RERANK_DISABLED"] = "0"
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)],
-        capture_output=True, text=True, encoding="utf-8", timeout=30, env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=120, env=env,
     )
     spawns = tmp_path / "spawns.txt"
     log = tmp_path / "logs/librarian-api-service.log"
@@ -167,6 +199,8 @@ def test_untrusted_listener_is_refused_without_kill_or_spawn(tmp_path, mode):
     assert not spawns
     crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
     assert "pid=123" in crash and "reason=" in crash
+    assert "owner refused" in crash
+    assert len(effects(tmp_path, "probes.jsonl")) == 1
 
 
 @pytest.mark.parametrize("mode", ["slow", "uppercase"])
@@ -248,7 +282,7 @@ $identity|ConvertTo-Json -Compress
            if k.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}}
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)],
-        capture_output=True, text=True, encoding="utf-8", timeout=30, env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=120, env=env,
     )
     assert result.returncode == 0, result.stderr + result.stdout
     identity = json.loads(result.stdout)
@@ -257,3 +291,85 @@ $identity|ConvertTo-Json -Compress
     assert identity["generation"] == "123:" + identity["process_start_utc"]
     assert identity["model"] == "Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
     assert identity["reason"] == "OWNER_IDENTIFIED"
+
+
+def assert_spawn_follows_empty_port_observation(tmp_path):
+    spawns = effects(tmp_path, "spawn_state.jsonl")
+    empty_reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["pid"] is None]
+    assert len(spawns) == 1 and empty_reads
+    assert spawns[0]["port_pid"] is None and spawns[0]["observed_pid"] is None
+    assert spawns[0]["observed_sequence"] == empty_reads[-1]["sequence"]
+    assert spawns[0]["sequence"] > empty_reads[-1]["sequence"]
+
+
+@pytest.mark.parametrize("mode", ["slow-exit", "unreadable-exit"])
+def test_slow_exit_waits_for_observed_port_release_before_spawn(tmp_path, mode):
+    result, spawns, log = run_launcher(tmp_path, mode)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert [k["pid"] for k in effects(tmp_path, "kills.jsonl")] == [123]
+    reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
+    assert [r["pid"] for r in reads[:3]] == [123, 123, 123]
+    assert len(reads) >= 4 and reads[-1]["pid"] is None
+    assert len(spawns.splitlines()) == 1 and "released after" in log
+    assert_spawn_follows_empty_port_observation(tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["never-exits", "kill-denied"])
+def test_release_deadline_refuses_spawn_and_reports_kill_error(tmp_path, mode):
+    result, spawns, _ = run_launcher(tmp_path, mode)
+    assert result.returncode == 4, result.stderr + result.stdout
+    kills = effects(tmp_path, "kills.jsonl")
+    assert [k["pid"] for k in kills] == [123]
+    assert kills[0]["error_action"] == "Stop"
+    assert not spawns and effects(tmp_path, "spawn_state.jsonl") == []
+    crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
+    assert "release timeout" in crash and "pid=123" in crash and "polls=" in crash
+    elapsed = re.search(r"elapsed=(\d+)s", crash)
+    assert elapsed and int(elapsed.group(1)) >= 60
+    reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
+    assert reads[-1]["at"] - kills[0]["at"] >= 60
+    if mode == "kill-denied":
+        assert "fixture kill denied" in crash
+
+
+@pytest.mark.parametrize("mode,pid,reason", [
+    ("replaced-after-kill", 124, "OWNER_IDENTIFIED"),
+    ("reused-after-kill", 123, "OWNER_IDENTIFIED"),
+    ("invalid-after-kill", None, "PID_INVALID"),
+])
+def test_post_kill_owner_change_refuses_spawn_immediately(tmp_path, mode, pid, reason):
+    result, spawns, _ = run_launcher(tmp_path, mode)
+    assert result.returncode == 4, result.stderr + result.stdout
+    assert [k["pid"] for k in effects(tmp_path, "kills.jsonl")] == [123]
+    assert not spawns and effects(tmp_path, "spawn_state.jsonl") == []
+    reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
+    assert len(reads) == 1
+    crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
+    assert "owner changed after kill" in crash and "no spawn" in crash and reason in crash
+    if pid is not None:
+        assert f"pid={pid}" in crash
+    if mode == "reused-after-kill":
+        assert "generation_before=" in crash and "generation_after=" in crash
+
+
+def test_vanished_owner_after_health_window_spawns_without_kill(tmp_path):
+    result, spawns, log = run_launcher(tmp_path, "vanished-in-window")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert effects(tmp_path, "kills.jsonl") == []
+    assert len(spawns.splitlines()) == 1
+    assert "left port 8082 during recovery window; spawning" in log
+    assert_spawn_follows_empty_port_observation(tmp_path)
+
+
+def test_kill_error_does_not_block_spawn_when_process_already_left(tmp_path):
+    result, spawns, log = run_launcher(tmp_path, "kill-raced-exit")
+    assert result.returncode == 0, result.stderr + result.stdout
+    kills = effects(tmp_path, "kills.jsonl")
+    assert [k["pid"] for k in kills] == [123] and kills[0]["error_action"] == "Stop"
+    assert len(spawns.splitlines()) == 1 and "released after" in log
+    assert_spawn_follows_empty_port_observation(tmp_path)
+
+
+def test_launcher_uses_fixed_60_second_kill_release_fence():
+    source = SOURCE.read_text(encoding="utf-8-sig")
+    assert "$KillReleaseTimeoutSeconds = 60" in source

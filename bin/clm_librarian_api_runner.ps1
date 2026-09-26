@@ -92,22 +92,43 @@ try {
     } while ((Get-Date).ToUniversalTime() -lt $recoveryDeadline)
 
     $currentOwner = Get-PortOwnerProcessIdentity 8082
-    if (-not (Test-ApiOwnerCompatible $currentOwner) -or $currentOwner.generation -cne $owner.generation) {
-      Write-Crash "port 8082 owner changed; no kill pid=$($owner.pid) generation_before=$($owner.generation) generation_after=$($currentOwner.generation) reason=$($currentOwner.reason)"
-      exit 4
+    if ($currentOwner.reason -eq "NO_LISTENER") {
+      Write-Log "api pid=$($owner.pid) left port 8082 during recovery window; spawning"
+    } else {
+      if (-not (Test-ApiOwnerCompatible $currentOwner) -or $currentOwner.generation -cne $owner.generation) {
+        Write-Crash "port 8082 owner changed; no kill pid=$($owner.pid) generation_before=$($owner.generation) generation_after=$($currentOwner.generation) reason=$($currentOwner.reason)"
+        exit 4
+      }
+      Write-Crash "api persistent health failure pid=$($owner.pid) name=$($owner.process_name) start_utc=$($owner.process_start_utc) command_line=$($owner.command_line) probes=$recoveryProbes last_error=$script:LastApiHealthError; killing verified owner"
+      $killError = ""
+      try {
+        Stop-Process -Id $owner.pid -Force -ErrorAction Stop
+      } catch {
+        $killError = $_.Exception.Message
+      }
+      $KillReleaseTimeoutSeconds = 60
+      $releaseStarted = (Get-Date).ToUniversalTime()
+      $releasePolls = 0
+      do {
+        $releaseOwner = Get-PortOwnerProcessIdentity 8082
+        $releasePolls++
+        $releaseElapsedSeconds = [int][math]::Floor(((Get-Date).ToUniversalTime() - $releaseStarted).TotalSeconds)
+        if ($releaseOwner.reason -eq "NO_LISTENER") {
+          Write-Log "port 8082 released after ${releaseElapsedSeconds}s polls=$releasePolls"
+          break
+        }
+        if ($releaseOwner.reason -eq "PID_INVALID" -or $releaseOwner.pid -ne $owner.pid -or
+            ($releaseOwner.generation -cne $owner.generation -and $releaseOwner.reason -ne "OWNER_UNREADABLE")) {
+          Write-Crash "port 8082 owner changed after kill pid=$($releaseOwner.pid) name=$($releaseOwner.process_name) start_utc=$($releaseOwner.process_start_utc) command_line=$($releaseOwner.command_line) generation_before=$($owner.generation) generation_after=$($releaseOwner.generation) reason=$($releaseOwner.reason) kill_error=$killError; no spawn"
+          exit 4
+        }
+        if ($releaseElapsedSeconds -ge $KillReleaseTimeoutSeconds) {
+          Write-Crash "port 8082 release timeout pid=$($owner.pid) reason=$($releaseOwner.reason) elapsed=${releaseElapsedSeconds}s polls=$releasePolls kill_error=$killError; no spawn"
+          exit 4
+        }
+        Start-Sleep -Seconds 1
+      } while ($true)
     }
-    Write-Crash "api persistent health failure pid=$($owner.pid) name=$($owner.process_name) start_utc=$($owner.process_start_utc) command_line=$($owner.command_line) probes=$recoveryProbes last_error=$script:LastApiHealthError; killing verified owner"
-    try {
-      Stop-Process -Id $owner.pid -Force -ErrorAction SilentlyContinue
-      Start-Sleep -Seconds 2
-    } catch {}
-    $recheck = @($null)
-    try { $recheck = @(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction SilentlyContinue) } catch {}
-    if ($recheck.Count -gt 0) {
-      Write-Crash "port 8082 still occupied after killing PID $($owner.pid); exit"
-      exit 4
-    }
-    Write-Log "verified API pid=$($owner.pid) killed; port 8082 freed"
   }
   if (-not (Test-Path -LiteralPath $ScriptPath)) {
     Write-Crash "FATAL missing script: $ScriptPath"
