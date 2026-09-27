@@ -42,21 +42,19 @@ try {
 
   Log 'invoked (HighIL single-flight kill+relaunch)'
 
-  # Restart scope: the librarian API owns :8082; the q_agent staging API owns
-  # :8088 (gateway) / :8090 (health) / :8092 (staging). Killing only the 8082
-  # listener used to leave the old pythonw q_agent process (one PID holds all
-  # three ports) alive, so q_agent code/config changes never got loaded.
-  $restartPorts = @(8082, 8088, 8090, 8092)
+  # Q:S owns only the librarian API. Model and gateway services have independent
+  # lifecycle owners and must survive an API recycle.
+  $restartPorts = @(8082)
 
-  # Kill every current listener on the restart ports. Merge the native API and
-  # netstat fallback, then de-duplicate so one PID is never killed twice.
+  # Kill every current API listener. Merge the native API and netstat fallback,
+  # then de-duplicate so one PID is never killed twice.
   $pids = New-Object System.Collections.Generic.List[int]
   foreach ($port in $restartPorts) {
     Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
       Select-Object -ExpandProperty OwningProcess |
       ForEach-Object { if ($_ -and $_ -ne 0) { $pids.Add([int]$_) } }
   }
-  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':(8082|8088|8090|8092)\s')) {
+  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':8082\s')) {
     $cols = ($line.ToString().Trim() -split '\s+')
     if ($cols.Length -ge 4 -and $cols[3] -eq 'LISTENING') {
       $pidValue = $cols[-1]
@@ -139,20 +137,7 @@ try {
     exit 3
   }
 
-  try {
-    $qHome = Join-Path $Home2 'q_agent'
-    $qPyw  = Join-Path $env:APPDATA 'uv\python\cpython-3.11-windows-x86_64-none\pythonw.exe'
-    if (-not (Test-Path -LiteralPath $qPyw)) { $qPyw = 'pythonw.exe' }
-    $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'
-    $qArgs = '-m q_agent --home "' + $qHome + '" --port 8092'
-    $qProc = Start-Process -FilePath $qPyw -ArgumentList $qArgs -WorkingDirectory $Home2 -WindowStyle Hidden -PassThru
-    Log "q_agent launched detached pid=$($qProc.Id)"
-    $qReady = $false
-    for ($j = 0; $j -lt 40; $j++) { Start-Sleep -Seconds 1; try { $qh = Invoke-RestMethod -Uri 'http://127.0.0.1:8090/health' -TimeoutSec 2; if ($qh -and $qh.ok) { $qReady = $true; break } } catch { } }
-    if ($qReady) { Log 'q_agent :8090 ready' } else { Log 'WARNING q_agent :8090 not ready 40s' }
-  } catch { Log "WARNING q_agent relaunch failed: $($_.Exception.Message)" }
-
-  Log 'runner health ready; releasing single-flight mutex'
+  Log 'runner health ready; model services left untouched; releasing single-flight mutex'
   exit 0
 } catch {
   Log "FATAL task action exception: $($_.Exception.Message)"
