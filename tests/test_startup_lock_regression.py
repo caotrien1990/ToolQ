@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import http.client
+from http.server import BaseHTTPRequestHandler
 import importlib
 import importlib.util
+import socket
 import sqlite3
 import sys
 import threading
@@ -139,7 +142,7 @@ def test_completed_zone_migration_skips_raw_turn_backfill() -> None:
 def test_http_server_backlog_handles_normal_short_bursts() -> None:
     assert API.ToolQHTTPServer.request_queue_size >= 64
     assert API.ToolQHTTPServer.daemon_threads is True
-    assert API.ToolQHTTPServer.allow_reuse_address is True
+    assert API.ToolQHTTPServer.allow_reuse_address is False
 
 
 def _reset_graph_circuit() -> None:  # type: ignore[reportAttributeAccessIssue]
@@ -214,3 +217,97 @@ def test_graph_bridge_success_closes_circuit(monkeypatch) -> None:
     assert GRAPH._post("/api/graph/query", {"query": "ok"}, 0.01) == {"results": []}
     assert GRAPH._CIRCUIT_OPEN_UNTIL == 0.0
     assert GRAPH._PROBE_ACTIVE is False
+
+
+def _assert_duplicate_bind_refused(port):
+    duplicate = None
+    try:
+        try:
+            duplicate = API.ToolQHTTPServer(("127.0.0.1", port), API.Handler)
+        except OSError as exc:
+            assert exc.errno is not None or getattr(exc, "winerror", None) is not None, (
+                f"bind refused without error code: errno={exc.errno}, winerror={getattr(exc, 'winerror', None)}"
+            )
+        else:
+            pytest.fail("duplicate listener bound silently: errno=None, winerror=None")
+    finally:
+        if duplicate is not None:
+            duplicate.server_close()
+
+
+def test_http_server_rejects_another_server_on_its_port():
+    server = API.ToolQHTTPServer(("127.0.0.1", 0), API.Handler)
+    try:
+        _assert_duplicate_bind_refused(server.server_port)
+    finally:
+        server.server_close()
+
+
+def test_http_server_rejects_port_owned_by_legacy_reuse_listener():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        _assert_duplicate_bind_refused(listener.getsockname()[1])
+    finally:
+        listener.close()
+
+
+def test_http_server_socket_does_not_enable_reuse_address():
+    server = API.ToolQHTTPServer(("127.0.0.1", 0), API.Handler)
+    try:
+        assert server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 0
+    finally:
+        server.server_close()
+
+
+def test_http_server_rebinds_immediately_after_serving_and_closing():
+    class MinimalHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            body = b"ready"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            if self.headers.get("Connection", "").lower() == "close":
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = API.ToolQHTTPServer(("127.0.0.1", 0), MinimalHandler)
+    port = server.server_port
+    worker = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    replacement = None
+    started = False
+    try:
+        worker.start()
+        started = True
+        for index in range(3):
+            headers = {"Connection": "close"} if index == 0 else {}
+            connection.request("GET", "/", headers=headers)
+            response = connection.getresponse()
+            assert response.status == 200 and response.read() == b"ready"
+            if index == 0:
+                assert response.getheader("Connection") == "close"
+        connection.close()
+        server.shutdown()
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+        server.server_close()
+        # The first bind must work even after the server actively closed a connection.
+        replacement = API.ToolQHTTPServer(("127.0.0.1", port), MinimalHandler)
+        assert replacement.server_port == port
+    finally:
+        connection.close()
+        if started and worker.is_alive():
+            server.shutdown()
+            worker.join(timeout=30)
+        server.server_close()
+        if replacement is not None:
+            replacement.server_close()

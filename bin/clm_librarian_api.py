@@ -3296,7 +3296,9 @@ class ToolQHTTPServer(ThreadingHTTPServer):
     # before worker threads can accept them.
     request_queue_size = 128
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows SO_REUSEADDR permits a second listener to bind the same port silently.
+    # HTTPServer enables reuse by default, so explicitly disable it here.
+    allow_reuse_address = False
 
 
 def main() -> int:
