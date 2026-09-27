@@ -2796,7 +2796,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_ops_diagnose({}))
                 return
             self._send(404, {"ok": False, "error": "not_found"})
-            self._send(404, {"ok": False, "error": "not_found"})
+            return
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
             self.close_connection = True
             self._log_client_disconnect(exc)
