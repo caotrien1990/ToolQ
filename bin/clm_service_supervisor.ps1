@@ -508,7 +508,8 @@ foreach ($gwPort in 8088, 8090) {
       continue
     }
 
-    $pidBefore = Get-PortOwnerPid $gwPort
+    $ownerBefore = Get-PortOwnerIdentity $gwPort
+    $pidBefore = if ($ownerBefore.reason -eq "NO_LISTENER") { "none" } elseif ($null -ne $ownerBefore.pid) { [string]$ownerBefore.pid } else { [string]$ownerBefore.reason }
     if (-not $loadingRecovery) {
       if ($state.cooldown_until_utc) {
         try {
@@ -522,14 +523,13 @@ foreach ($gwPort in 8088, 8090) {
         Write-Sup ("DOWN :{0} legacy restart backoff active" -f $gwPort)
         continue
       }
-      $ownerBefore = Get-PortOwnerIdentity $gwPort
-      if ($pidBefore -ne "none" -and -not (Test-QwenOwnerCompatible $ownerBefore)) {
+      if ($ownerBefore.reason -ne "NO_LISTENER" -and -not (Test-QwenOwnerCompatible $ownerBefore)) {
         $state.state = if ($ownerBefore.known) { "foreign" } else { "unknown" }
         Write-TransitionOnly $gwPort $state ("owner_refused|{0}|{1}" -f $ownerBefore.pid, $ownerBefore.reason) ("DOWN :{0} owner REFUSED pid={1} name={2} reason={3}" -f $gwPort, $ownerBefore.pid, $ownerBefore.process_name, $ownerBefore.reason)
         [void](Save-SupervisorState $gwPort $state)
         continue
       }
-      if ($pidBefore -ne "none") {
+      if ($ownerBefore.reason -ne "NO_LISTENER") {
         if ([string]$state.generation -ne [string]$ownerBefore.generation) {
           $state = Reset-LoadingGeneration $gwPort $ownerBefore $nowUtc $state
         } elseif ([bool]$state.recovery_attempted) {
@@ -544,7 +544,7 @@ foreach ($gwPort in 8088, 8090) {
       }
       $state.cooldown_until_utc = $nowUtc.AddSeconds($RestartBackoffSec).ToString("o")
       $state.state = "recovering"; $state.pending = $true
-      $state.pid_before = if ($pidBefore -eq "none") { $null } else { [int]$pidBefore }
+      $state.pid_before = $ownerBefore.pid
       $state.generation_before = if ($expectedIdentity) { $expectedIdentity.generation } else { "" }
       Write-TransitionOnly $gwPort $state ("down_recover|{0}" -f $state.generation_before) ("DOWN :{0} -> recovery pid_before={1} generation={2}" -f $gwPort, $pidBefore, $state.generation_before)
       if (-not (Save-SupervisorState $gwPort $state)) { continue }

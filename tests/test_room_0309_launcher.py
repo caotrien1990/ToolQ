@@ -2,12 +2,14 @@
 import json
 import os
 import re
+import socket
 from pathlib import Path
 import subprocess
 
 import pytest
 
 SOURCE = Path(__file__).resolve().parents[1] / "bin/clm_librarian_api_runner.ps1"
+QUERY_FAILURE_MODES = {"query-initial", "query-recheck", "query-after-kill", "query-never-clears"}
 
 
 def run_launcher(tmp_path, mode):
@@ -17,7 +19,7 @@ def run_launcher(tmp_path, mode):
     runner.write_text(SOURCE.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
     identity = SOURCE.with_name("clm_port_identity.ps1")
     if identity.exists():
-        (tmp_path / "bin/clm_port_identity.ps1").write_bytes(identity.read_bytes())
+        (tmp_path / "bin/clm_port_identity.ps1").write_text(identity.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
     source = str(runner).replace("'", "''")
     root = str(tmp_path).replace("'", "''")
     script = r"""
@@ -26,7 +28,7 @@ $env:CLAUDE_MEM_HOME='ROOT'
 $script:started=$false;$script:killed=$false
 $script:probes=0;$script:identityReads=0;$script:seconds=0.0
 function Get-Command { [pscustomobject]@{Source='fake-python.exe'} }
-$script:releaseReads=0;$script:eventIndex=0
+$script:releaseReads=0;$script:eventIndex=0;$script:portReads=0
 $script:lastPortPid=$null;$script:lastPortRead=0
 function Get-FixturePortPid {
  if ('MODE' -in @('ready','unready','exited')) {return $null}
@@ -34,22 +36,35 @@ function Get-FixturePortPid {
   if ('MODE' -in @('slow-exit','unreadable-exit')) {
    if ($script:releaseReads -le 3) {return 123}; return $null
   }
-  if ('MODE' -in @('never-exits','kill-denied','reused-after-kill')) {return 123}
+  if ('MODE' -in @('never-exits','kill-denied','reused-after-kill','query-never-clears')) {return 123}
+  if ('MODE' -eq 'query-after-kill' -and $script:releaseReads -le 2) {return 123}
   if ('MODE' -eq 'replaced-after-kill') {return 124}
   if ('MODE' -eq 'invalid-after-kill') {return 'invalid-pid'}
   return $null
  }
  if ('MODE' -eq 'vanished-in-window' -and $script:identityReads -gt 0) {return $null}
  if ('MODE' -eq 'pid-changed' -and $script:identityReads -gt 0) {return 124}
+ if ('MODE' -eq 'invalid-recheck' -and $script:identityReads -gt 0) {return 'invalid-pid'}
  return 123
 }
 function Get-NetTCPConnection {
+ $script:portReads++
+ if ($script:portReads -gt 200) {
+  [IO.File]::WriteAllText((Join-Path $env:CLAUDE_MEM_HOME 'port_read_budget_exhausted.txt'),'port_read_budget_exhausted')
+  [Environment]::Exit(97)
+ }
  if ($script:killed) {$script:releaseReads++}
  $owner=Get-FixturePortPid
+ $queryFailed=('MODE' -eq 'query-initial' -and $script:portReads -eq 1) -or
+              ('MODE' -eq 'query-recheck' -and $script:portReads -eq 2) -or
+              ('MODE' -eq 'query-after-kill' -and $script:killed -and $script:releaseReads -le 2) -or
+              ('MODE' -eq 'query-never-clears' -and $script:killed)
  $script:eventIndex++;$script:lastPortRead=$script:eventIndex;$script:lastPortPid=$owner
- $entry=[ordered]@{pid=$owner;at=$script:seconds;after_kill=$script:killed;sequence=$script:eventIndex}
+ $entry=[ordered]@{pid=$owner;at=$script:seconds;after_kill=$script:killed;sequence=$script:eventIndex;query_failed=$queryFailed}
  [IO.File]::AppendAllText((Join-Path $env:CLAUDE_MEM_HOME 'port_reads.jsonl'),(($entry|ConvertTo-Json -Compress)+[char]10))
- if ($null -ne $owner) {[pscustomobject]@{OwningProcess=$owner}}
+ if ($queryFailed) {throw 'fixture port query failure'}
+ if ($null -ne $owner) {[pscustomobject]@{LocalPort=8082;OwningProcess=$owner}}
+ [pscustomobject]@{LocalPort=135;OwningProcess=999}
 }
 function Get-CimInstance {
  param($ClassName,$Filter,$ErrorAction)
@@ -130,8 +145,16 @@ exit $LASTEXITCODE
     )
     spawns = tmp_path / "spawns.txt"
     log = tmp_path / "logs/librarian-api-service.log"
-    return result, spawns.read_text() if spawns.exists() else "", log.read_text(encoding="utf-8-sig") if log.exists() else ""
-
+    log_text = log.read_text(encoding="utf-8-sig") if log.exists() else ""
+    crash = tmp_path / "logs/librarian-api-crash.log"
+    crash_text = crash.read_text(encoding="utf-8-sig") if crash.exists() else ""
+    assert not (tmp_path / "port_read_budget_exhausted.txt").exists(), "port_read_budget_exhausted"
+    if mode not in QUERY_FAILURE_MODES:
+        assert "query failed" not in log_text + crash_text
+        assert "PORT_QUERY_FAILED" not in log_text + crash_text
+    reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
+    assert all(0 <= second["at"] - first["at"] <= 2 for first, second in zip(reads, reads[1:]))
+    return result, spawns.read_text() if spawns.exists() else "", log_text
 
 def effects(tmp_path, name):
     path = tmp_path / name
@@ -271,7 +294,7 @@ if($errors.Count){throw ($errors|Out-String)}
 $wrapper=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-PortOwnerIdentity'},$true)[0]
 Invoke-Expression $wrapper.Extent.Text
 $ExpectedQwenModel='Qwen3.6-35B-A3B-MXFP4_MOE.gguf'
-function Get-NetTCPConnection { [pscustomobject]@{OwningProcess=123} }
+function Get-NetTCPConnection { [pscustomobject]@{LocalPort=8088;OwningProcess=123} }
 function Get-CimInstance { [pscustomobject]@{Name='llama-server.exe';CreationDate=[datetime]::Parse('2026-09-06T00:00:00Z');CommandLine=('llama-server.exe -m "'+$ExpectedQwenModel.ToUpperInvariant()+'"')} }
 $identity=Get-PortOwnerIdentity 8088
 $identity|ConvertTo-Json -Compress
@@ -295,7 +318,7 @@ $identity|ConvertTo-Json -Compress
 
 def assert_spawn_follows_empty_port_observation(tmp_path):
     spawns = effects(tmp_path, "spawn_state.jsonl")
-    empty_reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["pid"] is None]
+    empty_reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["pid"] is None and not r["query_failed"]]
     assert len(spawns) == 1 and empty_reads
     assert spawns[0]["port_pid"] is None and spawns[0]["observed_pid"] is None
     assert spawns[0]["observed_sequence"] == empty_reads[-1]["sequence"]
@@ -325,9 +348,9 @@ def test_release_deadline_refuses_spawn_and_reports_kill_error(tmp_path, mode):
     crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
     assert "release timeout" in crash and "pid=123" in crash and "polls=" in crash
     elapsed = re.search(r"elapsed=(\d+)s", crash)
-    assert elapsed and int(elapsed.group(1)) >= 60
+    assert elapsed and 60 <= int(elapsed.group(1)) <= 62
     reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
-    assert reads[-1]["at"] - kills[0]["at"] >= 60
+    assert 60 <= reads[-1]["at"] - kills[0]["at"] <= 62
     if mode == "kill-denied":
         assert "fixture kill denied" in crash
 
@@ -373,3 +396,101 @@ def test_kill_error_does_not_block_spawn_when_process_already_left(tmp_path):
 def test_launcher_uses_fixed_60_second_kill_release_fence():
     source = SOURCE.read_text(encoding="utf-8-sig")
     assert "$KillReleaseTimeoutSeconds = 60" in source
+
+@pytest.mark.parametrize("mode", ["query-initial", "query-recheck"])
+def test_query_failure_before_kill_refuses_launch(tmp_path, mode):
+    result, spawns, _ = run_launcher(tmp_path, mode)
+    assert result.returncode == 4, result.stderr + result.stdout
+    assert effects(tmp_path, "kills.jsonl") == [] and not spawns
+    crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
+    assert "port 8082 query failed; no kill, no spawn" in crash
+
+
+def test_query_failure_after_kill_waits_for_successful_empty_observation(tmp_path):
+    result, spawns, log = run_launcher(tmp_path, "query-after-kill")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert [k["pid"] for k in effects(tmp_path, "kills.jsonl")] == [123]
+    reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
+    assert [r["query_failed"] for r in reads] == [True, True, False]
+    assert [r["pid"] for r in reads] == [123, 123, None]
+    assert len(spawns.splitlines()) == 1 and "released after" in log
+    assert_spawn_follows_empty_port_observation(tmp_path)
+
+
+def test_query_failure_after_kill_expires_without_spawn(tmp_path):
+    result, spawns, _ = run_launcher(tmp_path, "query-never-clears")
+    assert result.returncode == 4, result.stderr + result.stdout
+    kills = effects(tmp_path, "kills.jsonl")
+    assert [k["pid"] for k in kills] == [123] and not spawns
+    reads = [r for r in effects(tmp_path, "port_reads.jsonl") if r["after_kill"]]
+    assert reads and all(r["query_failed"] for r in reads)
+    assert 60 <= reads[-1]["at"] - kills[0]["at"] <= 62
+    crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
+    assert "release timeout" in crash and "reason=PORT_QUERY_FAILED" in crash
+    elapsed = re.search(r"elapsed=(\d+)s", crash)
+    assert elapsed and 60 <= int(elapsed.group(1)) <= 62
+
+
+def test_invalid_pid_at_recheck_is_not_an_empty_port(tmp_path):
+    result, spawns, _ = run_launcher(tmp_path, "invalid-recheck")
+    assert result.returncode == 4, result.stderr + result.stdout
+    assert effects(tmp_path, "kills.jsonl") == [] and not spawns
+    crash = (tmp_path / "logs/librarian-api-crash.log").read_text(encoding="utf-8-sig")
+    assert "reason=PID_INVALID" in crash and "no kill" in crash
+
+
+def run_identity_probe(tmp_path, body):
+    helper = tmp_path / "identity_probe_helper.ps1"
+    helper.write_text(SOURCE.with_name("clm_port_identity.ps1").read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
+    script = tmp_path / "identity_probe.ps1"
+    script.write_text("$ErrorActionPreference='Stop'\n. '" + str(helper).replace("'", "''") + "'\n" + body, encoding="utf-8-sig")
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"}}
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        capture_output=True, text=True, encoding="utf-8", timeout=120, env=env,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.parametrize("mode,raw,reason", [
+    ("exception", "query_failed", "PORT_QUERY_FAILED"),
+    ("nonterminating-error", "query_failed", "PORT_QUERY_FAILED"),
+    ("empty", "none", "NO_LISTENER"),
+    ("other-port", "none", "NO_LISTENER"),
+])
+def test_port_query_contract_preserves_unknown_and_filters_other_ports(tmp_path, mode, raw, reason):
+    data = run_identity_probe(tmp_path, r"""
+function Get-NetTCPConnection {
+ [CmdletBinding()] param($State,$LocalPort)
+ if ('MODE' -eq 'exception') {throw 'fixture query exception'}
+ if ('MODE' -eq 'nonterminating-error') {Write-Error 'fixture query error';return}
+ if ('MODE' -eq 'other-port') {[pscustomobject]@{LocalPort=135;OwningProcess=999}}
+}
+[pscustomobject]@{raw=(Get-PortOwnerPid 8082);identity=(Get-PortOwnerProcessIdentity 8082)}|ConvertTo-Json -Compress -Depth 4
+""".replace("MODE", mode))
+    assert data["raw"] == raw
+    identity = data["identity"]
+    assert set(identity) == {"known", "pid", "process_name", "process_start_utc", "command_line", "model", "generation", "reason"}
+    assert identity["reason"] == reason
+    assert identity["known"] is False and identity["pid"] is None
+
+
+def test_real_helper_distinguishes_bound_socket_from_listener(tmp_path):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        body = ("[pscustomobject]@{raw=(Get-PortOwnerPid PORT);identity=(Get-PortOwnerProcessIdentity PORT)}"
+                "|ConvertTo-Json -Compress -Depth 4").replace("PORT", str(port))
+        bound = run_identity_probe(tmp_path, body)
+        assert bound["raw"] == "none" and bound["identity"]["reason"] == "NO_LISTENER"
+        listener.listen()
+        listening = run_identity_probe(tmp_path, body)
+        assert listening["raw"] == str(os.getpid())
+        assert listening["identity"]["pid"] == os.getpid()
+        assert listening["identity"]["reason"] == "OWNER_IDENTIFIED"
+    finally:
+        listener.close()

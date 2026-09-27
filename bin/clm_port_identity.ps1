@@ -2,11 +2,11 @@
 # Code consumers may add their own compatibility policy; capture stays shared.
 function Get-PortOwnerPid([int]$Port) {
   try {
-    $c = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-         Select-Object -First 1
-    if ($c) { return [string]$c.OwningProcess }
-  } catch { }
-  return "none"
+    # No system listeners can make the cmdlet throw NotFound; fail closed deliberately.
+    $rows = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object { $_.LocalPort -eq $Port })
+    if ($rows.Count -eq 0) { return "none" }
+    return [string]$rows[0].OwningProcess
+  } catch { return "query_failed" }
 }
 
 function Get-PortOwnerProcessIdentity([int]$Port) {
@@ -16,6 +16,9 @@ function Get-PortOwnerProcessIdentity([int]$Port) {
     command_line = ""; model = ""; generation = ""; reason = "NO_LISTENER"
   }
   if ($pidText -eq "none") { return [pscustomobject]$result }
+  if ($pidText -eq "query_failed") {
+    $result.reason = "PORT_QUERY_FAILED"; return [pscustomobject]$result
+  }
   $pidValue = 0
   if (-not [int]::TryParse($pidText, [ref]$pidValue)) {
     $result.reason = "PID_INVALID"; return [pscustomobject]$result

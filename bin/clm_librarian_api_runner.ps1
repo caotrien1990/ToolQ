@@ -72,6 +72,10 @@ try {
     exit 0
   }
   $owner = Get-PortOwnerProcessIdentity 8082
+  if ($owner.reason -eq "PORT_QUERY_FAILED") {
+    Write-Crash "port 8082 query failed; no kill, no spawn"
+    exit 4
+  }
   if ($owner.reason -ne "NO_LISTENER") {
     if (-not (Test-ApiOwnerCompatible $owner)) {
       Write-Crash "port 8082 owner refused pid=$($owner.pid) name=$($owner.process_name) start_utc=$($owner.process_start_utc) command_line=$($owner.command_line) reason=$($owner.reason); not matching ToolQ API"
@@ -92,6 +96,10 @@ try {
     } while ((Get-Date).ToUniversalTime() -lt $recoveryDeadline)
 
     $currentOwner = Get-PortOwnerProcessIdentity 8082
+    if ($currentOwner.reason -eq "PORT_QUERY_FAILED") {
+      Write-Crash "port 8082 query failed; no kill, no spawn"
+      exit 4
+    }
     if ($currentOwner.reason -eq "NO_LISTENER") {
       Write-Log "api pid=$($owner.pid) left port 8082 during recovery window; spawning"
     } else {
@@ -117,8 +125,9 @@ try {
           Write-Log "port 8082 released after ${releaseElapsedSeconds}s polls=$releasePolls"
           break
         }
-        if ($releaseOwner.reason -eq "PID_INVALID" -or $releaseOwner.pid -ne $owner.pid -or
-            ($releaseOwner.generation -cne $owner.generation -and $releaseOwner.reason -ne "OWNER_UNREADABLE")) {
+        if ($releaseOwner.reason -ne "PORT_QUERY_FAILED" -and
+            ($releaseOwner.reason -eq "PID_INVALID" -or $releaseOwner.pid -ne $owner.pid -or
+             ($releaseOwner.generation -cne $owner.generation -and $releaseOwner.reason -ne "OWNER_UNREADABLE"))) {
           Write-Crash "port 8082 owner changed after kill pid=$($releaseOwner.pid) name=$($releaseOwner.process_name) start_utc=$($releaseOwner.process_start_utc) command_line=$($releaseOwner.command_line) generation_before=$($owner.generation) generation_after=$($releaseOwner.generation) reason=$($releaseOwner.reason) kill_error=$killError; no spawn"
           exit 4
         }
