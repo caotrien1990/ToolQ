@@ -24,31 +24,53 @@ param(
 # Reading the pre-restart pid from a file instead of a cmd variable: capturing it with
 # `for /f "usebackq" (\`powershell ...\`)` silently produced 0, because the FOR parser
 # mangles the pipe inside the backticked command. A file has no such quoting hazard.
-if ($OldPid -le 0 -and $OldPidFile -and (Test-Path -LiteralPath $OldPidFile)) {
-  try { $OldPid = [int](Get-Content -LiteralPath $OldPidFile -TotalCount 1).Trim() } catch { $OldPid = 0 }
+# The file holds "none", a pid, or "query_failed" (Q_S.bat via clm_port_identity.ps1).
+# Anything else - including a missing file and the legacy "0", which the old writer
+# also produced when its query failed - means the pre-restart owner is UNKNOWN.
+$OldPidUnknown = $false
+$OldPidWrittenUtc = $null
+if ($OldPid -le 0 -and $OldPidFile) {
+    $text = ""
+    try {
+        $OldPidWrittenUtc = (Get-Item -LiteralPath $OldPidFile -ErrorAction Stop).LastWriteTimeUtc
+        $text = [string](Get-Content -LiteralPath $OldPidFile -TotalCount 1 -ErrorAction Stop)
+    } catch { $text = "" }
+    $text = $text.Trim()
+    $parsed = 0
+    if ($text -eq "none") { $OldPid = 0 }
+    elseif ([int]::TryParse($text, [ref]$parsed) -and $parsed -gt 0) { $OldPid = $parsed }
+    else { $OldPidUnknown = $true }
 }
 
 $Url = "http://127.0.0.1:$Port/health"
 
-function Get-PortOwner {
-  param([int]$P)
-  try {
-    $conn = Get-NetTCPConnection -LocalPort $P -State Listen -ErrorAction Stop | Select-Object -First 1
-    if ($conn) { return [int]$conn.OwningProcess }
-  } catch {}
-  return 0
+. (Join-Path $PSScriptRoot 'clm_port_identity.ps1')
+
+function Test-OwnerStartedAfter([int]$P, [int]$ExpectedPid, $SinceUtc) {
+    if ($null -eq $SinceUtc) { return $false }
+    $identity = Get-PortOwnerProcessIdentity $P
+    if (-not $identity.known -or [int]$identity.pid -ne $ExpectedPid -or -not $identity.process_start_utc) { return $false }
+    $started = [datetime]::Parse($identity.process_start_utc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+    return ($started.ToUniversalTime() -gt $SinceUtc)
 }
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 $lastReason = "no attempt yet"
 
 while ((Get-Date) -lt $deadline) {
-  $ownerPid = Get-PortOwner -P $Port
-  if ($ownerPid -eq 0) {
+  $ownerText = Get-PortOwnerPid $Port
+  $ownerPid = 0
+  if ($ownerText -eq "query_failed") {
+    $lastReason = "PORT_QUERY_FAILED: owner of :$Port unknown"
+  }
+  elseif ($ownerText -eq "none" -or -not [int]::TryParse($ownerText, [ref]$ownerPid) -or $ownerPid -le 0) {
     $lastReason = "nothing is listening on :$Port yet"
   }
   elseif ($OldPid -gt 0 -and $ownerPid -eq $OldPid) {
     $lastReason = "pre-restart pid $OldPid still owns :$Port"
+  }
+  elseif ($OldPidUnknown -and -not (Test-OwnerStartedAfter $Port $ownerPid $OldPidWrittenUtc)) {
+    $lastReason = "pre-restart owner unknown and pid $ownerPid not proven newer than the restart"
   }
   else {
     try {
@@ -64,7 +86,8 @@ while ((Get-Date) -lt $deadline) {
         try { $started = (Get-Process -Id $ownerPid -ErrorAction Stop).StartTime.ToString("HH:mm:ss") } catch {}
         $sha = "$($h.runtime_source_sha256)"
         if ($sha.Length -ge 12) { $sha = $sha.Substring(0, 12) }
-        Write-Host "[Q:S][OK] API :$Port healthy - pid=$ownerPid (was $OldPid) started=$started sha=$sha"
+        $was = if ($OldPidUnknown) { "unknown" } else { "$OldPid" }
+        Write-Host "[Q:S][OK] API :$Port healthy - pid=$ownerPid (was $was) started=$started sha=$sha"
         exit 0
       }
     } catch {

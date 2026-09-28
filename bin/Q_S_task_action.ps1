@@ -1,6 +1,7 @@
 # Q:S HighIL task action. Runs through Task Scheduler at RunLevel=Highest.
 # A named mutex keeps overlapping restart requests from killing a runner that is
 # still starting. The mutex remains held until /health succeeds or times out.
+# Exit codes: 0 ok / duplicate / stop-once, 2 runner missing, 3 health timeout, 4 port still owned after kill, 5 exception, 6 port query failed before kill, 7 port release never proven after kill.
 $ErrorActionPreference = 'Stop'
 
 $Home2  = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
@@ -41,27 +42,23 @@ try {
   }
 
   Log 'invoked (HighIL single-flight kill+relaunch)'
+  . (Join-Path $PSScriptRoot 'clm_port_identity.ps1')
 
   # Q:S owns only the librarian API. Model and gateway services have independent
   # lifecycle owners and must survive an API recycle.
   $restartPorts = @(8082)
 
-  # Kill every current API listener. Merge the native API and netstat fallback,
-  # then de-duplicate so one PID is never killed twice.
+  # Kill the current API listener. The shared helper tells "none" from a failed
+  # query: a failed query is UNKNOWN, never an empty port, so it can neither skip
+  # the kill nor launch a second API next to a live one.
   $pids = New-Object System.Collections.Generic.List[int]
   foreach ($port in $restartPorts) {
-    Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
-      Select-Object -ExpandProperty OwningProcess |
-      ForEach-Object { if ($_ -and $_ -ne 0) { $pids.Add([int]$_) } }
-  }
-  foreach ($line in @(netstat -ano 2>$null | Select-String -Pattern ':8082\s')) {
-    $cols = ($line.ToString().Trim() -split '\s+')
-    if ($cols.Length -ge 4 -and $cols[3] -eq 'LISTENING') {
-      $pidValue = $cols[-1]
-      if ($pidValue -match '^\d+$' -and [int]$pidValue -ne 0) {
-        $pids.Add([int]$pidValue)
-      }
+    $ownerText = Get-PortOwnerPid $port
+    if ($ownerText -eq 'query_failed') {
+      Log "FATAL PORT_QUERY_FAILED before kill on :$port; nothing killed, nothing launched"
+      exit 6
     }
+    if ($ownerText -ne 'none' -and [int]$ownerText -ne 0) { $pids.Add([int]$ownerText) }
   }
 
   $owners = $pids | Sort-Object -Unique
@@ -76,26 +73,34 @@ try {
   }
   # Race-fix (2026-08-19): server 35B dang generate co the cham release port sau kill.
   # Poll + re-kill nhieu vong thay vi kill 1 lan roi FATAL ngay (loi cu: sleep 600ms).
+  # A failed query never counts as a released port: only a real "none" ends the wait.
   $leftover = @()
+  $released = $false
   for ($attempt = 1; $attempt -le 15; $attempt++) {
     Start-Sleep -Milliseconds 800
     $remaining = New-Object System.Collections.Generic.List[int]
+    $queryFailed = $false
     foreach ($port in $restartPorts) {
-      Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty OwningProcess |
-        ForEach-Object { if ($_ -and $_ -ne 0) { $remaining.Add([int]$_) } }
+      $ownerText = Get-PortOwnerPid $port
+      if ($ownerText -eq 'query_failed') { $queryFailed = $true }
+      elseif ($ownerText -ne 'none' -and [int]$ownerText -ne 0) { $remaining.Add([int]$ownerText) }
     }
     $leftover = @($remaining | Sort-Object -Unique)
-    if ($leftover.Count -eq 0) { break }
+    if ($queryFailed) { Log "port query failed after kill (attempt $attempt); release not proven, polling again" }
+    elseif ($leftover.Count -eq 0) { $released = $true; break }
     # con listener -> kill lai (force) roi cho vong sau
     foreach ($ownerPid in $leftover) {
       try { Stop-Process -Id $ownerPid -Force -ErrorAction Stop; Log "re-killed PID $ownerPid (attempt $attempt)" }
       catch { Log "re-kill PID $ownerPid failed (attempt $attempt): $($_.Exception.Message)" }
     }
   }
-  if ($leftover.Count -gt 0) {
-    Log "FATAL restart ports still owned after 15 retries: $($leftover -join ', ')"
-    exit 4
+  if (-not $released) {
+    if ($leftover.Count -gt 0) {
+      Log "FATAL restart ports still owned after 15 retries: $($leftover -join ', ')"
+      exit 4
+    }
+    Log 'FATAL PORT_QUERY_FAILED after kill: release never proven by a real empty query; not launching'
+    exit 7
   }
 
   $stopOnce = Join-Path $Home2 'qsleep\ledger\q_s_stop_once.flag'

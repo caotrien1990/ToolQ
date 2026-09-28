@@ -37,7 +37,7 @@ REM FixQ-2607 P1-4: remember who owns :8082 BEFORE the restart is triggered, so 
 REM health gate can tell a genuinely new process from the outgoing one still replying.
 REM Written to a file, not captured through `for /f`: the FOR parser mangles the pipe
 REM inside a backticked command and the capture silently yielded 0.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$c=0; try{$c=(Get-NetTCPConnection -LocalPort 8082 -State Listen -ErrorAction Stop | Select-Object -First 1).OwningProcess}catch{}; if(-not $c){$c=0}; Set-Content -LiteralPath '%Q_HOME%\logs\q_s_oldpid.txt' -Value $c -Encoding ascii"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$v='query_failed'; try{. '%Q_HOME%\bin\clm_port_identity.ps1'; $v=[string](Get-PortOwnerPid 8082)}catch{$v='query_failed'}; Set-Content -LiteralPath '%Q_HOME%\logs\q_s_oldpid.txt' -Value $v -Encoding ascii"
 
 REM Preserve prior crash tmp logs before the runner rotates/removes them.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ld='%Q_HOME%\logs'; $ts=Get-Date -Format 'yyyyMMdd-HHmmss'; foreach($n in 'stdout','stderr'){$src=Join-Path $ld ('librarian-api-service.'+$n+'.tmp.log'); $dst=Join-Path $ld ('librarian-api-service.'+$n+'.'+$ts+'.log'); if(Test-Path -LiteralPath $src){try{Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; Write-Output ('[Q:S] preserved '+$n+' -> '+$dst)}catch{Write-Output ('[Q:S] preserve FAILED '+$n+': '+$_.Exception.Message)}}else{Write-Output ('[Q:S] no prior '+$n+' tmp log (missing)')}}" >> "%Q_LOG%" 2>&1

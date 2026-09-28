@@ -9,6 +9,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 POWERSHELL = "powershell.exe"
 
@@ -104,6 +106,7 @@ function Invoke-RestMethod {
     @{ok=$true}
 }
 . __TARGET__
+exit $LASTEXITCODE
 """
     script = (script.replace("__EFFECTS__", _ps(effects))
               .replace("__ERROR_CALLS__", ",".join(map(str, query_errors)))
@@ -126,3 +129,163 @@ def test_task_action_kills_only_the_api_owner(tmp_path):
     assert len(starts) == 1
     assert starts[0]["file"] == "powershell.exe"
     assert "clm_librarian_api_runner.ps1" in starts[0]["args"]
+
+
+def test_pre_kill_query_failure_kills_and_launches_nothing(tmp_path):
+    run = _task_action(tmp_path, query_errors=(1,))
+    assert run.result.returncode == 6, run.result.stderr + run.log
+    assert not [e for e in run.events if e["kind"] in ("kill", "start")]
+    assert "PORT_QUERY_FAILED" in run.log
+
+
+def test_post_kill_query_failure_never_counts_as_released(tmp_path):
+    run = _task_action(tmp_path, fail_after=1)
+    assert run.result.returncode == 7, run.result.stderr + run.log
+    assert [e["id"] for e in run.events if e["kind"] == "kill"] == [1111]
+    assert not [e for e in run.events if e["kind"] == "start"]
+    assert len([e for e in run.events if e["kind"] == "sleep"]) == 15
+    assert "PORT_QUERY_FAILED" in run.log
+
+
+def test_post_kill_waits_for_a_real_empty_query(tmp_path):
+    run = _task_action(tmp_path, query_errors=(2, 3))
+    assert run.result.returncode == 0, run.result.stderr + run.log
+    starts = [i for i, e in enumerate(run.events) if e["kind"] == "start"]
+    assert len(starts) == 1
+    assert sum(e["kind"] == "sleep" for e in run.events[:starts[0]]) >= 3
+    assert [e["number"] for e in run.events[:starts[0]] if e["kind"] == "query"] == [1, 2, 3, 4]
+
+
+def test_port_still_owned_after_kill_exits_4(tmp_path):
+    run = _task_action(tmp_path, sticky=True)
+    assert run.result.returncode == 4, run.result.stderr + run.log
+    assert not [e for e in run.events if e["kind"] == "start"]
+
+
+def _health_gate(tmp_path, old_text, *, owner=5555, newer=False, query_failed=False):
+    from datetime import datetime, timezone
+
+    _copy_helper(tmp_path)
+    target = tmp_path / "bin" / "Q_S_health_gate.ps1"
+    shutil.copy2(ROOT / "bin" / "Q_S_health_gate.ps1", target)
+    old_file = tmp_path / "q_s_oldpid.txt"
+    if old_text is not None:
+        old_file.write_text(old_text, encoding="ascii")
+        stamp = datetime(2026, 9, 28, 12, tzinfo=timezone.utc).timestamp()
+        os.utime(old_file, (stamp, stamp))
+    effects = tmp_path / "health.jsonl"
+    created = "2026-09-28T13:00:00Z" if newer else "2026-09-28T11:00:00Z"
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$script:seconds = 0
+$script:effects = __EFFECTS__
+$script:created = [datetime]::Parse('__CREATED__', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+if ($script:created.Kind -ne [DateTimeKind]::Utc) { throw 'fixture CreationDate must be UTC' }
+function Get-Date {
+    param($Format)
+    $d = [datetime]::Parse('2026-09-28T12:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).AddSeconds($script:seconds)
+    if ($Format) { return $d.ToString($Format) }
+    return $d
+}
+function Start-Sleep {
+    param($Seconds=0, $Milliseconds=0)
+    $script:seconds += $Seconds + $Milliseconds / 1000.0
+    if ($script:seconds -gt 10) { throw 'fixture virtual clock exhausted' }
+}
+function Get-NetTCPConnection {
+    param($LocalPort, $State, $ErrorAction)
+    if (__QUERY_FAILED__) { throw 'fixture query failed' }
+    [pscustomobject]@{LocalPort=8082; OwningProcess=__OWNER__}
+}
+function Get-CimInstance {
+    param($ClassName, $Filter, $ErrorAction)
+    [pscustomobject]@{Name='python.exe'; CommandLine='python.exe inert_api.py'; CreationDate=$script:created}
+}
+function Get-Process {
+    param($Id, $ErrorAction)
+    [pscustomobject]@{StartTime=$script:created}
+}
+function Invoke-RestMethod {
+    param($Uri, $TimeoutSec)
+    [IO.File]::AppendAllText($script:effects, '{"kind":"health"}' + [Environment]::NewLine)
+    @{ok=$true}
+}
+. __TARGET__ -OldPidFile __OLD_FILE__ -Port 8082 -TimeoutSeconds 5
+exit $LASTEXITCODE
+"""
+    script = (script.replace("__EFFECTS__", _ps(effects))
+              .replace("__CREATED__", created)
+              .replace("__QUERY_FAILED__", "$true" if query_failed else "$false")
+              .replace("__OWNER__", str(owner))
+              .replace("__TARGET__", _ps(target))
+              .replace("__OLD_FILE__", _ps(old_file)))
+    result = _run_ps(script, tmp_path)
+    events = [json.loads(line) for line in effects.read_text().splitlines()] if effects.exists() else []
+    return result, events
+
+
+def test_health_gate_query_failed_never_passes(tmp_path):
+    result, events = _health_gate(tmp_path, "none", query_failed=True)
+    assert result.returncode == 1, result.stderr
+    assert "PORT_QUERY_FAILED" in result.stdout
+    assert events == []
+
+
+@pytest.mark.parametrize("old_text,newer,expected", [
+    ("query_failed", False, 1), ("0", False, 1), (None, False, 1),
+    ("query_failed", True, 0),
+])
+def test_health_gate_unknown_old_pid_needs_a_newer_process(tmp_path, old_text, newer, expected):
+    result, events = _health_gate(tmp_path, old_text, newer=newer)
+    assert result.returncode == expected, result.stdout + result.stderr
+    if expected:
+        assert "not proven newer" in result.stdout
+        assert events == []
+    else:
+        assert "(was unknown)" in result.stdout
+        assert len(events) == 1
+
+
+def test_health_gate_none_accepts_any_healthy_owner(tmp_path):
+    result, events = _health_gate(tmp_path, "none")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize("owner,expected", [(1234, 1), (5555, 0)])
+def test_health_gate_old_pid_still_owning_is_refused(tmp_path, owner, expected):
+    result, events = _health_gate(tmp_path, "1234", owner=owner)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert len(events) == (0 if expected else 1)
+    if expected:
+        assert "pre-restart pid 1234 still owns" in result.stdout
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("query_failed", "query_failed"), ("none", "none"),
+    ("listener", "777"), ("missing_helper", "query_failed"),
+])
+def test_batch_old_pid_preserves_query_state(tmp_path, mode, expected):
+    lines = (ROOT / "Q_S.bat").read_text(encoding="utf-8-sig").splitlines()
+    matches = [line for line in lines if "q_s_oldpid.txt" in line and "Set-Content" in line]
+    assert len(matches) == 1
+    line = matches[0]
+    assert line.endswith('"')
+    command = line.split('-Command "', 1)[1][:-1].replace("%Q_HOME%", str(tmp_path))
+    (tmp_path / "logs").mkdir()
+    if mode != "missing_helper":
+        _copy_helper(tmp_path)
+    script = r"""
+$ErrorActionPreference = 'Stop'
+function Get-NetTCPConnection {
+    param($LocalPort, $State, $ErrorAction)
+    if ('__MODE__' -eq 'query_failed') { throw 'fixture query failure' }
+    if ('__MODE__' -eq 'listener') {
+        [pscustomobject]@{LocalPort=8082; OwningProcess=777}
+    }
+}
+__COMMAND__
+"""
+    result = _run_ps(script.replace("__MODE__", mode).replace("__COMMAND__", command), tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "logs" / "q_s_oldpid.txt").read_text(encoding="ascii").strip() == expected
