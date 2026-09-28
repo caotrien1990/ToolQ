@@ -129,6 +129,76 @@ function Test-SameGeneration($Identity, [int]$ExpectedPid, [string]$ExpectedGene
         [string]$Identity.generation -ceq $ExpectedGeneration)
 }
 
+function Disable-StdHandleInheritance {
+    # Start-Process with -Redirect* runs CreateProcess with bInheritHandles=TRUE, so the
+    # server inherits this shell's stdout/stderr. Q_S.bat redirects them into its own
+    # restart log, and llama-server then held that log for its whole life.
+    # Measured (in-process handle probe, 2026-09-28): powershell.exe startup duplicates the
+    # caller's redirected log handle into the STD_OUTPUT/STD_ERROR handles it publishes, but
+    # ALSO keeps the original inherited handle open and inheritable, invisible to
+    # GetStdHandle (3 inheritable disk handles to the log existed at harness start: the two
+    # std handles 0x154/0x148 plus a third 0x770; clearing only STD_OUTPUT/STD_ERROR left
+    # 0x770 inheritable, Start-Process passed it on, and the grandchild still locked the
+    # file). So clear HANDLE_FLAG_INHERIT on EVERY inheritable disk-file handle of THIS
+    # process whose file name matches the stdout/stderr target file, found by walking the
+    # process handle table (GetHandleInformation validates each candidate before use, so the
+    # scan never faults on a non-handle value).
+    if (-not ('ToolQ.StdHandleInherit' -as [type])) {
+        Add-Type -Namespace ToolQ -Name StdHandleInherit -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetHandleInformation(IntPtr hObject, ref uint lpdwFlags);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern uint GetFileType(IntPtr hFile);
+[DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetFileInformationByHandleEx(IntPtr hFile, int infoClass, IntPtr buffer, uint bufferSize);
+
+private static string FileNameOf(IntPtr h) {
+    uint size = 4 + 4096;
+    IntPtr buf = System.Runtime.InteropServices.Marshal.AllocHGlobal((int)size);
+    try {
+        if (!GetFileInformationByHandleEx(h, 2, buf, size)) { return null; }
+        int bytes = System.Runtime.InteropServices.Marshal.ReadInt32(buf);
+        if (bytes <= 0) { return null; }
+        return System.Runtime.InteropServices.Marshal.PtrToStringUni(IntPtr.Add(buf, 4), bytes / 2);
+    } finally {
+        System.Runtime.InteropServices.Marshal.FreeHGlobal(buf);
+    }
+}
+
+public static string[] ClearInheritance(int stdoutStd, int stderrStd, int scanMax) {
+    System.Collections.Generic.List<string> failed = new System.Collections.Generic.List<string>();
+    System.Collections.Generic.List<string> targets = new System.Collections.Generic.List<string>();
+    int[] stds = new int[] { stdoutStd, stderrStd };
+    foreach (int std in stds) {
+        IntPtr h = GetStdHandle(std);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) { continue; }
+        if (GetFileType(h) != 1) { continue; }
+        string name = FileNameOf(h);
+        if (name == null) { failed.Add(std.ToString() + ":name"); continue; }
+        if (!targets.Contains(name)) { targets.Add(name); }
+    }
+    if (targets.Count == 0) { return failed.ToArray(); }
+    // Walk this process's handle table; clear HANDLE_FLAG_INHERIT on every inheritable
+    // disk-file handle whose final name is one of the std target files. This catches the
+    // std handles AND the extra inherited duplicate GetStdHandle does not expose.
+    for (long v = 4; v <= scanMax; v += 4) {
+        IntPtr h = new IntPtr(v);
+        uint flags = 0;
+        if (!GetHandleInformation(h, ref flags)) { continue; }
+        if ((flags & 1u) == 0) { continue; }
+        if (GetFileType(h) != 1) { continue; }
+        string name = FileNameOf(h);
+        if (name == null || !targets.Contains(name)) { continue; }
+        if (!SetHandleInformation(h, 1u, 0u)) {
+            failed.Add("0x" + v.ToString("X") + ":" + System.Runtime.InteropServices.Marshal.GetLastWin32Error().ToString());
+        }
+    }
+    return failed.ToArray();
+}
+'@
+    }
+    return [ToolQ.StdHandleInherit]::ClearInheritance(-11, -12, 0x10000)
+}
+
 $identity = Get-ListenerIdentity $Port $ExpectedModel
 if ($null -ne $identity.pid) {
     $compatible = Test-CompatibleQwenOwner $identity $ExpectedModel
@@ -216,6 +286,8 @@ if ($argString -notmatch '--threads') {
     $argString += " --threads $threadCount --threads-batch $threadCount"
 }
 if ($argString -notmatch '--parallel') { $argString += " --parallel 1" }
+$inheritFailures = @(Disable-StdHandleInheritance)
+if ($inheritFailures.Count -gt 0) { Write-Host ("WARN: std handle inheritance not cleared: {0}" -f ($inheritFailures -join ", ")) }
 
 # Final no-listener gate is adjacent to Start-Process.
 $finalOwner = Get-ListenerIdentity $Port $ExpectedModel

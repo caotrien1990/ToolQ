@@ -12,16 +12,27 @@ $MutexName = 'Global\ToolQ.QS.TaskAction.8082'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Log([string]$m) {
+  $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+  $line = "[$stamp][task_action] $m`r`n"
+  $utf8 = [System.Text.UTF8Encoding]::new($false)
   try {
-    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    [System.IO.File]::AppendAllText(
-      $Log,
-      "[$stamp][task_action] $m`r`n",
-      [System.Text.UTF8Encoding]::new($false)
-    )
+    [System.IO.File]::AppendAllText($Log, $line, $utf8)
   } catch {
-    # Logging is best-effort: contention on the audit log must never abort restart.
-    Write-Warning "[task_action] log failure: $($_.Exception.Message)"
+    # The shared restart log can be held open by another process. Never drop the line:
+    # write it to a per-pid fallback beside it, whose first line records why.
+    $reason = $_.Exception
+    while ($reason.InnerException) { $reason = $reason.InnerException }
+    $fallback = Join-Path $LogDir ("q_s_restart.fallback.{0}.log" -f $PID)
+    try {
+      if (-not (Test-Path -LiteralPath $fallback)) {
+        $head = "[{0}][task_action] primary log unwritable: {1} hresult=0x{2:X8} {3}`r`n" -f $stamp, $Log, $reason.HResult, $reason.Message
+        [System.IO.File]::AppendAllText($fallback, $head, $utf8)
+        [Console]::Error.WriteLine(("[task_action] primary log unwritable (hresult=0x{0:X8}); logging to {1}" -f $reason.HResult, $fallback))
+      }
+      [System.IO.File]::AppendAllText($fallback, $line, $utf8)
+    } catch {
+      [Console]::Error.WriteLine("[task_action] log lost (primary and fallback unwritable): $($_.Exception.Message) | $m")
+    }
   }
 }
 

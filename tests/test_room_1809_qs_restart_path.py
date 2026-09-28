@@ -289,3 +289,131 @@ __COMMAND__
     result = _run_ps(script.replace("__MODE__", mode).replace("__COMMAND__", command), tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "logs" / "q_s_oldpid.txt").read_text(encoding="ascii").strip() == expected
+
+
+def _function_loader(source, function_name):
+    """Load only the named function; never execute production launcher top-level code."""
+    return r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(__SOURCE__, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+$defs = @($ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq '__NAME__'
+}, $true))
+if ($defs.Count -ne 1) { throw 'fixture needs exactly one named function' }
+Invoke-Expression $defs[0].Extent.Text
+""".replace("__SOURCE__", _ps(source)).replace("__NAME__", function_name)
+
+
+def _log_contract(tmp_path, locked):
+    # Braces ensure paths are format arguments, never part of a -f format string.
+    log_dir = tmp_path / "logs{fixture}"
+    log_dir.mkdir()
+    primary = log_dir / "q_s_restart.log"
+    pid_file = tmp_path / "logger.pid"
+    script = _function_loader(ROOT / "bin" / "Q_S_task_action.ps1", "Log")
+    script += r"""
+$LogDir = __LOG_DIR__
+$Log = __PRIMARY__
+$holder = $null
+try {
+    if (__LOCKED__) {
+        $holder = [IO.File]::Open($Log, 'OpenOrCreate', 'ReadWrite', 'None')
+    }
+    Log '__MESSAGE__'
+    [IO.File]::WriteAllText(__PID_FILE__, [string]$PID)
+} finally {
+    if ($null -ne $holder) { $holder.Dispose() }
+}
+"""
+    message = "hello-locked" if locked else "hello-free"
+    script = (script.replace("__LOG_DIR__", _ps(log_dir))
+              .replace("__PRIMARY__", _ps(primary))
+              .replace("__LOCKED__", "$true" if locked else "$false")
+              .replace("__MESSAGE__", message)
+              .replace("__PID_FILE__", _ps(pid_file)))
+    result = _run_ps(script, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result, primary, int(pid_file.read_text()), list(log_dir.glob("q_s_restart.fallback.*.log"))
+
+
+def test_log_falls_back_when_primary_is_locked(tmp_path):
+    result, primary, logger_pid, fallbacks = _log_contract(tmp_path, True)
+    assert "hello-locked" not in primary.read_text(encoding="utf-8")
+    assert len(fallbacks) == 1
+    assert fallbacks[0].name == f"q_s_restart.fallback.{logger_pid}.log"
+    lines = fallbacks[0].read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert "0x80070020" in lines[0]
+    assert str(primary) in lines[0]
+    assert "hello-locked" in lines[1]
+    assert "primary log unwritable" in result.stderr
+    assert "log lost" not in result.stderr
+
+
+def test_log_writes_primary_when_free(tmp_path):
+    result, primary, _, fallbacks = _log_contract(tmp_path, False)
+    assert "hello-free" in primary.read_text(encoding="utf-8")
+    assert fallbacks == []
+    assert result.stderr == ""
+
+
+def _spawn_inheritance_contract(tmp_path, with_fix):
+    import psutil
+
+    script = _function_loader(ROOT / "qsleep" / "bin" / "start_llama_hidden.ps1",
+                              "Disable-StdHandleInheritance")
+    if with_fix:
+        script += "\n$failures = @(Disable-StdHandleInheritance)\n"
+        script += "if ($failures.Count) { throw ($failures -join ',') }\n"
+    script += r"""
+$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 60' -RedirectStandardOutput __CHILD_OUT__ -RedirectStandardError __CHILD_ERR__ -WindowStyle Hidden -PassThru
+[IO.File]::WriteAllText(__CHILD_PID__, [string]$p.Id)
+"""
+    child_pid_file = tmp_path / "child.pid"
+    script = (script.replace("__CHILD_OUT__", _ps(tmp_path / "c.out"))
+              .replace("__CHILD_ERR__", _ps(tmp_path / "c.err"))
+              .replace("__CHILD_PID__", _ps(child_pid_file)))
+    harness = tmp_path / "spawn_harness.ps1"
+    harness.write_text(script, encoding="utf-8-sig")
+    parent_log = tmp_path / "parent.log"
+    parent_moved = tmp_path / "parent.moved"
+    parent = None
+    try:
+        with parent_log.open("ab") as output:
+            parent = subprocess.Popen(
+                [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+                stdout=output, stderr=output, env=_env(tmp_path),
+            )
+            code = parent.wait(timeout=30)
+        assert code == 0, parent_log.read_text(encoding="utf-8", errors="replace")
+        child_pid = int(child_pid_file.read_text())
+        assert psutil.pid_exists(child_pid), "control must exercise a live child holding inherited handles"
+        if with_fix:
+            os.replace(parent_log, parent_moved)
+            assert parent_moved.exists()
+        else:
+            with pytest.raises(PermissionError):
+                os.replace(parent_log, parent_moved)
+    finally:
+        if parent is not None and parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=10)
+        if child_pid_file.exists():
+            child_pid = int(child_pid_file.read_text())
+            try:
+                child = psutil.Process(child_pid)
+                child.kill()
+                child.wait(timeout=10)
+            except psutil.NoSuchProcess:
+                pass
+
+
+def test_launcher_spawn_does_not_leak_std_handles(tmp_path):
+    _spawn_inheritance_contract(tmp_path, True)
+
+
+def test_control_without_fix_child_holds_parent_log(tmp_path):
+    _spawn_inheritance_contract(tmp_path, False)
