@@ -48,6 +48,9 @@ try {
     $princ    = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 0)
     $trigger  = New-ScheduledTaskTrigger -AtLogOn
+    # WHY Delay PT1M: at the resume-logon 2026-09-28 11:24:06 logon tasks fired ~9s BEFORE D: re-mounted (Ntfs 98 at 11:24:15), and this action lives on D:.
+    # PT1M matches \ToolQ-AutoStart; Q_S.bat's schtasks /run is single-flight (named mutex + IgnoreNew), so both firing at +1min is safe.
+    $trigger.Delay = 'PT1M'
     $task     = New-ScheduledTask -Action $action -Trigger $trigger -Principal $princ -Settings $settings -Description "Q:S clm-librarian-api at HighIL so Q_S.bat can kill/restart port 8082 without per-call UAC. Auto-start at logon."
     Register-ScheduledTask -TaskName $taskName -InputObject $task | Out-Null
     Write-Host "[OK] Da tao task '$taskName' (RunLevel=Highest, AtLogOn)." -ForegroundColor Green

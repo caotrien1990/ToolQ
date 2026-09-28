@@ -41,9 +41,9 @@ class ActivationScriptsTest(unittest.TestCase):
     def test_autostart_installer_printonly_contract(self) -> None:
         # QN269: bin\ToolQ_AutoStart_install_task.ps1 is the SOT for \ToolQ-AutoStart.
         # WHY ExecutionTimeLimit must be PT0S (not the measured PT5M): the chain
-        # ToolQStartupRunner.ps1 -> toolq_startup.bat -> start_qwen.bat waits up to
-        # 36x10s = 360s for Qwen, longer than PT5M; 0 of 7 logons since 2026-09-16
-        # wrote the runner's 'toolq_startup exit=' stamp.
+        # ToolQStartupRunner.ps1 -> toolq_startup.bat -> Q_S.bat -> start_qwen.bat
+        # waits up to 36x10s = 360s for Qwen, longer than PT5M; 0 of 7 logons since
+        # 2026-09-16 wrote the runner's 'toolq_startup exit=' stamp.
         # WHY trigger Delay must be PT1M: at the resume-logon 2026-09-28 11:24:06
         # the task fired ~9s BEFORE D: re-mounted (Ntfs 98 at 11:24:15), so wscript
         # could not find the D: script (WSH popup).
@@ -68,6 +68,24 @@ class ActivationScriptsTest(unittest.TestCase):
         self.assertEqual(info["multiple_instances"], "IgnoreNew")
         self.assertTrue(info["start_when_available"])
         self.assertFalse(info["disallow_start_if_on_batteries"])
+        # WHY False: New-ScheduledTaskSettingsSet defaults StopIfGoingOnBatteries=True; measured task had False (XML diff 2026-09-28).
+        self.assertFalse(info["stop_if_going_on_batteries"])
+
+    def test_q_s_install_task_logon_delay_position(self) -> None:
+        """WHY: at the resume-logon 2026-09-28 11:24:06 the logon tasks fired
+        ~9s BEFORE D: re-mounted (Ntfs 98 at 11:24:15) and this action lives on
+        D:, so the AtLogOn trigger needs Delay PT1M (matching \\ToolQ-AutoStart).
+        The installer self-elevates and is interactive (Read-Host), so it cannot
+        be run in tests -- assert the TEXT ORDER instead: the Delay line must
+        come AFTER 'New-ScheduledTaskTrigger -AtLogOn' and BEFORE the
+        'New-ScheduledTask -Action' line that builds the task object."""
+        text = (ROOT / "Q_S_install_task.ps1").read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        i_trigger = next(i for i, l in enumerate(lines) if "New-ScheduledTaskTrigger -AtLogOn" in l)
+        i_delay = next(i for i, l in enumerate(lines) if l.strip() == "$trigger.Delay = 'PT1M'")
+        i_task = next(i for i, l in enumerate(lines) if l.strip().startswith("$task") and "New-ScheduledTask -Action" in l)
+        self.assertLess(i_trigger, i_delay, "Delay must be set after the AtLogOn trigger line")
+        self.assertLess(i_delay, i_task, "Delay must be set before New-ScheduledTask builds the task")
 
 
 if __name__ == "__main__":
