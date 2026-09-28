@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import io
 import argparse
 import json
 import os
@@ -12,7 +11,14 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+# In place: a 2nd TextIOWrapper over sys.stdout.buffer closes the SHARED buffer when it is dropped,
+# and under pytest that buffer is the capture file ("I/O operation on closed file", no tests ran).
+_reconfigure = getattr(sys.stdout, "reconfigure", None)
+if _reconfigure is not None:
+    try:
+        _reconfigure(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        pass
 
 
 DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
