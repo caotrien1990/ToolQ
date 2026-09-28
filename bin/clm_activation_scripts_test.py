@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -35,6 +37,37 @@ class ActivationScriptsTest(unittest.TestCase):
         self.assertIn("Sort-Object -Unique", text)
         self.assertIn("Stop-Process", text)
         self.assertIn("-Force", text)
+
+    def test_autostart_installer_printonly_contract(self) -> None:
+        # QN269: bin\ToolQ_AutoStart_install_task.ps1 is the SOT for \ToolQ-AutoStart.
+        # WHY ExecutionTimeLimit must be PT0S (not the measured PT5M): the chain
+        # ToolQStartupRunner.ps1 -> toolq_startup.bat -> start_qwen.bat waits up to
+        # 36x10s = 360s for Qwen, longer than PT5M; 0 of 7 logons since 2026-09-16
+        # wrote the runner's 'toolq_startup exit=' stamp.
+        # WHY trigger Delay must be PT1M: at the resume-logon 2026-09-28 11:24:06
+        # the task fired ~9s BEFORE D: re-mounted (Ntfs 98 at 11:24:15), so wscript
+        # could not find the D: script (WSH popup).
+        # -PrintOnly builds the task objects, prints ONE JSON contract and exits 0
+        # WITHOUT registering anything, so this test never touches the real task.
+        installer = ROOT / "ToolQ_AutoStart_install_task.ps1"
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-PrintOnly"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        info = json.loads(proc.stdout)
+        self.assertEqual(info["execution_time_limit"], "PT0S")
+        self.assertEqual(info["trigger_delay"], "PT1M")
+        self.assertEqual(info["trigger_type"], "MSFT_TaskLogonTrigger")
+        self.assertEqual(info["execute"], "wscript.exe")
+        self.assertIn(str(ROOT / "clm_run_hidden.vbs"), info["arguments"])
+        self.assertIn(str(ROOT / "ToolQStartupRunner.ps1"), info["arguments"])
+        self.assertEqual(info["run_level"], "Highest")
+        self.assertEqual(info["logon_type"], "Interactive")
+        self.assertEqual(info["multiple_instances"], "IgnoreNew")
+        self.assertTrue(info["start_when_available"])
+        self.assertFalse(info["disallow_start_if_on_batteries"])
 
 
 if __name__ == "__main__":
