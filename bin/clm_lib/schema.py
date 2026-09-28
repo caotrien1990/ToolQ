@@ -155,6 +155,8 @@ COLUMNS = {
     "vector_chunks_v2": {"chunk_id": "INTEGER", "model": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "vector_chunks_semantic": {"point_id": "INTEGER", "embedding": "BLOB", "dim": "INTEGER NOT NULL DEFAULT 0", "model_version": "TEXT", "model": "TEXT", "vector_blob": "BLOB", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "review_queue": {"cluster_id": "TEXT NOT NULL DEFAULT ''"},
+    # P7a 2026-09-28: vi sao run ket thuc (NULL = xong sach; repr loi; hoac mo coi).
+    "distill_runs": {"error": "TEXT"},
 }
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")

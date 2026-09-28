@@ -1074,6 +1074,39 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
         "points_deferred": 0,
         "points_rejected": 0,
     }
+    try:
+        _distill_turns(conn, args, raw_turns, stats)
+        if run_id is not None:
+            conn.execute(
+                """
+                UPDATE distill_runs
+                SET finished_at = ?, raw_seen = ?, points_created = ?, chunks_indexed = ?, skipped = ?,
+                    error = NULL
+                WHERE id = ?
+                """,
+                (
+                    utc_now(),
+                    stats["raw_seen"],
+                    stats["points_created"],
+                    stats["chunks_indexed"],
+                    stats["skipped"],
+                    run_id,
+                ),
+            )
+            conn.commit()
+    except BaseException as exc:
+        # P7a 2026-09-28: truoc day loi thoat ra (do that: insert_point nem
+        # OperationalError "database is locked") bo lai hang distill_runs voi
+        # finished_at NULL mai mai (36 hang mo coi). Dong hang voi loi that roi nem
+        # lai DUNG loi goc; neu dong cung loi thi close_orphan_runs cua run sau don.
+        if run_id is not None:
+            _close_failed_run(conn, run_id, stats, exc)
+        raise
+    return stats
+
+
+def _distill_turns(conn: sqlite3.Connection, args: argparse.Namespace,
+                   raw_turns: list[RawTurn], stats: dict[str, int]) -> None:
     qwen_gate = has_qwen_gate_columns(conn)
     # Commit each complete turn together with its lifecycle status.
     for turn in raw_turns:
@@ -1204,24 +1237,39 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
     if not args.dry_run:
         conn.commit()
 
-    if run_id is not None:
+
+# P7a: ghi vao hang cua mot run da chet ma khong tu dong duoc hang (bi kill cung, hoac
+# lan dong cung loi). finished_at luc do = thoi diem run sau phat hien, khong phai luc chet.
+ORPHAN_RUN_ERROR = "orphaned: run ended without closing its row; finished_at = when a later run found it"
+
+
+def _close_failed_run(conn: sqlite3.Connection, run_id: int, stats: dict[str, int],
+                      exc: BaseException) -> None:
+    # Best-effort: rollback phan turn dang do (chua commit) roi ghi hang voi so dem
+    # den luc loi + loi that. Loi o day KHONG duoc che loi goc.
+    try:
+        conn.rollback()
         conn.execute(
-            """
-            UPDATE distill_runs
-            SET finished_at = ?, raw_seen = ?, points_created = ?, chunks_indexed = ?, skipped = ?
-            WHERE id = ?
-            """,
-            (
-                utc_now(),
-                stats["raw_seen"],
-                stats["points_created"],
-                stats["chunks_indexed"],
-                stats["skipped"],
-                run_id,
-            ),
+            "UPDATE distill_runs SET finished_at = ?, raw_seen = ?, points_created = ?,"
+            " chunks_indexed = ?, skipped = ?, error = ? WHERE id = ?",
+            (utc_now(), stats["raw_seen"], stats["points_created"], stats["chunks_indexed"],
+             stats["skipped"], repr(exc)[:500], run_id),
         )
         conn.commit()
-    return stats
+    except sqlite3.Error as close_exc:
+        sys.stderr.write(f"[clm_librarian_distill] could not close run {run_id}: {close_exc!r}\n")
+
+
+def close_orphan_runs(conn: sqlite3.Connection) -> int:
+    """Close every distill_runs row still open. Only main() calls this, while it holds
+    the 'distill' singleton lock, so no other run is live; if that lock ever fails open,
+    the live run's clean finish rewrites error = NULL."""
+    cur = conn.execute(
+        "UPDATE distill_runs SET finished_at = ?, error = ? WHERE finished_at IS NULL",
+        (utc_now(), ORPHAN_RUN_ERROR),
+    )
+    conn.commit()
+    return cur.rowcount
 
 
 def search(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, object]]:
@@ -1308,6 +1356,7 @@ def main() -> int:
     readonly = bool(args.search or args.dry_run)
     target = args.db.resolve().as_uri() + "?mode=ro" if readonly else str(args.db)
     conn = sqlite3.connect(target, uri=readonly, timeout=1.5 if readonly else 60)
+    orphans_closed: int | None = None
     try:
         if readonly:
             conn.execute("PRAGMA query_only=ON")
@@ -1316,10 +1365,14 @@ def main() -> int:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             init_db(conn)
+            # P7a: dang giu khoa singleton 'distill' => khong run nao khac con song,
+            # moi hang distill_runs con mo tu truoc la mo coi.
+            orphans_closed = close_orphan_runs(conn)
         if args.search:
             result = {"db": str(args.db), "query": args.search, "results": search(conn, args.search, args.search_limit)}
         else:
-            result = {"db": str(args.db), "dry_run": args.dry_run, "stats": distill(conn, args)}
+            result = {"db": str(args.db), "dry_run": args.dry_run, "stats": distill(conn, args),
+                      "orphan_runs_closed": orphans_closed}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     finally:
