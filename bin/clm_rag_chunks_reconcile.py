@@ -17,11 +17,11 @@ parent is also live:
 Both groups should get a fresh live chunk (and matching FTS mirror) so the
 search surface covers the source memory point. We deliberately DO NOT touch:
 
-- points whose ``verify_status`` is anything other than ``'ok'``
-  (`metadata_reviewed`, `pending`, `weak`, ...). Those are human-review or
-  qwen-gated and the librarian routes read-path already filters them.
-- points whose ``qwen_verify_status`` is `'rejected'` or `'quarantine'` —
-  explicit quality-gate blocks; re-indexing would silently un-do the gate.
+- points that are not indexable (``clm_lib.schema.point_is_indexable``, P6
+  2026-09-28): ``verify_status`` or ``qwen_verify_status`` `'rejected'` /
+  `'quarantine'` (explicit quality-gate blocks; re-indexing would silently
+  un-do the gate) and the low-confidence `'suspect'` hold. `pending` and
+  `metadata_reviewed` points ARE targets: retrieval already serves them.
 - points on a soft-deleted `raw_turns` (parent tombstone) or a soft-deleted
   `distilled_points` row itself. Those belong to the orphan sweep, not here.
 
@@ -80,6 +80,7 @@ from clm_librarian_distill import (
     build_chunk_text,
     utc_now,
 )
+from clm_lib.schema import point_is_indexable
 
 
 def _force_utf8_stdout() -> None:
@@ -111,8 +112,6 @@ DEFAULT_DB = Path(
 ) / "librarian.db"
 DEFAULT_DRYRUN_MANIFEST = Path("D:/BR/ToolQ_distill/reconcile_dryrun_manifest.json")
 DEFAULT_APPLY_MANIFEST = Path("D:/BR/ToolQ_distill/reconcile_apply_manifest.json")
-
-QWEN_BLOCK_STATUSES = ("rejected", "quarantine")
 
 LIVE = "COALESCE({table}.deleted_at, '') = ''"
 HAS_LIVE_CHUNK = (
@@ -240,14 +239,14 @@ def discover_candidates(conn: sqlite3.Connection) -> list[Candidate]:
          live_chunk_count, tombstoned_chunk_count, any_chunk_count) = row
 
         # ---- bucket + exclusion ------------------------------------------
-        # Qwen rejection/quarantine is the only editorial exclusion.
-        # pending/metadata_reviewed points are valid physical-backfill targets;
-        # otherwise lifecycle bucket B can never converge.
+        # P6: one index rule (clm_lib.schema.point_is_indexable). Non-servable
+        # points and the suspect hold are excluded; pending/metadata_reviewed are
+        # physical-backfill targets, otherwise lifecycle bucket B never converges.
         exclusion: str | None = None
-        if qwen_verify_status in QWEN_BLOCK_STATUSES:
+        if not point_is_indexable(verify_status, qwen_verify_status):
             bucket = "excluded"
-            exclusion = f"qwen_verify_status={qwen_verify_status!r}"
-            reason = "qwen quality gate blocked this point"
+            exclusion = f"verify_status={verify_status!r} qwen_verify_status={qwen_verify_status!r}"
+            reason = "not indexable (clm_lib.schema.point_is_indexable)"
         elif tombstoned_chunk_count > 0:
             bucket = "recoverable"
             reason = "had live chunk before; was soft-deleted (dedup/purge); re-index to restore"

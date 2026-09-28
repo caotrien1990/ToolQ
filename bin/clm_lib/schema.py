@@ -31,6 +31,52 @@ SCHEMA_VERSION = 2026082301
 RETRIEVAL_CLASSES = ("conversation", "code", "documentation", "mixed", "legacy")
 RETRIEVAL_CLASS_LEGACY = "legacy"
 
+# F4 (2026-09-23): the ONE answer to "may retrieval serve this point?".
+# A rejected/quarantine verdict -- legacy verify_status or Qwen
+# qwen_verify_status -- hides the point from retrieval and keeps it out of the
+# vector index. RULE: every query that SELECTs a chunk or a vector for serving
+# appends this clause at the producer, and a new retrieval channel owes it too.
+# Each path used to carry its own copy and they drifted: the lexical read
+# checked one column, the hash-vector read checked none, so 53 vectors of
+# quarantined points were still served. The first F4 pass then missed three
+# producers (sparse rows, schema-hint fast path, semantic cache load) because it
+# fixed the paths it had listed instead of every serving SELECT of rag_chunks.
+NON_SERVABLE_POINT_STATUSES = ("rejected", "quarantine")
+SERVABLE_STATUS_COLUMNS = ("verify_status", "qwen_verify_status")
+
+
+def servable_point_sql(point_columns: Iterable[str], alias: str = "dp") -> str:
+    """` AND ...` clauses on distilled_points `alias` for the status columns this DB has."""
+    present = set(point_columns)
+    statuses = ", ".join(f"'{status}'" for status in NON_SERVABLE_POINT_STATUSES)
+    return "".join(f" AND COALESCE({alias}.{column}, '') NOT IN ({statuses})"
+                   for column in SERVABLE_STATUS_COLUMNS if column in present)
+
+
+# P6 (2026-09-28): the ONE answer to "must this live point carry a live
+# rag_chunk?" -- read by the distill producer (index_chunk), the backfill
+# (clm_rag_chunks_reconcile) and the gauge (clm_distill_rag_coverage).
+# Indexable = servable minus the low-confidence hold. RC-C (2026-09-03) made a
+# fresh point an honest `pending` instead of `ok`, but the index gate still
+# admitted `ok` only and nothing promotes pending -> ok, so 117681 servable
+# points had no chunk (7d RAG coverage 0.49 %) while the gauge, counting `ok`
+# only, reported 1.0.
+INDEX_HELD_POINT_STATUSES = ("suspect",)
+
+
+def point_is_indexable(verify_status: str | None, qwen_verify_status: str | None = None) -> bool:
+    if verify_status in NON_SERVABLE_POINT_STATUSES or qwen_verify_status in NON_SERVABLE_POINT_STATUSES:
+        return False
+    return verify_status not in INDEX_HELD_POINT_STATUSES
+
+
+def indexable_point_sql(point_columns: Iterable[str], alias: str = "dp") -> str:
+    """SQL twin of `point_is_indexable`: `servable_point_sql` plus the hold."""
+    present = set(point_columns)
+    held = ", ".join(f"'{status}'" for status in INDEX_HELD_POINT_STATUSES)
+    hold = f" AND COALESCE({alias}.verify_status, '') NOT IN ({held})" if "verify_status" in present else ""
+    return servable_point_sql(present, alias) + hold
+
 TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_versions(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_registry(role TEXT PRIMARY KEY, model_id TEXT NOT NULL, model_version TEXT, dim INTEGER, build_time TEXT, recorded_at TEXT NOT NULL, notes TEXT);

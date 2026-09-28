@@ -11,6 +11,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from clm_lib.schema import indexable_point_sql
 # In place: a 2nd TextIOWrapper over sys.stdout.buffer closes the SHARED buffer when it is dropped,
 # and under pytest that buffer is the capture file ("I/O operation on closed file", no tests ran).
 _reconfigure = getattr(sys.stdout, "reconfigure", None)
@@ -74,9 +75,10 @@ def optional_filter(columns: set[str], alias: str) -> str:
 
 
 def eligible_filter(dp_columns: set[str]) -> str:
-    clauses = ["1=1"]
-    if "verify_status" in dp_columns:
-        clauses.append("COALESCE(dp.verify_status, '') = 'ok'")
+    # P6: eligible == indexable (clm_lib.schema.indexable_point_sql), the rule
+    # index_chunk and the reconcile backfill apply. Counting `ok` only reported
+    # 1.0 while 117681 servable points had no chunk.
+    clauses = ["1=1" + indexable_point_sql(dp_columns)]
     if "point" in dp_columns:
         clauses.append("LENGTH(TRIM(COALESCE(dp.point, ''))) > 0")
     if "deleted_at" in dp_columns:

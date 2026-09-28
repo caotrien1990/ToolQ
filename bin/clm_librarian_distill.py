@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Iterable
 
 from clm_text_integrity import validate_text_integrity
-from clm_lib.schema import ensure_schema
+from clm_lib.schema import NON_SERVABLE_POINT_STATUSES, ensure_schema, point_is_indexable
 from clm_lib.code_classifier import classify_record, is_code_dump
 
 
@@ -974,14 +974,13 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
         return False
     verify_status = status[0]
     qwen_status = status[1] if qwen_gate else None
-    if verify_status in {"rejected", "quarantine"} or qwen_status in {"rejected", "quarantine"}:
+    if verify_status in NON_SERVABLE_POINT_STATUSES or qwen_status in NON_SERVABLE_POINT_STATUSES:
         return False
-    # Pending/suspect are accepted for later verification on either schema.
-    # A true return means no transient failure; it does not promise an index write.
-    if verify_status in {"pending", "suspect"}:
+    # P6: every other live status is indexed now (clm_lib.schema.point_is_indexable);
+    # the suspect hold is no failure. A true return means no transient failure;
+    # it does not promise an index write.
+    if not point_is_indexable(verify_status, qwen_status):
         return True
-    if verify_status != "ok":
-        return False
     try:
         chunk_text = build_chunk_text(turn, point)
     except ValueError:
@@ -1144,7 +1143,7 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
                         "SELECT " + columns + " FROM distilled_points WHERE id=?",
                         (point_id,),
                     ).fetchone()
-                    if status and any(s in {"rejected", "quarantine"} for s in status):
+                    if status and any(s in NON_SERVABLE_POINT_STATUSES for s in status):
                         rejected += 1
                         continue
                     transient_fail = True

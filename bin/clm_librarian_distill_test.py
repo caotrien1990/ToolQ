@@ -151,17 +151,14 @@ def test_stt13_34_41_distill_atomic_and_fk():
     stats = D.distill(conn, args)
     assert stats["points_created"] >= 1
     chunks = conn.execute("SELECT id, point_id FROM rag_chunks").fetchall()
-    if D.has_qwen_gate_columns(conn):
-        # QWEN-gate path: pending points are committed but not indexed yet.
-        assert not chunks, "gated pending point must not index rag_chunks"
-    else:
-        assert chunks, "no chunks indexed"
-        # STT-41: every chunk has a matching flagged point + an FTS mirror row (no drift)
-        for cid, pid in chunks:
-            flag = conn.execute("SELECT rag_indexed FROM distilled_points WHERE id=?", (pid,)).fetchone()[0]
-            assert flag == 1
-            fts = conn.execute("SELECT count(*) FROM rag_chunks_fts WHERE rowid=?", (cid,)).fetchone()[0]
-            assert fts == 1
+    # P6: a pending point is indexable on either schema (clm_lib.schema.point_is_indexable).
+    assert chunks, "no chunks indexed"
+    # STT-41: every chunk has a matching flagged point + an FTS mirror row (no drift)
+    for cid, pid in chunks:
+        flag = conn.execute("SELECT rag_indexed FROM distilled_points WHERE id=?", (pid,)).fetchone()[0]
+        assert flag == 1
+        fts = conn.execute("SELECT count(*) FROM rag_chunks_fts WHERE rowid=?", (cid,)).fetchone()[0]
+        assert fts == 1
     # STT-13: exactly one finished distill_runs row for the batch
     assert conn.execute("SELECT count(*) FROM distill_runs WHERE finished_at IS NOT NULL").fetchone()[0] == 1
     conn.close()
