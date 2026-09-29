@@ -118,15 +118,55 @@ def _seed_distill_db(conn: sqlite3.Connection) -> None:
 
 def _add_raw(conn, *, writer="A", source_path="x.py", text="", status="captured",
              source_type="file"):
+    # Fix-W1 2026-09-29: production file-route rows carry the file content in
+    # user_prompt with assistant_response EMPTY (clm_folder_watcher.py:819-820;
+    # prod aggregate measured 2026-09-29 12:57 local: 83,654 of 84,327 live
+    # file-route rows have empty assistant_response + non-empty user_prompt, and
+    # 0 rows have the old fixture shape). Since 5489079 (2026-08-18) distill_turn
+    # reads file-route content FROM user_prompt, so the old shape (content in
+    # assistant_response, user_prompt="q") distilled to 0 points and failed
+    # test_distill_flag_off_promotes_code_dump against healthy production code.
+    # Session/capture routes are unchanged: their content stays in
+    # assistant_response (distill_turn reads assistant_response for non-file).
+    if (source_type or "").strip().lower() == "file":
+        user_prompt, assistant_response = text, ""
+    else:
+        user_prompt, assistant_response = "q", text
     cur = conn.execute(
         "INSERT INTO raw_turns(writer, session_id, project, source_path, source_line_start,"
         " source_line_end, assistant_timestamp, user_prompt, assistant_response, status,"
         " source_type)"
         " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (writer, "s1", "proj", source_path, 1, 2, "2026-01-01T00:00:00+00:00",
-         "q", text, status, source_type),
+         user_prompt, assistant_response, status, source_type),
     )
     return int(cur.lastrowid)
+
+
+def test_add_raw_file_route_matches_production_shape():
+    """Fix-W1: the file-route fixture row must mirror what clm_folder_watcher
+    writes in production: content in user_prompt, assistant_response EMPTY
+    (clm_folder_watcher.py:819-820). A fixture that keeps the file content in
+    assistant_response tests a row shape that does not exist in prod (0 of
+    84,327 live file-route rows, measured 2026-09-29) and silently diverges
+    from distill_turn's file-route branch (5489079)."""
+    conn = sqlite3.connect(":memory:")
+    _seed_distill_db(conn)
+    rid = _add_raw(conn, writer="A", source_path="D:/proj/foo.py", text=PY_SOURCE)
+    row = conn.execute(
+        "SELECT user_prompt, assistant_response FROM raw_turns WHERE id=?", (rid,)
+    ).fetchone()
+    assert row[0] == PY_SOURCE, "file-route content must live in user_prompt"
+    assert row[1] == "", "file-route assistant_response must be EMPTY as in prod"
+    # Non-file routes keep the legacy shape: prompt 'q', content in the response.
+    rid2 = _add_raw(conn, writer="claude", source_path="x.jsonl", text=PROSE_SESSION,
+                    source_type="session")
+    row2 = conn.execute(
+        "SELECT user_prompt, assistant_response FROM raw_turns WHERE id=?", (rid2,)
+    ).fetchone()
+    assert row2[0] == "q"
+    assert row2[1] == PROSE_SESSION
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -776,6 +816,7 @@ if __name__ == "__main__":
     test_raw_py_blocked_at_watcher()
     test_watcher_allows_session_prose_content()
     test_flag_off_restores_legacy_behaviour()
+    test_add_raw_file_route_matches_production_shape()
     test_raw_py_blocked_at_distill()
     test_distill_flag_off_promotes_code_dump()
     test_distill_reject_is_idempotent()

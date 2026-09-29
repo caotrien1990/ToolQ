@@ -290,6 +290,24 @@ def test_d_file_route_without_source_path_falls_back(dist):
     assert points
     assert all(p.subtopic.strip() for p in points)
 
+def test_d_file_route_body_is_user_prompt(dist, monkeypatch):
+    """5489079: file-route distill tu user_prompt (watcher ghi assistant_response
+    RONG, clm_folder_watcher.py:819-820) voi tran FILE_MAX_POINTS_PER_TURN. Doc
+    body tu assistant_response thi roi xuong nhanh fallback: MOT point cat cut,
+    mat chi tiet tung trang PDF / vision. Mutant do song qua toan bo tests/ cho
+    toi test nay (do 2026-09-29)."""
+    monkeypatch.setattr(dist, "FILE_MAX_POINTS_PER_TURN", 40)
+    lines = [
+        f"Trang {i}: chi tiet rieng cua trang nay, du dai de thanh point."
+        for i in range(1, 7)
+    ]
+    body = "\n".join(lines)
+    points = dist.distill_turn(
+        _turn(dist, source_type="file", source_path="D:\\a\\b\\doc.pdf", user_prompt=body), 3
+    )
+    assert len(points) == len(lines), [p.point for p in points]
+    assert all(p.point in body for p in points), [p.point for p in points]
+
 
 # --------------------------------------------------------------------------
 # (e) chan ingress hai cay runtime cua qsleep
