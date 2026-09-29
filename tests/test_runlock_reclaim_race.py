@@ -32,6 +32,9 @@ def lockdir(tmp_path, monkeypatch):
     d = tmp_path / "locks"
     d.mkdir()
     monkeypatch.setattr(rl, "_LOCK_DIR", str(d))
+    # The fake holder pids here are mocked alive; the birth probe must not read
+    # the real process table for them (a real process may own the number).
+    monkeypatch.setattr(rl, "_BIRTH", lambda pid: None)
     return d
 
 

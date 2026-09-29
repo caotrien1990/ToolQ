@@ -263,26 +263,65 @@ def owner_state(pid: int, create_time=None, written_at=None) -> bool | None:
     unreadable birth proves nothing: pid_state stands. qsleep_core.check_lock
     applies the same rule to the lock it writes; a parity test pins the two.
     """
-    import math
     state = pid_state(pid)
     if state is not True:
         return state
+    match = _birth_matches(pid, create_time, written_at)
+    return state if match is None else match
+
+
+def _birth_matches(pid: int, create_time=None, written_at=None) -> bool | None:
+    """The birth half of owner_state, for a PID already known to be alive.
+
+    True/False only when the birth proves it: create_time must match exactly,
+    written_at bounds the birth from above (the owner wrote its record after it
+    was born). None when nothing is provable -- no usable stamp, no probe, or an
+    unreadable birth -- so each caller keeps its own liveness answer.
+    """
+    import math
     raw = create_time if create_time is not None else written_at
     if raw is None:
-        return state
+        return None
     try:
         stamp = float(raw)
     except (TypeError, ValueError):
-        return state
+        return None
     if not math.isfinite(stamp) or stamp <= 0:
-        return state
+        return None
     probe = _birth_probe()
     born = probe(pid) if probe is not None else None
     if born is None:
-        return state
+        return None
     if create_time is not None:
         return abs(born - stamp) <= 0.001
     return born <= stamp + 0.001
+
+
+def _holder_alive(pid: int, create_time=None, written_at=None) -> bool:
+    """_pid_alive for a holder whose record names its birth.
+
+    A live python PID born at another time than the record says is a DIFFERENT
+    process that reused the number (common right after a reboot): the holder is
+    gone. An unprovable birth keeps the _pid_alive answer (fail closed: alive).
+    A backward clock step of more than a second between a holder's birth and its
+    record write reads that holder as gone -- the same residual as owner_state.
+    """
+    if not _pid_alive(pid):
+        return False
+    return _birth_matches(pid, create_time, written_at) is not False
+
+
+def _lock_holder_alive(pid: int, epoch=None) -> bool:
+    """_holder_alive for a runlock file "<pid>|<epoch>".
+
+    The holder wrote int(time.time()) after it was born, so its true write time
+    is below epoch + 1. A legacy "<pid>" file or a garbled epoch proves nothing.
+    """
+    try:
+        claimed = int(epoch) if epoch is not None else 0
+    except (TypeError, ValueError):
+        claimed = 0
+    return _holder_alive(pid, written_at=claimed + 1 if claimed > 0 else None)
 
 
 def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str | None:
@@ -325,7 +364,9 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str
                             lock_epoch = int(_parts[1])
                         except ValueError:
                             lock_epoch = None
-                if _pid_alive(lock_pid):
+                # A live python born after this lock's claim second reused a dead
+                # holder's PID: it is reclaimed as dead below, never killed.
+                if _lock_holder_alive(lock_pid, lock_epoch):
                     # Q-PERF 2026-08-25 (su co 10:31-14:44): holder CON SONG nhung
                     # TREO (pid=19136 chi con 164KB RAM sau khi llama :8088 wedge)
                     # thi branch nay truoc day SKIP vo dieu kien -> chan toan bo
@@ -489,21 +530,23 @@ def _ledger_dir() -> str:
     return os.path.join(os.path.dirname(_LOCK_DIR), "qsleep", "ledger")
 
 
-def _flag_owner_pid(path: str) -> int | None:
-    """PID chu so huu mot *.running. Flag moi la JSON; flag cu chi co timestamp."""
+def _flag_owner(path: str) -> tuple[int | None, dict]:
+    """(pid, record) of a *.running flag, read once. A JSON flag names its owner
+    (pid, create_time, started); a legacy timestamp-only flag answers (None, {})."""
     try:
         with open(path, encoding="utf-8") as fh:
             raw = fh.read().strip()
     except OSError:
-        return None
+        return None, {}
     if raw.startswith("{"):
         try:
             import json
-            value = json.loads(raw).get("pid")
-            return int(value) if value is not None else None
+            record = json.loads(raw)
+            value = record.get("pid")
+            return (int(value) if value is not None else None), record
         except (ValueError, TypeError):
-            return None
-    return None
+            return None, {}
+    return None, {}
 
 
 def qnight_phase_running(stale_after_s: int = STALE_AFTER_S) -> str | None:
@@ -521,11 +564,11 @@ def qnight_phase_running(stale_after_s: int = STALE_AFTER_S) -> str | None:
         path = os.path.join(ledger, flag)
         if not os.path.exists(path):
             continue
-        pid = _flag_owner_pid(path)
+        pid, record = _flag_owner(path)
         if pid == me:
             continue
         if pid is not None:
-            if not _pid_alive(pid):
+            if not _holder_alive(pid, record.get("create_time"), record.get("started")):
                 continue
             return "%s (pid=%d)" % (flag[:-8], pid)
         try:
@@ -564,12 +607,13 @@ def foreign_writer_running(self_name: str,
             continue
         try:
             with open(path, encoding="utf-8") as fh:
-                pid = int(fh.read().split("|", 1)[0])
+                parts = fh.read().split("|", 1)
+                pid = int(parts[0])
         except (OSError, ValueError):
             continue
         if pid == os.getpid():
             continue
-        if _pid_alive(pid):
+        if _lock_holder_alive(pid, parts[1] if len(parts) > 1 else None):
             return "%s (pid=%d)" % (name, pid)
     if self_name not in _QNIGHT_JOB_FLAGS and not self_name.endswith(".running"):
         phase = qnight_phase_running(stale_after_s)
