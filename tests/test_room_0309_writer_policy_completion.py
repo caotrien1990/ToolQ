@@ -8,7 +8,7 @@ import sqlite3
 from types import SimpleNamespace
 from typing import Any
 import pytest
-REPO=next(p for p in Path(__file__).resolve().parents if (p/".git").exists())
+REPO=next(p for p in Path(__file__).resolve().parents if (p/"pyproject.toml").exists())
 SOURCE=Path(os.environ.get("TOOLQ_WRITER_COMPLETION_SOURCE",str(REPO)))
 
 def extract(rel,names,env=None):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-REPO = next(p for p in Path(__file__).resolve().parents if (p / ".git").exists())
+REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists())
 ROOT = Path(os.environ.get("TOOLQ_OBSERVE_SOURCE", str(REPO))).resolve()
 spec = importlib.util.spec_from_file_location("observe_isolated", ROOT / "bin/clm_lib/observability.py")
 assert spec and spec.loader
@@ -103,7 +103,7 @@ def test_real_http_handlers_on_clone_only(tmp_path,monkeypatch):
     from http.server import ThreadingHTTPServer
     from typing import Any
     import clm_lib
-    repo = next(p for p in ROOT.parents if (p / ".git").exists()) if not (ROOT / ".git").exists() else ROOT
+    repo = next(p for p in ROOT.parents if (p / "pyproject.toml").exists()) if not (ROOT / "pyproject.toml").exists() else ROOT
     clm_lib.__path__.append(str(repo / "bin/clm_lib"))
     api_spec = importlib.util.spec_from_file_location("observe_http_api", ROOT / "bin/clm_librarian_api.py")
     assert api_spec and api_spec.loader

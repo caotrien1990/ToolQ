@@ -20,9 +20,9 @@ from types import SimpleNamespace
 import pytest
 
 # ---------------------------------------------------------------------------
-# Import the module under test from its absolute path
+# Import the module under test from this checkout, never a fixed live path: a clone gate must test the clone
 # ---------------------------------------------------------------------------
-_CAPTURE_PATH = Path(r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ\bin\clm_librarian_capture.py")
+_CAPTURE_PATH = Path(__file__).resolve().parents[1] / "bin" / "clm_librarian_capture.py"
 
 # We need clm_text_integrity on sys.path for the import inside the capture module
 _bin_dir = str(_CAPTURE_PATH.parent)
@@ -30,6 +30,7 @@ if _bin_dir not in sys.path:
     sys.path.insert(0, _bin_dir)
 
 _spec = importlib.util.spec_from_file_location("clm_librarian_capture", str(_CAPTURE_PATH))
+assert _spec is not None and _spec.loader is not None
 capture = importlib.util.module_from_spec(_spec)
 # Register in sys.modules BEFORE exec_module so @dataclass can resolve cls.__module__
 sys.modules["clm_librarian_capture"] = capture

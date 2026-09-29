@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import runlock
+from clm_lib import runlock
 
 
 def test_windows_pid_reuse_from_non_python_process_is_not_live():

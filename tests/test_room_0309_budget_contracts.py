@@ -9,7 +9,7 @@ import threading
 from types import SimpleNamespace
 import pytest
 
-REPO = next(p for p in Path(__file__).resolve().parents if (p / ".git").exists())
+REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists())
 SOURCE = Path(os.environ.get("TOOLQ_B123_SOURCE", str(REPO)))
 
 def load(name, rel):

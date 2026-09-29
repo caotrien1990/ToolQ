@@ -19,7 +19,8 @@ import sys
 from pathlib import Path
 
 
-HOME = Path(r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+# This checkout, never a fixed live path: a clone gate must import the clone.
+HOME = Path(__file__).resolve().parents[1]
 BIN = HOME / "bin"
 sys.path.insert(0, str(BIN))
 
@@ -28,6 +29,7 @@ def _load_capture():
     spec = importlib.util.spec_from_file_location(
         "clm_librarian_capture_q4", BIN / "clm_librarian_capture.py"
     )
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)

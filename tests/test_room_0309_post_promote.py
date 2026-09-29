@@ -14,7 +14,7 @@ import time
 import urllib.error
 import pytest
 
-REPO = next(p for p in Path(__file__).resolve().parents if (p / ".git").exists())
+REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists())
 SOURCE = Path(os.environ.get("TOOLQ_POST_PROMOTE_SOURCE", str(REPO)))
 
 def load(name, path):

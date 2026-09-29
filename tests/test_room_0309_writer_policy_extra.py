@@ -9,7 +9,7 @@ import time
 from typing import Any
 import pytest
 
-REPO = next(p for p in Path(__file__).resolve().parents if (p / ".git").exists())
+REPO = next(p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists())
 SOURCE = Path(os.environ.get("TOOLQ_POLICY_EXTRA_SOURCE", str(REPO)))
 
 def loader(rel: str, name: str, engine: Any = sqlite3):

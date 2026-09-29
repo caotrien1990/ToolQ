@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import pytest
-REPO=next(p for p in Path(__file__).resolve().parents if (p/".git").exists())
+REPO=next(p for p in Path(__file__).resolve().parents if (p/"pyproject.toml").exists())
 SOURCE=Path(os.environ.get("TOOLQ_INPUT_SOURCE",str(REPO)))
 sys.path.insert(0,str(SOURCE/"bin"))
 from clm_lib import input_pipeline as ip

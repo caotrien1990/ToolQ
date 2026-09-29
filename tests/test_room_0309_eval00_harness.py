@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import pytest
-REPO=next(p for p in Path(__file__).resolve().parents if (p/".git").exists())
+REPO=next(p for p in Path(__file__).resolve().parents if (p/"pyproject.toml").exists())
 SOURCE=Path(os.environ.get("TOOLQ_EVAL_SOURCE",str(REPO)))
 spec=importlib.util.spec_from_file_location("eval00_tested",SOURCE/"scripts/eval00_clone_harness.py")
 assert spec and spec.loader

@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import pytest
 
-REPO = next(p for p in Path(__file__).resolve().parents if (p/".git").exists())
+REPO = next(p for p in Path(__file__).resolve().parents if (p/"pyproject.toml").exists())
 SOURCE = Path(os.environ.get("TOOLQ_POLICY_EXTRA_SOURCE", str(REPO)))
 spec = importlib.util.spec_from_file_location("metrics_r4_under_test", SOURCE/"scripts/metrics_snapshot.py")
 assert spec and spec.loader
