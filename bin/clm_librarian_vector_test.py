@@ -38,7 +38,7 @@ def test_self_test_helpers():
 def test_stt5_47_mood():
     for neutral in ("give it to me now", "diện tích lớn", "lau chùi sạch", "đủ túc số"):
         assert detect_mood(neutral) == "neutral", neutral
-    for angry in ("tôi điên rồi", "mẹ nó", "this is shit", "pissed off", "bực mình"):
+    for angry in ("tôi điên rồi", "mẹ nó", "this is shit", "pissed off", "bực mình", "chửi", "tức giận"):
         assert detect_mood(angry) == "angry", angry
 
 
@@ -48,7 +48,9 @@ def test_stt27_parse_iso():
     assert parse_iso("garbage") is None
     assert parse_iso("") is None
     # naive vs aware compare must not raise
-    assert parse_iso("2026-01-01") < parse_iso("2026-06-01T12:00:00+00:00")
+    naive, aware = parse_iso("2026-01-01"), parse_iso("2026-06-01T12:00:00+00:00")
+    assert naive is not None and aware is not None
+    assert naive < aware
 
 
 def test_parse_query_filters():
@@ -65,7 +67,7 @@ def _seed(conn):
     conn.executescript(
         """
         CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, user_prompt TEXT, assistant_response TEXT);
-        CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, verify_status TEXT,
+        CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, raw_turn_id INTEGER, verify_status TEXT,
             mood TEXT DEFAULT 'neutral', priority INTEGER DEFAULT 1);
         CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, point_id INTEGER, raw_turn_id INTEGER,
             writer TEXT, project TEXT, subject TEXT, subtopic TEXT, chunk_text TEXT,
@@ -78,12 +80,14 @@ def _seed(conn):
                     '2026-01-01T00:00:00+00:00');
         """
     )
-    init_db(conn)  # creates vector_chunks/memory_tags + PRAGMA foreign_keys=ON
+    init_db(conn)  # Migrate the fixture to the current Qwen-gated schema.
+    conn.execute("UPDATE distilled_points SET raw_turn_id=id, vector_eligible=1, "
+                 "qwen_score=0.9, verify_source='qwen_auto' WHERE id=1")
     conn.execute(
-        "INSERT INTO vector_chunks(chunk_id, point_id, raw_turn_id, model, dim, vector_blob,"
+        "INSERT INTO vector_chunks_v2(chunk_id, point_id, raw_turn_id, model, dim, vector_blob,"
         " text_sha256, mood, priority, created_at) VALUES (1,1,1,?,?,?,?, 'neutral',1,"
         " '2026-01-01T00:00:00+00:00')",
-        (V.MODEL, DIM, vec_to_blob(embed("alpha beta gamma rag bug")), "deadbeef"),
+        (V.MODEL_V2, DIM, vec_to_blob(embed("alpha beta gamma rag bug")), "deadbeef"),
     )
     conn.commit()
 
@@ -136,7 +140,7 @@ def test_low_signal_vector_candidate_is_quarantined():
     conn.execute("UPDATE rag_chunks SET chunk_text='TODO' WHERE id=1")
     conn.commit()
     stats = V.index_vectors(conn, limit=10, reindex=True)
-    count = conn.execute("SELECT COUNT(*) FROM vector_chunks").fetchone()[0]
+    count = conn.execute("SELECT COUNT(*) FROM vector_chunks_v2").fetchone()[0]
     conn.close()
 
     assert stats["skipped_low_signal"] == 1
@@ -152,6 +156,7 @@ def test_qwen_schema_vector_gate_replaces_legacy_ok():
         CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, user_prompt TEXT, assistant_response TEXT);
         CREATE TABLE distilled_points(
             id INTEGER PRIMARY KEY,
+            raw_turn_id INTEGER,
             verify_status TEXT,
             vector_eligible INTEGER DEFAULT 0,
             qwen_score REAL,
@@ -188,6 +193,7 @@ def _seed_qwen_gate_conn(with_legacy_vectors: bool = False) -> sqlite3.Connectio
         CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, user_prompt TEXT, assistant_response TEXT);
         CREATE TABLE distilled_points(
             id INTEGER PRIMARY KEY,
+            raw_turn_id INTEGER,
             verify_status TEXT,
             vector_eligible INTEGER DEFAULT 0,
             qwen_score REAL,
@@ -206,7 +212,7 @@ def _seed_qwen_gate_conn(with_legacy_vectors: bool = False) -> sqlite3.Connectio
             chunk_text, tags_json, source_path, source_line_start, created_at)
             VALUES (1,1,1,'claude','proj','subj','sub','legacy alpha only','[]','x.jsonl',1,
                     '2026-01-01T00:00:00+00:00'),
-                   (2,2,2,'claude','proj','subj','sub','qwen verified alpha','[]','x.jsonl',2,
+                   (2,2,2,'claude','proj','subj','sub','qwen verified alpha contains useful retrieval evidence','[]','x.jsonl',2,
                     '2026-01-01T00:00:00+00:00');
         """
     )
@@ -331,6 +337,7 @@ def test_qwen_vectors_use_v2_namespace_and_legacy_coexists():
         CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, user_prompt TEXT, assistant_response TEXT);
         CREATE TABLE distilled_points(
             id INTEGER PRIMARY KEY,
+            raw_turn_id INTEGER,
             verify_status TEXT,
             vector_eligible INTEGER DEFAULT 0,
             qwen_score REAL,
@@ -349,7 +356,7 @@ def test_qwen_vectors_use_v2_namespace_and_legacy_coexists():
             chunk_text, tags_json, source_path, source_line_start, created_at)
             VALUES (1,1,1,'claude','proj','subj','sub','legacy alpha only','[]','x.jsonl',1,
                     '2026-01-01T00:00:00+00:00'),
-                   (2,2,2,'claude','proj','subj','sub','qwen verified alpha','[]','x.jsonl',2,
+                   (2,2,2,'claude','proj','subj','sub','qwen verified alpha contains useful retrieval evidence','[]','x.jsonl',2,
                     '2026-01-01T00:00:00+00:00');
         """
     )
