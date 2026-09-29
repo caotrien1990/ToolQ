@@ -42,8 +42,13 @@ Invariant checks (always run, both modes)
   missing or soft-deleted distilled_point.
 * ``rag_indexed_but_no_live_chunk`` – live dp with ``rag_indexed=1`` but no
   live chunk (drift between dp flag and chunk reality).
-* ``live_dp_ok_no_live_chunk`` – eligible live dp (``verify_status='ok'`` and
-  non-empty point) with no live chunk (the coverage gate).
+* ``live_dp_ok_no_live_chunk`` – eligible live dp (indexable per the P6
+  matcher ``clm_lib.schema.indexable_point_sql`` = servable minus the
+  ``suspect`` hold, plus non-empty point) with no live chunk (the coverage
+  gate). The key name is kept because consumers read it; the eligibility is
+  no longer ``verify_status='ok'`` — since RC-C new points are born
+  ``pending`` and nothing promotes pending -> ok, so the ok-only predicate
+  undercounted the coverage gap (P6/P6b).
 * ``duplicate_rowid_in_fts`` – FTS5 rowid duplicates (always 0 in practice
   because rowid is the implicit PK; kept as a fail-loud canary).
 * ``trigger_drift`` – count of SQLite triggers on ``rag_chunks`` /
@@ -90,6 +95,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from clm_lib.schema import indexable_point_sql
 from clm_lib.utf8_stdout import force_utf8_stdout
 
 # Vietnamese text in tags/subject must stay readable on a cp1252 console.
@@ -415,11 +421,16 @@ def verify(conn: sqlite3.Connection, *, parity: str, sample_limit: int = 25) -> 
             "  WHERE rc.point_id=dp.id AND rc.deleted_at IS NULL)",
         )
     live_dp_ok_no_chunk = 0
-    if "verify_status" in dp_cols and "point" in dp_cols:
+    if "point" in dp_cols:
+        # W4/P6: eligibility is the ONE indexable matcher (schema.py), not a
+        # private ok-only copy. indexable_point_sql adapts to the columns this
+        # DB has (legacy schemas without verify_status/qwen_verify_status get
+        # no status clauses), mirroring clm_distill_rag_coverage.eligible_filter.
         live_dp_ok_no_chunk = _scalar(
             conn,
             "SELECT COUNT(*) FROM distilled_points dp "
-            "WHERE dp.deleted_at IS NULL AND COALESCE(dp.verify_status,'')='ok' "
+            "WHERE dp.deleted_at IS NULL"
+            f"{indexable_point_sql(dp_cols)} "
             "AND LENGTH(TRIM(COALESCE(dp.point,'')))>0 "
             "AND NOT EXISTS (SELECT 1 FROM rag_chunks rc "
             "  WHERE rc.point_id=dp.id AND rc.deleted_at IS NULL)",

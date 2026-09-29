@@ -362,14 +362,16 @@ class FtsIntegrityVerifyTests(unittest.TestCase):
 
     # ---- non-candidate stability ------------------------------------------
     def test_excluded_dp_does_not_affect_fts_findings(self):
-        """WHY: a dp that is excluded from FTS coverage (verify_status != 'ok',
-        or qwen rejected) but has no live chunk should NOT trigger FTS findings.
-        The coverage gate's job is to flag eligible dp missing chunks; it must
-        not over-flag excluded dp."""
+        """WHY: a dp that the P6 matcher EXCLUDES from indexing (non-servable:
+        rejected/quarantine, on either status column) but has no live chunk
+        must NOT trigger FTS findings. The coverage gate's job is to flag
+        indexable dp missing chunks; it must not over-flag excluded dp.
+        (W4 update: 'pending' is NOT excluded anymore — see
+        test_pending_dp_without_chunk_is_reported.)"""
         conn = self._new()
         _insert_rt(conn, 1)
-        # verify_status='pending' dp with no live chunk.
-        _insert_dp(conn, 1, verify_status="pending")
+        # verify_status='rejected' dp with no live chunk.
+        _insert_dp(conn, 1, verify_status="rejected")
         # An OK dp with a live chunk (control).
         _insert_dp(conn, 2, verify_status="ok", rag_indexed=1)
         _insert_chunk(conn, 100, dp_id=2, chunk_text="alpha")
@@ -377,7 +379,85 @@ class FtsIntegrityVerifyTests(unittest.TestCase):
         report = v.verify(conn, parity="strict")
         self.assertEqual(
             report["invariants"]["live_dp_ok_no_live_chunk"], 0)
-        # exit_hint may be 0 (clean) — pending dp is correctly not flagged.
+        # exit_hint may be 0 (clean) — rejected dp is correctly not flagged.
+        reason_codes = {f["reason_code"] for f in report["findings"]}
+        self.assertNotIn("eligible_dp_missing_chunk", reason_codes)
+
+    # ---- W4: coverage gate uses the P6 indexable matcher -------------------
+    def test_pending_dp_without_chunk_is_reported(self):
+        """WHY: since RC-C new points are born verify_status='pending' and
+        nothing promotes pending -> ok, but the P6 producer (distill
+        index_chunk) DOES index them. An ok-only eligibility predicate
+        silently reported 0 while ~120k pending points had no chunk (7d RAG
+        coverage 0.49% vs gauge 1.0). A pending point with no chunk is a real
+        coverage gap and must be counted + surfaced as a finding."""
+        conn = self._new()
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, verify_status="pending")
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(
+            report["invariants"]["live_dp_ok_no_live_chunk"], 1)
+        reason_codes = {f["reason_code"] for f in report["findings"]}
+        self.assertIn("eligible_dp_missing_chunk", reason_codes)
+        self.assertEqual(report["exit_hint"], 3)
+
+    def test_suspect_dp_without_chunk_is_not_reported(self):
+        """WHY: 'suspect' is the P6 low-confidence HOLD
+        (schema.INDEX_HELD_POINT_STATUSES): servable but deliberately not
+        indexed. Counting it as missing coverage would force the gauge to
+        demand chunks the producer is told not to write. Must be excluded."""
+        conn = self._new()
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, verify_status="suspect")
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(
+            report["invariants"]["live_dp_ok_no_live_chunk"], 0)
+        reason_codes = {f["reason_code"] for f in report["findings"]}
+        self.assertNotIn("eligible_dp_missing_chunk", reason_codes)
+
+    def test_ok_dp_without_chunk_is_still_reported(self):
+        """WHY: 'ok' remains indexable under P6 (it is servable and not held),
+        so the historical case — an ok point missing its chunk — must still be
+        flagged. The matcher switch may not regress the original coverage gate."""
+        conn = self._new()
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, verify_status="ok")
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(
+            report["invariants"]["live_dp_ok_no_live_chunk"], 1)
+        reason_codes = {f["reason_code"] for f in report["findings"]}
+        self.assertIn("eligible_dp_missing_chunk", reason_codes)
+
+    def test_qwen_rejected_dp_without_chunk_is_not_reported(self):
+        """WHY: servability is checked on BOTH status columns
+        (schema.SERVABLE_STATUS_COLUMNS); a point the Qwen verdict quarantined
+        must not be demanded into the FTS index even if legacy verify_status
+        looks fine."""
+        conn = self._new()
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, verify_status="ok")
+        conn.execute("UPDATE distilled_points SET qwen_verify_status='rejected' WHERE id=1")
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(
+            report["invariants"]["live_dp_ok_no_live_chunk"], 0)
+        reason_codes = {f["reason_code"] for f in report["findings"]}
+        self.assertNotIn("eligible_dp_missing_chunk", reason_codes)
+
+    def test_empty_point_text_is_not_reported(self):
+        """WHY: a dp whose point text is blank carries nothing to index; the
+        coverage gate keeps its non-empty-point clause alongside the P6
+        matcher, so blank points stay out of the count."""
+        conn = self._new()
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, verify_status="pending", point="   ")
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(
+            report["invariants"]["live_dp_ok_no_live_chunk"], 0)
         reason_codes = {f["reason_code"] for f in report["findings"]}
         self.assertNotIn("eligible_dp_missing_chunk", reason_codes)
 
