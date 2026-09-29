@@ -18,8 +18,6 @@ Outputs (default, files only):
 """
 from __future__ import annotations
 
-import io
-import sys
 import argparse
 import hashlib
 import json
@@ -29,7 +27,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.utf8_stdout import force_utf8_stdout
+force_utf8_stdout()
 
 REPORTER_VERSION = "5C.1"
 PHASE_LABEL = "Phase5C"

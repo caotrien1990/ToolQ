@@ -6,7 +6,6 @@ Candidate-only by design. Reads a cluster JSON artifact, never writes DB/Chroma.
 
 from __future__ import annotations
 
-import io
 import argparse
 import json
 import os
@@ -20,8 +19,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-if not str(getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "").startswith("utf8"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.utf8_stdout import force_utf8_stdout
+force_utf8_stdout()
 
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))

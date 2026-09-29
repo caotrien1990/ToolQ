@@ -8,7 +8,6 @@ for retrieval. No network, no model calls, no command execution.
 
 from __future__ import annotations
 
-import io
 import argparse
 import array
 import base64
@@ -19,15 +18,14 @@ import os
 import random
 import re
 import sqlite3
-import sys
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
 from clm_text_integrity import low_signal_findings, vector_integrity_eligible
 from clm_lib.schema import ensure_schema
-if not str(getattr(sys.stdout, "encoding", "") or "").lower().replace("-", "").startswith("utf8"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.utf8_stdout import force_utf8_stdout
+force_utf8_stdout()
 
 
 DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"

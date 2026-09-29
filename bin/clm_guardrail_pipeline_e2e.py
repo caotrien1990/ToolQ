@@ -25,7 +25,6 @@ Outputs (under <work-dir>, default staging/gemma-guardrail-pipeline):
 """
 from __future__ import annotations
 
-import io
 import argparse
 import hashlib
 import json
@@ -35,7 +34,8 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.utf8_stdout import force_utf8_stdout
+force_utf8_stdout()
 
 ORCHESTRATOR_VERSION = "6A.1"
 

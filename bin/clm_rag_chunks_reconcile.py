@@ -61,7 +61,6 @@ Tested by ``bin/clm_rag_chunks_reconcile_test.py``.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import sqlite3
@@ -81,30 +80,11 @@ from clm_librarian_distill import (
     utc_now,
 )
 from clm_lib.schema import point_is_indexable
-
-
-def _force_utf8_stdout() -> None:
-    """Match clm_librarian_distill behaviour — keep Vietnamese output readable
-    on a cp1252 console without breaking pytest capture."""
-    out = getattr(sys, "stdout", None)
-    if out is None or not hasattr(out, "buffer"):
-        return
-    try:
-        if (getattr(out, "encoding", "") or "").lower().replace("-", "") == "utf8":
-            return
-        if not hasattr(out, "fileno"):
-            return
-        out.fileno()
-    except Exception:
-        return
-    try:
-        sys.stdout = io.TextIOWrapper(out.buffer, encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+from clm_lib.utf8_stdout import force_utf8_stdout
 
 
 if __name__ == "__main__":
-    _force_utf8_stdout()
+    force_utf8_stdout()
 
 
 DEFAULT_DB = Path(

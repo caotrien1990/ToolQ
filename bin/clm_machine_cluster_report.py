@@ -3,18 +3,17 @@
 
 from __future__ import annotations
 
-import io
 import argparse
 import hashlib
 import json
 import os
 import re
 import sqlite3
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.utf8_stdout import force_utf8_stdout
+force_utf8_stdout()
 
 from clm_lib.read_scope import effective_zone_sql, normalize_zone, scope_echo
 

@@ -81,21 +81,19 @@ Tested by ``bin/clm_fts_integrity_verify_test.py``.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import re
 import sqlite3
-import sys
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-# Force UTF-8 stdout so Vietnamese text in tags/subject is readable on a
-# cp1252 Windows console without breaking pytest capture.
-if hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+from clm_lib.utf8_stdout import force_utf8_stdout
+
+# Vietnamese text in tags/subject must stay readable on a cp1252 console.
+force_utf8_stdout()
 
 
 DEFAULT_DB = Path(
