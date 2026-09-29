@@ -1,10 +1,9 @@
-"""_pid_alive must treat python3.12.exe as live, not only python.exe."""
+"""_pid_alive accepts versioned Python images using the Win32 probe."""
 from __future__ import annotations
 
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "bin"
@@ -22,44 +21,31 @@ def _load_runlock():
     return mod
 
 
-def _csv(name: str, pid: int) -> str:
-    return f'"{name}","{pid}","Console","1","10,000 K"\n'
-
-
 def test_pid_alive_accepts_python3_12(monkeypatch) -> None:
     rl = _load_runlock()
     monkeypatch.setattr(rl.os, "name", "nt")
-    monkeypatch.setattr(
-        rl.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(stdout=_csv("python3.12.exe", 43156)),
-    )
+    monkeypatch.setattr(rl, "_win_process_snapshot", lambda pid: (True, "python3.12.exe"))
     assert rl._pid_alive(43156) is True
 
 
 def test_pid_alive_accepts_python_and_pythonw(monkeypatch) -> None:
     rl = _load_runlock()
     monkeypatch.setattr(rl.os, "name", "nt")
-    monkeypatch.setattr(
-        rl.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(stdout=_csv("python.exe", 16112)),
-    )
+    monkeypatch.setattr(rl, "_win_process_snapshot", lambda pid: (True, "python.exe"))
     assert rl._pid_alive(16112) is True
-    monkeypatch.setattr(
-        rl.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(stdout=_csv("pythonw.exe", 45632)),
-    )
+    monkeypatch.setattr(rl, "_win_process_snapshot", lambda pid: (True, "pythonw.exe"))
     assert rl._pid_alive(45632) is True
 
 
 def test_pid_alive_rejects_non_python(monkeypatch) -> None:
     rl = _load_runlock()
     monkeypatch.setattr(rl.os, "name", "nt")
-    monkeypatch.setattr(
-        rl.subprocess,
-        "run",
-        lambda *a, **k: SimpleNamespace(stdout=_csv("notepad.exe", 99)),
-    )
+    monkeypatch.setattr(rl, "_win_process_snapshot", lambda pid: (True, "notepad.exe"))
     assert rl._pid_alive(99) is False
+
+
+def test_pid_alive_fails_closed_when_inspection_denied(monkeypatch) -> None:
+    rl = _load_runlock()
+    monkeypatch.setattr(rl.os, "name", "nt")
+    monkeypatch.setattr(rl, "_win_process_snapshot", lambda pid: (None, ""))
+    assert rl._pid_alive(99) is True

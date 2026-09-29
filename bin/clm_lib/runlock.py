@@ -135,25 +135,61 @@ def _audit(name: str, action: str) -> None:
         pass
 
 
+def _win_process_snapshot(pid: int):
+    """Return (alive, image) without spawning tasklist/conhost.
+
+    alive=None means Windows denied inspection; callers fail closed as live.
+    """
+    if pid <= 0 or os.name != "nt":
+        return False, ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            # ERROR_INVALID_PARAMETER is the normal response for a dead PID.
+            return (False, "") if ctypes.get_last_error() == 87 else (None, "")
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None, ""
+            if int(code.value) != 259:  # STILL_ACTIVE
+                return False, ""
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(32768)
+            query = getattr(kernel32, "QueryFullProcessImageNameW", None)
+            if query is not None:
+                query.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                  ctypes.POINTER(wintypes.DWORD)]
+                query.restype = wintypes.BOOL
+                if query(handle, 0, buf, ctypes.byref(size)):
+                    return True, os.path.basename(buf.value).lower()
+            return True, ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None, ""
+
+
+def _pid_image(pid: int) -> str:
+    return _win_process_snapshot(pid)[1]
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        try:
-            result = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=10,
-            )
-            for line in (result.stdout or "").splitlines():
-                if not line.startswith('"'):
-                    continue
-                fields = [field.strip('"') for field in line.split('","')]
-                if len(fields) >= 2 and fields[1] == str(pid):
-                    name = fields[0].lower()
-                    return name.startswith("python") and name.endswith(".exe")
+        alive, image = _win_process_snapshot(pid)
+        if alive is False:
             return False
-        except Exception:
+        if alive is None or not image:
             return True
+        return image.startswith("python") and image.endswith(".exe")
     try:
         os.kill(pid, 0)
         return True
@@ -161,6 +197,92 @@ def _pid_alive(pid: int) -> bool:
         return False
     except (OSError, PermissionError):
         return True
+
+
+def pid_state(pid: int) -> bool | None:
+    """Liveness of ANY owner PID: True alive, False proven gone, None unknown.
+
+    The one probe for "may I reclaim a lock this PID holds?": reclaim only when
+    it answers False. A failed inspection is None, never False -- the tasklist
+    copies that read a nonzero exit or empty output as "dead" let the resident,
+    idle_watcher and mode_manager unlink a LIVE owner's lock. Unlike _pid_alive
+    it checks no image name: those owners are not all python.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _win_process_snapshot(pid)[0]
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return None
+
+
+_BIRTH = None
+
+
+def _birth_probe():
+    """process_identity.process_create_time, bound on first use. runlock is
+    imported with only bin/ on sys.path (mode_manager by file path), so the
+    ToolQ-root package import falls back to loading the sibling file. A probe
+    that cannot load answers None and is retried next call, never cached."""
+    global _BIRTH
+    if _BIRTH is None:
+        try:
+            from qsleep.ledger.process_identity import process_create_time
+        except ImportError:
+            try:
+                import importlib.util
+                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                spec = importlib.util.spec_from_file_location(
+                    "_runlock_process_identity",
+                    os.path.join(root, "qsleep", "ledger", "process_identity.py"))
+                if spec is None or spec.loader is None:
+                    return None
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                process_create_time = module.process_create_time
+            except Exception:
+                return None
+        _BIRTH = process_create_time
+    return _BIRTH
+
+
+def owner_state(pid: int, create_time=None, written_at=None) -> bool | None:
+    """pid_state for an owner whose record names its birth (qsleep.lock).
+
+    A PID that is alive but was born at another time than the recorded
+    create_time -- or, for a record with only written_at, after the claim was
+    written -- is a DIFFERENT process that reused the number: the owner is gone
+    and this answers False. pid_state alone reads that PID as the live owner, so
+    a killed QSleep whose PID a long-lived process picked up parked QNight and
+    refused every set_mode until a manual kick ran check_lock. A missing or
+    unreadable birth proves nothing: pid_state stands. qsleep_core.check_lock
+    applies the same rule to the lock it writes; a parity test pins the two.
+    """
+    import math
+    state = pid_state(pid)
+    if state is not True:
+        return state
+    raw = create_time if create_time is not None else written_at
+    if raw is None:
+        return state
+    try:
+        stamp = float(raw)
+    except (TypeError, ValueError):
+        return state
+    if not math.isfinite(stamp) or stamp <= 0:
+        return state
+    probe = _birth_probe()
+    born = probe(pid) if probe is not None else None
+    if born is None:
+        return state
+    if create_time is not None:
+        return abs(born - stamp) <= 0.001
+    return born <= stamp + 0.001
 
 
 def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str | None:

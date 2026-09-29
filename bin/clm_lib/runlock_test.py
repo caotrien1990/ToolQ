@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """Regression tests for Windows singleton-lock PID reuse handling."""
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from clm_lib import runlock
@@ -8,18 +7,18 @@ from clm_lib import runlock
 
 def test_windows_pid_reuse_from_non_python_process_is_not_live():
     with patch.object(runlock.os, "name", "nt"), patch.object(
-        runlock.subprocess,
-        "run",
-        return_value=SimpleNamespace(stdout='"ctfmon.exe","36084","Console","2"\n'),
+        runlock,
+        "_win_process_snapshot",
+        return_value=(True, "ctfmon.exe"),
     ):
         assert not runlock._pid_alive(36084)
 
 
 def test_windows_python_lock_owner_is_live():
     with patch.object(runlock.os, "name", "nt"), patch.object(
-        runlock.subprocess,
-        "run",
-        return_value=SimpleNamespace(stdout='"python.exe","36084","Console","2"\n'),
+        runlock,
+        "_win_process_snapshot",
+        return_value=(True, "python.exe"),
     ):
         assert runlock._pid_alive(36084)
 

@@ -49,9 +49,12 @@ Thumbs.db
 # baseline commit dragged in 48 MB (a 22 MB clusters manifest, a 14.8 MB zone-repair
 # baseline, rotated logs), which is what kept the repo unreviewable.
 qsleep/ledger/*
-# N31-06: un-ignore only lease_manager.py. Leader tracks this one file later.
-# Do NOT un-ignore the rest of qsleep/ledger/ (runtime state).
-!qsleep/ledger/lease_manager.py
+# N31-06 un-ignored lease_manager.py alone; process_identity.py and session_pause.py
+# then landed beside it, were imported by 4 tracked files and stayed invisible to
+# git status (room 1809). Python here is source, never runtime state, so un-ignore
+# the pattern, not a name list that each new module must remember to join.
+# Everything else in qsleep/ledger/ stays ignored (runtime state).
+!qsleep/ledger/*.py
 *.log
 *.jsonl
 *.jsonl.gz
