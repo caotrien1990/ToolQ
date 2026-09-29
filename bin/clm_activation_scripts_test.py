@@ -88,8 +88,14 @@ class ActivationScriptsTest(unittest.TestCase):
         exit_at = text.index("exit 0", printonly_at)
         # WHY guard BEFORE running: this suite may run at High IL through [A]; if the
         # -PrintOnly exit ever moved below the first (Un)Register-ScheduledTask call,
-        # running the installer here would re-register the live task.
-        self.assertLess(exit_at, text.index("Register-ScheduledTask -TaskName"))
+        # running the installer here would unregister/re-register the live task.
+        # WHY both anchors: str.index is case-sensitive, so "Register-..." alone never
+        # matches the Unregister call that runs FIRST (an exit placed between the two
+        # passed the old guard, measured 2026-09-29).
+        live_calls = [i for i in (text.find("Unregister-ScheduledTask -TaskName"),
+                                  text.find("Register-ScheduledTask -TaskName")) if i >= 0]
+        self.assertTrue(live_calls)
+        self.assertLess(exit_at, min(live_calls))
         env = dict(os.environ)
         # Resolve paths from the script location (a copy tree resolves to itself),
         # not from the caller's CLAUDE_MEM_HOME.
