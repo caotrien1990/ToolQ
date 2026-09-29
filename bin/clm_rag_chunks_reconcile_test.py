@@ -217,18 +217,16 @@ class ReconcileDryRunTest(unittest.TestCase):
         self.assertEqual(summary.mode, "dry-run")
         self.assertEqual(summary.applied_count, 0)
         self.assertEqual(summary.skipped_count, 0)
-        ids = sorted(c.dp_id for c in summary.candidates)
+        # P6b: the summary keeps per-bucket counts and sample ids plus the ids an
+        # apply would touch, not every candidate row.
+        self.assertEqual(summary.bucket_counts, {"legit_never_indexed": 2, "excluded": 1})
         self.assertEqual(
-            ids,
-            sorted([self._ids["dp1"], self._ids["dp2"], self._ids["dp3"]]),
+            [c.dp_id for c in summary.targets],
+            sorted([self._ids["dp1"], self._ids["dp2"]]),
         )
-        buckets = {c.dp_id: c.bucket for c in summary.candidates}
-        self.assertEqual(buckets[self._ids["dp1"]], "legit_never_indexed")
-        self.assertEqual(buckets[self._ids["dp2"]], "legit_never_indexed")
-        self.assertEqual(buckets[self._ids["dp3"]], "excluded")
-        excl = {c.dp_id: c.exclusion for c in summary.candidates if c.exclusion}
-        self.assertNotIn(self._ids["dp2"], excl)
-        self.assertIn("qwen_verify_status", excl[self._ids["dp3"]])
+        self.assertEqual(summary.sample_ids["excluded"], [self._ids["dp3"]])
+        (exclusion,) = summary.exclusion_counts
+        self.assertIn("qwen_verify_status", exclusion)
 
     def test_dry_run_does_not_mutate_db(self) -> None:
         conn = recon.open_db(str(self.db_path), readonly=True)
@@ -247,7 +245,7 @@ class ReconcileDryRunTest(unittest.TestCase):
         self.assertEqual(payload["mode"], "dry-run")
         self.assertEqual(payload["applied_count"], 0)
         self.assertIn("bucket_counts", payload)
-        self.assertEqual(len(payload["candidates"]), len(summary.candidates))
+        self.assertEqual(payload["target_ids"], [c.dp_id for c in summary.targets])
         # Inverse ops only populated on apply.
         self.assertEqual(payload["inverse_ops"], [])
 
