@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
@@ -71,21 +72,52 @@ class ActivationScriptsTest(unittest.TestCase):
         # WHY False: New-ScheduledTaskSettingsSet defaults StopIfGoingOnBatteries=True; measured task had False (XML diff 2026-09-28).
         self.assertFalse(info["stop_if_going_on_batteries"])
 
-    def test_q_s_install_task_logon_delay_position(self) -> None:
-        """WHY: at the resume-logon 2026-09-28 11:24:06 the logon tasks fired
-        ~9s BEFORE D: re-mounted (Ntfs 98 at 11:24:15) and this action lives on
-        D:, so the AtLogOn trigger needs Delay PT1M (matching \\ToolQ-AutoStart).
-        The installer self-elevates and is interactive (Read-Host), so it cannot
-        be run in tests -- assert the TEXT ORDER instead: the Delay line must
-        come AFTER 'New-ScheduledTaskTrigger -AtLogOn' and BEFORE the
-        'New-ScheduledTask -Action' line that builds the task object."""
-        text = (ROOT / "Q_S_install_task.ps1").read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
-        i_trigger = next(i for i, l in enumerate(lines) if "New-ScheduledTaskTrigger -AtLogOn" in l)
-        i_delay = next(i for i, l in enumerate(lines) if l.strip() == "$trigger.Delay = 'PT1M'")
-        i_task = next(i for i, l in enumerate(lines) if l.strip().startswith("$task") and "New-ScheduledTask -Action" in l)
-        self.assertLess(i_trigger, i_delay, "Delay must be set after the AtLogOn trigger line")
-        self.assertLess(i_delay, i_task, "Delay must be set before New-ScheduledTask builds the task")
+    def test_q_s_install_task_printonly_contract(self) -> None:
+        """WHY: bin\\Q_S_install_task.ps1 is the SOT for \\ClaudeMemLibrarianApiHighIL.
+        WHY trigger Delay must be PT1M: at the resume-logon 2026-09-28 11:24:06 the
+        logon tasks fired ~9s BEFORE D: re-mounted (Ntfs 98 at 11:24:15) and this
+        action lives on D: (matching \\ToolQ-AutoStart).
+        WHY read the contract from -PrintOnly, not the text order: New-ScheduledTask
+        COPIES the trigger, so a Delay set after it never reaches the task (measured
+        2026-09-28); -PrintOnly prints the task object itself.
+        WHY -NoPause too: if the -PrintOnly elevation skip ever regresses, the
+        installer must exit 1 here, never raise a UAC prompt inside a test."""
+        installer = ROOT / "Q_S_install_task.ps1"
+        text = installer.read_text(encoding="utf-8", errors="replace")
+        printonly_at = text.index("if ($PrintOnly)")
+        exit_at = text.index("exit 0", printonly_at)
+        # WHY guard BEFORE running: this suite may run at High IL through [A]; if the
+        # -PrintOnly exit ever moved below the first (Un)Register-ScheduledTask call,
+        # running the installer here would re-register the live task.
+        self.assertLess(exit_at, text.index("Register-ScheduledTask -TaskName"))
+        env = dict(os.environ)
+        # Resolve paths from the script location (a copy tree resolves to itself),
+        # not from the caller's CLAUDE_MEM_HOME.
+        env.pop("CLAUDE_MEM_HOME", None)
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-PrintOnly", "-NoPause"],
+            capture_output=True, text=True, timeout=120, env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        info = json.loads(proc.stdout)
+        self.assertEqual(info["task_name"], "ClaudeMemLibrarianApiHighIL")
+        self.assertEqual(info["execute"], "powershell.exe")
+        self.assertIn('-File "' + str(ROOT / "Q_S_task_action.ps1") + '"', info["arguments"])
+        self.assertIn("-WindowStyle Hidden", info["arguments"])
+        self.assertEqual(info["working_directory"], str(ROOT))
+        self.assertEqual(info["trigger_type"], "MSFT_TaskLogonTrigger")
+        self.assertIsNone(info["trigger_user"])
+        self.assertEqual(info["trigger_delay"], "PT1M")
+        self.assertEqual(info["execution_time_limit"], "PT0S")
+        self.assertTrue(info["start_when_available"])
+        self.assertEqual(info["multiple_instances"], "IgnoreNew")
+        self.assertFalse(info["disallow_start_if_on_batteries"])
+        self.assertFalse(info["stop_if_going_on_batteries"])
+        self.assertEqual(info["run_level"], "Highest")
+        self.assertEqual(info["logon_type"], "Interactive")
+        self.assertEqual(info["user_id"], os.environ["USERNAME"])
+        self.assertIn("SOT: bin\\Q_S_install_task.ps1", info["description"])
 
 
 if __name__ == "__main__":
