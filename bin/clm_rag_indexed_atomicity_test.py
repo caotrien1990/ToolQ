@@ -44,6 +44,7 @@ TEST_DIR = Path(__file__).resolve().parent
 if str(TEST_DIR) not in sys.path:
     sys.path.insert(0, str(TEST_DIR))
 
+from clm_distill_rag_coverage import coverage_report  # noqa: E402
 from clm_lib.schema import ensure_schema, soft_delete_subtree  # noqa: E402
 
 
@@ -105,17 +106,9 @@ def _seed_indexed_point(conn: sqlite3.Connection, *, rag_indexed: int = 1,
 
 
 def _coverage_drift_count(conn: sqlite3.Connection) -> int:
-    """Same query bin/clm_distill_rag_coverage.py uses to flag drift."""
-    return int(conn.execute(
-        "SELECT COUNT(*) FROM distilled_points dp"
-        " WHERE dp.deleted_at IS NULL"
-        " AND COALESCE(dp.verify_status,'')='ok'"
-        " AND COALESCE(dp.rag_indexed,0)=1"
-        " AND NOT EXISTS ("
-        "   SELECT 1 FROM rag_chunks rc"
-        "   WHERE rc.point_id=dp.id AND rc.deleted_at IS NULL"
-        " )"
-    ).fetchone()[0])
+    """The drift count bin/clm_distill_rag_coverage.py itself reports, not a copy of its SQL:
+    the copy kept verify_status='ok' after P6 made the gate count every indexable point."""
+    return int(coverage_report(conn)["coverage"]["rag_indexed_but_missing_chunk"])
 
 
 class SoftDeleteResetsRagIndexedTest(unittest.TestCase):

@@ -10,10 +10,11 @@ Goals (the WHY):
      count. A failing invariant here would mean reruns double-insert chunks,
      and production reruns (e.g. after a manifest-driven rollback) would
      silently corrupt the rag surface.
-  3. Exclusion buckets must hold: qwen-rejected/quarantine and any
-     verify_status != 'ok' points stay un-touched. The librarian read path
-     already filters those at query time; the reconcile MUST not undo that
-     editorial gate.
+  3. Exclusion buckets must hold: a point `clm_lib.schema.point_is_indexable`
+     refuses (verify_status or qwen_verify_status 'rejected'/'quarantine', or
+     verify_status 'suspect') stays un-touched, while a pending or
+     metadata_reviewed point is backfilled like an ok one (P6). The reconcile
+     MUST not undo that editorial gate.
   4. The chunk_text template MUST go through the same `build_chunk_text` helper
      the live distill pipeline uses, so the back-filled chunk is byte-identical
      in shape to a fresh one (subject/header layout, evidence snippet, intent
