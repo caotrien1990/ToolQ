@@ -22,7 +22,7 @@ PAUSE_SIGNAL = LEDGER / "qnight_pause.json"
 # Gate hết hạn (idle vài chục giây không query) -> distill tự chạy lại (resume-safe).
 INTERACTIVE_GATE = LEDGER / "interactive_gate.json"
 
-sys.path.insert(0, str(HOME / "qsleep" / "ledger"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ledger"))
 try:
     from lease_manager import LeaseManager
 except Exception:
@@ -957,7 +957,7 @@ class QNightJob:
             # `taskkill /IM llama-server.exe` — that also killed the bge-m3
             # embedding server (same binary name, port 8089).
             try:
-                _bin = str(HOME / "bin")
+                _bin = str(Path(__file__).resolve().parents[2] / "bin")
                 if _bin not in sys.path:
                     sys.path.insert(0, _bin)
                 import mode_manager as _mm

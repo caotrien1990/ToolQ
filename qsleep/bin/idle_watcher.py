@@ -13,7 +13,8 @@ import os, sys, time, json, subprocess
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
-for d in (Path(__file__).resolve().parent, HOME / "bin", HOME / "qsleep" / "controller", HOME / "qsleep" / "ledger"):
+_INSTALL = Path(__file__).resolve().parents[2]
+for d in (Path(__file__).resolve().parent, _INSTALL / "bin", _INSTALL / "qsleep" / "controller", _INSTALL / "qsleep" / "ledger"):
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
 import mode_manager as mm
@@ -133,7 +134,7 @@ def _launch_qnight():
     except Exception:
         return
     try:
-        runner = HOME / "qsleep" / "bin" / "clm_qnight_runner.py"
+        runner = Path(__file__).resolve().parent / "clm_qnight_runner.py"
         env = dict(os.environ)
         env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
         env["QSLEEP_DISTILL_BACKEND"] = "local"

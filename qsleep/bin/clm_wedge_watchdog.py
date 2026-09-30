@@ -8,7 +8,7 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(HOME / "bin"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 import mode_manager as mm
 from _qbackend_shim import require_local  # noqa: E402
 

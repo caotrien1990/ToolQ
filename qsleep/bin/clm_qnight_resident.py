@@ -13,7 +13,7 @@ import os, sys, time, json, sqlite3, subprocess
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
-sys.path.insert(0, str(HOME / "bin"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 try:
     import mode_manager as mm
 except Exception:
@@ -26,7 +26,7 @@ LOCK = LED / "qnight_resident.lock"
 PAUSE = LED / "qnight_pause.json"
 QSLOCK = LED / "qsleep.lock"
 LOG = LED / "qnight_resident.log"
-RUNNER = HOME / "qsleep" / "bin" / "clm_qnight_runner.py"
+RUNNER = Path(__file__).resolve().parent / "clm_qnight_runner.py"
 STATE = LED / "qnight_state.json"
 DB = str(HOME / "librarian.db")
 PY = sys.executable
@@ -324,7 +324,7 @@ def _run_post_dedup():
     otherwise lag one pass. Pure hash/token dedup (--no-llm) — no LLM/proxy dependency,
     incremental keyset scan (only new clusters)."""
     try:
-        subprocess.run([PY, str(HOME / "qsleep" / "bin" / "clm_qtask_dedup.py"),
+        subprocess.run([PY, str(RUNNER.parent / "clm_qtask_dedup.py"),
                         "--no-llm", "--limit", "3000"],
                        cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

@@ -302,7 +302,7 @@ def main():
             # import_module (khong phai `import mode_manager`) vi ToolQ/bin chi
             # vao sys.path luc runtime -> static import se fail import-check.
             try:
-                _bin = str(HOME / "bin")
+                _bin = str(Path(__file__).resolve().parents[2] / "bin")
                 if _bin not in sys.path:
                     sys.path.insert(0, _bin)
                 _mm = importlib.import_module("mode_manager")

@@ -1,0 +1,352 @@
+"""W2b (FIX_TOOLQ_1809): CLAUDE_MEM_HOME is the DATA root, never the CODE root.
+
+In production HOME == the install, which hid the bug: under any other HOME these
+modules put HOME on sys.path, imported code from there, and launched the runner,
+dedup, embed and QSleep controller from it -- a data-only HOME broke them and a
+HOME holding other code ran THAT code. Each test runs against a HOME that holds
+no code (or only hostile code) and asserts that code comes from this checkout
+while every data path stays on HOME.
+
+No test may spawn a process or reach a live service: the real kill_llama kills
+the live :8088 by port, and the runner, dedup and embed scripts write the live
+store. Every spawner and model call below is faked or forbidden.
+"""
+import ast
+import importlib.util
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+QBIN = ROOT / "qsleep" / "bin"
+
+# Every install directory whose modules these files could import through HOME.
+CODE_DIRS = ("", "bin", "bin/clm_lib", "qsleep", "qsleep/bin", "qsleep/controller", "qsleep/ledger", "q_agent")
+# A HOME copy of an install module. Importing it leaves a marker and fails loud, so
+# an import that a caller's try/except swallows is still seen.
+HOSTILE = (
+    "import os\n"
+    "with open(os.environ['W2B_MARKERS'], 'a', encoding='utf-8') as _f:\n"
+    "    _f.write(__file__ + '\\n')\n"
+    "raise ImportError('W2b: code resolved from CLAUDE_MEM_HOME: ' + __file__)\n"
+)
+CHILD = """
+import importlib, json, os, sys
+qbin, home, name = sys.argv[1:4]
+sys.path.insert(0, qbin)
+module = importlib.import_module(name)
+root = os.path.normcase(os.path.abspath(home))
+entries = [p for p in sys.path if isinstance(p, str)
+           and (os.path.normcase(os.path.abspath(p or os.curdir)) + os.sep).startswith(root + os.sep)]
+print(json.dumps({"home_entries": entries, "runner": str(getattr(module, "RUNNER", "")),
+                  "lease_manager": getattr(sys.modules.get("lease_manager"), "__file__", None),
+                  "mm": getattr(getattr(module, "mm", None), "__file__", None)}))
+"""
+IMPORTED = ("clm_qnight_common", "clm_qnight_resident", "clm_qnight_runner", "clm_qsleep_session",
+            "clm_wedge_watchdog", "idle_watcher", "model_sync_watchdog")
+SPAWNERS = ("run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput")
+
+
+def _exec_module(monkeypatch, name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fake_module(name, **attrs):
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def _home_entries(home):
+    root = os.path.normcase(os.path.abspath(home))
+    return [p for p in sys.path if isinstance(p, str)
+            and (os.path.normcase(os.path.abspath(p or os.curdir)) + os.sep).startswith(root + os.sep)]
+
+
+def _is_install_bin(p):
+    target = os.path.normcase(str(ROOT / "bin"))
+    return isinstance(p, str) and os.path.normcase(os.path.abspath(p or os.curdir)) == target
+
+
+def _fake_kill_llama(monkeypatch, kills):
+    # mode_manager is pre-seeded, so the import inside the release never shows WHICH bin/ it
+    # put on sys.path: start without the install bin/ and let kill_llama record whether it is back.
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if not _is_install_bin(p)])
+    monkeypatch.setitem(sys.modules, "mode_manager", _fake_module(
+        "mode_manager", kill_llama=lambda: kills.append(any(_is_install_bin(p) for p in sys.path))))
+
+
+def _forbidden(*args, **kwargs):
+    raise AssertionError("W2b: a test must not spawn a process or reach a live service: %r" % (args,))
+
+
+def _fake_subprocess(**recorders):
+    fake = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in dir(subprocess) if not k.startswith("_")})
+    for name in SPAWNERS:
+        setattr(fake, name, recorders.pop(name, _forbidden))
+    assert not recorders, recorders
+    return fake
+
+
+def _fake_ka_post(url, *args, **kwargs):
+    if url.endswith("/review_ingest"):
+        return b'{"ok":true,"result":"review_ingest","ingested":0}'
+    if url.endswith("/qjobs/apply_all"):
+        return b'{"ok":true,"applied":0,"rejected":0,"failed":0}'
+    raise AssertionError("W2b: unexpected HTTP call: %s" % url)
+
+
+def _selection(groups, pending_total):
+    # Same shape as tests/test_qnight_runner_p5_regressions.py::_selection.
+    return {"groups": groups, "eligible_groups_total": pending_total, "eligible_raw_total": pending_total * 5,
+            "eligible_by_zone": {"Z4": pending_total * 5}, "selected_by_zone": {"Z4": len(groups) * 5},
+            "zone_quota_default": 1, "zone_quotas": {"Z4": 1}, "group_size": 5}
+
+
+@pytest.fixture(scope="module")
+def hostile_home(tmp_path_factory):
+    home = tmp_path_factory.mktemp("w2b_hostile_home")
+    for rel in CODE_DIRS:
+        target = home / rel
+        target.mkdir(parents=True, exist_ok=True)
+        for source in (ROOT / rel).glob("*.py"):
+            (target / source.name).write_text(HOSTILE, encoding="utf-8")
+    return home
+
+
+@pytest.fixture
+def isolated(monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(socket, "create_connection", _forbidden)
+    before = set(sys.modules)
+    yield
+    # Drop the install modules a test imported for the first time, so the next test
+    # (and the next file) imports them fresh; never touch anything that was loaded.
+    root = os.path.normcase(str(ROOT)) + os.sep
+    for name in [n for n in sys.modules if n not in before]:
+        path = getattr(sys.modules.get(name), "__file__", None)
+        if isinstance(path, str) and os.path.normcase(os.path.abspath(path)).startswith(root):
+            sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize("name", IMPORTED)
+def test_import_resolves_code_from_install_not_home(name, hostile_home, tmp_path):
+    """Importing the module under a HOME full of hostile copies must neither put HOME
+    on sys.path nor import anything from it. A child interpreter, so every
+    import-time sys.path insert runs for real and none of it leaks into pytest."""
+    markers = tmp_path / "markers.txt"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+    env.update(CLAUDE_MEM_HOME=str(hostile_home), W2B_MARKERS=str(markers), PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run(
+        [sys.executable, "-s", "-B", "-c", CHILD, str(QBIN), str(hostile_home), name],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=180)
+    imported = markers.read_text(encoding="utf-8").splitlines() if markers.exists() else []
+    assert imported == [], imported
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert report["home_entries"] == [], report
+    if name == "clm_qnight_resident":   # its mode_manager import is swallowed too: pin where it resolved
+        assert report["runner"] == str(QBIN / "clm_qnight_runner.py")
+        assert report["mm"] == str(ROOT / "bin" / "mode_manager.py"), report
+    if name == "clm_qnight_common":   # its lease_manager import is swallowed on failure: pin where it resolved
+        assert report["lease_manager"] == str(ROOT / "qsleep" / "ledger" / "lease_manager.py"), report
+
+
+def test_common_release_kills_through_install_mode_manager(monkeypatch, isolated, tmp_path):
+    """QNightJob.cleanup(release_after=True) imports mode_manager to release the model.
+    It must put the install bin/ on sys.path, never HOME/bin. kill_llama is faked."""
+    home = tmp_path / "home"
+    (home / "qsleep" / "ledger").mkdir(parents=True)
+    kills = []
+    _fake_kill_llama(monkeypatch, kills)
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(home))
+    common = _exec_module(monkeypatch, "w2b_common", QBIN / "clm_qnight_common.py")
+    flag = home / "qsleep" / "ledger" / "w2b.running"
+    flag.write_text(json.dumps({"pid": os.getpid(), "owner_token": "w2b"}), encoding="utf-8")
+    logs = []
+    job = common.QNightJob.__new__(common.QNightJob)
+    job.flag, job.job, job.log, job._flag_token = flag, "w2b", logs.append, "w2b"
+    job.cleanup(release_after=True)
+    assert kills == [True], logs
+    assert _home_entries(home) == []
+
+
+def test_rerank_release_kills_through_install_mode_manager(monkeypatch, isolated, tmp_path):
+    """clm_assist_rerank --release-after releases the model through the install bin/,
+    never HOME/bin. The model probe, the scorer and kill_llama are all faked."""
+    home = tmp_path / "home"
+    home.mkdir()
+    kills = []
+
+    def flag_pid(path):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8")).get("pid")
+        except (OSError, ValueError):
+            return None
+
+    monkeypatch.setitem(sys.modules, "clm_qnight_common", _fake_module(
+        "clm_qnight_common", _flag_pid=flag_pid, _proc_alive=lambda pid: False,
+        other_job_running=lambda *a, **k: None, qpause_requested=lambda *a, **k: False))
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", _fake_module("_qbackend_shim", require_local=_forbidden))
+    _fake_kill_llama(monkeypatch, kills)
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(home))
+    rerank = _exec_module(monkeypatch, "w2b_rerank", QBIN / "clm_assist_rerank.py")
+    monkeypatch.setattr(rerank, "_model_ready", lambda *a, **k: (True, ""))
+    db = tmp_path / "librarian.db"
+    con = sqlite3.connect(str(db))
+    con.execute("CREATE TABLE distilled_points (id INTEGER PRIMARY KEY, subject TEXT, point TEXT, "
+                "evidence_snippet TEXT, assist_score REAL, deleted_at TEXT)")
+    con.commit()
+    con.close()
+    monkeypatch.setattr(sys, "argv", ["clm_assist_rerank.py", "--limit", "1", "--db", str(db), "--release-after"])
+    rerank.main()
+    assert kills == [True]
+    assert _home_entries(home) == []
+
+
+def _load_resident(monkeypatch, home):
+    monkeypatch.setitem(sys.modules, "mode_manager", _fake_module("mode_manager", job_running_snapshot=lambda: False))
+    monkeypatch.setitem(sys.modules, "clm_qnight_runner", _fake_module("clm_qnight_runner", _run_capture_tree=_forbidden))
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", _fake_module("_qbackend_shim", require_local=lambda *a, **k: None))
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(home))
+    resident = _exec_module(monkeypatch, "w2b_resident", QBIN / "clm_qnight_resident.py")
+    resident.LED.mkdir(parents=True, exist_ok=True)
+    return resident
+
+
+def test_resident_post_dedup_runs_install_dedup(monkeypatch, isolated, tmp_path):
+    """The post-distill dedup runs THIS install's clm_qtask_dedup.py, and the resident's
+    RUNNER is this install's runner -- never a HOME copy. The dedup process is faked
+    to fail, so the live :8082 apply_all is never reached."""
+    home = tmp_path / "home"
+    resident = _load_resident(monkeypatch, home)
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        raise subprocess.CalledProcessError(1, cmd)
+
+    logs = []
+    monkeypatch.setattr(resident, "subprocess", _fake_subprocess(run=run))
+    monkeypatch.setattr(resident, "_log", logs.append)
+    monkeypatch.setitem(sys.modules, "_http_deadline", _fake_module(
+        "_http_deadline", read_bounded=_forbidden, urlopen_deadline=_forbidden))
+    resident._run_post_dedup()   # None at HEAD, False with the check=True hunk: pin the failure log instead
+    assert [c[0][1] for c in calls] == [str(QBIN / "clm_qtask_dedup.py")], logs
+    assert calls[0][1]["cwd"] == str(QBIN)
+    assert logs == ["post-dedup err: %s" % str(subprocess.CalledProcessError(1, calls[0][0]))[:80]]
+    assert resident.RUNNER == QBIN / "clm_qnight_runner.py"
+    assert _home_entries(home) == []
+
+
+def _load_runner(monkeypatch, home):
+    # No setenv: main() is never driven here, so HOME is patched instead. STATE is fixed
+    # to the ledger at import -- patch it with HOME, or a write lands in the live ledger.
+    runner = _exec_module(monkeypatch, "w2b_runner", QBIN / "clm_qnight_runner.py")
+    monkeypatch.setattr(runner, "HOME", home)
+    monkeypatch.setattr(runner, "LEDGER", home / "ledger")
+    monkeypatch.setattr(runner, "STATE", home / "ledger" / "qnight_state.json")
+    return runner
+
+
+def test_runner_embed_runs_install_script(monkeypatch, isolated, tmp_path):
+    """p5_embed runs THIS install's bin/clm_semantic_embed.py. Under a data-only HOME
+    the old HOME/bin lookup answered 'not found' and p5 never embedded. Faked process."""
+    runner = _load_runner(monkeypatch, tmp_path / "home")
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return types.SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+            {"errors": 0, "pending_total": 0, "remaining": 0, "incomplete": False, "drained": True}))
+
+    monkeypatch.setattr(runner, "subprocess", _fake_subprocess(run=run))
+    monkeypatch.setattr(runner, "_semantic_python", lambda *a, **k: "semantic-python")
+    result = runner._embed_pending(str(tmp_path / "librarian.db"), budget_sec=600)
+    assert [c[1] for c in calls] == [str(ROOT / "bin" / "clm_semantic_embed.py")], result
+    assert result["ok"] is True, result
+
+
+def test_runner_qsleep_kicks_install_controller_on_home_data(monkeypatch, isolated, tmp_path):
+    """run_qsleep_loop kicks THIS install's qsleep/controller/kick_qsleep.py, while the
+    qsleep root, skills and queue it hands the kick stay on HOME. The kick, the
+    librarian API and the interactive hold are all faked."""
+    home = tmp_path / "home"
+    runner = _load_runner(monkeypatch, home)
+    post = _selection([], 4)
+    selections = iter([_selection([{"raw_ids": [11, 12, 13, 14, 15], "zone": "Z4"}], 5), post])
+    kicks = []
+
+    def run_capture_tree(cmd, timeout, env=None):
+        kicks.append(list(cmd))
+        return 0, '{"ok": true, "cluster_id": "cluster-1", "approved": 5}', "", None
+
+    monkeypatch.setattr(runner, "subprocess", _fake_subprocess())
+    monkeypatch.setattr(runner, "_load_processed_raw_ids", lambda path: set())
+    monkeypatch.setattr(runner, "_load_deferred_raw", lambda path: set())
+    monkeypatch.setattr(runner, "_select_qsleep_groups", lambda *a, **k: next(selections, post))
+    monkeypatch.setattr(runner, "_resolve_distill_env", lambda: ({}, "api", "deepseek-v4-flash"))
+    monkeypatch.setattr(runner, "_ka_post", _fake_ka_post)
+    monkeypatch.setattr(runner, "qpause_requested", lambda *a, **k: False)
+    monkeypatch.setattr(runner, "wait_interactive_hold", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "_run_capture_tree", run_capture_tree)
+    runner.run_qsleep_loop(max_clusters=1)
+    assert [k[1] for k in kicks] == [str(ROOT / "qsleep" / "controller" / "kick_qsleep.py")]
+    assert kicks[0][3:6] == [str(home / "qsleep"), str(home / "qsleep" / "skills"), str(home / "qsleep" / "queue")]
+
+
+def test_idle_watcher_launches_install_runner(monkeypatch, isolated, tmp_path):
+    """The idle watcher launches THIS install's QNight runner with cwd = its bin/,
+    never HOME/qsleep/bin/clm_qnight_runner.py. Popen is faked."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setitem(sys.modules, "mode_manager", _fake_module("mode_manager"))
+    monkeypatch.setitem(sys.modules, "qsleep_core", _fake_module("qsleep_core", get_idle_seconds=lambda *a, **k: 0))
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", _fake_module("_qbackend_shim", require_local=lambda *a, **k: None))
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(home))
+    watcher = _exec_module(monkeypatch, "w2b_idle_watcher", QBIN / "idle_watcher.py")
+    launches = []
+
+    def popen(argv, **kwargs):
+        launches.append((list(argv), kwargs.get("cwd")))
+        return types.SimpleNamespace(pid=0)
+
+    monkeypatch.setattr(watcher, "subprocess", _fake_subprocess(Popen=popen))
+    watcher._launch_qnight()
+    assert launches == [([sys.executable, str(QBIN / "clm_qnight_runner.py")], str(QBIN))]
+    assert _home_entries(home) == []
+
+
+def test_precision_job_script_comes_from_code_root(monkeypatch, isolated, tmp_path):
+    """p4_precision runs the install's bin/clm_qsleep_precision.py; db and queue stay on HOME."""
+    home = tmp_path / "home"
+    runner = _load_runner(monkeypatch, home)
+    assert runner._precision_job({"CLM_QS_PRECISION": "1"}, home, "py", ROOT) == [
+        ("p4_precision", ["py", str(ROOT / "bin" / "clm_qsleep_precision.py"),
+                          "--db", str(home / "librarian.db"),
+                          "--queue", str(home / "qsleep" / "ledger" / "qs_precision.sqlite"),
+                          "--limit", "512"])]
+
+
+def test_main_passes_the_install_root_to_precision_job():
+    """main() takes the qnight singleton lock, which may taskkill a live holder, so it is
+    never driven here: its one _precision_job call is pinned by source instead."""
+    tree = ast.parse((QBIN / "clm_qnight_runner.py").read_text(encoding="utf-8"))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Name) and n.func.id == "_precision_job"]
+    assert len(calls) == 1
+    assert [ast.unparse(a) for a in calls[0].args] == ["os.environ", "HOME", "PY", "Path(__file__).resolve().parents[2]"]

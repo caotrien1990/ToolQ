@@ -23,7 +23,7 @@ LED = HOME / 'qsleep' / 'ledger'
 STATE_DIR = HOME / 'q_agent' / 'state'
 LOG_FILE = LED / 'model_sync_watchdog.log'
 
-sys.path.insert(0, str(HOME))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from q_agent.config import ConfigStore
 from _qbackend_shim import require_local  # noqa: E402
 

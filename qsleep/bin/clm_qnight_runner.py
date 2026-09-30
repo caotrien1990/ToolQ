@@ -139,7 +139,7 @@ from clm_qnight_common import LEDGER, HOME, qpause_requested, wait_interactive_h
 # Fix-U 2026-08-21: JOB_FLAGS de sweep dung CHUNG danh sach, khong hard-code lai.
 from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc_alive
 from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS, other_job_running as _qc_other_job_running
-sys.path.insert(0, str(HOME / "bin"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 from clm_lib.runlock import acquire_singleton_lock
 from state_io import atomic_write_json, new_run_id, read_json, state_envelope, apply_derived
 from _qbackend_shim import resolve_backend  # noqa: E402
@@ -961,7 +961,7 @@ def _embed_pending(db, budget_sec=None):
         giua duong khong bao gi;
       - subprocess timeout = budget + 300s, chi con la luoi an toan cho treo that.
     """
-    bin_dir = HOME / "bin"
+    bin_dir = Path(__file__).resolve().parents[2] / "bin"
     embed_script = bin_dir / "clm_semantic_embed.py"
     if not embed_script.exists():
         return {"ok": False, "error": "clm_semantic_embed.py not found", "pending_total": 0}
@@ -1746,7 +1746,7 @@ def _select_qsleep_groups(
 def run_qsleep_loop(max_clusters):
     """Zone-fair QSleep redistill for active raw rows that still lack live distilled_points."""
     qroot = HOME / "qsleep"
-    ctrl = qroot / "controller"
+    ctrl = Path(__file__).resolve().parent.parent / "controller"
     db = str(HOME / "librarian.db")
     failed_path = HOME / "qsleep" / "ledger" / "qsleep_failed_groups.jsonl"
     # Queue-publication receipts are not completion. DB live-point truth below
@@ -1902,11 +1902,11 @@ def run_qsleep_loop(max_clusters):
         result["ok"] = True
     return result
 
-def _precision_job(env, home, python_exe):
+def _precision_job(env, home, python_exe, code_root=None):
     # Provision the separate queue offline before enabling; never migrate the corpus.
     if env.get("CLM_QS_PRECISION", "").strip() != "1":
         return []
-    return [("p4_precision", [python_exe, str(home / "bin" / "clm_qsleep_precision.py"),
+    return [("p4_precision", [python_exe, str((code_root or home) / "bin" / "clm_qsleep_precision.py"),
                               "--db", str(home / "librarian.db"),
                               "--queue", str(home / "qsleep" / "ledger" / "qs_precision.sqlite"),
                               "--limit", "512"])]
@@ -1948,7 +1948,7 @@ def main():
         ("p4_purge", [PY, str(BIN / "clm_qtask_purge.py"), "--mode",
                       ("report" if args.no_auto_apply else "delete")]),
     ]
-    jobs.extend(_precision_job(os.environ, HOME, PY))
+    jobs.extend(_precision_job(os.environ, HOME, PY, Path(__file__).resolve().parents[2]))
     if args.p5_only:
         # Coverage poll: skip p1-p4 so a 585k metadata backlog cannot eat the
         # 21600s budget before p5_embed. maintenance + p5 still run below.

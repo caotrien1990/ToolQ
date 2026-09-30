@@ -6,8 +6,8 @@ import os, sys, time, json, argparse
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
-sys.path.insert(0, str(HOME / "bin"))
-sys.path.insert(0, str(HOME / "qsleep" / "bin"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mode_manager as mm
 import clm_qnight_runner as runner
 
