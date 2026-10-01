@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Fix-U 2026-08-21: dung CHUNG guard voi cac phase qnight khac thay vi tu quan
 # flag mot minh. _flag_pid/_proc_alive de cleanup() biet flag co phai cua minh.
 from _qbackend_shim import require_local  # noqa: E402
-from clm_qnight_common import _flag_pid, _proc_alive, other_job_running, qpause_requested  # noqa: E402
+from clm_qnight_common import _flag_pid, _proc_alive, other_job_running, qpause_requested, _flag_owner, _flag_holder_gone  # noqa: E402
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
 DEFAULT_DB = str(HOME / "librarian.db")
@@ -162,8 +162,9 @@ def main():
     # sau thua ngay o buoc mkdir-style: chi mot tien trinh tao duoc file.
     # Flag orphan (pid da chet) duoc thu hoi, dung tieu chuan _proc_alive nhu
     # other_job_running - khong dua vao mtime.
+    _started_at = time.time()
     _payload = json.dumps({"pid": os.getpid(), "job": "bm25",
-                           "started_at": time.time()})
+                           "started_at": _started_at, "started": _started_at})
     def _claim():
         try:
             fd = os.open(str(FLAG), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -174,8 +175,8 @@ def main():
         return True
 
     if not _claim():
-        _owner = _flag_pid(FLAG) if FLAG.exists() else None
-        if _owner is not None and _owner != os.getpid() and _proc_alive(_owner):
+        _owner, _rec = _flag_owner(FLAG) if FLAG.exists() else (None, {})
+        if _owner is not None and _owner != os.getpid() and not _flag_holder_gone(_rec):
             print(json.dumps({"ok": False,
                               "skipped": "job_running:bm25(pid=%s)" % _owner,
                               "race_lost_at_claim": True}, ensure_ascii=False))
@@ -285,8 +286,8 @@ def main():
         # lan kia dang dung => moi phase khac thay ranh va vao cung librarian.db.
         _own_flag = True
         try:
-            _owner = _flag_pid(FLAG) if FLAG.exists() else None
-            if _owner is not None and _owner != os.getpid() and _proc_alive(_owner):
+            _owner, _rec = _flag_owner(FLAG) if FLAG.exists() else (None, {})
+            if _owner is not None and _owner != os.getpid() and not _flag_holder_gone(_rec):
                 _own_flag = False
                 _log("cleanup skip: bm25.running thuoc pid=%s dang song" % _owner)
             else:

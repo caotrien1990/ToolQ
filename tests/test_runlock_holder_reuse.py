@@ -267,3 +267,490 @@ def test_a_real_live_reuser_of_a_flag_pid_is_not_a_busy_phase(lockdir, monkeypat
     _flag(tmp_path, {"pid": child.pid, "job": "metadata", "create_time": born + create_offset,
                      "owner_token": "t", "started": born + 1.0})
     assert rl.qnight_phase_running() == ("metadata (pid=%d)" % child.pid if busy else None)
+
+
+# R2: qsleep keeps its liveness reader, but shares runlock's birth evidence.
+@pytest.fixture
+def qsleep_common(tmp_path, monkeypatch):
+    import importlib.util
+
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    # Imports may add install paths; restore the caller's path after each test.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    name = "_r2_holder_reuse_common"
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "qsleep" / "bin" / "clm_qnight_common.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "_proc_alive", lambda pid: True)
+    _born(monkeypatch, None)  # No test may fall through to a live birth probe.
+    assert module.HOME == tmp_path
+    return module
+
+
+@pytest.mark.parametrize("suffix, epoch, born, busy", [
+    ("|1000", 1000, 1002.0, False),
+    ("|1000", 1000, 990.0, True),
+    ("|1000", 1000, 1000.9, True),
+    ("|1000", 1000, 1001.0005, True),
+    ("|1000", 1000, None, True),
+    ("", None, 2000.0, True),
+    ("|x", None, 2000.0, True),
+    ("|0", 0, 2000.0, True),
+    ("|-1", -1, 2000.0, True),
+], ids=["reused", "owner", "claim-second", "tolerance", "birth-unreadable",
+        "legacy", "garbled-epoch", "zero-epoch", "negative-epoch"])
+def test_qsleep_and_runlock_agree_on_a_lock_holder(
+    qsleep_common, tmp_path, monkeypatch, suffix, epoch, born, busy
+):
+    """A live reused PID must not block either bridge; unknown birth stays busy."""
+    common = qsleep_common
+    text = str(HOLDER) + suffix
+    path = _lock(tmp_path, text, name="folder_watcher")
+    monkeypatch.setattr(rl, "_pid_alive", lambda pid: True)
+    _born(monkeypatch, born)
+    want = "folder_watcher(pid=%d)" % HOLDER if busy else None
+    assert common.runlock_writer_running("metadata", tmp_path) == want
+    assert common.other_job_running("metadata", ledger=tmp_path, lock_dir=tmp_path) == want
+    assert (common.runlock_writer_running("metadata", tmp_path) is not None) == (
+        rl._lock_holder_alive(HOLDER, epoch)
+    )
+    assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("record, busy", [
+    ({"create_time": 1000.0}, True),
+    ({"create_time": 1000.0005}, True),
+    ({"create_time": 999.9995}, True),
+    ({"create_time": 900.0}, False),
+    ({"create_time": 1100.0}, False),
+    ({"started": 999.0}, False),
+    ({"started": 999.9995}, True),
+    ({"started": 1010.0}, True),
+    ({}, True),
+    ({"create_time": 0}, True),
+    ({"create_time": "x"}, True),
+], ids=["owner", "tolerance-newer", "tolerance-older", "reused-older",
+        "reused-newer", "started-reused", "started-tolerance", "started-owner",
+        "no-stamps", "zero-stamp", "garbled-stamp"])
+def test_qsleep_flag_birth_uses_create_time_or_started(
+    qsleep_common, tmp_path, monkeypatch, record, busy
+):
+    _born(monkeypatch, 1000.0)
+    path = tmp_path / "metadata.running"
+    text = json.dumps({"pid": HOLDER, **record})
+    path.write_text(text, encoding="utf-8")
+    assert qsleep_common.other_job_running(
+        "rerank", ledger=tmp_path, lock_dir=tmp_path
+    ) == ("metadata" if busy else None)
+    assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("record, busy", [
+    ({"pid": HOLDER, "create_time": 900.0, "written_at": 1010.0}, False),
+    ({"pid": HOLDER, "create_time": 1000.0, "written_at": 1010.0}, True),
+    ({"pid": HOLDER, "written_at": 990.0}, False),
+    ({"pid": HOLDER, "written_at": 1010.0}, True),
+    ({"pid": HOLDER}, True),
+    ({}, True),
+], ids=["reused", "owner", "written-reused", "written-owner", "no-stamps", "no-pid"])
+def test_qsleep_lock_birth_uses_written_at_and_keeps_unknown_owners(
+    qsleep_common, tmp_path, monkeypatch, record, busy
+):
+    _born(monkeypatch, 1000.0)
+    path = tmp_path / "qsleep.lock"
+    text = json.dumps(record)
+    path.write_text(text, encoding="utf-8")
+    assert qsleep_common.other_job_running(
+        "metadata", ledger=tmp_path, lock_dir=tmp_path
+    ) == ("qsleep" if busy else None)
+    assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("born, busy", [(1002.0, False), (990.0, True), (None, True)],
+                         ids=["reused", "owner", "birth-unreadable"])
+def test_qsleep_embed_liveness_does_not_override_birth_evidence(
+    qsleep_common, tmp_path, monkeypatch, born, busy
+):
+    _born(monkeypatch, born)
+    monkeypatch.setattr(qsleep_common, "_embed_owner_alive", lambda pid: True)
+    (tmp_path / "embed.running").write_text(
+        json.dumps({"pid": HOLDER, "started": 1000.0}), encoding="utf-8"
+    )
+    assert qsleep_common.other_job_running(
+        "metadata", ledger=tmp_path, lock_dir=tmp_path
+    ) == ("embed" if busy else None)
+
+
+@pytest.mark.parametrize("failure", ["import", "call"])
+def test_qsleep_birth_errors_keep_the_writer_busy(
+    qsleep_common, tmp_path, monkeypatch, failure
+):
+    """Failure to consult the shared rule is not evidence of a dead holder."""
+    import builtins
+
+    _lock(tmp_path, "%d|1000" % HOLDER, name="folder_watcher")
+    if failure == "import":
+        real_import = builtins.__import__
+
+        def fail_import(name, *args, **kwargs):
+            if name == "clm_lib.runlock":
+                raise ImportError("birth rule unavailable")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fail_import)
+    else:
+        def fail_birth(*args, **kwargs):
+            raise RuntimeError("birth probe unavailable")
+
+        monkeypatch.setattr(rl, "_birth_matches", fail_birth)
+    assert qsleep_common.runlock_writer_running(
+        "metadata", tmp_path
+    ) == "folder_watcher(pid=%d)" % HOLDER
+
+
+@pytest.mark.parametrize("answer, gone", [(False, True), (True, False), (None, False), (0, False)])
+def test_qsleep_delegates_birth_evidence_without_reinterpreting_unknown(
+    qsleep_common, monkeypatch, answer, gone
+):
+    calls = []
+
+    def birth(pid, create_time, written_at):
+        calls.append((pid, create_time, written_at))
+        return answer
+
+    monkeypatch.setattr(rl, "_birth_matches", birth)
+    assert qsleep_common._birth_gone(HOLDER, 1000.0, 1010.0) is gone
+    assert calls == [(HOLDER, 1000.0, 1010.0)]
+
+
+@pytest.mark.parametrize("text, pid", [
+    ('{"pid": 123, "started": 1000}', 123),
+    ('{"pid": "123"}', 123),
+    ('{"pid": null}', None),
+    ('{"started": 1000}', None),
+    ('{"pid": "bad"}', None),
+    ('{broken', None),
+    ('1000.0', None),
+    ('', None),
+])
+def test_qsleep_flag_pid_compatibility_and_single_snapshot(
+    qsleep_common, tmp_path, monkeypatch, text, pid
+):
+    path = tmp_path / "metadata.running"
+    path.write_text(text, encoding="utf-8")
+    real_read = Path.read_text
+    reads = []
+
+    def counted_read(self, *args, **kwargs):
+        if self == path:
+            reads.append(self)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted_read)
+    assert qsleep_common._flag_owner(path)[0] == pid
+    assert reads == [path]
+    reads.clear()
+    assert qsleep_common._flag_pid(path) == pid
+    assert reads == [path]
+
+
+# R3: the sweep and both flag claimers consult the same birth evidence.
+def _r3_load(monkeypatch, name, relative):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("record, alive, born, gone", [
+    ({"pid": HOLDER}, False, None, True),
+    ({"pid": HOLDER, "create_time": 900.0}, True, 1000.0, True),
+    ({"pid": HOLDER, "started_at": 900.0}, True, 1000.0, True),
+    ({"pid": HOLDER, "create_time": 1000.0}, True, 1000.0, False),
+    ({"pid": HOLDER}, True, 1000.0, False),
+    ({"pid": HOLDER, "started": 900.0}, True, None, False),
+    ({"pid": True, "started": 1}, False, 1000.0, False),
+    ({"pid": 0}, False, 1000.0, False),
+    ({"pid": -1}, False, 1000.0, False),
+    ({"pid": "x"}, False, 1000.0, False),
+    ({}, False, 1000.0, False),
+    ({"pid": str(HOLDER), "started": 900.0}, True, 1000.0, True),
+    ({"pid": HOLDER, "started": 1100.0, "started_at": 900.0}, True, 1000.0, False),
+], ids=["dead", "reused-birth", "legacy-started-at", "owner", "no-stamp",
+        "unknown-birth", "bool-pid", "zero-pid", "negative-pid", "bad-pid",
+        "no-pid", "string-pid", "started-wins"])
+def test_flag_holder_gone_requires_evidence(qsleep_common, monkeypatch, record, alive, born, gone):
+    monkeypatch.setattr(qsleep_common, "_proc_alive", lambda pid: alive)
+    _born(monkeypatch, born)
+    assert qsleep_common._flag_holder_gone(record) is gone
+
+
+@pytest.mark.parametrize("record, born, old, removed", [
+    ({"pid": HOLDER, "create_time": 900.0}, 1000.0, False, True),
+    ({"pid": HOLDER, "create_time": 1000.0}, 1000.0, True, False),
+    ({"pid": HOLDER, "started": 900.0}, None, True, False),
+    ({"pid": HOLDER, "started_at": 900.0}, 1000.0, False, True),
+    ({}, 1000.0, True, True),
+    ({}, 1000.0, False, False),
+], ids=["reused", "old-live-owner", "unknown-birth", "legacy-bm25", "old-no-pid", "fresh-no-pid"])
+def test_runner_sweep_reclaims_only_gone_flag_holders(
+    qsleep_common, monkeypatch, tmp_path, record, born, old, removed
+):
+    monkeypatch.setitem(sys.modules, "clm_qnight_common", qsleep_common)
+    runner = _r3_load(monkeypatch, "_r3_runner", "qsleep/bin/clm_qnight_runner.py")
+    _born(monkeypatch, born)
+    path = tmp_path / "bm25.running"
+    text = json.dumps(record)
+    path.write_text(text, encoding="utf-8")
+    if old:
+        os.utime(path, (time.time() - 3600, time.time() - 3600))
+    runner._sweep_orphan_flags(tmp_path)
+    assert path.exists() is not removed
+    if not removed:
+        assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("stamp_key", ["started", "started_at"])
+@pytest.mark.parametrize("cleanup_owner", ["self", "reused", "live"])
+def test_bm25_reclaims_reused_flags_and_cleanup_respects_the_holder(
+    qsleep_common, monkeypatch, tmp_path, capsys, stamp_key, cleanup_owner
+):
+    import sqlite3
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "clm_qnight_common", qsleep_common)
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", SimpleNamespace(require_local=lambda *a, **k: None))
+
+    def forbidden_kill():
+        pytest.fail("the claim test must not release a model")
+
+    monkeypatch.setitem(sys.modules, "mode_manager", SimpleNamespace(kill_llama=forbidden_kill))
+    rerank = _r3_load(monkeypatch, "_r3_rerank", "qsleep/bin/clm_assist_rerank.py")
+    flag = tmp_path / "bm25.running"
+    flag.write_text(json.dumps({"pid": HOLDER, stamp_key: 1000.0}), encoding="utf-8")
+    _born(monkeypatch, 2000.0)
+    monkeypatch.setattr(rerank, "LEDGER", tmp_path)
+    monkeypatch.setattr(rerank, "FLAG", flag)
+    monkeypatch.setattr(rerank, "_log", lambda *a: None)
+    monkeypatch.setattr(rerank, "_progress", lambda *a: None)
+    monkeypatch.setattr(rerank, "_model_ready", lambda *a: (True, ""))
+    monkeypatch.setattr(rerank, "qpause_requested", lambda: False)
+    monkeypatch.setattr(rerank, "other_job_running",
+                        lambda job: qsleep_common.other_job_running(job, ledger=tmp_path, lock_dir=tmp_path))
+    claimed = []
+
+    def score(*args):
+        claimed.append(json.loads(flag.read_text(encoding="utf-8")))
+        if cleanup_owner != "self":
+            flag.write_text(json.dumps({
+                "pid": HOLDER, "started": 1000.0 if cleanup_owner == "reused" else 3000.0,
+            }), encoding="utf-8")
+        return 0.75
+
+    monkeypatch.setattr(rerank, "score_one", score)
+    db = tmp_path / "librarian.db"
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE distilled_points (id INTEGER PRIMARY KEY, subject TEXT, point TEXT, "
+                    "evidence_snippet TEXT, assist_score REAL, deleted_at TEXT)")
+        con.execute("INSERT INTO distilled_points VALUES (1, 's', 'p', 'e', NULL, '')")
+    monkeypatch.setattr(sys, "argv", ["clm_assist_rerank.py", "--limit", "1", "--db", str(db)])
+    rerank.main()
+    result = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert result["ok"] is True and result["scored"] == 1
+    assert "race_lost_at_claim" not in result and "skipped" not in result
+    assert len(claimed) == 1 and claimed[0]["pid"] == os.getpid()
+    assert claimed[0]["started"] == claimed[0]["started_at"]
+    assert isinstance(claimed[0]["started"], (int, float))
+    assert flag.exists() is (cleanup_owner == "live")
+    if flag.exists():
+        assert json.loads(flag.read_text(encoding="utf-8"))["pid"] == HOLDER
+
+
+@pytest.mark.parametrize("record, born, acquired", [
+    ({"create_time": 900.0, "started": 1010.0}, 1000.0, True),
+    ({"create_time": 1000.0, "started": 1010.0}, 1000.0, False),
+    ({"started": 900.0}, 1000.0, True),
+    ({"started": 900.0}, None, False),
+    ({}, 1000.0, False),
+], ids=["reused-birth", "owner", "reused-started", "unknown-birth", "no-stamps"])
+def test_semantic_slot_uses_common_birth_evidence(
+    qsleep_common, monkeypatch, tmp_path, record, born, acquired
+):
+    from types import SimpleNamespace
+
+    semantic = _r3_load(monkeypatch, "_r3_semantic", "bin/clm_semantic_embed.py")
+    flag = tmp_path / "embed.running"
+    text = json.dumps({"pid": HOLDER, **record})
+    flag.write_text(text, encoding="utf-8")
+    _born(monkeypatch, born)
+    qc = SimpleNamespace(
+        LEDGER=tmp_path, other_job_running=lambda job: None,
+        _flag_owner=qsleep_common._flag_owner, _flag_pid=qsleep_common._flag_pid,
+        _birth_gone=qsleep_common._birth_gone,
+        _proc_alive=lambda pid: True, _embed_owner_alive=lambda pid: True,
+    )
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: qc)
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+    got, reason = semantic._acquire_embed_slot()
+    if acquired:
+        assert got == flag and reason == ""
+        assert json.loads(flag.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    else:
+        assert got is None and reason.startswith("fail_closed")
+        assert flag.read_text(encoding="utf-8") == text
+
+
+def test_semantic_rechecks_birth_before_unlinking_same_pid(qsleep_common, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    semantic = _r3_load(monkeypatch, "_r3_semantic_recheck", "bin/clm_semantic_embed.py")
+    flag = tmp_path / "embed.running"
+    flag.write_text(json.dumps({"pid": HOLDER, "create_time": 900.0}), encoding="utf-8")
+    successor = json.dumps({"pid": HOLDER, "create_time": 1000.0})
+    _born(monkeypatch, 1000.0)
+    reads = []
+
+    def read_owner(path):
+        result = qsleep_common._flag_owner(path)
+        reads.append(result)
+        if len(reads) == 1:
+            flag.write_text(successor, encoding="utf-8")
+        return result
+
+    qc = SimpleNamespace(
+        LEDGER=tmp_path, other_job_running=lambda job: None,
+        _flag_owner=read_owner, _flag_pid=qsleep_common._flag_pid,
+        _birth_gone=qsleep_common._birth_gone,
+        _proc_alive=lambda pid: True, _embed_owner_alive=lambda pid: True,
+    )
+    monkeypatch.setattr(semantic, "_load_qnight_common", lambda: qc)
+    monkeypatch.setenv("CLM_EMBED_YIELD_WAIT_SEC", "0")
+    got, reason = semantic._acquire_embed_slot()
+    assert got is None and reason.startswith("fail_closed")
+    assert len(reads) == 2 and flag.read_text(encoding="utf-8") == successor
+
+
+# R4: singleton records use the same claim-second boundary as runlock.
+@pytest.fixture(params=["clm_qnight_resident", "idle_watcher"])
+def singleton_module(request, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "mode_manager", SimpleNamespace(job_running_snapshot=lambda: False))
+    monkeypatch.setitem(sys.modules, "clm_qnight_runner",
+                        SimpleNamespace(_run_capture_tree=lambda *a, **k: (0, "", "", "")))
+    monkeypatch.setitem(sys.modules, "qsleep_core", SimpleNamespace(get_idle_seconds=lambda: 0))
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", SimpleNamespace(require_local=lambda *a, **k: None))
+    module = _r3_load(monkeypatch, "_r4_" + request.param, "qsleep/bin/" + request.param + ".py")
+    assert module.HOME == tmp_path
+    module.LOCK.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(module, "_pid_alive", lambda pid: True)
+    _born(monkeypatch, None)
+    return module
+
+
+@pytest.mark.parametrize("text, born, acquired", [
+    ("%d|1000" % HOLDER, 1002.0, True),
+    ("%d|1000" % HOLDER, 990.0, False),
+    ("%d|1000" % HOLDER, 1000.9, False),
+    ("%d|1000" % HOLDER, 1001.0005, False),
+    ("%d|1000" % HOLDER, None, False),
+    (str(HOLDER), 2000.0, False),
+    ("%d|x" % HOLDER, 2000.0, False),
+    ("%d|0" % HOLDER, 2000.0, False),
+    ("%d|-1" % HOLDER, 2000.0, False),
+    ("garbage", 2000.0, True),
+    ("", 2000.0, True),
+], ids=["reused", "owner", "claim-second", "tolerance", "unknown-birth",
+        "legacy", "bad-epoch", "zero-epoch", "negative-epoch", "garbage", "empty"])
+def test_singleton_reclaims_only_proven_reuse(singleton_module, monkeypatch, text, born, acquired):
+    module = singleton_module
+    module.LOCK.write_text(text, encoding="utf-8")
+    _born(monkeypatch, born)
+    assert module.singleton() is acquired
+    actual = module.LOCK.read_text(encoding="utf-8")
+    if acquired:
+        pid, epoch = actual.split("|")
+        assert int(pid) == os.getpid() and int(epoch) > 0
+    else:
+        assert actual == text
+
+
+def test_singleton_new_lock_has_claim_epoch(singleton_module, monkeypatch):
+    from types import SimpleNamespace
+
+    module = singleton_module
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: 1234.9))
+    assert module._lock_text() == "%d|1234" % os.getpid()
+    assert module.singleton() is True
+    assert module.LOCK.read_text(encoding="utf-8") == "%d|1234" % os.getpid()
+
+
+def test_singleton_writes_its_lock_text_seam(singleton_module, monkeypatch):
+    module = singleton_module
+    expected = "%d|3456" % os.getpid()
+    monkeypatch.setattr(module, "_lock_text", lambda: expected)
+    assert module.singleton() is True
+    assert module.LOCK.read_text(encoding="utf-8") == expected
+
+
+@pytest.mark.parametrize("failure", ["import", "probe"])
+def test_singleton_birth_failure_keeps_lock(singleton_module, monkeypatch, failure):
+    import builtins
+
+    module = singleton_module
+    text = "%d|1000" % HOLDER
+    module.LOCK.write_text(text, encoding="utf-8")
+    if failure == "import":
+        real_import = builtins.__import__
+
+        def fail_import(name, *a, **k):
+            if name == "clm_lib.runlock":
+                raise ImportError("birth rule unavailable")
+            return real_import(name, *a, **k)
+
+        monkeypatch.setattr(builtins, "__import__", fail_import)
+    else:
+        def fail_birth(*a, **k):
+            raise RuntimeError("birth unavailable")
+
+        monkeypatch.setattr(rl, "_birth_matches", fail_birth)
+    assert module.singleton() is False
+    assert module.LOCK.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize("record, removed", [
+    ("{me}|1000", True),
+    ("{me}", True),
+    ("999999|1000", False),
+    ("999999", False),
+    ("garbage", False),
+])
+def test_resident_release_recognizes_its_pid_in_both_formats(
+    monkeypatch, tmp_path, record, removed
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "mode_manager", SimpleNamespace(job_running_snapshot=lambda: False))
+    monkeypatch.setitem(sys.modules, "clm_qnight_runner",
+                        SimpleNamespace(_run_capture_tree=lambda *a, **k: (0, "", "", "")))
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", SimpleNamespace(require_local=lambda *a, **k: None))
+    resident = _r3_load(monkeypatch, "_r4_release_resident", "qsleep/bin/clm_qnight_resident.py")
+    resident.LOCK.parent.mkdir(parents=True, exist_ok=True)
+    text = record.format(me=os.getpid())
+    resident.LOCK.write_text(text, encoding="utf-8")
+    resident._release_lock()
+    assert resident.LOCK.exists() is not removed
+    if not removed:
+        assert resident.LOCK.read_text(encoding="utf-8") == text

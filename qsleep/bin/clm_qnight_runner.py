@@ -137,7 +137,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from clm_qnight_common import LEDGER, HOME, qpause_requested, wait_interactive_hold
 # Fix-I 2026-08-20: A3 sweep can hoi 'chu so huu flag con song khong', khong chi mtime.
 # Fix-U 2026-08-21: JOB_FLAGS de sweep dung CHUNG danh sach, khong hard-code lai.
-from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc_alive
+from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc_alive, _flag_owner as _qc_flag_owner, _flag_holder_gone as _qc_flag_holder_gone
 from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS, other_job_running as _qc_other_job_running
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 from clm_lib.runlock import acquire_singleton_lock
@@ -1912,6 +1912,24 @@ def _precision_job(env, home, python_exe, code_root=None):
                               "--limit", "512"])]
 
 
+def _sweep_orphan_flags(ledger):
+    """Reclaim only proven-gone holders; legacy flags keep their mtime rule."""
+    for _f in list(_QC_JOB_FLAGS.values()):
+        _p = os.path.join(str(ledger), _f)
+        try:
+            if not os.path.exists(_p):
+                continue
+            _pid, _rec = _qc_flag_owner(_p)
+            if _pid is not None:
+                if _qc_flag_holder_gone(_rec):
+                    os.unlink(_p)
+                continue
+            if (time.time() - os.path.getmtime(_p)) > 1800:
+                os.unlink(_p)
+        except Exception:
+            pass
+
+
 def main():
     run_lock = acquire_singleton_lock("qnight", stale_after_s=24 * 60 * 60)
     if run_lock is None:
@@ -2030,20 +2048,7 @@ def main():
     # khong bao gio duoc sweep, nen mot embed/bm25 bi SIGKILL de lai orphan
     # vinh vien -> other_job_running() van biet no chet (nho pid) nhung file
     # rac khong ai don. Doc key tu JOB_FLAGS = khong bao gio drift lan nua.
-    for _f in list(_QC_JOB_FLAGS.values()):
-        _p = os.path.join(str(LEDGER), _f)
-        try:
-            if not os.path.exists(_p):
-                continue
-            _pid = _qc_flag_pid(_p)
-            if _pid is not None:
-                if not _qc_proc_alive(_pid):
-                    os.unlink(_p)
-                continue
-            if (time.time() - os.path.getmtime(_p)) > 1800:
-                os.unlink(_p)
-        except Exception:
-            pass
+    _sweep_orphan_flags(LEDGER)
     # A3b: don orphan leases trong cluster_leases.
     # Fix-J 2026-08-20: moc cung 600s la sai. TTL nam TRONG file .lease (nay
     # LEASE_TTL_SEC=1800) va heartbeat() gia han leased_at moi nhip, nen mot

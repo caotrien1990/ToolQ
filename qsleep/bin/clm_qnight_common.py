@@ -190,20 +190,25 @@ JOB_FLAGS = {"metadata": "metadata.running", "dedup": "dedup.running",
              "embed": "embed.running", "bm25": "bm25.running"}
 
 
-def _flag_pid(fp):
-    """PID chu so huu mot file *.running. Flag moi la JSON {"pid":...}; flag cu chi
-    chua timestamp -> tra None (khong biet chu so huu, phai dua vao mtime)."""
+def _flag_owner(fp):
+    """Read a JSON flag once, returning its PID and ownership record."""
     try:
         raw = Path(fp).read_text(encoding="utf-8").strip()
     except OSError:
-        return None
+        return None, {}
     if raw.startswith("{"):
         try:
-            v = json.loads(raw).get("pid")
-            return int(v) if v is not None else None
+            record = json.loads(raw)
+            value = record.get("pid")
+            return (int(value) if value is not None else None), record
         except Exception:
-            return None
-    return None
+            return None, {}
+    return None, {}
+
+
+def _flag_pid(fp):
+    """PID of a JSON flag; legacy timestamps still have no known owner."""
+    return _flag_owner(fp)[0]
 
 
 def _proc_alive(pid):
@@ -276,18 +281,58 @@ _RUNLOCK_DIR = HOME / "locks"
 _RUNLOCK_WRITERS = ("folder_watcher", "folder_watcher_purge", "vector", "distill", "capture")
 
 
-def _runlock_pid(name, lock_dir=None):
-    """PID trong q_runlock_<name>.lock (khuon "<pid>|<epoch>" cua runlock.py).
-    None = file khong co / khong doc duoc / khong parse duoc."""
+def _birth_gone(pid, create_time=None, written_at=None) -> bool:
+    """Only a proven birth mismatch makes an otherwise live holder gone."""
+    try:
+        _bin = str(Path(__file__).resolve().parents[2] / "bin")
+        if _bin not in sys.path:
+            sys.path.append(_bin)
+        import clm_lib.runlock as runlock
+        return runlock._birth_matches(pid, create_time, written_at) is False
+    except Exception:
+        return False
+
+
+def _flag_holder_gone(record) -> bool:
+    """A missing or unprovable owner must not be reclaimed as dead."""
+    try:
+        raw_pid = record.get("pid")
+        if isinstance(raw_pid, bool):
+            return False
+        pid = int(raw_pid)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    if pid <= 0:
+        return False
+    if not _proc_alive(pid):
+        return True
+    return _birth_gone(
+        pid, record.get("create_time"), record.get("started", record.get("started_at"))
+    )
+
+
+def _runlock_owner(name, lock_dir=None):
+    """Read the PID and optional integer claim epoch from one lock snapshot."""
     fp = Path(lock_dir or _RUNLOCK_DIR) / ("q_runlock_%s.lock" % name)
     try:
         raw = fp.read_text(encoding="utf-8").strip()
     except OSError:
-        return None
+        return None, None
+    parts = raw.split("|", 1)
     try:
-        return int(raw.split("|", 1)[0])
+        pid = int(parts[0])
     except (ValueError, IndexError):
-        return None
+        return None, None
+    try:
+        epoch = int(parts[1]) if len(parts) > 1 else None
+    except ValueError:
+        epoch = None
+    return pid, epoch
+
+
+def _runlock_pid(name, lock_dir=None):
+    """Compatibility reader: preserve the PID-only result for existing callers."""
+    return _runlock_owner(name, lock_dir)[0]
 
 
 def runlock_writer_running(self_job, lock_dir=None):
@@ -304,10 +349,10 @@ def runlock_writer_running(self_job, lock_dir=None):
     (Writer policy hien tai: connect(timeout=60), PRAGMA busy_timeout=60000.)
     36-74s/item vi tranh slot duy nhat (--parallel 1).
 
-    KHONG import clm_lib.runlock: runlock nam ngoai sys.path cua qsleep/bin va co
-    chu thich ro la nó tranh import clm_qnight_common de khong tao cycle. Muoi dong
-    duoi day soi guong runlock.foreign_writer_running(); nguon su that ve giao thuc
-    lock van la runlock.py.
+    Birth identity comes from clm_lib.runlock._birth_matches, imported lazily
+    from the install's bin directory. Liveness remains _proc_alive; an unknown
+    birth keeps its answer (fail closed). The lock format and claim-second
+    bound share the same rule as runlock._lock_holder_alive.
 
     Cung khuon voi foreign_writer_running: pid CON SONG = busy, KHONG xet mtime.
     Lock cua folder_watcher khong duoc refresh (mtime 14:58 luc 15:35 van la
@@ -317,10 +362,12 @@ def runlock_writer_running(self_job, lock_dir=None):
     for name in _RUNLOCK_WRITERS:
         if name == self_job:
             continue
-        pid = _runlock_pid(name, lock_dir)
+        pid, epoch = _runlock_owner(name, lock_dir)
         if pid is None or pid == me:
             continue
-        if _proc_alive(pid):
+        if _proc_alive(pid) and not _birth_gone(
+            pid, written_at=epoch + 1 if epoch and epoch > 0 else None
+        ):
             return "%s(pid=%s)" % (name, pid)
     return None
 
@@ -346,7 +393,7 @@ def other_job_running(self_job, ledger=LEDGER, lock_dir=None):
         fp = Path(ledger) / f
         if not fp.exists():
             continue
-        pid = _flag_pid(fp)
+        pid, record = _flag_owner(fp)
         if pid == me:
             continue  # flag cua chinh tien trinh nay
         try:
@@ -355,8 +402,10 @@ def other_job_running(self_job, ledger=LEDGER, lock_dir=None):
             continue
         if pid is not None:
             _alive = _embed_owner_alive(pid) if j == "embed" else _proc_alive(pid)
-            if not _alive:
-                continue  # chu so huu chet hoac recycle khong phai embed
+            if not _alive or _birth_gone(
+                pid, record.get("create_time"), record.get("started", record.get("started_at"))
+            ):
+                continue  # owner died or the PID now belongs to another process
         elif age > RUNNING_STALE_SEC:
             # C4 fix (2026-07-12): flag cu khong co pid -> chi con moc tuoi. Runner
             # A3 sweep se unlink no o lan start sau.
@@ -371,9 +420,11 @@ def other_job_running(self_job, ledger=LEDGER, lock_dir=None):
     # unlink here -- resident self-heals). Unreadable / no-pid = fail-closed.
     qs = Path(ledger) / "qsleep.lock"
     if qs.exists():
-        qpid = _flag_pid(qs)
+        qpid, record = _flag_owner(qs)
         if qpid is not None:
-            if _proc_alive(qpid):
+            if _proc_alive(qpid) and not _birth_gone(
+                qpid, record.get("create_time"), record.get("written_at")
+            ):
                 return "qsleep"
         else:
             return "qsleep"

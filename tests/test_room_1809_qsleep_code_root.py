@@ -201,6 +201,7 @@ def test_rerank_release_kills_through_install_mode_manager(monkeypatch, isolated
 
     monkeypatch.setitem(sys.modules, "clm_qnight_common", _fake_module(
         "clm_qnight_common", _flag_pid=flag_pid, _proc_alive=lambda pid: False,
+        _flag_owner=lambda path: (flag_pid(path), {}), _flag_holder_gone=lambda record: True,
         other_job_running=lambda *a, **k: None, qpause_requested=lambda *a, **k: False))
     monkeypatch.setitem(sys.modules, "_qbackend_shim", _fake_module("_qbackend_shim", require_local=_forbidden))
     _fake_kill_llama(monkeypatch, kills)

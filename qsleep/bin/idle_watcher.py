@@ -54,19 +54,40 @@ def _pid_alive(pid: int) -> bool:
         return True  # can't confirm -> assume alive (don't steal a live lock)
 
 
+def _lock_text():
+    """Record the claim second so a reused PID can be distinguished."""
+    return "%d|%d" % (os.getpid(), int(time.time()))
+
+
+def _reused(pid, epoch):
+    """Only a proven birth after the claim makes this another process."""
+    if epoch is None or epoch <= 0:
+        return False
+    try:
+        from clm_lib.runlock import _birth_matches
+        return _birth_matches(pid, written_at=epoch + 1) is False
+    except Exception:
+        return False
+
+
 def singleton() -> bool:
     """Atomic singleton via O_EXCL (no TOCTOU race). Steals only a dead lock."""
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(2):
         try:
             fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode())
+            os.write(fd, _lock_text().encode())
             os.close(fd)
             return True
         except FileExistsError:
             try:
-                pid = int(LOCK.read_text().strip())
-                if _pid_alive(pid):
+                parts = LOCK.read_text().strip().split("|", 1)
+                pid = int(parts[0])
+                try:
+                    epoch = int(parts[1]) if len(parts) > 1 else None
+                except ValueError:
+                    epoch = None
+                if _pid_alive(pid) and not _reused(pid, epoch):
                     return False  # owner alive
                 LOCK.unlink()  # dead lock -> retry create
             except (ValueError, OSError):

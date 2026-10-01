@@ -1451,19 +1451,25 @@ def _acquire_embed_slot(force: bool = False):
     try:
         fd = os.open(str(flag), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
+        _fo = None
         try:
-            owner = _qc._flag_pid(flag)
+            _fo = getattr(_qc, "_flag_owner", None)
+            owner, rec = _fo(flag) if _fo else (_qc._flag_pid(flag), {})
         except Exception:
-            owner = None
+            owner, rec = None, {}
         _owner_alive = getattr(_qc, "_embed_owner_alive", _qc._proc_alive)
-        if owner is None or _owner_alive(owner):
+        if owner is None or (_owner_alive(owner) and not getattr(
+            _qc, "_birth_gone", lambda *a, **k: False
+        )(owner, rec.get("create_time"), rec.get("started"))):
             return None, "fail_closed: embed.running already exists (exclusive create)"
         dead_owner = owner
         try:
-            owner2 = _qc._flag_pid(flag)
+            owner2, rec2 = _fo(flag) if _fo else (_qc._flag_pid(flag), {})
         except Exception:
-            owner2 = None
-        if owner2 != dead_owner or owner2 is None or _owner_alive(owner2):
+            owner2, rec2 = None, {}
+        if owner2 != dead_owner or owner2 is None or (_owner_alive(owner2) and not getattr(
+            _qc, "_birth_gone", lambda *a, **k: False
+        )(owner2, rec2.get("create_time"), rec2.get("started"))):
             return None, "fail_closed: embed.running already exists (exclusive create)"
         try:
             flag.unlink()
