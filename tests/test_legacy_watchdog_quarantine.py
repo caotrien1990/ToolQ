@@ -51,6 +51,10 @@ def test_wedge_watchdog_opt_in_uses_checked_low_recovery(monkeypatch):
     calls: list[object] = []
     namespace = _load_watchdog(monkeypatch, "qsleep/bin/clm_wedge_watchdog.py", calls)
     namespace["cycle"].__globals__["ping"] = lambda: False
+    # The opt-in path logs through the module-global _log, which appends to
+    # HOME/qsleep/ledger/wedge_watchdog.log (the LIVE ledger). Neutralize it so
+    # the cycle assertion exercises recovery logic without touching HOME.
+    namespace["cycle"].__globals__["_log"] = lambda message: None
 
     assert namespace["cycle"]() == "recovered"
     assert "kill_checked" in calls

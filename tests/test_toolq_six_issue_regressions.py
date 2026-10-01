@@ -96,6 +96,9 @@ def test_child_output_is_bounded_and_detached_pipe_flag_is_absent():
 
 
 def test_resident_propagates_runner_failure_and_skips_post_dedup(monkeypatch):
+    # cycle() logs through the module-global _log, which appends to
+    # HOME/qsleep/ledger/qnight_resident.log (the LIVE ledger). Neutralize it.
+    monkeypatch.setattr(resident, "_log", lambda message: None)
     monkeypatch.setattr(resident, "qsleep_active", lambda: False)
     # cycle() also pauses on mode_manager.job_running(); pin it False so this
     # test exercises the failure-propagation path, not a live job pause.

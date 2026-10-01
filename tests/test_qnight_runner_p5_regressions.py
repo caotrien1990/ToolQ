@@ -203,6 +203,11 @@ def _patch_qsleep_environment(monkeypatch, tmp_path, selection):
     monkeypatch.setattr(runner, "_load_deferred_raw", lambda path: set())
     monkeypatch.setattr(runner, "_select_qsleep_groups", lambda *args, **kwargs: selection)
     monkeypatch.setattr(runner, "_resolve_distill_env", lambda: ({}, "api", "deepseek-v4-flash"))
+    # run_qsleep_loop calls wait_interactive_hold() once per selected group. It is
+    # imported by value from clm_qnight_common, whose INTERACTIVE_GATE binds the LIVE
+    # ledger at import time (runner.HOME patching cannot rebind it). Stub the
+    # runner-namespace reference to a no-op so the live gate file is never read.
+    monkeypatch.setattr(runner, "wait_interactive_hold", lambda *a, **k: 0.0)
 
     # run_qsleep_loop posts review_ingest + qjobs/apply_all to the live librarian
     # API (clm_qnight_runner.py:1288/1296). Without this stub the test hits
