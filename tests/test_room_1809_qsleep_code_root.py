@@ -12,6 +12,7 @@ the live :8088 by port, and the runner, dedup and embed scripts write the live
 store. Every spawner and model call below is faked or forbidden.
 """
 import ast
+import typing
 import importlib.util
 import json
 import os
@@ -350,3 +351,196 @@ def test_main_passes_the_install_root_to_precision_job():
              and isinstance(n.func, ast.Name) and n.func.id == "_precision_job"]
     assert len(calls) == 1
     assert [ast.unparse(a) for a in calls[0].args] == ["os.environ", "HOME", "PY", "Path(__file__).resolve().parents[2]"]
+
+# W5a (FIX_TOOLQ_1809): bin-side CODE-from-HOME sites.  Same concern as W2b above; every
+# spawn is faked, sockets are forbidden, no real .bat/.ps1/.cmd ever launches.
+#
+# The routes_write handlers are AST-extracted (the module body never runs), exactly like
+# tests/test_bm25_launch_guard_65.py, with ``_CODE_ROOT`` injected as ROOT and ``HOME`` =
+# a tmp data root.  The launch-argument assertions now pin the INSTALL path, never HOME.
+
+RW_SRC = ROOT / "bin" / "clm_lib" / "routes_write.py"
+RR_SRC = ROOT / "bin" / "clm_lib" / "routes_read.py"
+API_SRC = ROOT / "bin" / "clm_librarian_api.py"
+MM_SRC = ROOT / "bin" / "mode_manager.py"
+CFG_SRC = ROOT / "bin" / "clm_lib" / "config.py"
+
+
+def _rw_ns(tmp_path, *names):
+    """AST-exec the named routes_write handlers + module globals; HOME=tmp data root,
+    _CODE_ROOT=ROOT (the install).  _bind_api_globals / ensure_bin_path / spawn env faked."""
+    tree = ast.parse(RW_SRC.read_text(encoding="utf-8-sig"))
+    globals_wanted = {"_QSLEEP_MODULES", "_QSLEEP_MODULE_LOCK", "_CODE_ROOT"}
+    nodes = [n for n in tree.body
+             if (isinstance(n, ast.FunctionDef) and n.name in names)
+             or (isinstance(n, (ast.Assign, ast.AnnAssign))
+                 and any(isinstance(t, ast.Name) and t.id in globals_wanted
+                         for t in (n.targets if isinstance(n, ast.Assign) else [n.target])))]
+    ns = {"__file__": str(RW_SRC), "HOME": tmp_path, "Path": Path,
+          "Any": __import__("typing").Any, "os": os, "sys": sys, "json": json,
+          "threading": __import__("threading"), "DB_PATH": tmp_path / "librarian.db",
+          "_bind_api_globals": lambda: None, "ensure_bin_path": lambda: None,
+          "_qnight_spawn_env": lambda: ("local", {}, False),
+          "_local_model_required_error": lambda _mm: None}
+    exec(compile(ast.Module(body=typing.cast("list[ast.stmt]", nodes), type_ignores=[]), str(RW_SRC), "exec"), ns)
+    return ns
+
+
+def _rr_ns(tmp_path, *names):
+    """AST-exec the named routes_read functions + the state_io cache globals; HOME=tmp
+    data root, Path seeded.  The handlers' other globals are faked."""
+    tree = ast.parse(RR_SRC.read_text(encoding="utf-8-sig"))
+    globals_wanted = {"_STATE_IO_MOD", "_STATE_IO_LOCK"}
+    nodes = [n for n in tree.body
+             if (isinstance(n, ast.FunctionDef) and n.name in names)
+             or (isinstance(n, (ast.Assign, ast.AnnAssign))
+                 and any(isinstance(t, ast.Name) and t.id in globals_wanted
+                         for t in (n.targets if isinstance(n, ast.Assign) else [n.target])))]
+    ns = {"__file__": str(RR_SRC), "HOME": tmp_path, "Path": Path,
+          "Any": __import__("typing").Any, "os": os, "sys": sys, "json": json,
+          "threading": __import__("threading")}
+    exec(compile(ast.Module(body=typing.cast("list[ast.stmt]", nodes), type_ignores=[]), str(RR_SRC), "exec"), ns)
+    return ns
+
+
+def _api_ns(tmp_path, *names):
+    """AST-exec the named clm_librarian_api functions; HOME=tmp, Path/datetime seeded,
+    a recording ``subprocess`` stub so the local `import subprocess as _sp` is inert."""
+    tree = ast.parse(API_SRC.read_text(encoding="utf-8-sig"))
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    from datetime import datetime, timezone
+    ns = {"__file__": str(API_SRC), "HOME": tmp_path, "Path": Path,
+          "Any": __import__("typing").Any, "os": os, "sys": sys, "json": json,
+          "datetime": datetime, "timezone": timezone, "subprocess": _fake_subprocess()}
+    exec(compile(ast.Module(body=typing.cast("list[ast.stmt]", nodes), type_ignores=[]), str(API_SRC), "exec"), ns)
+    return ns
+
+
+def test_qjobs_script_comes_from_install_not_home(monkeypatch, isolated, tmp_path):
+    """handle_qjobs_run spawns THIS install's qsleep/bin/clm_qtask_<job>.py with cwd =
+    the install qsleep/bin, never HOME.  Popen is faked; admission sees no conflict."""
+    home = tmp_path / "home"
+    home.mkdir()
+    ns = _rw_ns(home, "handle_qjobs_run")
+    monkeypatch.setitem(sys.modules, "mode_manager", _fake_module("mode_manager", job_running=lambda: False))
+    ns["_writer_launch_conflict"] = lambda *a, **k: None
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return types.SimpleNamespace(pid=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    out = ns["handle_qjobs_run"]({"job": "metadata"})
+    assert out == {"ok": True, "result": "qjobs_run", "job": "metadata", "started": True}
+    assert [c[0] for c in calls] == [[sys.executable, str(ROOT / "qsleep" / "bin" / "clm_qtask_metadata.py")]]
+    assert calls[0][1]["cwd"] == str(ROOT / "qsleep" / "bin")
+
+
+def test_qnight_runner_script_comes_from_install_not_home(monkeypatch, isolated, tmp_path):
+    """handle_qjobs_run_qnight spawns THIS install's clm_qnight_runner.py, never HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    ns = _rw_ns(home, "handle_qjobs_run_qnight")
+    ns["_clear_qnight_pause"] = lambda: False
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return types.SimpleNamespace(pid=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    out = ns["handle_qjobs_run_qnight"]({})
+    assert out["started"] is True and out["result"] == "qnight"
+    assert [c[0] for c in calls] == [[sys.executable, str(ROOT / "qsleep" / "bin" / "clm_qnight_runner.py")]]
+    assert calls[0][1]["cwd"] == str(ROOT / "qsleep" / "bin")
+
+
+def test_bm25_scorer_comes_from_install_not_home(monkeypatch, isolated, tmp_path):
+    """handle_ops_bm25 spawns THIS install's clm_assist_rerank.py, never HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    ns = _rw_ns(home, "handle_ops_bm25")
+    ns["_writer_launch_conflict"] = lambda *a, **k: None
+    calls = []
+
+    def popen(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return types.SimpleNamespace(pid=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    out = ns["handle_ops_bm25"]({"limit": 5})
+    assert out["started"] is True and out["result"] == "bm25"
+    assert [c[0] for c in calls] == [[sys.executable, str(ROOT / "qsleep" / "bin" / "clm_assist_rerank.py"),
+                                      "--limit", "5", "--db", str(home / "librarian.db")]]
+    assert calls[0][1]["cwd"] == str(ROOT / "qsleep" / "bin")
+
+
+def test_state_io_loads_from_install_not_home(monkeypatch, isolated, tmp_path):
+    """routes_read._load_state_io resolves qsleep/state_io.py from the install, never HOME.
+    Under a data-only HOME the HOME path has no state_io.py, so a HOME lookup raises
+    FileNotFoundError while the install path loads the real module."""
+    home = tmp_path / "home"
+    home.mkdir()   # data-only: NO qsleep/state_io.py under HOME
+    ns = _rr_ns(home, "_load_state_io")
+    mod = ns["_load_state_io"]()
+    assert Path(mod.__file__).resolve() == (ROOT / "qsleep" / "state_io.py").resolve()
+
+
+def test_ops_bat_comes_from_install_not_home(monkeypatch, isolated, tmp_path):
+    """_run_ops_bat anchors THIS install's qsleep/<name>.bat (cwd = install qsleep), never
+    HOME; the ops_bat.log stays on HOME.  The cmd /c spawn is faked: a fresh ``subprocess``
+    stub module (Popen = recorder) is registered in sys.modules for the call, so the
+    handler's local ``import subprocess as _sp`` binds the FAKE (never the real,
+    guard-wrapped module) -- the bat spawn is recorded, never launched, never seen by the
+    w5a bat-guard.  On a tree where the bat exists the launch path is asserted; on one
+    where it does not, the NOT_FOUND path still pins the install anchor."""
+    import subprocess as _real_sp
+    home = tmp_path / "home"
+    (home / "qsleep" / "ledger").mkdir(parents=True)
+    ns = _api_ns(home, "_run_ops_bat")
+    calls = []
+    install_bat = str(ROOT / "qsleep" / "QSleep.bat")
+    home_bat = str(home / "qsleep" / "QSleep.bat")
+
+    def popen(argv, **kwargs):
+        calls.append((list(argv), kwargs))
+        return types.SimpleNamespace(pid=0)
+
+    fake = types.ModuleType("subprocess")
+    setattr(fake, "Popen", popen)
+    setattr(fake, "CREATE_NO_WINDOW", getattr(_real_sp, "CREATE_NO_WINDOW", 0))
+    monkeypatch.setitem(sys.modules, "subprocess", fake)
+    out = ns["_run_ops_bat"]("QSleep.bat")
+    if "launched" in out:
+        # Spawn stub reached: the launch argument IS the install bat, cwd is the install qsleep.
+        assert out["launched"] == "QSleep.bat"
+        assert calls[0][0] == ["cmd", "/c", install_bat]
+        assert calls[0][1]["cwd"] == str(ROOT / "qsleep")
+        assert out["log"] == str(home / "qsleep" / "ledger" / "ops_bat.log")
+        return
+    # Bat absent from this tree: NOT_FOUND names the install bat path, never the HOME bat.
+    assert out["error_name"] == "NOT_FOUND"
+    err_ns = out["error"].replace("\\", "")
+    assert install_bat.replace("\\", "") in err_ns
+    assert home_bat.replace("\\", "") not in err_ns
+
+
+def test_mode_manager_start_bat_comes_from_install_not_home(monkeypatch, isolated, tmp_path):
+    """mode_manager START_BAT is the install qsleep/bin/start_llama.bat, never HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(home))
+    mm = _exec_module(monkeypatch, "w5a_mode_manager", MM_SRC)
+    assert mm.START_BAT == ROOT / "qsleep" / "bin" / "start_llama.bat"
+    assert mm.LEDGER == home / "qsleep" / "ledger"
+
+
+def test_bin_path_is_the_install_bin_not_home(monkeypatch, isolated, tmp_path):
+    """config.BIN_PATH (inserted by ensure_bin_path) is the install bin/, never HOME/bin."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(home))
+    cfg = _exec_module(monkeypatch, "w5a_config", CFG_SRC)
+    assert cfg.BIN_PATH == str(ROOT / "bin")
+    assert cfg.SOURCE_BIN_PATH == str(ROOT / "bin")

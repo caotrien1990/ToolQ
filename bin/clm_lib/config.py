@@ -9,7 +9,7 @@ from pathlib import Path
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
 DB_PATH = Path(os.environ.get("CLM_LIBRARIAN_DB", str(HOME / "librarian.db")))
 SOURCE_BIN_PATH = str(Path(__file__).resolve().parent.parent)
-BIN_PATH = str(HOME / "bin")
+BIN_PATH = str(Path(__file__).resolve().parent.parent)
 LOG_PATH = HOME / "logs" / "librarian-api.jsonl"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("CLM_LIBRARIAN_API_PORT", "8082"))

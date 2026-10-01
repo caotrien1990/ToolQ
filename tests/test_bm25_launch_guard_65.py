@@ -31,7 +31,7 @@ def _functions(tmp_path):
     ns: dict[str, Any] = {
         "__file__": str(SOURCE), "HOME": tmp_path, "Path": Path,
         "Any": Any, "os": os, "sys": sys, "json": json, "threading": threading,
-        "DB_PATH": tmp_path / "librarian.db",
+        "DB_PATH": tmp_path / "librarian.db", "_CODE_ROOT": ROOT,
         "_bind_api_globals": lambda: None, "ensure_bin_path": lambda: None,
         "_qnight_spawn_env": lambda: ("local", {}, False),
         "_local_model_required_error": lambda _mm: None,
@@ -312,7 +312,7 @@ def test_qjobs_idle_preserves_launch_arguments(tmp_path, monkeypatch, body, suff
     assert events == ["job", "_qn_state_io", "_qn_common_api", "other", "env", "spawn"]
     assert len(calls) == 1
     args, kwargs = calls[0]
-    binp = tmp_path / "qsleep" / "bin"
+    binp = ROOT / "qsleep" / "bin"
     assert args[0] == [sys.executable, str(binp / f"clm_qtask_{body['job']}.py"), *suffix]
     assert kwargs["cwd"] == str(binp) and kwargs["env"] == {}
 

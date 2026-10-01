@@ -3140,7 +3140,7 @@ def _load_state_io():
             return _STATE_IO_MOD
         import importlib.util as _ilu
         _sp = _ilu.spec_from_file_location(
-            "_qn_state_io", HOME / "qsleep" / "state_io.py",
+            "_qn_state_io", Path(__file__).resolve().parents[2] / "qsleep" / "state_io.py",
         )
         _sm = _ilu.module_from_spec(_sp)
         assert _sp is not None and _sp.loader is not None

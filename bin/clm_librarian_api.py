@@ -2327,7 +2327,7 @@ def _run_ops_bat(name: str) -> dict[str, Any]:
     import os as _os
     import subprocess as _sp
     import sys as _sys
-    bat = HOME / "qsleep" / name
+    bat = Path(__file__).resolve().parents[1] / "qsleep" / name
     if not bat.exists():
         return {"ok": False, "result": "error", "error_name": "NOT_FOUND", "error": str(bat)}
     log = HOME / "qsleep" / "ledger" / "ops_bat.log"
@@ -2337,7 +2337,7 @@ def _run_ops_bat(name: str) -> dict[str, Any]:
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "ab") as fh:
             fh.write(f"\n=== {datetime.now(timezone.utc).isoformat()} {name} ===\n".encode())
-            _sp.Popen(["cmd", "/c", str(bat)], cwd=str(HOME / "qsleep"), env=env,
+            _sp.Popen(["cmd", "/c", str(bat)], cwd=str(Path(__file__).resolve().parents[1] / "qsleep"), env=env,
                       stdout=fh, stderr=fh,
                       creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "ops", "launched": name,

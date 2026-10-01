@@ -1914,6 +1914,7 @@ def _local_model_required_error(mm) -> dict | None:
 
 _QSLEEP_MODULES: dict[tuple[str, str], Any] = {}
 _QSLEEP_MODULE_LOCK = threading.Lock()
+_CODE_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _load_qsleep_module(rel: str, name: str) -> Any:
@@ -2005,11 +2006,11 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
             except Exception:
                 limit = 200
         import sys as _sys
-        scorer = HOME / "qsleep" / "bin" / "clm_assist_rerank.py"
+        scorer = _CODE_ROOT / "qsleep" / "bin" / "clm_assist_rerank.py"
         cmd = [_sys.executable, str(scorer), "--limit", str(limit), "--db", str(DB_PATH)]
         if isinstance(body, dict) and body.get("release_after"):
             cmd.append("--release-after")
-        _sp.Popen(cmd, cwd=str(HOME / "qsleep" / "bin"), env=_env,
+        _sp.Popen(cmd, cwd=str(_CODE_ROOT / "qsleep" / "bin"), env=_env,
                   stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
                   creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
         return {"ok": True, "result": "bm25", "started": True, "limit": limit,
@@ -2086,7 +2087,7 @@ def handle_qjobs_run(body):
             _gate = _local_model_required_error(_mm)
             if _gate is not None:
                 return _gate
-        binp = HOME / "qsleep" / "bin"
+        binp = _CODE_ROOT / "qsleep" / "bin"
         cmd = [_sys.executable, str(binp / scripts[job])]
         if job == "purge":
             cmd += ["--mode", str((body.get("mode") if isinstance(body, dict) else None) or "report")]
@@ -2110,7 +2111,7 @@ def handle_qjobs_run_qnight(body):
     try:
         ensure_bin_path()
         resumed = _clear_qnight_pause()  # user chu dong chay QNight = resume
-        binp = HOME / "qsleep" / "bin"
+        binp = _CODE_ROOT / "qsleep" / "bin"
         cmd = [_sys.executable, str(binp / "clm_qnight_runner.py")]
         if isinstance(body, dict) and body.get("skip_qsleep"):
             cmd.append("--skip-qsleep")
