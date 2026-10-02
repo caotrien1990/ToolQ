@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
 DEFAULT_OUT = HOME / "staging" / "qwen-phase0-backup"
 DEFAULT_LOCK = HOME / "staging" / "qwen-phase0-backup.lock"

@@ -43,7 +43,7 @@ def _require_numpy():
 DEFAULT_MODEL_URL = "http://127.0.0.1:8089/v1/embeddings"
 MODEL_VERSION = "bge-m3-q8"
 DIM = 1024
-DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
 
 
 def utc_now() -> str:

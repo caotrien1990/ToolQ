@@ -103,7 +103,7 @@ force_utf8_stdout()
 
 
 DEFAULT_DB = Path(
-    os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))
+    os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]
 ) / "librarian.db"
 VERSION = "fts-integrity-verify.1"
 SCHEMA_VERSION = "1.0"

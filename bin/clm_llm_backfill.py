@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 
 from clm_lib.backend_guard import require_local
 
-HOME = os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ"
+HOME = os.environ.get("CLAUDE_MEM_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(HOME, "librarian.db")
 GATEWAY = "http://127.0.0.1:8088/v1/chat/completions"
 LEDGER_DIR = os.path.join(HOME, "qsleep", "ledger")

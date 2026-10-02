@@ -18,7 +18,7 @@ force_utf8_stdout()
 from clm_lib.read_scope import effective_zone_sql, normalize_zone, scope_echo
 
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
 VERSION = "machine-cluster-report.2"
 APPLY_STATUS_CANDIDATE_ONLY = "candidate_only"

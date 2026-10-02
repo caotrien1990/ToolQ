@@ -754,3 +754,148 @@ def test_resident_release_recognizes_its_pid_in_both_formats(
     assert resident.LOCK.exists() is not removed
     if not removed:
         assert resident.LOCK.read_text(encoding="utf-8") == text
+
+
+# R5: resident admission and progress recovery need the writer's birth identity.
+@pytest.fixture
+def r5_resident(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setitem(sys.modules, "mode_manager", SimpleNamespace(job_running_snapshot=lambda: False))
+    monkeypatch.setitem(sys.modules, "clm_qnight_runner",
+                        SimpleNamespace(_run_capture_tree=lambda *a, **k: (0, "", "", "")))
+    monkeypatch.setitem(sys.modules, "_qbackend_shim", SimpleNamespace(require_local=lambda *a, **k: None))
+    module = _r3_load(monkeypatch, "_r5_resident", "qsleep/bin/clm_qnight_resident.py")
+    module.LED.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(module, "_pid_alive", lambda pid: True)
+    _born(monkeypatch, None)
+    return module
+
+
+@pytest.mark.parametrize("record, born, busy", [
+    ({"started": 1000.0}, 1002.0, False),
+    ({"started": 1000.0}, 990.0, True),
+    ({"started": 1000.0}, None, True),
+    ({"started_at": 1000.0}, 1002.0, False),
+    ({}, 1002.0, True),
+    ({"create_time": 1000.0}, 1002.0, False),
+    ({"create_time": 1000.0}, 1000.0, True),
+], ids=["reused", "owner", "unknown", "legacy-started-at", "no-stamp", "birth-reused", "birth-owner"])
+def test_resident_embed_slot_matches_holder_birth(r5_resident, monkeypatch, record, born, busy):
+    flag = r5_resident.LED / "embed.running"
+    text = json.dumps({"pid": HOLDER, **record})
+    flag.write_text(text, encoding="utf-8")
+    _born(monkeypatch, born)
+    assert r5_resident.embed_slot_busy() is busy
+    assert flag.read_text(encoding="utf-8") == text
+
+
+def test_resident_flag_birth_failure_is_unknown(r5_resident, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("birth probe unavailable")
+
+    monkeypatch.setattr(rl, "_birth_matches", fail)
+    assert r5_resident._flag_reused(HOLDER, {"started": 1}) is False
+    assert r5_resident._flag_reused(HOLDER, []) is False
+
+
+@pytest.fixture
+def r5_loop(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    return _r3_load(monkeypatch, "_r5_loop", "qsleep/controller/loop_orchestrator.py")
+
+
+@pytest.mark.parametrize("failure", [False, True], ids=["birth-recorded", "loader-failure"])
+def test_progress_records_birth_even_when_unavailable(r5_loop, monkeypatch, tmp_path, failure):
+    import importlib.util
+
+    run_dir = tmp_path / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    calls = []
+    if failure:
+        def fail_load(*args, **kwargs):
+            raise ImportError("identity module unavailable")
+
+        monkeypatch.setattr(importlib.util, "spec_from_file_location", fail_load)
+    else:
+        monkeypatch.setattr(r5_loop, "_CREATE_TIME", lambda pid: calls.append(pid) or 1234.5)
+    r5_loop._update_meta(run_dir, status="qdre1_running")
+    progress = json.loads((ledger / "qsleep_progress.json").read_text(encoding="utf-8"))
+    assert progress["create_time"] == (None if failure else 1234.5)
+    assert progress["running"] is True and progress["pid"] == os.getpid()
+    assert calls == ([] if failure else [os.getpid()])
+    if failure:
+        assert r5_loop._CREATE_TIME is None
+
+
+def test_progress_birth_loader_uses_install_and_caches_function(r5_loop, monkeypatch):
+    import importlib.util
+    from types import SimpleNamespace
+
+    loads, pids = [], []
+
+    def probe(pid):
+        pids.append(pid)
+        return 1234.5
+
+    def load(name, path):
+        loads.append((name, path))
+        return SimpleNamespace(loader=SimpleNamespace(
+            exec_module=lambda module: setattr(module, "process_create_time", probe)))
+
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", load)
+    monkeypatch.setattr(importlib.util, "module_from_spec", lambda spec: SimpleNamespace())
+    assert r5_loop._own_create_time() == 1234.5
+    assert r5_loop._own_create_time() == 1234.5
+    assert len(loads) == 1
+    assert loads[0][1] == ROOT / "qsleep" / "ledger" / "process_identity.py"
+    assert r5_loop._CREATE_TIME is probe and pids == [os.getpid(), os.getpid()]
+
+
+def test_progress_birth_failed_load_is_retryable(r5_loop, monkeypatch):
+    import importlib.util
+
+    attempts = []
+
+    def fail_load(*args):
+        attempts.append(args)
+        raise ImportError("temporary loader failure")
+
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", fail_load)
+    assert r5_loop._own_create_time() is None
+    assert r5_loop._own_create_time() is None
+    assert len(attempts) == 2 and r5_loop._CREATE_TIME is None
+
+
+@pytest.mark.parametrize("record, alive, born, locked, reset", [
+    ({"pid": HOLDER, "create_time": 1000.0}, True, 1100.0, False, True),
+    ({"pid": HOLDER, "create_time": 1000.0}, True, 1000.0, False, False),
+    ({"pid": HOLDER}, True, 1100.0, False, False),
+    ({"pid": HOLDER, "create_time": 1000.0}, True, None, False, False),
+    ({"pid": HOLDER}, False, None, False, True),
+    ({}, True, None, False, True),
+    ({}, True, None, True, False),
+], ids=["reused", "owner", "no-stamp", "unknown-birth", "dead", "legacy-stale", "legacy-locked"])
+def test_runner_resets_progress_only_for_a_gone_holder(
+    qsleep_common, monkeypatch, tmp_path, record, alive, born, locked, reset
+):
+    monkeypatch.setitem(sys.modules, "clm_qnight_common", qsleep_common)
+    runner = _r3_load(monkeypatch, "_r5_progress_runner", "qsleep/bin/clm_qnight_runner.py")
+    monkeypatch.setattr(qsleep_common, "_proc_alive", lambda pid: alive)
+    _born(monkeypatch, born)
+    progress = tmp_path / "qsleep_progress.json"
+    text = json.dumps({"running": True, "updated_at": "2000-01-01T00:00:00Z", **record})
+    progress.write_text(text, encoding="utf-8")
+    if locked:
+        (tmp_path / "qsleep.lock").write_text("legacy-lock", encoding="utf-8")
+    runner._reset_stale_qsleep_progress(tmp_path)
+    if reset:
+        data = json.loads(progress.read_text(encoding="utf-8"))
+        assert data["running"] is False and data["stale_reset_by"] == "a3c_sweep"
+    else:
+        assert progress.read_text(encoding="utf-8") == text

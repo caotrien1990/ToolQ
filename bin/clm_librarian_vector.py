@@ -29,7 +29,7 @@ from clm_lib.utf8_stdout import force_utf8_stdout
 force_utf8_stdout()
 
 
-DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
 MODEL = "local-hash-ngram-v1"
 MODEL_V2 = "local-hash-ngram-v2-qwen-gated"
 LEGACY_VECTOR_TABLE = "vector_chunks"

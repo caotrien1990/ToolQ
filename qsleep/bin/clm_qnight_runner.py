@@ -1930,6 +1930,37 @@ def _sweep_orphan_flags(ledger):
             pass
 
 
+def _reset_stale_qsleep_progress(ledger):
+    _qp = os.path.join(str(ledger), 'qsleep_progress.json')
+    try:
+        if os.path.exists(_qp):
+            _d = json.loads(open(_qp, encoding='utf-8').read())
+            if _d.get('running'):
+                _pid = _d.get('pid')
+                _dead = False
+                if _pid is not None:
+                    _dead = _qc_flag_holder_gone({"pid": _pid, "create_time": _d.get("create_time")})
+                elif not os.path.exists(os.path.join(str(ledger), 'qsleep.lock')):
+                    _ua = _d.get('updated_at')
+                    try:
+                        _t = datetime.fromisoformat(str(_ua).replace('Z', '+00:00'))
+                        _age = (datetime.now(timezone.utc) - _t).total_seconds()
+                    except Exception:
+                        _age = 0.0
+                    _dead = _age > _QSLEEP_PROGRESS_STALE_SEC
+                if _dead:
+                    _d['running'] = False
+                    _d['stale_reset'] = True
+                    _d['stale_reset_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    _d['stale_reset_by'] = 'a3c_sweep'
+                    _tp = _qp + '.tmp'
+                    with open(_tp, 'w', encoding='utf-8') as _fh:
+                        json.dump(_d, _fh, ensure_ascii=False)
+                    os.replace(_tp, _qp)
+    except Exception:
+        pass
+
+
 def main():
     run_lock = acquire_singleton_lock("qnight", stale_after_s=24 * 60 * 60)
     if run_lock is None:
@@ -2088,34 +2119,7 @@ def main():
     # /api/... de quyet dinh 'qsleep co dang chay khong'. Nay progress mang pid nen hoi
     # thang: pid chet -> danh dau stale_reset. Ban ghi CU (khong co pid) thi dua vao
     # tuoi updated_at: qua _QSLEEP_PROGRESS_STALE_SEC ma khong co qsleep.lock -> orphan.
-    _qp = os.path.join(str(LEDGER), 'qsleep_progress.json')
-    try:
-        if os.path.exists(_qp):
-            _d = json.loads(open(_qp, encoding='utf-8').read())
-            if _d.get('running'):
-                _pid = _d.get('pid')
-                _dead = False
-                if _pid is not None:
-                    _dead = not _qc_proc_alive(_pid)
-                elif not os.path.exists(os.path.join(str(LEDGER), 'qsleep.lock')):
-                    _ua = _d.get('updated_at')
-                    try:
-                        _t = datetime.fromisoformat(str(_ua).replace('Z', '+00:00'))
-                        _age = (datetime.now(timezone.utc) - _t).total_seconds()
-                    except Exception:
-                        _age = 0.0
-                    _dead = _age > _QSLEEP_PROGRESS_STALE_SEC
-                if _dead:
-                    _d['running'] = False
-                    _d['stale_reset'] = True
-                    _d['stale_reset_at'] = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                    _d['stale_reset_by'] = 'a3c_sweep'
-                    _tp = _qp + '.tmp'
-                    with open(_tp, 'w', encoding='utf-8') as _fh:
-                        json.dump(_d, _fh, ensure_ascii=False)
-                    os.replace(_tp, _qp)
-    except Exception:
-        pass
+    _reset_stale_qsleep_progress(LEDGER)
     for name, cmd in seq:
         if name in done:
             continue

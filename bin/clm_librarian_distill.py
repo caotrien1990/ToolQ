@@ -58,7 +58,7 @@ if __name__ == "__main__":
     _force_utf8_stdout()
 
 
-DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
 MAX_POINT_CHARS = 700
 MIN_POINT_CHARS = 24
 DEFAULT_WRITERS = ("claude", "codex", "A")  # +A: distill memory do [A] orchestrator capture (P0 bridge)

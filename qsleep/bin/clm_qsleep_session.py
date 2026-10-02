@@ -5,7 +5,7 @@ Run: python clm_qsleep_session.py [--mode mid|full] [--qsleep-max N]
 import os, sys, time, json, argparse
 from pathlib import Path
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mode_manager as mm

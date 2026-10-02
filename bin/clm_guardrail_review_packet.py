@@ -27,7 +27,7 @@ force_utf8_stdout()
 
 GENERATOR_VERSION = "5A.1"
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
 DEFAULT_OUT = HOME / "staging" / "gemma-guardrail-review"
 

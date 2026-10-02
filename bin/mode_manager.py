@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 STATE = HOME / "qsleep" / "ledger" / "mode_state.json"
 _INSTALL = Path(__file__).resolve().parents[1]
 START_BAT = _INSTALL / "qsleep" / "bin" / "start_llama.bat"

@@ -12,7 +12,7 @@ Run: python clm_qnight_resident.py [--once]  (singleton, onlogon)
 import os, sys, time, json, sqlite3, subprocess
 from pathlib import Path
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 try:
     import mode_manager as mm
@@ -105,6 +105,19 @@ def _reused(pid, epoch):
     try:
         from clm_lib.runlock import _birth_matches
         return _birth_matches(pid, written_at=epoch + 1) is False
+    except Exception:
+        return False
+
+
+def _flag_reused(pid, record) -> bool:
+    """Unknown identity keeps the existing liveness answer."""
+    if not isinstance(record, dict):
+        return False
+    try:
+        from clm_lib.runlock import _birth_matches
+        return _birth_matches(
+            pid, record.get("create_time"), record.get("started", record.get("started_at"))
+        ) is False
     except Exception:
         return False
 
@@ -410,12 +423,14 @@ def embed_slot_busy():
     flag = LED / "embed.running"
     if not flag.exists():
         return False
+    rec: dict = {}
     try:
-        pid = int(json.loads(flag.read_text(encoding="utf-8")).get("pid") or 0)
+        rec = json.loads(flag.read_text(encoding="utf-8"))
+        pid = int(rec.get("pid") or 0)
     except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
         pid = 0
     if pid > 0:
-        return _pid_alive(pid)
+        return _pid_alive(pid) and not _flag_reused(pid, rec)
     # Empty/unreadable flag: fail closed busy (do not second-writer).
     return True
 

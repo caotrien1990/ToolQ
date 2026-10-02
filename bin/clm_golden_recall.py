@@ -24,7 +24,7 @@ from clm_librarian_vector import embed, dot, blob_to_vec, DIM
 
 GOLDEN_TABLE = "golden_queries"
 BENCHMARK_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
 
 
 def utc_now() -> str:

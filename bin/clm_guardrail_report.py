@@ -34,7 +34,7 @@ REPORTER_VERSION = "5C.1"
 PHASE_LABEL = "Phase5C"
 REPORT_MODE = "manual_report_only"
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_PACKETS = HOME / "staging" / "gemma-guardrail-review" / "review-packets.jsonl"
 DEFAULT_RECS = HOME / "staging" / "gemma-guardrail-recommendation" / "recommendations.jsonl"
 DEFAULT_E2E = HOME / "staging" / "gemma-guardrail-pipeline" / "integrated-run_meta.json"

@@ -240,10 +240,7 @@ def utc_now() -> str:
 
 # I1 phan luong: /query|/pre_search|/ask giu interactive_gate (holders+TTL).
 # Writers (qnight/qsleep/p5) poll active() roi cho; request xong release -> resume ngay.
-# Khong ghi qnight_pause.json. Fail-open.
-_INTERACTIVE_GATE_HOME = Path(os.environ.get("CLAUDE_MEM_HOME")
-                             or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
-_INTERACTIVE_GATE_PATH = _INTERACTIVE_GATE_HOME / "qsleep" / "ledger" / "interactive_gate.json"
+# Khong ghi qnight_pause.json. Fail-open. Gate path: clm_lib.interactive_hold.GATE_PATH.
 
 
 def touch_interactive_gate(reason: str = "query") -> None:

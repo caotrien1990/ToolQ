@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 DB_PATH = Path(os.environ.get("CLM_LIBRARIAN_DB", str(HOME / "librarian.db")))
 SOURCE_BIN_PATH = str(Path(__file__).resolve().parent.parent)
 BIN_PATH = str(Path(__file__).resolve().parent.parent)

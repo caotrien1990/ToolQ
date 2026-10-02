@@ -22,7 +22,7 @@ if _reconfigure is not None:
         pass
 
 
-DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
 VERSION = "distill-rag-coverage.1"
 
 

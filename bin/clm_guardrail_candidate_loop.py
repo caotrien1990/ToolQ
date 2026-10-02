@@ -13,7 +13,7 @@ from typing import Any
 from clm_lib.utf8_stdout import force_utf8_stdout
 force_utf8_stdout()
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
 DEFAULT_OUT = HOME / "staging" / "gemma-guardrail-candidates"
 

@@ -25,7 +25,7 @@ from clm_text_integrity import IntegrityFinding, integrity_findings
 from clm_lib.schema import ensure_schema, soft_delete_subtree
 
 
-DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))) / "librarian.db"
+DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
 DEFAULT_CLAUDE_ROOT = Path.home() / ".claude" / "projects"
 DEFAULT_CODEX_ROOT = Path.home() / ".codex" / "sessions"
 SCHEMA_VERSION = 1

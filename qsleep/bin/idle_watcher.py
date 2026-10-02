@@ -12,7 +12,7 @@ Run: python idle_watcher.py        (loop; dang ky scheduled task at logon)
 import os, sys, time, json, subprocess
 from pathlib import Path
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 _INSTALL = Path(__file__).resolve().parents[2]
 for d in (Path(__file__).resolve().parent, _INSTALL / "bin", _INSTALL / "qsleep" / "controller", _INSTALL / "qsleep" / "ledger"):
     if str(d) not in sys.path:

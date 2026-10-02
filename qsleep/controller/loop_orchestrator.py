@@ -802,6 +802,30 @@ def _resume_artifacts(run_dir: Path, grounded_ids: list) -> tuple:
     return None, None, False
 
 
+_CREATE_TIME = None
+
+
+def _own_create_time():
+    """Resolve the birth probe from this install; failed loads remain retryable."""
+    global _CREATE_TIME
+    try:
+        probe = _CREATE_TIME
+        if probe is None:
+            import importlib.util
+            path = Path(__file__).resolve().parents[1] / "ledger" / "process_identity.py"
+            spec = importlib.util.spec_from_file_location("_loop_process_identity", path)
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            probe = module.process_create_time
+        result = probe(os.getpid())
+        _CREATE_TIME = probe
+        return result
+    except Exception:
+        return None
+
+
 def _update_meta(run_dir: Path, **kwargs) -> dict:
     """Doc-cap nhat-ghi cluster_meta.json, tra dict moi."""
     meta_path = run_dir / 'cluster_meta.json'
@@ -824,6 +848,7 @@ def _update_meta(run_dir: Path, **kwargs) -> dict:
         _prog = {'running': _st not in ('audit_clean', 'stopped', 'shutdown', None),
                  'job': 'qsleep', 'step': _st, 'cluster': meta.get('cluster_id'),
                  'pid': os.getpid(),
+                 'create_time': _own_create_time(),
                  'loop': meta.get('loop_count'), 'updated_at': meta['updated_at']}
         _tmp = _led / 'qsleep_progress.json.tmp'
         _tmp.write_text(json.dumps(_prog, ensure_ascii=False), encoding='utf-8')

@@ -74,7 +74,7 @@ if __name__ == "__main__":
 
 
 DEFAULT_DB = Path(
-    os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem"))
+    os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]
 ) / "librarian.db"
 
 ARCHIVE_DIR = Path("D:/BR/ToolQ_benchmark_archive/2nd_brain")

@@ -39,7 +39,7 @@ force_utf8_stdout()
 
 ORCHESTRATOR_VERSION = "6A.1"
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 BIN = HOME / "bin"
 DEFAULT_DB = HOME / "librarian.db"
 DEFAULT_WORK = HOME / "staging" / "gemma-guardrail-pipeline"

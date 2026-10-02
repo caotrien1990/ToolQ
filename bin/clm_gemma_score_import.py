@@ -14,9 +14,9 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, cast
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
 
 ISSUE_TO_DIMENSION: Dict[str, str] = {
@@ -111,7 +111,7 @@ def map_row_to_insert(
     row: Dict[str, Any], report_path: str
 ) -> Tuple[Dict[str, Any], str]:
     issue_type = row["issue_type"]
-    dimension = ISSUE_TO_DIMENSION.get(issue_type, issue_type)
+    dimension = cast(str, ISSUE_TO_DIMENSION.get(issue_type, issue_type))
     confidence = float(row.get("confidence", 0.5))
     score = confidence
     score_weight = get_score_weight(dimension)
@@ -191,7 +191,7 @@ def do_dry_run(report_rows: List[Dict[str, Any]], report_path: str):
     counts_by_dim: Dict[str, int] = {}
     for row in report_rows:
         it = row["issue_type"]
-        dim = ISSUE_TO_DIMENSION.get(it, it)
+        dim = cast(str, ISSUE_TO_DIMENSION.get(it, it))
         counts_by_issue[it] = counts_by_issue.get(it, 0) + 1
         counts_by_dim[dim] = counts_by_dim.get(dim, 0) + 1
 

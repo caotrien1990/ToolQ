@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Local LLM offline candidate runner for ToolQ cluster reports.
 
 Candidate-only by design. Reads a cluster JSON artifact, never writes DB/Chroma.
@@ -23,7 +23,7 @@ from clm_lib.utf8_stdout import force_utf8_stdout
 force_utf8_stdout()
 
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_LLAMA = Path(r"C:\Users\ADMIN\llama.cpp\bin\llama-cli.exe")
 DEFAULT_MODEL = Path(r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\DATA\.MODELS\Qwen3-Coder-30B-A3B-Instruct-Q3_K_M.gguf")
 VERSION = "local-llm-cluster-candidate.2"

@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import _flag_pid, _proc_alive, other_job_running, qpause_requested, _flag_owner, _flag_holder_gone  # noqa: E402
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 DEFAULT_DB = str(HOME / "librarian.db")
 DEFAULT_URL = "http://127.0.0.1:8088/v1/chat/completions"
 LEDGER = HOME / "qsleep" / "ledger"
