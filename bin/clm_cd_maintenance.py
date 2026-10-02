@@ -39,7 +39,7 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or _HERE.parent)
-BIN = HOME / "bin"
+BIN = _HERE
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 

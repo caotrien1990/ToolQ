@@ -654,3 +654,62 @@ def test_tracked_home_assignments_do_not_restore_legacy_roots():
                 if ".claude-mem" in segment or "21. ToolQ" in segment:
                     violations.append("%s:%d: %s" % (rel, node.lineno, segment.strip()))
     assert not violations, "\n".join(violations)
+
+
+# W5c: execute path declarations only; these modules can launch real pipelines.
+def _w5c_path_namespace(rel, env):
+    names = {
+        "_HERE", "HOME", "BIN", "DEFAULT_DB", "DEFAULT_WORK",
+        "DEFAULT_PHASE5A", "DEFAULT_PHASE5B", "ORCH", "PHASE5A", "PHASE5B", "DB",
+    }
+    path = ROOT / rel
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    statements = []
+    for index, node in enumerate(tree.body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id in names for target in targets):
+                statements.append(node)
+                if rel == "bin/clm_cd_maintenance.py" and any(
+                    isinstance(target, ast.Name) and target.id == "BIN" for target in targets
+                ):
+                    path_guard = tree.body[index + 1]
+                    assert isinstance(path_guard, ast.If), "BIN must precede the sys.path guard"
+                    statements.append(path_guard)
+    namespace = {
+        "os": types.SimpleNamespace(environ=env, path=os.path),
+        "Path": Path, "sys": types.SimpleNamespace(path=[]), "__file__": str(path),
+    }
+    exec(compile(ast.Module(body=statements, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("rel", [
+    "bin/clm_cd_maintenance.py",
+    "bin/clm_guardrail_pipeline_e2e.py",
+    "bin/clm_guardrail_pipeline_e2e_test.py",
+])
+def test_bin_scripts_keep_code_at_install_and_data_at_home(rel):
+    data_home = Path(r"X:\data")
+    namespace = _w5c_path_namespace(rel, {"CLAUDE_MEM_HOME": str(data_home)})
+    code_bin = ROOT / "bin"
+    assert namespace["BIN"] == code_bin
+    assert namespace["HOME"] == data_home
+    if rel == "bin/clm_cd_maintenance.py":
+        assert namespace["sys"].path == [str(code_bin)]
+    elif rel == "bin/clm_guardrail_pipeline_e2e.py":
+        assert namespace["DEFAULT_PHASE5A"] == code_bin / "clm_guardrail_review_packet.py"
+        assert namespace["DEFAULT_PHASE5B"] == code_bin / "clm_guardrail_recommendation.py"
+        assert namespace["DEFAULT_DB"] == data_home / "librarian.db"
+        assert namespace["DEFAULT_WORK"] == data_home / "staging" / "gemma-guardrail-pipeline"
+    else:
+        assert namespace["ORCH"] == code_bin / "clm_guardrail_pipeline_e2e.py"
+        assert namespace["PHASE5A"] == code_bin / "clm_guardrail_review_packet.py"
+        assert namespace["PHASE5B"] == code_bin / "clm_guardrail_recommendation.py"
+        assert namespace["DB"] == data_home / "librarian.db"
+
+
+def test_e2e_script_without_home_uses_install_root():
+    namespace = _w5c_path_namespace("bin/clm_guardrail_pipeline_e2e_test.py", {})
+    assert namespace["HOME"] == ROOT
+    assert namespace["ORCH"] == ROOT / "bin" / "clm_guardrail_pipeline_e2e.py"

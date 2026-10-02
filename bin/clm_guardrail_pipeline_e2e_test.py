@@ -21,8 +21,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-HOME = Path(os.environ.get("CLAUDE_MEM_HOME", str(Path.home() / ".claude-mem")))
-BIN = HOME / "bin"
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
+BIN = Path(__file__).resolve().parent
 ORCH = BIN / "clm_guardrail_pipeline_e2e.py"
 PHASE5A = BIN / "clm_guardrail_review_packet.py"
 PHASE5B = BIN / "clm_guardrail_recommendation.py"
@@ -39,6 +39,8 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def load_orch():
     spec = importlib.util.spec_from_file_location("clm_e2e", ORCH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load orchestrator module from {ORCH}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
