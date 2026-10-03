@@ -35,11 +35,14 @@ def _reclaim_grace_s() -> int:
     except (TypeError, ValueError):
         return _RECLAIM_GRACE_S
 
-# Anchored under the ToolQ root (bin/clm_lib/ -> ToolQ/locks/), NOT %TEMP%:
-# scheduled tasks run under different accounts/elevation whose TEMP dirs
-# differ, which would give each spawner its own invisible lockfile.
-_LOCK_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-    os.path.abspath(__file__)))), "locks")
+# Anchored under the DATA root (CLAUDE_MEM_HOME, else the ToolQ install:
+# bin/clm_lib/ -> ToolQ/locks/), NOT %TEMP%: scheduled tasks run under different
+# accounts/elevation whose TEMP dirs differ, which would give each spawner its own
+# invisible lockfile. Room 1809 R6: every qnight reader (clm_qnight_common
+# _RUNLOCK_DIR, QNightJob.lock_dir, routes_write, the runner probe) reads HOME/locks,
+# so the writers here must too: two roots make the mutual exclusion void.
+_LOCK_DIR = os.path.join(os.environ.get("CLAUDE_MEM_HOME") or os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))), "locks")
 
 
 def _lock_path(name: str) -> str:
@@ -526,7 +529,7 @@ _QNIGHT_JOB_FLAGS = ("metadata.running", "dedup.running", "rerank.running",
 
 
 def _ledger_dir() -> str:
-    """qsleep/ledger, anh theo ToolQ root nhu _LOCK_DIR (bin/clm_lib -> ToolQ)."""
+    """qsleep/ledger under the same root as _LOCK_DIR (CLAUDE_MEM_HOME, else the ToolQ install)."""
     return os.path.join(os.path.dirname(_LOCK_DIR), "qsleep", "ledger")
 
 

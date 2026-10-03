@@ -899,3 +899,66 @@ def test_runner_resets_progress_only_for_a_gone_holder(
         assert data["running"] is False and data["stale_reset_by"] == "a3c_sweep"
     else:
         assert progress.read_text(encoding="utf-8") == text
+
+
+# R6: evaluate declarations only; never reload the modules or touch live locks.
+def _r6_lock_dir(env):
+    import ast
+    from types import SimpleNamespace
+
+    path = ROOT / "bin" / "clm_lib" / "runlock.py"
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    statements: list[ast.stmt] = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_LOCK_DIR" for target in node.targets)
+    ]
+    assert len(statements) == 1
+    namespace = {"os": SimpleNamespace(environ=env, path=os.path), "__file__": str(path)}
+    exec(compile(ast.Module(body=statements, type_ignores=[]), str(path), "exec"), namespace)
+    return Path(namespace["_LOCK_DIR"])
+
+
+def _r6_common_roots(env):
+    import ast
+    from types import SimpleNamespace
+
+    path = ROOT / "qsleep" / "bin" / "clm_qnight_common.py"
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    names = {"HOME", "LEDGER", "_RUNLOCK_DIR"}
+    statements: list[ast.stmt] = [
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)
+    ]
+    for name in names:
+        assert sum(
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+            for node in statements
+        ) == 1, name
+    namespace = {
+        "os": SimpleNamespace(environ=env, path=os.path), "Path": Path, "__file__": str(path),
+    }
+    exec(compile(ast.Module(body=statements, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+@pytest.mark.parametrize("env", [{"CLAUDE_MEM_HOME": r"X:\data"}, {}, {"CLAUDE_MEM_HOME": ""}],
+                         ids=["explicit", "unset", "empty"])
+def test_r6_writer_lock_dir_follows_home(env):
+    home = Path(env["CLAUDE_MEM_HOME"]) if env.get("CLAUDE_MEM_HOME") else ROOT
+    assert _r6_lock_dir(env) == home / "locks"
+
+
+@pytest.mark.parametrize("env", [{"CLAUDE_MEM_HOME": r"X:\data"}, {}, {"CLAUDE_MEM_HOME": ""}],
+                         ids=["explicit", "unset", "empty"])
+def test_r6_writer_and_qnight_reader_share_one_root(env):
+    roots = _r6_common_roots(env)
+    lock_dir = _r6_lock_dir(env)
+    assert lock_dir == Path(roots["_RUNLOCK_DIR"])
+    assert lock_dir.parent / "qsleep" / "ledger" == Path(roots["LEDGER"])
+
+
+def test_r6_ledger_dir_derives_from_lock_dir(lockdir):
+    assert rl._ledger_dir() == os.path.join(os.path.dirname(str(lockdir)), "qsleep", "ledger")
