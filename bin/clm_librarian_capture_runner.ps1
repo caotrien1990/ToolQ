@@ -1,8 +1,9 @@
 $ErrorActionPreference = "Stop"
 
 $ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
+$InstallRoot = Split-Path -Parent $PSScriptRoot
 $env:CLAUDE_MEM_HOME = $ClaudeMemHome
-$ScriptPath = Join-Path $ClaudeMemHome "bin\clm_librarian_capture.py"
+$ScriptPath = Join-Path $InstallRoot "bin\clm_librarian_capture.py"
 $LogDir = Join-Path $ClaudeMemHome "logs"
 $LogPath = Join-Path $LogDir "librarian-capture.log"
 $ClaudeRoot = Join-Path $env:USERPROFILE ".claude\projects"

@@ -7,9 +7,10 @@
 # the output lands in a log instead of on the desktop.
 $ErrorActionPreference = "Stop"
 
-$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
+$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
+$InstallRoot = Split-Path -Parent $PSScriptRoot
 $env:CLAUDE_MEM_HOME = $MemHome
-$Bat    = Join-Path $MemHome "toolq_startup.bat"
+$Bat    = Join-Path $InstallRoot "toolq_startup.bat"
 $LogDir = Join-Path $MemHome "logs"
 $Log    = Join-Path $LogDir "toolq_startup.log"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null

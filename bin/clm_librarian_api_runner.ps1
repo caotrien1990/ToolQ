@@ -1,7 +1,8 @@
 $ErrorActionPreference = "Stop"
 
 $ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-$ScriptPath = Join-Path $ClaudeMemHome "bin\clm_librarian_api.py"
+$InstallRoot = Split-Path -Parent $PSScriptRoot
+$ScriptPath = Join-Path $InstallRoot "bin\clm_librarian_api.py"
 $LogDir = Join-Path $ClaudeMemHome "logs"
 $LogPath = Join-Path $LogDir "librarian-api-service.log"
 $CrashPath = Join-Path $LogDir "librarian-api-crash.log"
@@ -26,7 +27,7 @@ function Test-ApiHealthy([int]$ExpectedPid = 0, [int]$TimeoutSec = 2) {
     if ($health.ok -isnot [bool] -or -not $health.ok -or $health.service -cne "clm-librarian-api") {
       $script:LastApiHealthError = "HEALTH_IDENTITY_MISMATCH"; return $false
     }
-    $sourceRoot = [IO.Path]::GetFullPath($ClaudeMemHome).TrimEnd('\') + '\'
+    $sourceRoot = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') + '\'
     if (-not ([string]$health.source_path).StartsWith($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) {
       $script:LastApiHealthError = "HEALTH_SOURCE_MISMATCH"; return $false
     }
@@ -214,7 +215,7 @@ try {
   $quotedScript = '"' + ($ScriptPath -replace '"','\"') + '"'
   $proc = Start-Process -FilePath $Python `
     -ArgumentList $quotedScript `
-    -WorkingDirectory (Join-Path $ClaudeMemHome "bin") `
+    -WorkingDirectory (Join-Path $InstallRoot "bin") `
     -WindowStyle Hidden `
     -RedirectStandardOutput $StdOut `
     -RedirectStandardError $StdErr `

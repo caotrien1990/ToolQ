@@ -713,3 +713,263 @@ def test_e2e_script_without_home_uses_install_root():
     namespace = _w5c_path_namespace("bin/clm_guardrail_pipeline_e2e_test.py", {})
     assert namespace["HOME"] == ROOT
     assert namespace["ORCH"] == ROOT / "bin" / "clm_guardrail_pipeline_e2e.py"
+
+
+# W5b: static contracts only; running these launchers would touch live services.
+_W5B = [
+    [
+        "bin/clm_cd_maintenance_runner.ps1",
+        "$MemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"bin\\clm_cd_maintenance.py\"",
+            "$psi.WorkingDirectory"
+        ],
+        [
+            "$LogDir = Join-Path",
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "bin/clm_guardrail_pipeline_e2e_runner.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"bin\\clm_guardrail_pipeline_e2e.py\""
+        ],
+        []
+    ],
+    [
+        "bin/clm_librarian_api_runner.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"bin\\clm_librarian_api.py\"",
+            "$sourceRoot =",
+            "-WorkingDirectory (Join-Path"
+        ],
+        [
+            "$LogDir = Join-Path",
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "bin/clm_librarian_capture_runner.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"bin\\clm_librarian_capture.py\""
+        ],
+        [
+            "$LogDir = Join-Path",
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "bin/clm_librarian_distill_runner.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"bin\\clm_librarian_distill.py\"",
+            "\"bin\\clm_librarian_vector.py\""
+        ],
+        [
+            "$LogDir = Join-Path",
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "bin/clm_model_sync_watchdog_runner.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"qsleep\\bin\\model_sync_watchdog.py\""
+        ],
+        [
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "bin/clm_service_supervisor.ps1",
+        "$MemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"bin\\clm_librarian_api_runner.ps1\"",
+            "\"qsleep\\bin\\start_bge_m3.bat\"",
+            "\"qsleep\\bin\\start_bge_reranker.bat\"",
+            "\"qsleep/bin/start_bge_m3_sparse.bat\"",
+            "\"qsleep/bin/check_llama_capped.ps1\"",
+            "$launcher = Join-Path"
+        ],
+        [
+            "$LogDir  = Join-Path",
+            "$RestartStateDir = Join-Path"
+        ]
+    ],
+    [
+        "bin/ModelSyncWatchdog_install_task.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "$BinDir = Join-Path"
+        ],
+        []
+    ],
+    [
+        "bin/Q_capture_install_tasks.ps1",
+        "$ClaudeMemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "$BinDir = Join-Path"
+        ],
+        [
+            "\"logs\\scheduler-action-backups\""
+        ]
+    ],
+    [
+        "bin/Q_Resident_install_task.ps1",
+        "$home2",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "'qsleep\\bin\\QnightResidentDaemon.bat'",
+            "-WorkingDirectory (Join-Path"
+        ],
+        []
+    ],
+    [
+        "bin/Q_S_install_task.ps1",
+        "$home2",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "'bin\\Q_S_task_action.ps1'",
+            "'bin\\clm_librarian_api_runner.ps1'",
+            "-WorkingDirectory (Join-Path"
+        ],
+        []
+    ],
+    [
+        "bin/Q_S_task_action.ps1",
+        "$Home2",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "'bin\\clm_librarian_api_runner.ps1'"
+        ],
+        [
+            "$LogDir = Join-Path",
+            "q_s_stop_once.flag"
+        ]
+    ],
+    [
+        "bin/ToolQStartupRunner.ps1",
+        "$MemHome",
+        "Split-Path -Parent $PSScriptRoot",
+        [
+            "\"toolq_startup.bat\""
+        ],
+        [
+            "$LogDir = Join-Path",
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "qsleep/bin/IdleWatcherRunner.ps1",
+        "$MemHome",
+        "Split-Path -Parent (Split-Path -Parent $PSScriptRoot)",
+        [
+            "\"qsleep\\bin\\idle_watcher.py\""
+        ],
+        [
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ],
+    [
+        "qsleep/bin/QnightResidentRunner.ps1",
+        "$MemHome",
+        "Split-Path -Parent (Split-Path -Parent $PSScriptRoot)",
+        [
+            "\"qsleep\\bin\\clm_qnight_resident.py\"",
+            "\"bin\\clm_service_supervisor.ps1\""
+        ],
+        [
+            "$env:CLAUDE_MEM_HOME = "
+        ]
+    ]
+]
+
+# This pair belongs to another room's uncommitted logon-supervisor hunk.
+# When it lands, move that CODE line to $InstallRoot and remove this exemption.
+_W5B_PENDING_FOREIGN = {("bin/ToolQStartupRunner.ps1", "clm_service_supervisor.ps1")}
+
+
+def _w5b_lines(rel):
+    return [
+        line for line in (ROOT / rel).read_text(encoding="utf-8-sig").replace("\r", "").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+
+
+def _w5b_select(lines, marker):
+    selected = [
+        (index, line) for index, line in enumerate(lines)
+        if marker in line and (
+            marker.startswith("$") or "Join-Path" in line or "GetFullPath(" in line
+        )
+    ]
+    assert len(selected) == 1, (marker, selected)
+    return selected[0]
+
+
+@pytest.mark.parametrize("rel, home, expression, code, data", _W5B, ids=[row[0] for row in _W5B])
+def test_w5b_code_lines_read_install_root(rel, home, expression, code, data):
+    lines = _w5b_lines(rel)
+    declarations = [
+        (index, line.strip()) for index, line in enumerate(lines)
+        if line.strip().startswith("$InstallRoot =")
+    ]
+    assert len(declarations) == 1, (rel, declarations)
+    install_index, declaration = declarations[0]
+    assert declaration == "$InstallRoot = " + expression
+    for marker in code:
+        index, line = _w5b_select(lines, marker)
+        assert install_index < index, (rel, marker)
+        assert "$InstallRoot" in line, (rel, line)
+        assert "Join-Path " + home not in line, (rel, line)
+    for marker in data:
+        _, line = _w5b_select(lines, marker)
+        assert home in line and "$InstallRoot" not in line, (rel, line)
+
+
+def test_w5b_startup_runner_fallback_is_the_install():
+    rel = "bin/ToolQStartupRunner.ps1"
+    lines = _w5b_lines(rel)
+    expected = "$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }"
+    assert sum(line == expected for line in lines) == 1
+    assert (rel, "clm_service_supervisor.ps1") in _W5B_PENDING_FOREIGN
+    # The logon supervisor tick is another room's uncommitted hunk: present in the WT,
+    # absent at HEAD. While it is pending its line must still read $MemHome.
+    hits = [line for line in lines if r'"bin\clm_service_supervisor.ps1"' in line and "Join-Path" in line]
+    assert len(hits) <= 1, hits
+    if hits:
+        assert "Join-Path $MemHome" in hits[0] and "$InstallRoot" not in hits[0]
+
+
+def test_w5b_api_health_gate_compares_the_install():
+    _, line = _w5b_select(_w5b_lines("bin/clm_librarian_api_runner.ps1"), "$sourceRoot =")
+    assert "GetFullPath($InstallRoot)" in line
+
+
+@pytest.mark.parametrize("rel, home, expression, code, data", _W5B, ids=[row[0] for row in _W5B])
+def test_w5b_no_code_line_left_on_home(rel, home, expression, code, data):
+    import re
+
+    code_pattern = re.compile(r"""\.(py|ps1|bat|vbs)\b|["'](bin|qsleep\\bin)["']|\$spec\.launcher""")
+    violations = []
+    for line in _w5b_lines(rel):
+        reads_home = "Join-Path " + home in line or "GetFullPath(" + home + ")" in line
+        if not reads_home or not code_pattern.search(line):
+            continue
+        if any(file == rel and fragment in line for file, fragment in _W5B_PENDING_FOREIGN):
+            continue
+        violations.append(line)
+    assert not violations, (rel, violations)
+

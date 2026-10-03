@@ -5,7 +5,8 @@
 $ErrorActionPreference = 'Stop'
 
 $Home2  = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-$Runner = Join-Path $Home2 'bin\clm_librarian_api_runner.ps1'
+$InstallRoot = Split-Path -Parent $PSScriptRoot
+$Runner = Join-Path $InstallRoot 'bin\clm_librarian_api_runner.ps1'
 $LogDir = Join-Path $Home2 'logs'
 $Log    = Join-Path $LogDir 'q_s_restart.log'
 $MutexName = 'Global\ToolQ.QS.TaskAction.8082'

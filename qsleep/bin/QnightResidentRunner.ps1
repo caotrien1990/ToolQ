@@ -13,8 +13,9 @@
 $ErrorActionPreference = "Stop"
 
 $MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
+$InstallRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $env:CLAUDE_MEM_HOME = $MemHome
-$Script = Join-Path $MemHome "qsleep\bin\clm_qnight_resident.py"
+$Script = Join-Path $InstallRoot "qsleep\bin\clm_qnight_resident.py"
 
 # Base CPython that the venv stub merely wraps; fall back to PATH python if absent.
 $Py = "C:\Users\ADMIN\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe"
@@ -29,7 +30,7 @@ Start-Process -FilePath $Py -ArgumentList @('"' + $Script + '"') `
   -WindowStyle Hidden
 
 # Run supervisor out-of-process so a slow recovery cannot pin the 15-minute task instance.
-$Supervisor = Join-Path $MemHome "bin\clm_service_supervisor.ps1"
+$Supervisor = Join-Path $InstallRoot "bin\clm_service_supervisor.ps1"
 try {
     $supervisorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $Supervisor))
     Start-Process -FilePath "powershell.exe" -ArgumentList $supervisorArgs -WindowStyle Hidden | Out-Null

@@ -8,11 +8,12 @@ if defined CLAUDE_MEM_HOME (
 ) else (
   set "Q_HOME=%~dp0."
 )
-set "Q_RUNNER=%Q_HOME%\bin\clm_librarian_api_runner.ps1"
-set "Q_ACTION=%Q_HOME%\bin\Q_S_task_action.ps1"
+set "Q_CODE=%~dp0."
+set "Q_RUNNER=%Q_CODE%\bin\clm_librarian_api_runner.ps1"
+set "Q_ACTION=%Q_CODE%\bin\Q_S_task_action.ps1"
 set "Q_LOG=%Q_HOME%\logs\q_s_restart.log"
 set "Q_NAMEFILE=%Q_HOME%\Q_S_task_name.txt"
-set "Q_INSTALL=%Q_HOME%\bin\Q_S_install_task.ps1"
+set "Q_INSTALL=%Q_CODE%\bin\Q_S_install_task.ps1"
 set "Q_TASK=ClaudeMemLibrarianApiHighIL"
 set "Q_HASNAME=0"
 
@@ -37,7 +38,7 @@ REM FixQ-2607 P1-4: remember who owns :8082 BEFORE the restart is triggered, so 
 REM health gate can tell a genuinely new process from the outgoing one still replying.
 REM Written to a file, not captured through `for /f`: the FOR parser mangles the pipe
 REM inside a backticked command and the capture silently yielded 0.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$v='query_failed'; try{. '%Q_HOME%\bin\clm_port_identity.ps1'; $v=[string](Get-PortOwnerPid 8082)}catch{$v='query_failed'}; Set-Content -LiteralPath '%Q_HOME%\logs\q_s_oldpid.txt' -Value $v -Encoding ascii"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$v='query_failed'; try{. '%Q_CODE%\bin\clm_port_identity.ps1'; $v=[string](Get-PortOwnerPid 8082)}catch{$v='query_failed'}; Set-Content -LiteralPath '%Q_HOME%\logs\q_s_oldpid.txt' -Value $v -Encoding ascii"
 
 REM Preserve prior crash tmp logs before the runner rotates/removes them.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ld='%Q_HOME%\logs'; $ts=Get-Date -Format 'yyyyMMdd-HHmmss'; foreach($n in 'stdout','stderr'){$src=Join-Path $ld ('librarian-api-service.'+$n+'.tmp.log'); $dst=Join-Path $ld ('librarian-api-service.'+$n+'.'+$ts+'.log'); if(Test-Path -LiteralPath $src){try{Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop; Write-Output ('[Q:S] preserved '+$n+' -> '+$dst)}catch{Write-Output ('[Q:S] preserve FAILED '+$n+': '+$_.Exception.Message)}}else{Write-Output ('[Q:S] no prior '+$n+' tmp log (missing)')}}" >> "%Q_LOG%" 2>&1
@@ -84,7 +85,7 @@ goto HEALTH
 REM FixQ-2607 P1-4: the old loop accepted the FIRST ok health response, which the
 REM pre-restart process happily served for a few seconds. The gate below also demands
 REM a new owning pid and runtime-sha == source-sha before calling the restart healthy.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%Q_HOME%\bin\Q_S_health_gate.ps1" -OldPidFile "%Q_HOME%\logs\q_s_oldpid.txt" -Port 8082 -TimeoutSeconds 90
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%Q_CODE%\bin\Q_S_health_gate.ps1" -OldPidFile "%Q_HOME%\logs\q_s_oldpid.txt" -Port 8082 -TimeoutSeconds 90
 set "API_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] api health exit=%API_RC% >> "%Q_LOG%"
 
@@ -92,7 +93,7 @@ REM Q_S is the sole startup owner for the two model services. Each launcher
 REM validates /v1/models and the expected model identity, not only a TCP port.
 set "QWEN_RC=0"
 if exist "%Q_HOME%\qsleep\ledger\qbackend_cloud.flag" goto qwen_cloud_skip
-call "%Q_HOME%\qsleep\bin\start_qwen.bat" >> "%Q_LOG%" 2>&1
+call "%Q_CODE%\qsleep\bin\start_qwen.bat" >> "%Q_LOG%" 2>&1
 set "QWEN_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] qwen identity health exit=%QWEN_RC% >> "%Q_LOG%"
 goto qwen_done
@@ -100,21 +101,21 @@ goto qwen_done
 echo [%DATE% %TIME%] [Q:S] cloud-mode (qbackend_cloud.flag): skip local Qwen; QWEN_RC=0 >> "%Q_LOG%"
 :qwen_done
 
-call "%Q_HOME%\qsleep\bin\start_bge_m3.bat" >> "%Q_LOG%" 2>&1
+call "%Q_CODE%\qsleep\bin\start_bge_m3.bat" >> "%Q_LOG%" 2>&1
 set "BGE_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] bge identity health exit=%BGE_RC% >> "%Q_LOG%"
 
 REM Reranker (soft - fail-isolated; a dead reranker must NOT fail Q or BGE/API)
-call "%Q_HOME%\qsleep\bin\start_bge_reranker.bat" >> "%Q_LOG%" 2>&1
+call "%Q_CODE%\qsleep\bin\start_bge_reranker.bat" >> "%Q_LOG%" 2>&1
 set "RERANK_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] reranker identity health exit=%RERANK_RC% >> "%Q_LOG%"
 REM Sparse (soft - fail-isolated; a dead sparse encoder must NOT fail Q/BGE/reranker.
 REM Phase A restore only - CLM_SPARSE default OFF, retrieval wiring deferred to Phase B.)
-call "%Q_HOME%\qsleep\bin\start_bge_m3_sparse.bat" >> "%Q_LOG%" 2>&1
+call "%Q_CODE%\qsleep\bin\start_bge_m3_sparse.bat" >> "%Q_LOG%" 2>&1
 set "SPARSE_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] bge-m3-sparse health exit=%SPARSE_RC% >> "%Q_LOG%"
 REM Q Agent staging (soft — khong chan composite RC; loi chi ghi log)
-call "%Q_HOME%\qsleep\bin\start_qagent.bat" >> "%Q_LOG%" 2>&1
+call "%Q_CODE%\qsleep\bin\start_qagent.bat" >> "%Q_LOG%" 2>&1
 set "QAGENT_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] q-agent health exit=%QAGENT_RC% >> "%Q_LOG%"
 

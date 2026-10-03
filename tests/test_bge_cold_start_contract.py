@@ -124,6 +124,12 @@ def test_launchers_share_strict_probe_and_capture_start_status(
     assert text.index('start "" /b') < text.index('set "_START_RC=!ERRORLEVEL!"')
     assert "_probe" not in text.lower().replace("_probe_rc", "")
     assert "%TEMP%" not in text.upper()
+    # Room 1809 W5d: the launcher runs its server and probe from the install it sits in;
+    # CLAUDE_MEM_HOME (Q_HOME) only picks the DATA root (logs, the runtime venv).
+    assert 'set "Q_CODE=%~dp0..\\.."' in text
+    assert "%Q_CODE%\\qsleep\\bin\\" + server_fragment in text
+    assert "%Q_CODE%\\qsleep\\bin\\probe_model_service.ps1" in text
+    assert "%Q_HOME%\\qsleep\\bin\\" not in text
 
 
 def test_shared_probe_requires_exact_owner_model_and_loading_body() -> None:

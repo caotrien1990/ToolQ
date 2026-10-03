@@ -30,7 +30,8 @@ $ErrorActionPreference = "Stop"
 # STT-1: CLAUDE_MEM_HOME-aware; D-root fallback derived from this script's location
 # (bin\<this>.ps1 -> ToolQ root) instead of legacy $HOME\.claude-mem (C root).
 $ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-$script = Join-Path $ClaudeMemHome "bin\clm_guardrail_pipeline_e2e.py"
+$InstallRoot = Split-Path -Parent $PSScriptRoot
+$script = Join-Path $InstallRoot "bin\clm_guardrail_pipeline_e2e.py"
 if (-not (Test-Path -LiteralPath $script)) {
     Write-Error "Orchestrator script not found: $script"
     exit 1

@@ -3,8 +3,9 @@ chcp 65001 >nul 2>&1
 setlocal EnableExtensions EnableDelayedExpansion
 
 if defined CLAUDE_MEM_HOME ( set "Q_HOME=%CLAUDE_MEM_HOME%" ) else ( set "Q_HOME=%~dp0..\.." )
-set "SRV=%Q_HOME%\qsleep\bin\bge_reranker_server.py"
-set "PROBE=%Q_HOME%\qsleep\bin\probe_model_service.ps1"
+set "Q_CODE=%~dp0..\.."
+set "SRV=%Q_CODE%\qsleep\bin\bge_reranker_server.py"
+set "PROBE=%Q_CODE%\qsleep\bin\probe_model_service.ps1"
 set "PORT=8093"
 set "MODEL=BAAI/bge-reranker-v2-m3"
 set "FRAGMENT=bge_reranker_server.py"

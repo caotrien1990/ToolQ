@@ -14,13 +14,17 @@ ROOT = Path(__file__).resolve().parent
 
 
 class ActivationScriptsTest(unittest.TestCase):
-    def test_q_s_bat_prefers_claude_mem_home_with_dsafe_fallback(self) -> None:
-        # STT-2: bin\Q_S.bat must prefer CLAUDE_MEM_HOME and fall back to the D-root
-        # Q_S.bat via script location (%~dp0..), never silently to the legacy C root.
+    def test_q_s_bat_shim_always_calls_the_install_q_s(self) -> None:
+        # Room 1809 W5d: Q_S.bat is CODE, so bin\Q_S.bat always calls the copy next to
+        # this bin dir (%~dp0..), never %CLAUDE_MEM_HOME%\Q_S.bat (a DATA root may hold
+        # no code, or other code). The root Q_S.bat still takes its DATA root from HOME.
         text = (ROOT / "Q_S.bat").read_text(encoding="utf-8", errors="replace")
-        self.assertIn("CLAUDE_MEM_HOME", text)
-        self.assertIn("%~dp0..\\Q_S.bat", text)
-        self.assertNotIn("%USERPROFILE%\\.claude-mem", text)
+        self.assertIn('call "%~dp0..\\Q_S.bat"', text)
+        self.assertNotIn("%CLAUDE_MEM_HOME%\\Q_S.bat", text)
+        self.assertNotIn(".claude-mem", text)
+        root_q_s = (ROOT.parent / "Q_S.bat").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("if defined CLAUDE_MEM_HOME", root_q_s)
+        self.assertIn('set "Q_CODE=%~dp0."', root_q_s)
 
     def test_task_action_port_query_is_fail_closed_dedupe_and_force_stop(self) -> None:
         # Room 1809 E3: the task action reads port owners only through the shared

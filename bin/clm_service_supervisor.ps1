@@ -30,6 +30,7 @@
 # logged as a DEGRADED warning so soak audits can count it.
 $ErrorActionPreference = "Continue"
 $MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
+$InstallRoot = Split-Path -Parent $PSScriptRoot
 $LogDir  = Join-Path $MemHome "logs"
 $Log     = Join-Path $LogDir "service_supervisor.log"
 New-Item -ItemType Directory -Force $LogDir | Out-Null
@@ -152,7 +153,7 @@ function Get-GwHealth([int]$Port) {
 # Between ticks a killed :8082 stays down. An isolated runner start is visible
 # to Test-Up on the next tick (true -> no-op); supervisor does not reparent it.
 if (-not (Test-Up 8082)) {
-  $apiRunner = Join-Path $MemHome "bin\clm_librarian_api_runner.ps1"
+  $apiRunner = Join-Path $InstallRoot "bin\clm_librarian_api_runner.ps1"
   Write-Sup "DOWN :8082 librarian-api -> clm_librarian_api_runner.ps1"
   try {
     if (-not (Test-Path -LiteralPath $apiRunner)) { throw "missing launcher: $apiRunner" }
@@ -163,17 +164,17 @@ if (-not (Test-Up 8082)) {
 }
 if (-not (Test-Up 8089)) {
   Write-Sup "DOWN :8089 bge-m3-embed -> start_bge_m3.bat"
-  try { & (Join-Path $MemHome "qsleep\bin\start_bge_m3.bat") | Out-Null }
+  try { & (Join-Path $InstallRoot "qsleep\bin\start_bge_m3.bat") | Out-Null }
   catch { Write-Sup "restart 8089 FAILED: $($_.Exception.Message)" }
 }
 if (-not (Test-Up 8093)) {
   Write-Sup "DOWN :8093 bge-reranker -> start_bge_reranker.bat"
-  try { & (Join-Path $MemHome "qsleep\bin\start_bge_reranker.bat") | Out-Null }
+  try { & (Join-Path $InstallRoot "qsleep\bin\start_bge_reranker.bat") | Out-Null }
   catch { Write-Sup "restart 8093 FAILED: $($_.Exception.Message)" }
 }
 if (-not (Test-Up 8094)) {
   Write-Sup "DOWN :8094 bge-m3-sparse -> start_bge_m3_sparse.bat"
-  try { & (Join-Path $MemHome "qsleep/bin/start_bge_m3_sparse.bat") | Out-Null }
+  try { & (Join-Path $InstallRoot "qsleep/bin/start_bge_m3_sparse.bat") | Out-Null }
   catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
 }
 
@@ -374,7 +375,7 @@ function Test-RestartAllowed([int]$Port) {
 # BAO CAO, khong phai vi pham tran - va cung la ly do nua de khong dua 8088 vao
 # $CapPorts: enforce se giet mot tien trinh dang dung tran de nap lai 13.5 phut.
 $CapPorts = @{ 8089 = "qsleep/bin/start_bge_m3.bat" }
-$CapChecker = Join-Path $MemHome "qsleep/bin/check_llama_capped.ps1"
+$CapChecker = Join-Path $InstallRoot "qsleep/bin/check_llama_capped.ps1"
 if (Test-Path -LiteralPath $CapChecker) {
   foreach ($capPort in $CapPorts.Keys) {
     if (-not (Test-Up $capPort)) { continue }
@@ -550,7 +551,7 @@ foreach ($gwPort in 8088, 8090) {
       if (-not (Save-SupervisorState $gwPort $state)) { continue }
     }
 
-    $launcher = Join-Path $MemHome $spec.launcher
+    $launcher = Join-Path $InstallRoot $spec.launcher
     if (-not (Test-Path -LiteralPath $launcher)) {
       $state.pending = $false; $state.recovery_attempted = $false
       $state.state = "dispatch_failed"; $state.cooldown_until_utc = $nowUtc.AddSeconds(60).ToString("o")

@@ -8,7 +8,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-$BinDir = Join-Path $ClaudeMemHome "bin"
+$InstallRoot = Split-Path -Parent $PSScriptRoot
+$BinDir = Join-Path $InstallRoot "bin"
 $Runner = Join-Path $BinDir 'clm_model_sync_watchdog_runner.ps1'
 if (-not (Test-Path -LiteralPath $Runner)) { throw 'Missing task runner: $Runner' }
 $PowerShell = (Get-Command powershell.exe -ErrorAction Stop).Source

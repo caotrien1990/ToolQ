@@ -5,8 +5,9 @@
 $ErrorActionPreference = "Stop"
 
 $MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent (Split-Path -Parent $PSCommandPath) }
+$InstallRoot = Split-Path -Parent $PSScriptRoot
 $env:CLAUDE_MEM_HOME = $MemHome
-$Script = Join-Path $MemHome "bin\clm_cd_maintenance.py"
+$Script = Join-Path $InstallRoot "bin\clm_cd_maintenance.py"
 $LogDir = Join-Path $MemHome "logs"
 $Log    = Join-Path $LogDir "cd_maintenance.log"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -25,7 +26,7 @@ if (-not (Test-Path -LiteralPath $Py)) {
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
 $psi.FileName               = $Py
 $psi.Arguments              = '"' + $Script + '"'
-$psi.WorkingDirectory       = (Join-Path $MemHome "bin")
+$psi.WorkingDirectory       = (Join-Path $InstallRoot "bin")
 $psi.UseShellExecute        = $false
 $psi.CreateNoWindow         = $true
 $psi.RedirectStandardOutput = $true

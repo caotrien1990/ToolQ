@@ -29,6 +29,7 @@ $ast=[System.Management.Automation.Language.Parser]::ParseFile('{source}',[ref]$
 if($errors.Count){{throw ($errors|Out-String)}}
 foreach($def in $ast.FindAll({{param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]}},$true)){{Invoke-Expression $def.Extent.Text}}
 $MemHome='{work}'
+$InstallRoot='{work}'
 $RestartStateDir='{work}'
 $ExpectedQwenModel='Qwen3.6-35B-A3B-MXFP4_MOE.gguf'
 $RestartBackoffSec=2400;$LoadingGraceSec=3600

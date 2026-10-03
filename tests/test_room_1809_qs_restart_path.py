@@ -271,7 +271,7 @@ def test_batch_old_pid_preserves_query_state(tmp_path, mode, expected):
     assert len(matches) == 1
     line = matches[0]
     assert line.endswith('"')
-    command = line.split('-Command "', 1)[1][:-1].replace("%Q_HOME%", str(tmp_path))
+    command = line.split('-Command "', 1)[1][:-1].replace("%Q_HOME%", str(tmp_path)).replace("%Q_CODE%", str(tmp_path))
     (tmp_path / "logs").mkdir()
     if mode != "missing_helper":
         _copy_helper(tmp_path)

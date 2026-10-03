@@ -27,7 +27,8 @@ try {
 
     $taskName = 'ToolQ_QnightResident'
     $home2    = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-    $daemonBat = Join-Path $home2 'qsleep\bin\QnightResidentDaemon.bat'
+    $InstallRoot = Split-Path -Parent $PSScriptRoot
+    $daemonBat = Join-Path $InstallRoot 'qsleep\bin\QnightResidentDaemon.bat'
 
     Write-Host "=== Install QnightResident task (every 15min, 24/7 stability) ===" -ForegroundColor Cyan
     Write-Host "  Task name : $taskName"
@@ -44,7 +45,7 @@ try {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
 
-    $action   = New-ScheduledTaskAction -Execute $daemonBat -WorkingDirectory (Join-Path $home2 'qsleep\bin')
+    $action   = New-ScheduledTaskAction -Execute $daemonBat -WorkingDirectory (Join-Path $InstallRoot 'qsleep\bin')
     $princ    = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 0)
     $trigger  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15) -RepetitionDuration ([TimeSpan]::FromDays(9999))

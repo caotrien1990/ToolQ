@@ -38,11 +38,12 @@ try {
 
     $taskName    = 'ClaudeMemLibrarianApiHighIL'
     $home2       = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-    $actionPs1   = Join-Path $home2 'bin\Q_S_task_action.ps1'
-    $runner      = Join-Path $home2 'bin\clm_librarian_api_runner.ps1'
+    $InstallRoot = Split-Path -Parent $PSScriptRoot
+    $actionPs1   = Join-Path $InstallRoot 'bin\Q_S_task_action.ps1'
+    $runner      = Join-Path $InstallRoot 'bin\clm_librarian_api_runner.ps1'
 
     $argStr   = '-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File "' + $actionPs1 + '"'
-    $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argStr -WorkingDirectory (Join-Path $home2 'bin')
+    $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argStr -WorkingDirectory (Join-Path $InstallRoot 'bin')
     $princ    = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 0)
     $trigger  = New-ScheduledTaskTrigger -AtLogOn

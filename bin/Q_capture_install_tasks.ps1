@@ -1,7 +1,8 @@
 $ErrorActionPreference = "Stop"
 
 $ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
-$BinDir = Join-Path $ClaudeMemHome "bin"
+$InstallRoot = Split-Path -Parent $PSScriptRoot
+$BinDir = Join-Path $InstallRoot "bin"
 $HiddenRunner = Join-Path $BinDir "clm_run_hidden.vbs"
 $BackupDir = Join-Path $ClaudeMemHome "logs\scheduler-action-backups"
 New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
