@@ -973,3 +973,85 @@ def test_w5b_no_code_line_left_on_home(rel, home, expression, code, data):
         violations.append(line)
     assert not violations, (rel, violations)
 
+
+# W5e: execute only path declarations and inspect launcher text, never the scripts.
+
+
+def _w5e_lines(rel):
+    text = (ROOT / rel).read_text(encoding="utf-8-sig", errors="replace").replace("\r", "")
+    return [
+        line for line in text.splitlines()
+        if not (line.strip().startswith(("#", "::")) or line.strip().upper().startswith("REM"))
+    ]
+
+
+def test_w5e_stress_test_runs_scripts_from_the_install():
+    import io
+
+    path = ROOT / "bin" / "clm_toolq_stress_test.py"
+    nodes = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path)).body
+    starts = [
+        index for index, node in enumerate(nodes)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_env_home" for target in node.targets)
+    ]
+    ends = [
+        index for index, node in enumerate(nodes)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "INVENTORY_SCRIPT" for target in node.targets)
+    ]
+    assert len(starts) == len(ends) == 1 and starts[0] < ends[0]
+    declarations = ast.Module(body=nodes[starts[0]:ends[0] + 1], type_ignores=[])
+    for env in ({"CLAUDE_MEM_HOME": r"X:\data"}, {}):
+        namespace = {
+            "os": types.SimpleNamespace(environ=env),
+            "Path": Path, "sys": types.SimpleNamespace(stderr=io.StringIO()),
+            "__file__": str(path),
+        }
+        exec(compile(declarations, str(path), "exec"), namespace)
+        data_home = Path(env["CLAUDE_MEM_HOME"]) if env else ROOT
+        assert namespace["BIN"] == ROOT / "bin"
+        assert namespace["REPORT_SCRIPT"] == ROOT / "bin" / "clm_guardrail_report.py"
+        assert namespace["INVENTORY_SCRIPT"] == ROOT / "bin" / "clm_toolq_schema_inventory.py"
+        assert namespace["HOME"] == data_home
+        assert namespace["DEFAULT_OUT"] == data_home / "staging" / "toolq-shadow" / "stress"
+
+
+def test_w5e_folder_watcher_db_follows_home():
+    lines = _w5e_lines("bin/clm_folder_watcher_runner.ps1")
+    home_line = "$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $BIN }"
+    db_line = '$DB = Join-Path $MemHome "librarian.db"'
+    assert lines.count(home_line) == 1
+    assert lines.count(db_line) == 1
+    bin_indices = [index for index, line in enumerate(lines) if line.startswith("$BIN = ")]
+    assert len(bin_indices) == 1
+    assert bin_indices[0] < lines.index(home_line) < lines.index(db_line)
+    assert not any("21. ToolQ" in line for line in lines)
+
+
+def test_w5e_cron_kick_default_is_the_install():
+    lines = _w5e_lines("qsleep/bin/install_cron.ps1")
+    expected = r'  [string]$KickScript = (Join-Path (Split-Path -Parent $PSScriptRoot) "controller\kick_qsleep.py"),'
+    assert lines.count(expected) == 1
+    assert not any("21. ToolQ" in line for line in lines)
+
+
+def test_w5e_no_literal_install_path_in_scripts():
+    if not (ROOT / ".git").exists():
+        pytest.skip("needs a git checkout of ToolQ")
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--", "*.ps1", "*.bat", "*.cmd", "*.vbs"],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    files = [
+        rel for rel in result.stdout.split("\0")
+        if rel and not rel.startswith("research/")
+    ]
+    assert files, "git ls-files returned no tracked scripts"
+    violations = [
+        f"{rel}: {line.strip()}"
+        for rel in files for line in _w5e_lines(rel) if "21. ToolQ" in line
+    ]
+    assert not violations, "\n".join(violations)

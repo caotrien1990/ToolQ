@@ -27,7 +27,7 @@ if _env_home:
 else:
     HOME = Path(__file__).resolve().parent.parent
     print(f"WARNING: CLAUDE_MEM_HOME not set; using script-derived root {HOME}", file=sys.stderr)
-BIN = HOME / "bin"
+BIN = Path(__file__).resolve().parent
 DEFAULT_OUT = HOME / "staging" / "toolq-shadow" / "stress"
 REPORT_SCRIPT = BIN / "clm_guardrail_report.py"
 INVENTORY_SCRIPT = BIN / "clm_toolq_schema_inventory.py"

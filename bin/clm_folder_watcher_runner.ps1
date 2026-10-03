@@ -3,7 +3,8 @@
 $ErrorActionPreference = "Stop"
 $BIN = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $PY = "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\8. ToolA\\project-orchestrator\\venv312\\Scripts\\python.exe"
-$DB = "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ\\librarian.db"
+$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $BIN }
+$DB = Join-Path $MemHome "librarian.db"
 $LOG = "$BIN\\clm_folder_watcher.log"
 
 # Fix-H 2026-08-20: GHI LOG KHONG DUOC PHEP GIET WATCHER.

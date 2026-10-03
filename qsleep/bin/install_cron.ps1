@@ -3,7 +3,7 @@
 # kick_qsleep.main() tự gate (idle/VRAM/RAM/lock) → chỉ chạy 1 cụm khi PC rảnh.
 param(
   [string]$PythonExe = "python",
-  [string]$KickScript = "D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ\qsleep\controller\kick_qsleep.py",
+  [string]$KickScript = (Join-Path (Split-Path -Parent $PSScriptRoot) "controller\kick_qsleep.py"),
   [string]$TaskName = "QSleep_Kick",
   [int]$EveryMinutes = 30
 )
