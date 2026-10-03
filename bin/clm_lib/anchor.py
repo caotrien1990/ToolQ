@@ -41,6 +41,18 @@ Anchor resolution algorithm
 4. Return ``(qualified_name, "ok")`` on hit, else ``(None, reason)`` where
    reason is one of the stable strings documented below. NEVER raises.
 
+Indexed batch form
+------------------
+``anchor_point_to_symbol`` re-scans + re-normalises every symbol for each
+call (O(symbols) per point). For a batch of points against ONE frozen DTO
+the matching rule is applied ONCE structurally: ``build_symbol_index``
+groups the symbols by normalised file (dict normalised_path -> [symbols],
+input order preserved) and ``anchor_resolver(dto_symbols)`` returns a
+callable ``(point_source_path, point_line) -> (qualified_name|None, reason)``
+that reuses that index. Both route through the SINGLE matcher
+``_resolve_in_index`` so the batch path and the per-call path can never
+drift apart.
+
 Stable reason strings (contract — callers may pattern-match):
   ``"ok"``                     — anchor resolved
   ``"flag_off"``               — CODE_MEMORY_GRAPH_ANCHOR=0
@@ -60,7 +72,7 @@ segments so the format stays parseable.
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 DTO_VERSION = "cbm.graph/v1"
 
@@ -132,6 +144,101 @@ def _symbol_sort_key(sym: dict) -> tuple:
     return (span, specificity, qname)
 
 
+def build_symbol_index(dto_symbols: Iterable[dict] | None) -> dict[str, list[dict]]:
+    """Group DTO symbols by normalised ``file`` for O(1)-per-point batch lookup.
+
+    Parameters:
+        dto_symbols: an iterable of symbol dicts (the raw DTO ``symbols`` list
+            or the graph_adapter's projected form). Consumed ONCE.
+
+    Returns:
+        ``{normalised_file: [symbol, ...]}`` with each bucket preserving the
+        input order. Only ``dict`` entries are indexed; a missing/empty/invalid
+        container yields ``{}``. Never raises.
+    """
+    by_file: dict[str, list[dict]] = {}
+    if dto_symbols is None or isinstance(dto_symbols, (str, bytes, dict)):
+        return by_file
+    try:
+        symbols = list(dto_symbols)
+    except Exception:
+        return by_file
+    for sym in symbols:
+        if not isinstance(sym, dict):
+            continue
+        nf = _normalise_path(sym.get("file") or "")
+        by_file.setdefault(nf, []).append(sym)
+    return by_file
+
+
+def _resolve_in_index(
+    path: str,
+    line: int,
+    by_file: dict[str, list[dict]],
+    has_symbols: bool,
+) -> tuple[str | None, str]:
+    """The SINGLE anchor-matching rule, shared by the per-call and batch paths.
+
+    ``path``/``line`` are assumed already coerced by the caller (non-empty
+    normalised path, positive int line). ``by_file`` is a
+    ``build_symbol_index`` result; ``has_symbols`` records whether the source
+    DTO had ANY symbols (so an all-non-dict DTO reports ``no_matching_file``
+    rather than ``no_symbols``). Never raises.
+    """
+    if not has_symbols:
+        return None, "no_symbols"
+    # File filter — exact normalised-path bucket wins outright; otherwise a
+    # trailing-segment match, which must resolve to ONE distinct file.
+    exact = by_file.get(path)
+    if exact:
+        file_matched = exact
+    else:
+        matched_keys = [
+            k for k in by_file
+            if k and (k.endswith("/" + path) or path.endswith("/" + k))
+        ]
+        # A basename shared by multiple DTO files is not a unique source.
+        if len(matched_keys) > 1:
+            return None, "no_matching_file"
+        if not matched_keys:
+            return None, "no_matching_file"
+        file_matched = by_file[matched_keys[0]]
+    if not file_matched:
+        return None, "no_matching_file"
+
+    # Line containment — inclusive both ends (off-by-one tolerant).
+    containing: list[dict] = []
+    for sym in file_matched:
+        # Coerce line bounds; a symbol whose bounds cannot be coerced to a
+        # finite int (bad type, non-numeric, inf/nan -> OverflowError) is
+        # degenerate and can never contain a line — skip it entirely.
+        try:
+            ls = int(sym.get("line_start", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        try:
+            le = int(sym.get("line_end", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        # A degenerate symbol (line_end < line_start) cannot contain anything.
+        qname = sym.get("qualified_name") or sym.get("anchor")
+        if ls <= 0 or le < ls or not isinstance(qname, str) or not qname.strip():
+            continue
+        if ls <= line <= le:
+            containing.append(sym)
+    if not containing:
+        return None, "no_symbol_contains_line"
+
+    # Smallest enclosing symbol wins; ties broken by kind specificity then name.
+    containing.sort(key=_symbol_sort_key)
+    best = containing[0]
+    qname = str(best.get("qualified_name") or best.get("anchor") or "").strip()
+    if not qname:
+        # Defensive: a "symbol" with no qualified_name is not anchorable.
+        return None, "no_symbol_contains_line"
+    return qname, "ok"
+
+
 def anchor_point_to_symbol(
     point_source_path: str | None,
     point_line: int | None,
@@ -167,59 +274,45 @@ def anchor_point_to_symbol(
         symbols = list(dto_symbols)
     except Exception:
         return None, "no_symbols"
-    if not symbols:
-        return None, "no_symbols"
+    by_file = build_symbol_index(symbols)
+    return _resolve_in_index(path, line, by_file, bool(symbols))
 
-    # File filter — only symbols in the same file as the point.
-    file_matched: list[dict] = []
-    exact: list[dict] = []
-    for sym in symbols:
-        if not isinstance(sym, dict):
-            continue
-        symbol_file = _normalise_path(sym.get("file") or "")
-        if symbol_file == path:
-            exact.append(sym)
-        elif _path_matches(symbol_file, path):
-            file_matched.append(sym)
-    if exact:
-        file_matched = exact
-    elif len({_normalise_path(s.get("file") or "") for s in file_matched}) > 1:
-        # A basename shared by multiple DTO files is not a unique source.
-        return None, "no_matching_file"
-    if not file_matched:
-        return None, "no_matching_file"
 
-    # Line containment — inclusive both ends (off-by-one tolerant).
-    containing: list[dict] = []
-    for sym in file_matched:
-        # Coerce line bounds; a symbol whose bounds cannot be coerced to a
-        # finite int (bad type, non-numeric, inf/nan -> OverflowError) is
-        # degenerate and can never contain a line — skip it entirely.
+def anchor_resolver(
+    dto_symbols: Iterable[dict] | None,
+) -> Callable[[str | None, int | None], tuple[str | None, str]]:
+    """Build a reusable ``(point_source_path, point_line) -> (qname|None, reason)``
+    resolver over ONE frozen DTO, indexing the symbols a single time.
+
+    Use this for a batch of points against the same DTO (e.g. the backfill):
+    the O(symbols) index build happens once here, and each call is a dict
+    lookup plus a scan of only the matching file's symbols. The returned
+    callable applies the SAME rule as ``anchor_point_to_symbol`` (both route
+    through ``_resolve_in_index``) and never raises.
+    """
+    # Consume the container ONCE so an iterator snapshot is honoured identically
+    # to anchor_point_to_symbol (which also consumes once).
+    if dto_symbols is None or isinstance(dto_symbols, (str, bytes, dict)):
+        symbols: list = []
+    else:
         try:
-            ls = int(sym.get("line_start", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        try:
-            le = int(sym.get("line_end", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
-            continue
-        # A degenerate symbol (line_end < line_start) cannot contain anything.
-        qname = sym.get("qualified_name") or sym.get("anchor")
-        if ls <= 0 or le < ls or not isinstance(qname, str) or not qname.strip():
-            continue
-        if ls <= line <= le:
-            containing.append(sym)
-    if not containing:
-        return None, "no_symbol_contains_line"
+            symbols = list(dto_symbols)
+        except Exception:
+            symbols = []
+    by_file = build_symbol_index(symbols)
+    has_symbols = bool(symbols)
 
-    # Smallest enclosing symbol wins; ties broken by kind specificity then name.
-    containing.sort(key=_symbol_sort_key)
-    best = containing[0]
-    qname = str(best.get("qualified_name") or best.get("anchor") or "").strip()
-    if not qname:
-        # Defensive: a "symbol" with no qualified_name is not anchorable.
-        return None, "no_symbol_contains_line"
-    return qname, "ok"
+    def resolve(point_source_path, point_line):
+        try:
+            path = _normalise_path(point_source_path or "")
+            line = int(point_line) if point_line is not None else 0
+        except (TypeError, ValueError, OverflowError):
+            return None, "no_input"
+        if not path or line <= 0:
+            return None, "no_input"
+        return _resolve_in_index(path, line, by_file, has_symbols)
+
+    return resolve
 
 
 def build_provenance(dto: dict | None) -> str:
@@ -275,6 +368,8 @@ __all__ = [
     "DTO_VERSION",
     "anchor_enabled",
     "anchor_point_to_symbol",
+    "anchor_resolver",
     "build_provenance",
+    "build_symbol_index",
     "resolve_anchor_for_point",
 ]

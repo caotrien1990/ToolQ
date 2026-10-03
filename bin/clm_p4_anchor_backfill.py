@@ -176,9 +176,8 @@ def main() -> int:
     t0 = time.monotonic()
 
     # Import lazily so a flags-off run never pays the graph_adapter cost.
-    from clm_lib.anchor import (
-        anchor_point_to_symbol, build_provenance,
-    )
+    from clm_lib.anchor import build_provenance
+    from clm_lib import anchor as _anchor
     from clm_lib import graph_adapter as _ga
 
     # ------------------------------------------------------------------
@@ -239,6 +238,21 @@ def main() -> int:
     dto = dto_payload  # validated cbm.graph/v1 dict
     symbols = dto.get("symbols") or []
     prov = build_provenance(dto)
+
+    # ------------------------------------------------------------------
+    # PERF (root fix): the naive per-row call anchor_point_to_symbol(sp, line,
+    # symbols) re-scans + re-normalises ALL symbols for EVERY row — O(rows x
+    # symbols) string ops (measured 2026-10-03: _normalise_path 25.9M calls,
+    # ~13.4 ms/row -> a full no-limit run over ~105k NULL-anchor code rows
+    # exceeds the 1800 s subprocess timeout in clm_cd_maintenance, the daily
+    # ClaudeMemLibrarianCodeDistillMaintenance failure since 2026-09-17).
+    # anchor_resolver builds the by-normalised-file index ONCE here; each row is
+    # then a dict lookup + a scan of only that file's symbols. The resolver
+    # applies the SAME matching rule as anchor_point_to_symbol (both live in
+    # clm_lib.anchor and share _resolve_in_index), so the per-row (anchor,
+    # reason) result is byte-identical.
+    # ------------------------------------------------------------------
+    resolve = _anchor.anchor_resolver(symbols)
 
     # ------------------------------------------------------------------
     # B-01 (MEDIUM): never create / mutate a misspelled DB. Two guards:
@@ -389,7 +403,7 @@ def main() -> int:
                 continue
 
             report["eligible"] += 1
-            anchor, reason = anchor_point_to_symbol(sp, line, symbols)
+            anchor, reason = resolve(sp, line)
             report["reason_histogram"][reason] = (
                 report["reason_histogram"].get(reason, 0) + 1)
 

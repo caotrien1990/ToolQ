@@ -384,3 +384,243 @@ def test_happy_no_overwrite_preserves_diverging_anchor(tmp_path):
     check.close()
     assert all(v == "other.symbol" for v in vals), (
         "pre-existing diverging anchor must be preserved")
+
+
+
+# ---------------------------------------------------------------------------
+# PERF root fix (round 3): the O(rows x symbols) anchor resolution that made the
+# daily ClaudeMemLibrarianCodeDistillMaintenance job exceed its 1800 s timeout is
+# fixed by an INDEXED resolver living in clm_lib.anchor (the single matcher home),
+# NOT by a hand copy inside the backfill. The backfill builds the resolver once
+# (_anchor.anchor_resolver(symbols)); the matching rule is shared with
+# anchor_point_to_symbol via _resolve_in_index, so the two can never drift.
+# Plus the cd_maintenance error-reporting fix (every head-cut exception string
+# that can carry a cause tail now uses _err_type_and_tail).
+# ---------------------------------------------------------------------------
+
+import ast as _ast
+
+
+def _load_anchor_mod():
+    """Load the SHIPPED clm_lib/anchor.py fresh (exercises the real code)."""
+    return _load("clm_lib.anchor_p4_r3_" + os.urandom(4).hex(),
+                 "clm_lib/anchor.py")
+
+
+# A synthetic DTO exercising nested + overlapping symbols and the
+# path-normalisation edge cases of _normalise_path (backslashes, case, ./, //),
+# a same-basename ambiguity, a span-tie kind-specificity case, an un-normalised
+# symbol file, the projected 'anchor' key, degenerate bounds, and non-dict noise.
+_SYNTH_SYMBOLS = [
+    {"name": "a_mod", "kind": "module", "file": "src/mod/a.py",
+     "line_start": 1, "line_end": 100, "qualified_name": "mod.a"},
+    {"name": "A", "kind": "class", "file": "src/mod/a.py",
+     "line_start": 10, "line_end": 50, "qualified_name": "mod.a.A"},
+    {"name": "m", "kind": "method", "file": "src/mod/a.py",
+     "line_start": 20, "line_end": 30, "qualified_name": "mod.a.A.m"},
+    {"name": "f", "kind": "function", "file": "src/mod/a.py",
+     "line_start": 60, "line_end": 70, "qualified_name": "mod.a.f"},
+    # same basename, different dir -> trailing-segment ambiguity for bare 'a.py'
+    {"name": "g", "kind": "function", "file": "other/mod/a.py",
+     "line_start": 1, "line_end": 5, "qualified_name": "other.mod.a.g"},
+    # span tie -> kind specificity (method > function)
+    {"name": "bfunc", "kind": "function", "file": "b.py",
+     "line_start": 5, "line_end": 15, "qualified_name": "b.bfunc"},
+    {"name": "bmeth", "kind": "method", "file": "b.py",
+     "line_start": 5, "line_end": 15, "qualified_name": "b.B.bmeth"},
+    # UN-normalised symbol file vs normalised point path -> only a normalised
+    # index key matches (discriminates a raw-key mutant).
+    {"name": "cfunc", "kind": "function", "file": "Src\\Mod\\C.py",
+     "line_start": 3, "line_end": 8, "qualified_name": "src.mod.c.cfunc"},
+    # projected form: 'anchor' key instead of 'qualified_name'
+    {"name": "p", "kind": "function", "file": "proj/d.py",
+     "line_start": 2, "line_end": 9, "anchor": "proj.d.p"},
+    # degenerate bounds -> skipped
+    {"name": "degen", "kind": "function", "file": "degen/e.py",
+     "line_start": 50, "line_end": 10, "qualified_name": "degen.e"},
+    # non-dict noise interleaved
+    "not a dict",
+    None,
+]
+
+_SYNTH_PATHS = [
+    "src/mod/a.py", "mod/a.py", "SRC/MOD/A.PY", "src\\mod\\a.py",
+    "./src/mod/a.py", "src//mod//a.py", "a.py",  # bare basename -> ambiguous
+    "b.py", "src/mod/c.py", "proj/d.py", "degen/e.py", "nonexistent.py",
+]
+_SYNTH_LINES = [0, 1, 5, 10, 20, 25, 30, 50, 60, 70, 100, 101, -3]
+
+
+def test_indexed_resolver_byte_identical_to_brute_force():
+    """WHY: the perf fix is only safe if anchor_resolver returns the SAME
+    (anchor, reason) as anchor_point_to_symbol for every input. Sweep paths x
+    lines over the synthetic DTO and assert byte-identical results. RED-able by
+    mutants (raw-path index key, dropped ambiguity check, reversed sort)."""
+    anchor = _load_anchor_mod()
+    assert hasattr(anchor, "anchor_resolver"), (
+        "clm_lib.anchor must expose anchor_resolver (the indexed batch API)")
+    resolve = anchor.anchor_resolver(list(_SYNTH_SYMBOLS))
+    checked = 0
+    for p in _SYNTH_PATHS:
+        for ln in _SYNTH_LINES:
+            want = anchor.anchor_point_to_symbol(p, ln, list(_SYNTH_SYMBOLS))
+            got = resolve(p, ln)
+            assert got == want, (
+                f"anchor_resolver != anchor_point_to_symbol for ({p!r},{ln}): "
+                f"got {got!r} want {want!r}")
+            checked += 1
+    assert checked == len(_SYNTH_PATHS) * len(_SYNTH_LINES)
+
+
+def test_indexed_resolver_random_grid_matches_brute_force():
+    """Every line of the nested module, exact + suffix forms, must agree with
+    the brute-force resolver (smallest-enclosing + kind tie-breaks)."""
+    anchor = _load_anchor_mod()
+    resolve = anchor.anchor_resolver(list(_SYNTH_SYMBOLS))
+    for ln in range(1, 101):
+        for p in ("src/mod/a.py", "mod/a.py"):
+            assert resolve(p, ln) == anchor.anchor_point_to_symbol(
+                p, ln, list(_SYNTH_SYMBOLS))
+
+
+def test_backfill_uses_shared_indexed_resolver():
+    """WHY (one-matcher-per-question): the backfill must NOT carry its own copy
+    of the matching rule. Pin that the SHIPPED backfill builds the resolver via
+    _anchor.anchor_resolver(symbols) and contains NO hand-rolled index/resolver
+    (no _build_symbol_index / _resolve_indexed defs, no per-row
+    anchor_point_to_symbol call)."""
+    src = (BIN / "clm_p4_anchor_backfill.py").read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+    deffed = {n.name for n in _ast.walk(tree)
+              if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))}
+    assert "_build_symbol_index" not in deffed, (
+        "backfill must not define its own _build_symbol_index (use clm_lib.anchor)")
+    assert "_resolve_indexed" not in deffed, (
+        "backfill must not define its own _resolve_indexed (use clm_lib.anchor)")
+    assert "anchor_resolver" in src, (
+        "backfill must build the shared resolver via _anchor.anchor_resolver")
+    # No per-row brute-force call remains.
+    assert "anchor_point_to_symbol(sp, line, symbols)" not in src, (
+        "backfill must not call anchor_point_to_symbol per row")
+
+
+# ---------------------------------------------------------------------------
+# cd_maintenance error reporting — _err_type_and_tail applied to EVERY head-cut
+# exception string that can carry a cause tail.
+# ---------------------------------------------------------------------------
+
+CDM_SCRIPT = "clm_cd_maintenance.py"
+
+
+def _load_cdm():
+    return _load("clm_cd_maintenance_test", CDM_SCRIPT)
+
+
+def test_reanchor_timeout_returns_structured_dict_not_raised(tmp_path, monkeypatch):
+    """WHY: a TimeoutExpired from the backfill must surface as a structured
+    {timed_out: True, error: '...timed out after Ns'} dict, never propagate, and
+    never be reduced to a truncated argv repr. RED on WT: WT reanchor_missing has
+    no except TimeoutExpired, so the fake raises out of the function."""
+    cdm = _load_cdm()
+    dto = _write_dto(tmp_path)  # must exist so we pass the no_dto guard
+
+    def _raise_timeout(*a, **k):
+        raise cdm.subprocess.TimeoutExpired(cmd=["fake", "argv"], timeout=1800)
+
+    monkeypatch.setattr(cdm.subprocess, "run", _raise_timeout)
+    res = cdm.reanchor_missing("dummy.db", str(dto))
+    assert res.get("timed_out") is True, "timeout must be reported as timed_out"
+    assert res.get("complete") is False
+    assert res.get("applied") == 0
+    assert "timed out after 1800s" in (res.get("error") or ""), (
+        f"error must keep the cause; got {res.get('error')!r}")
+    assert not str(res.get("error", "")).startswith("Command "), (
+        "the error must NOT be a truncated argv repr")
+
+
+def test_main_reanchor_error_keeps_type_and_tail(tmp_path, monkeypatch):
+    """WHY: reanchor_error must keep the exception TYPE and the message TAIL
+    (which carries the cause), not the argv HEAD. RED on WT: WT does
+    str(exc)[:200] (head only, no type prefix)."""
+    cdm = _load_cdm()
+    long_tail = "x" * 300 + "-TAILCAUSE"
+
+    def _boom(*a, **k):
+        raise RuntimeError("head-padding " + long_tail)
+
+    monkeypatch.setattr(cdm, "reanchor_missing", _boom)
+    dto = _write_dto(tmp_path)
+    db = _build_db(tmp_path / "lib.db")
+    monkeypatch.setattr(cdm.sys, "argv", [
+        "cdm", "--db", str(db), "--dto", str(dto), "--skip-regen"])
+    monkeypatch.setattr(cdm, "HOME", tmp_path)
+    monkeypatch.setattr(cdm, "LEDGER", tmp_path / "qsleep" / "ledger")
+    rc = cdm.main()
+    assert rc == 1, "an errored reanchor must make main() return 1"
+    line = (cdm.LEDGER / "cd_maintenance.log").read_text(
+        encoding="utf-8").strip().splitlines()[-1]
+    rec = json.loads(line)
+    err = rec.get("reanchor_error", "")
+    assert err.startswith("RuntimeError:"), (
+        f"reanchor_error must carry the exception type; got {err!r}")
+    assert "TAILCAUSE" in err, (
+        f"reanchor_error must keep the message tail (the cause); got {err!r}")
+
+
+def test_err_type_and_tail_applied_to_all_headcut_sites():
+    """WHY (root fix, one formatter): every head-cut exception string in
+    clm_cd_maintenance that can carry a cause tail must route through
+    _err_type_and_tail, so no site keeps an argv head and drops the cause.
+    Pins the 6 exception sites via AST (a Subscript slice on a str(exc) call or
+    on an f-string carrying the type name); L123 (str(d) of a parsed dict) is
+    NOT an exception and is intentionally left as-is."""
+    cdm = _load_cdm()
+    assert hasattr(cdm, "_err_type_and_tail"), (
+        "clm_cd_maintenance must define _err_type_and_tail")
+    src = (BIN / CDM_SCRIPT).read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+
+    def _is_str_exc(node):
+        # str(exc)
+        return (isinstance(node, _ast.Call)
+                and isinstance(node.func, _ast.Name) and node.func.id == "str"
+                and node.args and isinstance(node.args[0], _ast.Name)
+                and node.args[0].id == "exc")
+
+    def _is_type_fstr(node):
+        # f"{type(exc).__name__}: {exc}"
+        if not isinstance(node, _ast.JoinedStr):
+            return False
+        for v in node.values:
+            if (isinstance(v, _ast.FormattedValue)
+                    and isinstance(v.value, _ast.Call)
+                    and isinstance(v.value.func, _ast.Name)
+                    and v.value.func.id == "type"):
+                return True
+        return False
+
+    bad = []
+    for node in _ast.walk(tree):
+        # Any slice whose value is str(exc) or the type f-string is a head-cut.
+        if isinstance(node, _ast.Subscript):
+            val = node.value
+            if _is_str_exc(val) or _is_type_fstr(val):
+                bad.append(node.lineno)
+    assert not bad, (
+        f"raw head-cut exception formatting remains at lines {bad} — "
+        f"route each via _err_type_and_tail")
+
+
+def test_err_type_and_tail_semantics():
+    """Unit-pin the formatter: type prefix always survives; the message TAIL
+    (the cause) is kept; short messages are kept whole."""
+    cdm = _load_cdm()
+    f = cdm._err_type_and_tail
+    # short message kept whole
+    assert f(ValueError("boom"), 200) == "ValueError: boom"
+    # long message: type prefix survives + tail (cause) kept, head dropped
+    exc = RuntimeError("head-" + "y" * 400 + "-TAIL")
+    out = f(exc, 200)
+    assert out.startswith("RuntimeError:")
+    assert out.endswith("TAIL"), f"must keep the tail; got {out!r}"
+    assert len(out) <= 200

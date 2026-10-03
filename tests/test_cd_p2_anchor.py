@@ -772,3 +772,121 @@ class TestMalformedContainerNeverRaises:
         qn, reason = anchor.anchor_point_to_symbol("mod_a.py", 13, DTO_SYMBOLS)
         assert qn == "mod_a.Widget.render"
         assert reason == "ok"
+
+
+
+# ---------------------------------------------------------------------------
+# 8. CDP2-R3 — indexed batch resolver (anchor_resolver / build_symbol_index /
+#    _resolve_in_index). WHY: the backfill needs O(1)-per-point anchoring over a
+#    frozen DTO, but a SECOND hand copy of the matching rule would drift from
+#    anchor_point_to_symbol. The index therefore lives HERE, in the single
+#    matcher home, and BOTH the per-call function and the batch callable route
+#    through the SAME _resolve_in_index. These tests pin that the batch resolver
+#    is byte-identical to anchor_point_to_symbol and that the index preserves
+#    order / dict-only / one-time-build semantics.
+# ---------------------------------------------------------------------------
+
+class TestBuildSymbolIndex:
+    def test_groups_by_normalised_file_preserving_order(self):
+        anchor = _load("clm_lib.anchor_test_bsi_order", "clm_lib/anchor.py")
+        syms = [
+            {"name": "a", "kind": "function", "file": "Src\\Mod\\A.py",
+             "line_start": 1, "line_end": 5, "qualified_name": "a.a"},
+            {"name": "b", "kind": "function", "file": "src/mod/a.py",
+             "line_start": 10, "line_end": 20, "qualified_name": "a.b"},
+            {"name": "c", "kind": "function", "file": "other.py",
+             "line_start": 1, "line_end": 2, "qualified_name": "other.c"},
+        ]
+        idx = anchor.build_symbol_index(syms)
+        # Both a.py forms normalise to the SAME bucket, input order preserved.
+        assert [s["name"] for s in idx["src/mod/a.py"]] == ["a", "b"]
+        assert [s["name"] for s in idx["other.py"]] == ["c"]
+
+    def test_dict_entries_only_and_bad_containers(self):
+        anchor = _load("clm_lib.anchor_test_bsi_dicts", "clm_lib/anchor.py")
+        idx = anchor.build_symbol_index(
+            ["x", None, 42, {"name": "ok", "file": "f.py",
+                             "line_start": 1, "line_end": 2,
+                             "qualified_name": "f.ok"}])
+        assert list(idx.keys()) == ["f.py"]
+        # Non-iterable / str / dict / None containers yield an empty index.
+        assert anchor.build_symbol_index(None) == {}
+        assert anchor.build_symbol_index("not-a-list") == {}
+        assert anchor.build_symbol_index({"symbols": []}) == {}
+        assert anchor.build_symbol_index(42) == {}
+
+    def test_consumes_iterator_once(self):
+        anchor = _load("clm_lib.anchor_test_bsi_iter", "clm_lib/anchor.py")
+        it = iter([
+            {"name": "a", "kind": "function", "file": "m.py",
+             "line_start": 1, "line_end": 3, "qualified_name": "m.a"},
+        ])
+        idx = anchor.build_symbol_index(it)
+        assert [s["name"] for s in idx["m.py"]] == ["a"]
+
+
+class TestAnchorResolver:
+    def test_resolver_matches_per_call_function(self):
+        """The batch resolver must be byte-identical to anchor_point_to_symbol
+        on the shared fixture DTO across a grid of paths x lines."""
+        anchor = _load("clm_lib.anchor_test_res_equiv", "clm_lib/anchor.py")
+        resolve = anchor.anchor_resolver(DTO_SYMBOLS)
+        for p in ("mod_a.py", "mod_b.py", "src/mod_a.py", "nope.py"):
+            for ln in (0, 1, 4, 5, 6, 8, 13, 14, 50, 100, -1):
+                assert resolve(p, ln) == anchor.anchor_point_to_symbol(
+                    p, ln, DTO_SYMBOLS), f"drift at ({p!r},{ln})"
+
+    def test_resolver_builds_index_once(self, monkeypatch):
+        """The DTO symbols must be indexed a single time at resolver build,
+        NOT per call. Spy on build_symbol_index."""
+        anchor = _load("clm_lib.anchor_test_res_once", "clm_lib/anchor.py")
+        calls = []
+        real = anchor.build_symbol_index
+
+        def _spy(s):
+            calls.append(1)
+            return real(s)
+
+        monkeypatch.setattr(anchor, "build_symbol_index", _spy)
+        resolve = anchor.anchor_resolver(DTO_SYMBOLS)
+        assert len(calls) == 1, "index must be built once at resolver construction"
+        for ln in range(1, 40):
+            resolve("mod_a.py", ln)
+        assert len(calls) == 1, (
+            f"index must NOT rebuild per call; build_symbol_index ran "
+            f"{len(calls)} times")
+
+    def test_resolver_input_coercion_matches(self):
+        """None/empty/inf inputs resolve to the same reasons as the per-call
+        function and never raise."""
+        anchor = _load("clm_lib.anchor_test_res_coerce", "clm_lib/anchor.py")
+        resolve = anchor.anchor_resolver(DTO_SYMBOLS)
+        assert resolve(None, 5) == (None, "no_input")
+        assert resolve("", 5) == (None, "no_input")
+        assert resolve("mod_a.py", None) == (None, "no_input")
+        assert resolve("mod_a.py", 0) == (None, "no_input")
+        assert resolve("mod_a.py", float("inf")) == (None, "no_input")
+
+    def test_resolver_container_parity(self):
+        """anchor_resolver honours the same container contract as
+        anchor_point_to_symbol: iterator (once), None/str/dict -> no_symbols."""
+        anchor = _load("clm_lib.anchor_test_res_container", "clm_lib/anchor.py")
+        # iterator consumed once
+        resolve_it = anchor.anchor_resolver(iter(list(DTO_SYMBOLS)))
+        assert resolve_it("mod_a.py", 5) == ("mod_a.alpha", "ok")
+        # None / str / dict containers -> no_symbols
+        for bad in (None, "not-a-list", {"symbols": DTO_SYMBOLS}):
+            assert anchor.anchor_resolver(bad)("mod_a.py", 5) == (None, "no_symbols")
+
+    def test_resolver_projected_anchor_key(self):
+        """The projected DTO renames qualified_name -> anchor; the resolver must
+        read it identically to the per-call function."""
+        anchor = _load("clm_lib.anchor_test_res_proj", "clm_lib/anchor.py")
+        projected = [
+            {"anchor": "mod_a.alpha", "name": "alpha", "kind": "function",
+             "file": "mod_a.py", "line_start": 4, "line_end": 6},
+        ]
+        resolve = anchor.anchor_resolver(projected)
+        assert resolve("mod_a.py", 5) == ("mod_a.alpha", "ok")
+        assert resolve("mod_a.py", 5) == anchor.anchor_point_to_symbol(
+            "mod_a.py", 5, projected)
