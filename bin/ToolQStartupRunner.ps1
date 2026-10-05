@@ -35,6 +35,7 @@ $stamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
 "[$stamp] toolq_startup exit=$($proc.ExitCode)" | Out-File -FilePath $Log -Append -Encoding utf8
 if ($stdout) { $stdout | Out-File -FilePath $Log -Append -Encoding utf8 }
 if ($stderr) { $stderr | Out-File -FilePath $Log -Append -Encoding utf8 }
+
 # Immediate supervisor tick at logon; code belongs to the installation.
 $Supervisor = Join-Path $InstallRoot "bin\clm_service_supervisor.ps1"
 try {
