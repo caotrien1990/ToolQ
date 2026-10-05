@@ -29,8 +29,13 @@ dev = ["pytest>=7.0"]
 # table; pytest.ini silently wins over pyproject.toml, so testpaths here was
 # dead configuration and collection scope depended on which file you read.
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["."]
+testpaths = ["tests", "q_agent/tests"]
+# bin/ is the production import root (the API, QNight and every bin script run
+# with bin on sys.path, and clm_lib lives there). Leaving it to each test file's
+# own sys.path.insert made collection ORDER-dependent: a file that imports
+# clm_lib without inserting bin passed only when an earlier file had inserted it,
+# and errored when collected alone.
+pythonpath = [".", "bin"]
 
 # setuptools must not try to auto-discover a top-level package: this repository
 # is a collection of scripts (bin/, qsleep/, q_agent/), not an importable dist.

@@ -14,5 +14,10 @@ set "PY=python"
 if defined CLM_PY set "PY=%CLM_PY%"
 echo [QWake] teardown QSleep (ledger=%LEDGER%)...
 "%PY%" "%ROOT%controller\qwake.py" "%LEDGER%" %1
+set "RC=%errorlevel%"
+if not "%RC%"=="0" (
+    echo [QWake] blocked (exit=%RC%).
+    endlocal & exit /b %RC%
+)
 echo [QWake] xong.
-endlocal
+endlocal & exit /b 0

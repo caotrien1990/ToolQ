@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul 2>&1
 setlocal enableextensions
-REM Q:S entrypoint: restart API :8082 once, then ensure the expected Qwen and
-REM BGE model servers are ready. The final exit code reflects all three services.
+REM Q:S entrypoint: restart API :8082 once, then ensure Qwen, BGE and sparse
+REM (:8094) are ready. Composite RC = API+Qwen+BGE+sparse. Reranker stays soft.
 if defined CLAUDE_MEM_HOME (
   set "Q_HOME=%CLAUDE_MEM_HOME%"
 ) else (
@@ -109,8 +109,8 @@ REM Reranker (soft - fail-isolated; a dead reranker must NOT fail Q or BGE/API)
 call "%Q_CODE%\qsleep\bin\start_bge_reranker.bat" >> "%Q_LOG%" 2>&1
 set "RERANK_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] reranker identity health exit=%RERANK_RC% >> "%Q_LOG%"
-REM Sparse (soft - fail-isolated; a dead sparse encoder must NOT fail Q/BGE/reranker.
-REM Phase A restore only - CLM_SPARSE default OFF, retrieval wiring deferred to Phase B.)
+REM Sparse (hard - CLM_SPARSE default ON; a dead sparse encoder fails composite RC.
+REM Reranker stays soft/fail-isolated.)
 call "%Q_CODE%\qsleep\bin\start_bge_m3_sparse.bat" >> "%Q_LOG%" 2>&1
 set "SPARSE_RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] [Q:S] bge-m3-sparse health exit=%SPARSE_RC% >> "%Q_LOG%"
@@ -123,7 +123,8 @@ set "RC=0"
 if not "%API_RC%"=="0" set "RC=1"
 if not "%QWEN_RC%"=="0" set "RC=1"
 if not "%BGE_RC%"=="0" set "RC=1"
-echo [%DATE% %TIME%] [Q:S] composite api=%API_RC% qwen=%QWEN_RC% bge=%BGE_RC% qagent=%QAGENT_RC% exit=%RC% >> "%Q_LOG%"
-if "%RC%"=="0" echo [Q:S][OK] API, Qwen and BGE are ready with expected identities.
-if not "%RC%"=="0" echo [Q:S][ERROR] Composite readiness failed: API=%API_RC% Qwen=%QWEN_RC% BGE=%BGE_RC%
+if not "%SPARSE_RC%"=="0" set "RC=1"
+echo [%DATE% %TIME%] [Q:S] composite api=%API_RC% qwen=%QWEN_RC% bge=%BGE_RC% sparse=%SPARSE_RC% qagent=%QAGENT_RC% exit=%RC% >> "%Q_LOG%"
+if "%RC%"=="0" echo [Q:S][OK] API, Qwen, BGE and sparse are ready with expected identities.
+if not "%RC%"=="0" echo [Q:S][ERROR] Composite readiness failed: API=%API_RC% Qwen=%QWEN_RC% BGE=%BGE_RC% SPARSE=%SPARSE_RC%
 exit /b %RC%

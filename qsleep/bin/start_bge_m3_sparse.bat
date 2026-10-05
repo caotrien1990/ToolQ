@@ -43,7 +43,7 @@ if not "!_START_RC!"=="0" (
   exit /b !_START_RC!
 )
 
-for /L %%I in (1,1,15) do (
+for /L %%I in (1,1,90) do (
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%PROBE%" -Port %PORT% -ExpectedModel "%MODEL%" -ExpectedCommandFragment "%FRAGMENT%" >nul 2>&1
   set "_PROBE_RC=!ERRORLEVEL!"
   if "!_PROBE_RC!"=="0" (
@@ -61,5 +61,5 @@ for /L %%I in (1,1,15) do (
   >nul 2>&1 ping 127.0.0.1 -n 2
 )
 
-echo [bge-m3-sparse][ERROR] service did not bind :%PORT% within 15s
+echo [bge-m3-sparse][ERROR] service did not bind :%PORT% within 90s
 exit /b 1

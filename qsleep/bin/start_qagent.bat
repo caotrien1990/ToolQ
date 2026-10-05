@@ -1,10 +1,23 @@
 @echo off
-REM Q Agent staging API (:8092). Marker cloud -> __main__ tu bat gateway :8088.
-REM Single lifecycle: chi start khi 8092 chua listening.
+REM Q Agent staging API (:8092) + generation gateway (:8090). Marker cloud -> __main__ tu mo gateway :8088.
+REM Health-based liveness (2026-09-22): socket :8092 LISTENING alone is NOT healthy (wedge).
+REM Single lifecycle: skip chi khi :8090/health OK (+ :8092 listening); wedge -> recovery tap trung.
+if /i not "%~1"=="-Recover" (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8090/health' -TimeoutSec 3 -UseBasicParsing; if ($r.StatusCode -ge 200 -and $r.StatusCode -lt 300) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+    if not errorlevel 1 (
+        netstat -ano | findstr ":8092 " | findstr "LISTENING" >nul 2>&1
+        if not errorlevel 1 (
+            echo [q-agent] healthy :8090, :8092 listening - skip
+            exit /b 0
+        )
+    )
+)
+REM Wedge recovery: :8092 listening nhung :8090 unhealthy -> recovery tap trung.
 netstat -ano | findstr ":8092 " | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
-    echo [q-agent] Already running on :8092 - skip
-    exit /b 0
+    echo [q-agent] :8092 listening but :8090 unhealthy - recovering
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0QAgentRecovery.ps1" -Recover
+    exit /b %ERRORLEVEL%
 )
 set "Q_HOME=%~dp0..\.."
 pushd "%Q_HOME%"
