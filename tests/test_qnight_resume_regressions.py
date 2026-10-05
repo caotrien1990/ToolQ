@@ -61,7 +61,7 @@ def test_cycle_resumes_partial_without_new_ingest(monkeypatch):
     monkeypatch.setattr(resident, "p5_coverage_pending", lambda: False)
     monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
     monkeypatch.setattr(resident, "_log", lambda message: None)
-    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: True)
     monkeypatch.setattr(
         resident,
         "run_qnight_low",
@@ -110,7 +110,7 @@ def test_cycle_polls_p5_when_coverage_gap(monkeypatch):
     monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
     monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
     monkeypatch.setattr(resident, "_log", lambda message: None)
-    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: True)
     monkeypatch.setattr(
         resident,
         "run_qnight_low",
@@ -160,7 +160,7 @@ def test_cycle_prefers_p5_over_has_work(monkeypatch):
     monkeypatch.setattr(resident, "p5_coverage_pending", lambda: True)
     monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
     monkeypatch.setattr(resident, "_log", lambda message: None)
-    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: True)
     monkeypatch.setattr(
         resident,
         "run_qnight_low",
@@ -182,7 +182,7 @@ def test_cycle_distill_beats_p5(monkeypatch):
     monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
     monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
     monkeypatch.setattr(resident, "_log", lambda message: None)
-    monkeypatch.setattr(resident, "_run_post_dedup", lambda: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: True)
     monkeypatch.setattr(
         resident,
         "run_qnight_low",
@@ -192,6 +192,41 @@ def test_cycle_distill_beats_p5(monkeypatch):
     assert resident.cycle() == "ran"
     assert calls == [(True, False)]
 
+
+def _cycle_with_failing_post_dedup(monkeypatch, *, distill, resume):
+    """cycle() with a successful low pass but a FAILING post-dedup.
+
+    _run_post_dedup returning False is the only way the gate is observable: with a
+    mock that always succeeds, deleting the gate entirely still answers "ran".
+    Two mutants (one per call site) survived the suite until these two tests
+    existed, so the gate they pin was in fact untested.
+    """
+    monkeypatch.setattr(resident, "mm", None)
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: distill)
+    monkeypatch.setattr(resident, "has_work", lambda: True)
+    monkeypatch.setattr(resident, "resume_pending", lambda: resume)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: False)
+    monkeypatch.setattr(resident, "embed_slot_busy", lambda: False)
+    monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
+    monkeypatch.setattr(resident, "_log", lambda message: None)
+    monkeypatch.setattr(resident, "_run_post_dedup", lambda: False)
+    monkeypatch.setattr(
+        resident,
+        "run_qnight_low",
+        lambda with_qsleep=False, p5_only=False: True,
+    )
+    return resident.cycle()
+
+
+def test_cycle_reports_failed_when_post_dedup_fails_after_distill(monkeypatch):
+    # distill branch: the low pass succeeded, post-dedup did not.
+    assert _cycle_with_failing_post_dedup(monkeypatch, distill=3, resume=False) == "failed"
+
+
+def test_cycle_reports_failed_when_post_dedup_fails_on_resume(monkeypatch):
+    # enrich/resume branch (distill_raw=0): same gate, second call site.
+    assert _cycle_with_failing_post_dedup(monkeypatch, distill=0, resume=True) == "failed"
 
 def test_run_qnight_low_passes_p5_only_flag(monkeypatch):
     seen = []

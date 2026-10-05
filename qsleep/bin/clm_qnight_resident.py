@@ -13,17 +13,25 @@ import os, sys, time, json, sqlite3, subprocess
 from pathlib import Path
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
+# clm_lib (owner_state) is code, not data: resolve it from THIS install when
+# CLAUDE_MEM_HOME names a home without bin/. Appended, so a real HOME/bin wins.
+sys.path.append(str(Path(__file__).resolve().parents[2] / "bin"))
 try:
     import mode_manager as mm
 except Exception:
     mm = None
-from clm_qnight_runner import _run_capture_tree
 from _qbackend_shim import require_local  # noqa: E402
+from clm_qnight_runner import _run_capture_tree  # noqa: E402
+from clm_lib.runlock import owner_state  # noqa: E402
+
+from qsleep.ledger.session_pause import active as session_pause_active, pause_active  # noqa: E402
 
 LED = HOME / "qsleep" / "ledger"
 LOCK = LED / "qnight_resident.lock"
 PAUSE = LED / "qnight_pause.json"
+SESSION_PAUSE = LED / "qnight_session_pause.json"
 QSLOCK = LED / "qsleep.lock"
 LOG = LED / "qnight_resident.log"
 RUNNER = Path(__file__).resolve().parent / "clm_qnight_runner.py"
@@ -79,18 +87,21 @@ def _no_window_flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
-def _pid_alive(pid: int) -> bool:
-    """Check if a process is alive on Windows (tasklist pattern, same as mode_manager._llama_proc_alive)."""
-    try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=_no_window_flags())
-        # exact CSV field match: bare `str(pid) in stdout` also matched
-        # SUPERSTRING pids (123 in "1234") -> false-positive "alive"
-        return f'"{pid}"' in (out.stdout or "")
-    except Exception:
-        # If we can't confirm, assume alive — safer (don't steal a live process's lock)
-        return True
+def _pid_alive(pid: int, record=None) -> bool:
+    """Whether a lock owner may still be alive; only a PROVEN exit answers False.
+
+    #47 follow-up: the tasklist copy here read a nonzero exit or empty output as
+    "dead", so singleton() and qsleep_active() unlinked the lock of a LIVE
+    resident / QSleep whenever tasklist itself failed. runlock.pid_state is the
+    one tri-state probe; unknown (None) keeps the lock.
+
+    #41 follow-up: a record naming the owner's birth (qsleep.lock carries
+    create_time / written_at) also proves a REUSED pid gone. The bare pid probe
+    read whatever process picked up a killed QSleep's number as the live owner,
+    so the resident parked forever. runlock.owner_state is that one rule.
+    """
+    rec = record if isinstance(record, dict) else {}
+    return owner_state(pid, rec.get("create_time"), rec.get("written_at")) is not False
 
 
 def _lock_text():
@@ -151,22 +162,26 @@ def singleton():
 
 
 def qsleep_active():
-    if PAUSE.exists():
+    # pause_active reclaims only a dead QSleep session's claim; every user pause
+    # still parks. A bare PAUSE.exists() kept a killed session's claim forever.
+    if pause_active(PAUSE) or session_pause_active(SESSION_PAUSE):
         return True
     if not QSLOCK.exists():
         return False
     # Lock present: only treat as active if the holder is still alive. A stale
     # lock (holder crashed before _cleanup_kick_timeout unlinked it) would
     # otherwise pause the resident forever, so self-heal by reclaiming it.
+    # The record's create_time/written_at let a REUSED pid read as gone too.
     try:
-        pid = int(json.loads(QSLOCK.read_text(encoding="utf-8")).get("pid") or 0)
-    except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
-        pid = 0
-    if pid > 0 and _pid_alive(pid):
+        data = json.loads(QSLOCK.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0)
+    except (OSError, ValueError, AttributeError, TypeError, json.JSONDecodeError, UnicodeError):
+        data, pid = {}, 0
+    if pid > 0 and _pid_alive(pid, data):
         return True
     try:
         QSLOCK.unlink(missing_ok=True)
-        _log("cleared stale qsleep.lock (dead pid=%d)" % pid)
+        _log("cleared stale qsleep.lock (dead or reused pid=%d)" % pid)
     except OSError:
         pass
     return False
@@ -187,17 +202,26 @@ def resume_pending():
 
 
 def has_work():
-    """Enrich work: distilled_points thieu metadata/confidence thap (P1 target)."""
+    """Enrich work: distilled_points thieu metadata/confidence thap (P1 target).
+
+    Fix-MQ 2026-09-23: hoi bang CHINH predicate cua p1 (_METADATA_PENDING),
+    khong giu ban sao. Ban sao cu `id NOT IN (SELECT json_extract(...))` da
+    lech khoi p1: khong loc NULL (mot payload '{}' dua NULL vao list -> predicate
+    NULL cho MOI dong -> 0 viec trong khi p1 van thay backlog) va khong guard
+    json_valid (payload hong -> raise -> False). Hai cau hoi "con viec metadata
+    khong" phai co MOT matcher. LIMIT 1: chi can biet co/khong, khong can dem.
+    """
     try:
+        from clm_qtask_metadata import _METADATA_PENDING
         c = sqlite3.connect(DB, timeout=20)
-        n = c.execute(
-            "SELECT COUNT(*) FROM distilled_points WHERE COALESCE(deleted_at,'')='' "
-            "AND (confidence<0.9 OR COALESCE(tags,'[]')='[]' OR subject IS NULL OR subject='general') "
-            "AND id NOT IN (SELECT json_extract(payload_json,'$.target_id') FROM review_queue "
-            "  WHERE candidate_type='metadata_enrich' AND status IN ('pending','applying','applied'))").fetchone()[0]
-        c.close()
-        return n > 0
-    except Exception:
+        try:
+            row = c.execute("SELECT 1 FROM distilled_points dp WHERE "
+                            + _METADATA_PENDING + " LIMIT 1").fetchone()
+        finally:
+            c.close()
+        return row is not None
+    except Exception as exc:
+        _log("has_work error -> False: %s: %s" % (type(exc).__name__, exc))
         return False
 
 
@@ -299,6 +323,50 @@ def distill_pending():
         return 0
 
 
+def _pass_summary(out):
+    """Runner summary = its LAST stdout line, parsed. {} when nothing is parsable."""
+    try:
+        summary = json.loads((out or "").strip().splitlines()[-1])
+    except (ValueError, IndexError, AttributeError):
+        return {}
+    return summary if isinstance(summary, dict) else {}
+
+
+def _summary_diagnostics(summary):
+    """Name the failure fields of a pass, in a fixed short order.
+
+    Returns "" for an empty/unparsable summary so the caller falls back to a raw tail.
+    This exists because clm_qnight_runner.py prints its diagnostics BEFORE a `results`
+    blob of unbounded size: ANY fixed-size tail of raw stdout shows the end of
+    `results` and can never show the phase that failed. Reading the parsed keys is the
+    only bounded log that cannot lose them.
+    """
+    if not summary:
+        return ""
+    parts = []
+    for key in ("failed_at", "stopped_before", "failed_phases", "partial_phases",
+                "deferred_phases", "incomplete"):
+        value = summary.get(key)
+        if value is None or value is False or value == "" or value == [] or value == {}:
+            continue
+        if isinstance(value, list):
+            names = []
+            for item in value:
+                if isinstance(item, dict):
+                    names.append(str(item.get("phase") or item.get("name") or item))
+                else:
+                    names.append(str(item))
+            value = ",".join(names)
+        parts.append("%s=%s" % (key, str(value)[:200]))
+    done = summary.get("done")
+    if isinstance(done, list):
+        parts.append("done=%d" % len(done))
+    if not parts:
+        # A parsable summary with no failure field is a real state, not a gap: say so
+        # instead of returning "" and letting the caller print a misleading raw tail.
+        parts.append("no_failure_fields")
+    return " ".join(parts)
+
 def run_qnight_low(with_qsleep=False, p5_only=False):
     """Lowmode pass. with_qsleep=True -> kem QSleep distill raw moi (gioi han
     QNIGHT_QSLEEP_MAX cum/pass de pass ngan, kip nha lease + check pause).
@@ -311,6 +379,8 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
         cmd += ["--qsleep-max", str(QSLEEP_MAX)]
     else:
         cmd += ["--skip-qsleep", "--qsleep-max", "0"]
+    if session_pause_active(SESSION_PAUSE):
+        return None
     require_local("qnight")
     env = dict(os.environ)
     env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
@@ -322,27 +392,33 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
         cmd, timeout=21600, env=env, cwd=str(RUNNER.parent)
     )
     _elapsed = time.time() - _t0
+    # Parse the runner summary ONCE, before branching. The runner prints its
+    # diagnostics (failed_at, failed_phases, partial_phases) BEFORE a `results` blob
+    # that can run to tens of KB, so a blind [-1200:] tail of raw stdout shows the end
+    # of `results` and never the phase that failed -- measured 2026-09-23 on three
+    # consecutive rc=1 passes, where the log named no phase at all. The raw tail now
+    # survives only as the fallback for a pass that produced no parsable summary.
+    summary = _pass_summary(out)
+    _diag = _summary_diagnostics(summary)
     if run_error:
-        _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs err=%s"
-             % (_pass_id, run_error, code, _elapsed, (err or out).strip()[-1200:]))
+        _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs %s"
+             % (_pass_id, run_error, code, _elapsed,
+                _diag or "err=" + (err or out).strip()[-1200:]))
         return False
     if code in (0, 75):
-        try:
-            summary = json.loads(out.strip().splitlines()[-1])
-        except (ValueError, IndexError, AttributeError):
-            summary = {}
-        if (isinstance(summary, dict) and summary.get("incomplete") is True
+        if (summary.get("incomplete") is True
                 and isinstance(summary.get("deferred_phases"), list)
                 and summary["deferred_phases"]):
-            _log("qnight pass %s RESULT=deferred_writer rc=%s elapsed=%.1fs"
-                 % (_pass_id, code, _elapsed))
+            _log("qnight pass %s RESULT=deferred_writer rc=%s elapsed=%.1fs %s"
+                 % (_pass_id, code, _elapsed, _diag))
             return None
         if code == 0:
-            _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs out=%s"
-                 % (_pass_id, _elapsed, out.strip()[-400:]))
+            _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs %s"
+                 % (_pass_id, _elapsed, _diag or "out=" + out.strip()[-400:]))
             return True
-    _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs out=%s"
-         % (_pass_id, code, _elapsed, (err or out).strip()[-1200:]))
+    _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs %s"
+         % (_pass_id, code, _elapsed,
+            _diag or "out=" + (err or out).strip()[-1200:]))
     return False
 
 
@@ -360,7 +436,7 @@ def _run_post_dedup():
     try:
         subprocess.run([PY, str(RUNNER.parent / "clm_qtask_dedup.py"),
                         "--no-llm", "--limit", "3000"],
-                       cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800,
+                       cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
         import urllib.request
@@ -372,12 +448,14 @@ def _run_post_dedup():
             headers={"Content-Type": "application/json"})
         with urlopen_deadline(req, deadline) as resp:
             read_bounded(resp, deadline, 8 * 1024 * 1024, "APPLY_ALL_INVALID")
+        return True
     except Exception as e:
         try:
             from clm_lib.error_format import err_type_and_tail
             _log("post-dedup err: %s" % err_type_and_tail(e, 80))
         except ImportError:
             _log("post-dedup err: %s" % str(e)[:80])
+        return False
 
 
 P5_COVERAGE_TARGET = 0.95
@@ -470,14 +548,18 @@ def cycle():
         if not outcome:
             _log("qnight low pass failed; skip post-dedup and preserve failure")
             return "failed"
-        _run_post_dedup()
+        if not _run_post_dedup():
+            return "failed"
         return "ran"
     if p5_coverage_pending():
         if embed_slot_busy():
             _log("p5 gap but embed slot busy; donot second-writer")
             return "paused(embed)"
         _log("p5 coverage gap -> p5-only poll")
-        if not run_qnight_low(with_qsleep=False, p5_only=True):
+        outcome = run_qnight_low(with_qsleep=False, p5_only=True)
+        if outcome is None:
+            return "deferred(writer)"
+        if not outcome:
             _log("p5 poll failed; preserve failure")
             return "failed"
         return "ran_p5"
@@ -492,7 +574,8 @@ def cycle():
         if not outcome:
             _log("qnight low pass failed; skip post-dedup and preserve failure")
             return "failed"
-        _run_post_dedup()
+        if not _run_post_dedup():
+            return "failed"
         return "ran"
     return "idle"
 
