@@ -18,6 +18,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from clm_lib.sql_identifiers import quote_ident
 
 # Threshold constants
 PROMOTE_THRESHOLD: float = 0.70
@@ -31,10 +32,6 @@ V_NEEDS_REVIEW = "needs_review"
 V_QUARANTINE = "quarantine"
 
 # Helpers
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def connect(path: str | Path, readonly: bool = False) -> sqlite3.Connection:

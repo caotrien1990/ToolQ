@@ -123,7 +123,8 @@ from clm_lib.cache import (
     set_zone_taxonomy_cache,
 )
 from clm_lib.store import _connect_db_path, connect, connect_readonly
-from clm_lib.schema import SCHEMA_VERSION, ensure_schema
+from clm_lib.sql_identifiers import quote_ident_strict as quote_ident
+from clm_lib.schema import SCHEMA_VERSION, ensure_schema, servable_point_sql
 
 # STT-18: in-process observability for fail-open log_event. These let /health
 # reveal silent audit-logging failures without crashing the request path.
@@ -265,19 +266,6 @@ RUNTIME_SOURCE_SHA256 = source_sha256()
 
 def clean_space(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
-
-
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def quote_ident(name: str) -> str:
-    """STT-24: validate + double-quote a SQL identifier (table/index/column).
-
-    Guards the few f-string identifier interpolations against unsafe names even
-    though current callers only pass code-controlled constants."""
-    if not _IDENT_RE.match(str(name or "")):
-        raise ValueError(f"unsafe SQL identifier: {name!r}")
-    return '"' + str(name) + '"'
 
 
 def norm_actor(value: Any) -> str:
@@ -593,19 +581,32 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def log_event(event: dict[str, Any]) -> None:
+_LOG_WRITE_LOCK = threading.RLock()
+
+
+def log_event(event: dict[str, Any], *, durable: bool = False) -> bool:
+    """Return persistence success; durable callers must gate work on this result."""
     try:
-        if event.get("kind") == "access":
+        if not durable and event.get("kind") == "access":
             msg = event.get("message", "")
             if any(pr in msg for pr in LOG_POLLING_ROUTES):
-                return
-        rotate_log_if_needed()
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        event = {"ts": utc_now(), **event}
-        with LOG_PATH.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+                return True
+        line = json.dumps({"ts": utc_now(), **event}, ensure_ascii=False) + "\n"
+        # Rotation and append share the lock so concurrent requests cannot move
+        # an audit file while another thread is still writing its intent.
+        with _LOG_WRITE_LOCK:
+            rotate_log_if_needed()
+            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with LOG_PATH.open("a", encoding="utf-8") as handle:
+                if handle.write(line) != len(line):
+                    raise OSError("incomplete audit write")
+                if durable:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        return True
     except Exception as exc:
         record_log_event_failure(f"{type(exc).__name__}: {exc}")
+        return False
 
 
 def exception_event(kind: str, exc: Exception, **context: Any) -> dict[str, Any]:
@@ -1112,10 +1113,8 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
     match_query = " OR ".join(match_phrases)
     dp_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)").fetchall()}
     vector_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(vector_chunks)").fetchall()}
-    qwen_filter_where = ""
+    qwen_filter_where = servable_point_sql(dp_cols)
     vector_deleted_filter = "AND v.deleted_at IS NULL" if "deleted_at" in vector_cols else ""
-    if "qwen_verify_status" in dp_cols:
-        qwen_filter_where = "AND COALESCE(dp.qwen_verify_status, '') NOT IN ('rejected', 'quarantine')"
     rows = conn.execute(
         f"""
         SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic,
@@ -1223,6 +1222,10 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
         qvec = lv.embed(query)
         scored: list[tuple[float, int, sqlite3.Row]] = []
         seen_chunks: set[int] = set()
+        # F4: the same servable-point predicate as the lexical read and the index,
+        # so a vector indexed before a rejected/quarantine verdict is never served.
+        servable_filter = servable_point_sql(
+            {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)").fetchall()})
         for table, model, namespace_rank in lv.vector_search_sources(conn):
             vector_cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             legacy_delete_filter = "AND v.deleted_at IS NULL" if "deleted_at" in vector_cols else ""
@@ -1240,7 +1243,9 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
                   AND r.deleted_at IS NULL
                   AND dp.deleted_at IS NULL
                   AND rt.deleted_at IS NULL
-                """.format(table=table, legacy_delete_filter=legacy_delete_filter),
+                  {servable_filter}
+                """.format(table=table, legacy_delete_filter=legacy_delete_filter,
+                           servable_filter=servable_filter),
                 ("qwen_v2" if namespace_rank == 0 else "legacy", model),
             ).fetchall()
             for row in rows:
@@ -1407,6 +1412,7 @@ def schema_hint_fast_path(conn: sqlite3.Connection, query: str, top_k: int) -> l
         )
         needle = f"%{term.replace('%', '')}%"
         params.extend([needle, needle, needle])
+    dp_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)").fetchall()}
     rows = conn.execute(
         f"""
         SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic,
@@ -1419,7 +1425,7 @@ def schema_hint_fast_path(conn: sqlite3.Connection, query: str, top_k: int) -> l
         LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND v.deleted_at IS NULL
         WHERE r.deleted_at IS NULL
           AND dp.deleted_at IS NULL
-          AND rt.deleted_at IS NULL
+          AND rt.deleted_at IS NULL{servable_point_sql(dp_cols)}
           AND ({" OR ".join(like_clauses)})
         LIMIT ?
         """,
@@ -3015,17 +3021,52 @@ class Handler(BaseHTTPRequestHandler):
             # /ask and /ask_stream can carry base64 images -> larger body cap.
             _max_body = MAX_ASK_BODY_BYTES if path in ("/ask", "/api/ask", "/ask_stream", "/api/ask_stream") else MAX_BODY_BYTES
             body = self._read_json(_max_body)
+            # Persist intent before dispatch: post-commit diagnostics cannot undo
+            # a mutation, and must not turn a successful commit into a retry.
+            if log_event({"kind": "request_intent", "method": "POST",
+                          "path": path, "request_id": uuid.uuid4().hex},
+                         durable=True) is not True:
+                self._send(503, {"ok": False, "result": "degraded",
+                                 "error": "audit persistence unavailable; request not executed",
+                                 "error_name": "AUDIT_UNAVAILABLE"})
+                return
             if path in ("/pre_search", "/api/pre_search"):
                 from clm_lib.interactive_hold import InteractiveHold
-                with InteractiveHold("pre_search") as _hold:
-                    _hold.wait_for_writer_yield()
-                    self._send(200, handle_pre_search(body))
+                with InteractiveHold("pre_search", db_path=DB_PATH) as _hold:
+                    _yield = _hold.wait_for_writer_yield()
+                    if _yield.get("safe") is not True or _yield.get("fail_open"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "error_name": "WRITER_YIELD_UNAVAILABLE",
+                                         "reason": _yield["reason"], "yield_handshake": _yield})
+                        return
+                    _result = handle_pre_search(body)
+                    if _yield.get("fail_open"):
+                        _result = dict(_result, result="degraded", degraded=True, reason=_yield["reason"])
+                    _lease = _hold.check_lease()
+                    if not _lease.get("safe"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "reason": _lease["reason"], "yield_handshake": _lease})
+                        return
+                    self._send(200, dict(_result, yield_handshake=_yield))
                 return
             if path in ("/query", "/api/query"):
                 from clm_lib.interactive_hold import InteractiveHold
-                with InteractiveHold("query") as _hold:
-                    _hold.wait_for_writer_yield()
-                    self._send(200, handle_query(body))
+                with InteractiveHold("query", db_path=DB_PATH) as _hold:
+                    _yield = _hold.wait_for_writer_yield()
+                    if _yield.get("safe") is not True or _yield.get("fail_open"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "error_name": "WRITER_YIELD_UNAVAILABLE",
+                                         "reason": _yield["reason"], "yield_handshake": _yield})
+                        return
+                    _result = handle_query(body)
+                    if _yield.get("fail_open"):
+                        _result = dict(_result, result="degraded", degraded=True, reason=_yield["reason"])
+                    _lease = _hold.check_lease()
+                    if not _lease.get("safe"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "reason": _lease["reason"], "yield_handshake": _lease})
+                        return
+                    self._send(200, dict(_result, yield_handshake=_yield))
                 return
             if path in ("/qwen_feedback", "/api/qwen_feedback"):
                 self._send(200, handle_qwen_feedback(body))
@@ -3038,15 +3079,41 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in ("/ask_stream", "/api/ask_stream"):
                 from clm_lib.interactive_hold import InteractiveHold
-                with InteractiveHold("ask") as _hold:
-                    _hold.wait_for_writer_yield()
-                    self._ask_stream_local(body)
+                with InteractiveHold("ask", db_path=DB_PATH) as _hold:
+                    _yield = _hold.wait_for_writer_yield()
+                    if _yield.get("safe") is not True or _yield.get("fail_open"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "error_name": "WRITER_YIELD_UNAVAILABLE",
+                                         "reason": _yield["reason"], "yield_handshake": _yield})
+                        return
+                    if _yield.get("fail_open"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "reason": _yield["reason"], "yield_handshake": _yield})
+                        return
+                    self._hold_lease_check = _hold.check_lease
+                    try:
+                        self._ask_stream_local(body)
+                    finally:
+                        self._hold_lease_check = None
                 return
             if path in ("/ask", "/api/ask"):
                 from clm_lib.interactive_hold import InteractiveHold
-                with InteractiveHold("ask") as _hold:
-                    _hold.wait_for_writer_yield()
-                    self._send(200, handle_ask(body))
+                with InteractiveHold("ask", db_path=DB_PATH) as _hold:
+                    _yield = _hold.wait_for_writer_yield()
+                    if _yield.get("safe") is not True or _yield.get("fail_open"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "error_name": "WRITER_YIELD_UNAVAILABLE",
+                                         "reason": _yield["reason"], "yield_handshake": _yield})
+                        return
+                    _result = handle_ask(body)
+                    if _yield.get("fail_open"):
+                        _result = dict(_result, result="degraded", degraded=True, reason=_yield["reason"])
+                    _lease = _hold.check_lease()
+                    if not _lease.get("safe"):
+                        self._send(503, {"ok": False, "result": "degraded",
+                                         "reason": _lease["reason"], "yield_handshake": _lease})
+                        return
+                    self._send(200, dict(_result, yield_handshake=_yield))
                 return
             if path in ("/librarian_adjudication", "/api/librarian_adjudication"):
                 self._send(200, handle_librarian_adjudication(body))

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from clm_lib.sql_identifiers import quote_ident
 from clm_text_integrity import looks_like_mojibake
 
 HOME = Path(__file__).resolve().parents[1]
@@ -25,10 +26,6 @@ MIGRATION_BATCH_ID = "devine_p0_foundation_v0"
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:

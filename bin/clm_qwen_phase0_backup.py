@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from clm_lib.sql_identifiers import quote_ident
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
@@ -76,10 +77,6 @@ def file_record(path: Path, label: str) -> dict[str, Any]:
         "size_bytes": stat.st_size,
         "sha256": sha256_file(path),
     }
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 class _AutoCloseReadonly(sqlite3.Connection):

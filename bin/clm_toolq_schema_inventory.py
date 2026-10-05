@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from clm_lib.sql_identifiers import quote_ident
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 DEFAULT_DB = HOME / "librarian.db"
@@ -113,10 +114,6 @@ def sqlite_schema(con: sqlite3.Connection) -> dict[str, Any]:
         },
         "query_only": query_only,
     }
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def gemma_audit_inventory(root: Path) -> dict[str, Any]:

@@ -11,6 +11,7 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+from clm_lib.sql_identifiers import quote_ident
 
 HOME = Path(__file__).resolve().parents[1]
 DEFAULT_DB = HOME / "librarian.db"
@@ -32,10 +33,6 @@ DISTILLED_COLUMNS = {
     "qwen_scored_at": "TEXT",
     "migration_batch_id": "TEXT DEFAULT 'predevine_v0'",
 }
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:

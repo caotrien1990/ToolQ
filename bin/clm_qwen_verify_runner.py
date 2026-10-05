@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from clm_gemma_cluster_candidate import DEFAULT_LLAMA, DEFAULT_MODEL, infer_prompt_format, run_llama
+from clm_cluster_candidate import DEFAULT_LLAMA, DEFAULT_MODEL, infer_prompt_format, run_llama
+from clm_lib.sql_identifiers import quote_ident
 from clm_text_integrity import looks_like_mojibake
 
 HOME = Path(__file__).resolve().parents[1]
@@ -53,10 +54,6 @@ def connect(path: Path, readonly: bool = False) -> sqlite3.Connection:
         con.execute("PRAGMA busy_timeout=60000")
     con.row_factory = sqlite3.Row
     return con
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def columns(con: sqlite3.Connection, table: str) -> set[str]:

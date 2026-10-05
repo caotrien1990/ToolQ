@@ -7,19 +7,13 @@ import argparse
 import json
 import os
 import sqlite3
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from clm_lib.sql_identifiers import quote_ident
 from clm_lib.schema import indexable_point_sql
-# In place: a 2nd TextIOWrapper over sys.stdout.buffer closes the SHARED buffer when it is dropped,
-# and under pytest that buffer is the capture file ("I/O operation on closed file", no tests ran).
-_reconfigure = getattr(sys.stdout, "reconfigure", None)
-if _reconfigure is not None:
-    try:
-        _reconfigure(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
-        pass
+from clm_lib.utf8_stdout import force_utf8_stdout
+force_utf8_stdout()
 
 
 DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
@@ -48,10 +42,6 @@ def connect_readonly(db: Path) -> sqlite3.Connection:
     except BaseException:
         conn.close()
         raise
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def table_exists(conn: sqlite3.Connection, table: str) -> bool:

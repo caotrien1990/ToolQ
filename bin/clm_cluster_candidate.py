@@ -550,7 +550,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run local LLM candidate generation for one ToolQ cluster",
         epilog=(
-            "Example: python clm_gemma_cluster_candidate.py --cluster C:\\path\\cluster.json "
+            "Example: python clm_cluster_candidate.py --cluster C:\\path\\cluster.json "
             "--out-dir C:\\path\\local_llm_run --rounds 5 --ngl 20 --timeout-sec 300. "
             "Output is candidate-only: local_llm_cluster_final.json, rounds.jsonl, quarantine.jsonl, run_meta.json."
         ),

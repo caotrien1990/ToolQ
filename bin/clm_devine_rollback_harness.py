@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from clm_lib.sql_identifiers import quote_ident
 import clm_qwen_schema_migration as schema_migration
 
 HOME = Path(__file__).resolve().parents[1]
@@ -32,10 +33,6 @@ WARN = "WARN"
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 def columns(con: sqlite3.Connection, table: str) -> set[str]:

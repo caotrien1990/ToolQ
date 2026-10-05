@@ -1,3 +1,4 @@
+# pyright: reportOptionalSubscript=false, reportCallIssue=false, reportArgumentType=false, reportFunctionMemberAccess=false, reportAttributeAccessIssue=false
 #!/usr/bin/env python3
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import clm_gemma_cluster_candidate as G
+import clm_cluster_candidate as G
 
 
 def cluster() -> dict:
@@ -574,3 +575,4 @@ class GemmaClusterCandidateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

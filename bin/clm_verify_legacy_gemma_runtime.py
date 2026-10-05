@@ -79,12 +79,12 @@ def db_scorer_counts(db: Path) -> dict[str, Any]:
 
 
 def verify(db: Path, config: Path) -> dict[str, Any]:
-    cluster = load_module(BIN / "clm_gemma_cluster_candidate.py", "clm_gemma_cluster_phase1_verify")
+    cluster = load_module(BIN / "clm_cluster_candidate.py", "clm_gemma_cluster_phase1_verify")
     score_import = load_module(BIN / "clm_gemma_score_import.py", "clm_gemma_score_import_phase1_verify")
     active_paths = [
         BIN / "clm_gemma_audit.py",
         BIN / "clm_gemma_score_import.py",
-        BIN / "clm_gemma_cluster_candidate.py",
+        BIN / "clm_cluster_candidate.py",
         config,
         *[BIN / name for name in DISABLED_RUNNERS],
     ]
