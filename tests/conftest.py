@@ -80,6 +80,9 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "allow_live_service: test may connect to a live ToolQ service port"
     )
+    config.addinivalue_line(
+        "markers", "allow_live_db: explicit opt-out from the production SQLite guard"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -110,3 +113,67 @@ def _no_live_service_connect(request, monkeypatch):
     yield hits
     if hits:
         pytest.fail("test reached a live service or the network: " + ", ".join(hits))
+
+
+# Capture installation/data roots before any test rewrites its environment.
+from urllib.parse import unquote, urlsplit  # noqa: E402
+
+_DB_INSTALL_ROOT = Path(__file__).resolve().parents[1]
+_DB_HOME_ROOT = Path(os.environ.get("CLAUDE_MEM_HOME") or _DB_INSTALL_ROOT).resolve()
+_LIVE_DB_PATHS = frozenset(
+    str(Path(str(root / "librarian.db") + suffix).resolve()).casefold()
+    for root in (_DB_INSTALL_ROOT, _DB_HOME_ROOT)
+    for suffix in ("", "-wal", "-shm")
+)
+_DB_GUARD_ALLOWED = False
+_DB_GUARD_HITS: list[str] = []
+
+
+def _production_db_path(value) -> str | None:
+    """Resolve SQLite paths/URIs without opening the database."""
+    try:
+        raw = os.fsdecode(value)
+    except TypeError:
+        return None
+    if raw.startswith("file:"):
+        uri = urlsplit(raw)
+        raw = unquote(uri.path)
+        if uri.netloc and uri.netloc.casefold() != "localhost":
+            raw = "//" + uri.netloc + raw
+        elif len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
+            raw = raw[1:]  # file:///C:/... on Windows
+    if raw == ":memory:" or not raw:
+        return None
+    resolved = str(Path(raw).resolve()).casefold()
+    return resolved if resolved in _LIVE_DB_PATHS else None
+
+
+def _audit_live_db(event, args):
+    # Audit catches aliases saved before pytest fixtures and sqlite3.dbapi2.
+    if event != "sqlite3.connect" or _DB_GUARD_ALLOWED:
+        return
+    hit = _production_db_path(args[0])
+    if hit is not None:
+        _DB_GUARD_HITS.append(hit)
+        raise PermissionError("test reached production librarian DB: " + hit)
+
+
+sys.addaudithook(_audit_live_db)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_db_connect(request):
+    """Fail even if production code catches the denied sqlite connection."""
+    global _DB_GUARD_ALLOWED, _DB_GUARD_HITS
+    previous = (_DB_GUARD_ALLOWED, _DB_GUARD_HITS)
+    hits: list[str] = []
+    _DB_GUARD_HITS = hits
+    _DB_GUARD_ALLOWED = request.node.get_closest_marker("allow_live_db") is not None
+    try:
+        yield hits
+    finally:
+        _DB_GUARD_ALLOWED, _DB_GUARD_HITS = previous
+        if hits:
+            pytest.fail(
+                request.node.nodeid + " reached production librarian DB: " + ", ".join(hits)
+            )

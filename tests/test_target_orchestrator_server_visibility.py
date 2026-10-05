@@ -1,36 +1,14 @@
-"""C2 regression: large-file target raw_turns MUST produce visible rag_chunks and FTS hits.
+"""C2 visibility invariants on a deterministic temporary SQLite/FTS fixture.
 
-Symptom that motivated this test: a worker reported "raw_turn exists for
-D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/8. ToolA/project-orchestrator/orchestrator_server.py
-but zero corresponding rag_chunks / no search visibility". That claim was investigated
-end-to-end (see worker_output/TOOLQ_RAG_DESYNC_REPAIR_20260726.md) and the actual root
-cause was a gatekeeper-driven `result=no` from /pre_search, not a missing rag_chunks row.
-
-This test pins the three measurable invariants of the healthy state so any future
-regression is caught at the DB layer (no ToolQ restart required, no side effects):
-
-  1. raw_turns row count for the target file > 0
-  2. rag_chunks row count for the target file > 0
-  3. Every live rag_chunks row for the target has a non-NULL point_id AND raw_turn_id
-     AND its raw_turn is also live.
-  4. FTS query (rag_chunks_fts MATCH '<target-specific symbol>') returns at least one
-     live rag_chunks row whose source_path points at the target.
-
-A failure here means the distill/index pipeline genuinely broke the file
-(e.g. partial distill, FK drop, FTS desync). Pass means the "desync" was
-operator-side (gatekeeper, stale UI, query phrasing) — escalate to the
-gatekeeper/diagnose path, NOT a re-distill.
+These assertions exercise the raw/chunk links and search query without treating
+a developer's production database as test data.
 """
 from __future__ import annotations
 
 import sqlite3
-import sys
+import pytest
 from pathlib import Path
 
-
-ROOT = Path(__file__).resolve().parents[1]
-# Live librarian DB (read-only); same path the running clm_librarian_api uses.
-LIBRARIAN_DB = ROOT / "librarian.db"
 
 # Hard-coded target — the file from TOOLQ_RAG_DESYNC_REPAIR_20260726.
 TARGET = (
@@ -44,17 +22,27 @@ TARGET = (
 TARGET_SYMBOL = "acquire_instance_lock"
 
 
-def _connect() -> sqlite3.Connection:
-    if not LIBRARIAN_DB.exists():
-        # If the live DB is missing the suite cannot certify the contract;
-        # surface that loudly instead of silently passing.
-        raise AssertionError(
-            f"librarian.db not found at {LIBRARIAN_DB}; "
-            "regression test requires the live ToolQ DB to be present."
-        )
-    # Read-only URI so a buggy assertion cannot mutate the DB.
-    uri = f"file:{LIBRARIAN_DB}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+@pytest.fixture
+def librarian_db(tmp_path):
+    db = tmp_path / "librarian.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""
+            CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, source_path TEXT, deleted_at TEXT);
+            CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, source_path TEXT,
+                point_id INTEGER, raw_turn_id INTEGER, source_line_start INTEGER,
+                chunk_text TEXT, deleted_at TEXT);
+            CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(chunk_text);
+        """)
+        conn.execute("INSERT INTO raw_turns VALUES (1, ?, NULL)", (TARGET,))
+        conn.execute("INSERT INTO rag_chunks VALUES (1, ?, 10, 1, 1, ?, NULL)",
+                     (TARGET, "def " + TARGET_SYMBOL + "(): pass"))
+        conn.execute("INSERT INTO rag_chunks_fts(rowid, chunk_text) "
+                     "SELECT id, chunk_text FROM rag_chunks WHERE deleted_at IS NULL")
+    return db
+
+
+def _connect(db: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -63,8 +51,8 @@ def _count(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> int:
     return int(conn.execute(sql, params).fetchone()[0])
 
 
-def test_target_raw_turns_present():
-    conn = _connect()
+def test_target_raw_turns_present(librarian_db):
+    conn = _connect(librarian_db)
     try:
         n = _count(
             conn,
@@ -81,8 +69,8 @@ def test_target_raw_turns_present():
     )
 
 
-def test_target_rag_chunks_present():
-    conn = _connect()
+def test_target_rag_chunks_present(librarian_db):
+    conn = _connect(librarian_db)
     try:
         n = _count(
             conn,
@@ -99,8 +87,8 @@ def test_target_rag_chunks_present():
     )
 
 
-def test_target_rag_chunks_have_valid_links():
-    conn = _connect()
+def test_target_rag_chunks_have_valid_links(librarian_db):
+    conn = _connect(librarian_db)
     try:
         orphans = _count(
             conn,
@@ -120,8 +108,8 @@ def test_target_rag_chunks_have_valid_links():
     )
 
 
-def test_target_fts_returns_target_symbol():
-    conn = _connect()
+def test_target_fts_returns_target_symbol(librarian_db):
+    conn = _connect(librarian_db)
     try:
         # Sanitize: the FTS5 MATCH parser will choke on a bare '.' or other
         # non-token chars; we just want a known substring that lives in the
@@ -155,20 +143,4 @@ def test_target_fts_returns_target_symbol():
 
 
 if __name__ == "__main__":
-    # Allow `python -m tests.test_target_orchestrator_server_visibility` for
-    # ops-grade smoke check from the toolq root.
-    failures = []
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn()
-            except AssertionError as exc:
-                failures.append(f"{name}: {exc}")
-            except Exception as exc:  # noqa: BLE001
-                failures.append(f"{name}: {type(exc).__name__}: {exc}")
-    if failures:
-        print("FAIL")
-        for f in failures:
-            print(" -", f)
-        sys.exit(1)
-    print("OK — target orchestrator_server.py desync invariants hold")
+    raise SystemExit(pytest.main([__file__]))
