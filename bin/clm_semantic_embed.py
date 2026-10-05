@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from clm_lib.schema import ensure_schema
+from clm_lib.schema import NON_SERVABLE_POINT_STATUSES, ensure_schema, servable_point_sql
 
 try:
     import numpy as np
@@ -41,6 +41,30 @@ def _require_numpy():
     return np
 
 DEFAULT_MODEL_URL = "http://127.0.0.1:8089/v1/embeddings"
+
+_EMBED_STATS_LOCK = threading.Lock()
+_EMBED_STATS = {"requests": 0, "segments": 0, "errors": 0, "latency_ms_total": 0.0,
+                "started_at": time.time(), "last_at": None}
+
+
+def _record_embed_stats(segments: int, latency_ms: float, is_error: bool) -> None:
+    with _EMBED_STATS_LOCK:
+        _EMBED_STATS["requests"] += 1
+        if is_error:
+            _EMBED_STATS["errors"] += 1
+        else:
+            _EMBED_STATS["segments"] += max(0, int(segments))
+            _EMBED_STATS["latency_ms_total"] += max(0.0, float(latency_ms))
+        _EMBED_STATS["last_at"] = time.time()
+
+
+def embed_stats_snapshot() -> dict[str, Any]:
+    with _EMBED_STATS_LOCK:
+        snap = dict(_EMBED_STATS)
+    ok = snap["requests"] - snap["errors"]
+    snap["avg_latency_ms"] = (snap["latency_ms_total"] / ok) if ok > 0 else None
+    snap["uptime_s"] = time.time() - snap["started_at"]
+    return snap
 MODEL_VERSION = "bge-m3-q8"
 DIM = 1024
 DEFAULT_DB = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1]) / "librarian.db"
@@ -326,14 +350,18 @@ def embed_text(text: str, model_url: str = DEFAULT_MODEL_URL) -> np.ndarray:
     segments = [seg[i:i + _MAX_EMBED_CHARS] for seg in segments
                 for i in range(0, len(seg), _MAX_EMBED_CHARS)]
     last_err: Exception | None = None
+    nseg = len(segments)
+    t0 = time.perf_counter()
     for attempt in range(2):
         try:
             vecs = [_embed_segment(seg, model_url) for seg in segments]
             if len(vecs) == 1:
+                _record_embed_stats(nseg, (time.perf_counter() - t0) * 1000.0, False)
                 return vecs[0]
             pooled = _as_unit_vec(np.mean(np.stack(vecs), axis=0))
             if pooled is None:
                 raise RuntimeError("pooled embedding has zero or non-finite norm")
+            _record_embed_stats(nseg, (time.perf_counter() - t0) * 1000.0, False)
             return pooled
         except Exception as exc:
             last_err = exc
@@ -342,6 +370,7 @@ def embed_text(text: str, model_url: str = DEFAULT_MODEL_URL) -> np.ndarray:
                     segments = [seg[i:i + 300] for seg in segments for i in range(0, len(seg), 300)]
                 # Transport failures retry the same semantic units.
                 continue
+            _record_embed_stats(nseg, (time.perf_counter() - t0) * 1000.0, True)
             raise RuntimeError(f"embed_text failed after retry: {last_err}") from last_err
     raise RuntimeError(f"embed_text unreachable: {last_err}")  # pragma: no cover
 
@@ -599,9 +628,7 @@ def select_live_point_vectors(
         "AND COALESCE(dp.vector_eligible, 0) = 1"
         if "vector_eligible" in point_columns else ""
     )
-    for column in ("verify_status", "qwen_verify_status"):
-        if column in point_columns:
-            maintenance_filter += f" AND COALESCE(dp.{column}, '') NOT IN ('rejected', 'quarantine')"
+    maintenance_filter += servable_point_sql(point_columns)
     if ids:
         ph = ",".join("?" for _ in ids)
         where_extra = f" AND dp.id IN ({ph})"
@@ -638,15 +665,7 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
         "COALESCE(dp.vector_eligible, 0)"
         if "vector_eligible" in point_columns else "1"
     )
-    trust_filters: list[str] = []
-    if "qwen_verify_status" in point_columns:
-        trust_filters.append(
-            "AND COALESCE(dp.qwen_verify_status, '') NOT IN ('rejected', 'quarantine')"
-        )
-    if "verify_status" in point_columns:
-        trust_filters.append(
-            "AND COALESCE(dp.verify_status, '') NOT IN ('rejected', 'quarantine')"
-        )
+    trust_filter = servable_point_sql(point_columns)
     sql = f"""
         SELECT r.id AS chunk_id, r.point_id, r.chunk_text,
                {eligible_expr} AS vector_eligible
@@ -658,7 +677,7 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
         WHERE r.deleted_at IS NULL
           AND dp.deleted_at IS NULL
           AND rt.deleted_at IS NULL
-          {' '.join(trust_filters)}
+          {trust_filter}
           AND LENGTH(TRIM(COALESCE(r.chunk_text, ''))) > 0
           AND v.id IS NULL
           -- 2026-08-13: a near-duplicate chunk gets embedded then TOMBSTONED
@@ -680,6 +699,15 @@ def select_pending(conn: sqlite3.Connection, model_version: str = MODEL_VERSION)
 # ---------------------------------------------------------------------------
 # 4. Index
 # ---------------------------------------------------------------------------
+
+
+def _refresh_embed_heartbeat_from_env():
+    try:
+        raw = str(os.environ.get("CLM_EMBED_HEARTBEAT_FLAG") or "")
+    except AttributeError:
+        return False
+    return _refresh_embed_heartbeat(Path(raw)) if raw else False
+
 
 def index(
     conn: sqlite3.Connection,
@@ -726,6 +754,8 @@ def index(
     # "chay chua xong", nhung chi mot cai bao duoc cho operator biet no den dau.
     _deadline = (time.monotonic() + max_seconds) if max_seconds and max_seconds > 0 else None
     for row in pending:
+        # Refresh once per embed iteration, including HTTP/park/error iterations.
+        _refresh_embed_heartbeat_from_env()
         if _deadline is not None and time.monotonic() >= _deadline:
             stats["stopped_on_budget"] = True
             break
@@ -798,8 +828,8 @@ def index(
                 ).fetchone()
                 if (fresh is None or resolved or fresh["point_id"] != row["point_id"]
                         or fresh["chunk_text"] != row["chunk_text"]
-                        or fresh["verify_status"] in ("rejected", "quarantine")
-                        or fresh["qwen_verify_status"] in ("rejected", "quarantine")):
+                        or fresh["verify_status"] in NON_SERVABLE_POINT_STATUSES
+                        or fresh["qwen_verify_status"] in NON_SERVABLE_POINT_STATUSES):
                     _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
                     savepoint_open = False
                     stats["stale_skipped"] = int(stats.get("stale_skipped", 0)) + 1
@@ -1155,9 +1185,13 @@ def select_live_semantic_rows(
             if cached_key == cache_key and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
                 _LIVE_ROWS_TLS.last_key = _LIVE_ROWS_CACHE["snapshot"]
                 return list(_LIVE_ROWS_CACHE["rows"])
+    # F4: a rejected/quarantine verdict hides a point on every serving path,
+    # including an embedding written before that verdict landed.
+    servable_filter = servable_point_sql(
+        str(row[1]) for row in _exec_busy(conn, "PRAGMA table_info(distilled_points)"))
     rows = _exec_busy(
         conn,
-        """
+        f"""
         SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
         FROM vector_chunks_semantic vcs
         JOIN rag_chunks rc ON rc.id = vcs.chunk_id
@@ -1167,7 +1201,7 @@ def select_live_semantic_rows(
           AND vcs.deleted_at IS NULL
           AND rc.deleted_at IS NULL
           AND dp.deleted_at IS NULL
-          AND rt.deleted_at IS NULL
+          AND rt.deleted_at IS NULL{servable_filter}
         """,
         (model_version,),
     ).fetchall()
@@ -1395,6 +1429,36 @@ def _load_qnight_common():
     return _mod
 
 
+def _refresh_embed_heartbeat(flag):
+    """Refresh only our live slot; atomic replace avoids torn JSON reads."""
+    if flag is None:
+        return False
+    tmp = None
+    try:
+        current = json.loads(flag.read_text(encoding="utf-8"))
+        if not isinstance(current, dict) or current.get("pid") != os.getpid():
+            return False
+        current["heartbeat_at"] = time.time()
+        tmp = flag.with_name(".%s.%s.heartbeat" % (flag.name, os.getpid()))
+        tmp.write_text(json.dumps(current, ensure_ascii=True), encoding="utf-8")
+        # Recheck ownership immediately before replacement. A successor must win.
+        latest = json.loads(flag.read_text(encoding="utf-8"))
+        if not isinstance(latest, dict) or latest.get("pid") != os.getpid():
+            tmp.unlink(missing_ok=True)
+            return False
+        os.replace(tmp, flag)
+        return True
+    except (OSError, ValueError, TypeError):
+        # tmp stays None when the flag read fails first. Binding it up front keeps
+        # this path typed; catching UnboundLocalError here would hide real bugs.
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
 def _acquire_embed_slot(force: bool = False):
     """Tra (flag_path, reason). flag_path None = khong duoc chay.
 
@@ -1486,8 +1550,9 @@ def _acquire_embed_slot(force: bool = False):
     except OSError as exc:
         return None, "fail_closed: khong exclusive-create embed.running: %s" % exc
     try:
+        _now = time.time()
         os.write(fd, json.dumps({"pid": os.getpid(), "job": "embed",
-                                 "started": time.time()}).encode("utf-8"))
+                                 "started": _now, "heartbeat_at": _now}).encode("utf-8"))
     except OSError as exc:
         try:
             os.close(fd)
@@ -1534,6 +1599,8 @@ def main(argv: list[str] | None = None) -> int:
         # Public --force alone does NOT skip other_job_running. QNight seq
         # must set CLM_EMBED_SEQ=1 AND pass --force.
         slot, reason = _acquire_embed_slot(force=bool(args.force and seq))
+        if slot is not None:
+            os.environ["CLM_EMBED_HEARTBEAT_FLAG"] = str(slot)
         if slot is None:
             fail_closed = str(reason or "").startswith("fail_closed")
             payload = {

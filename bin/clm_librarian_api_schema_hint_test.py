@@ -12,96 +12,96 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import clm_librarian_api as api
 import clm_librarian_vector as vector
+from clm_lib.schema import ensure_schema
+
+
+NOW = "2026-09-23T00:00:00+00:00"
+
+
+def make_db() -> sqlite3.Connection:
+    # Built from the production DDL. The hand-rolled copy this replaced had no
+    # distilled_points/raw_turns, so every JOIN-gated read raised on the fixture
+    # and these tests failed for a reason that was not theirs.
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    ensure_schema(conn)
+    return conn
+
+
+def insert_chunk(
+    conn: sqlite3.Connection,
+    *,
+    chunk_id: int,
+    raw_turn_id: int,
+    writer: str,
+    project: str,
+    subject: str,
+    subtopic: str,
+    text: str,
+    source_path: str,
+    line: int,
+) -> None:
+    """One live chain: raw turn -> point -> chunk, plus its FTS row."""
+    conn.execute(
+        """
+        INSERT INTO raw_turns(id, writer, session_id, project, source_path, content_hash, created_at)
+        VALUES(?, ?, 's', ?, ?, ?, ?)
+        """,
+        (raw_turn_id, writer, project, source_path, f"turn-{raw_turn_id}", NOW),
+    )
+    conn.execute(
+        """
+        INSERT INTO distilled_points(id, raw_turn_id, subject, subtopic, point, created_at)
+        VALUES(?, ?, ?, ?, ?, ?)
+        """,
+        (chunk_id, raw_turn_id, subject, subtopic, text, NOW),
+    )
+    conn.execute(
+        """
+        INSERT INTO rag_chunks(
+            id, point_id, raw_turn_id, writer, project, subject, subtopic, chunk_text,
+            source_path, source_line_start, created_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (chunk_id, chunk_id, raw_turn_id, writer, project, subject, subtopic, text, source_path, line, NOW),
+    )
+    conn.execute(
+        "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) VALUES(?, ?, ?, ?, '')",
+        (chunk_id, text, subject, subtopic),
+    )
 
 
 def make_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
-        CREATE TABLE rag_chunks (
-            id INTEGER PRIMARY KEY,
-            raw_turn_id INTEGER NOT NULL,
-            writer TEXT NOT NULL,
-            project TEXT,
-            subject TEXT NOT NULL,
-            subtopic TEXT,
-            chunk_text TEXT NOT NULL,
-            source_path TEXT NOT NULL,
-            source_line_start INTEGER NOT NULL,
-            deleted_at TEXT
-        );
-        CREATE TABLE vector_chunks (
-            id INTEGER PRIMARY KEY,
-            chunk_id INTEGER NOT NULL,
-            mood TEXT,
-            priority INTEGER,
-            deleted_at TEXT
-        );
-        """
+    conn = make_db()
+    insert_chunk(
+        conn,
+        chunk_id=1,
+        raw_turn_id=266,
+        writer="claude",
+        project="project-orchestrator",
+        subject="[A]/schema",
+        subtopic="schema hint exact",
+        text="GET /api/tools and GET /api/tools/<tool>/schema return payload_example and ca_next_action for SCHEMA_VIOLATION.",
+        source_path="schema.jsonl",
+        line=10,
     )
-    conn.execute(
-        """
-        INSERT INTO rag_chunks(
-            id, raw_turn_id, writer, project, subject, subtopic, chunk_text,
-            source_path, source_line_start, deleted_at
-        ) VALUES(1, 266, 'claude', 'project-orchestrator', '[A]/schema',
-            'schema hint exact',
-            'GET /api/tools and GET /api/tools/<tool>/schema return payload_example and ca_next_action for SCHEMA_VIOLATION.',
-            'schema.jsonl', 10, NULL)
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO rag_chunks(
-            id, raw_turn_id, writer, project, subject, subtopic, chunk_text,
-            source_path, source_line_start, deleted_at
-        ) VALUES(2, 999, 'codex', 'other', 'general',
-            'generic tools',
-            'A generic note about tools without schema remediation fields.',
-            'other.jsonl', 20, NULL)
-        """
+    insert_chunk(
+        conn,
+        chunk_id=2,
+        raw_turn_id=999,
+        writer="codex",
+        project="other",
+        subject="general",
+        subtopic="generic tools",
+        text="A generic note about tools without schema remediation fields.",
+        source_path="other.jsonl",
+        line=20,
     )
     return conn
 
 
 def make_vector_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
-        CREATE TABLE rag_chunks (
-            id INTEGER PRIMARY KEY,
-            raw_turn_id INTEGER NOT NULL,
-            writer TEXT NOT NULL,
-            project TEXT,
-            subject TEXT NOT NULL,
-            subtopic TEXT,
-            chunk_text TEXT NOT NULL,
-            source_path TEXT NOT NULL,
-            source_line_start INTEGER NOT NULL,
-            deleted_at TEXT
-        );
-        CREATE TABLE vector_chunks (
-            id INTEGER PRIMARY KEY,
-            chunk_id INTEGER NOT NULL,
-            model TEXT NOT NULL,
-            vector_blob BLOB NOT NULL,
-            mood TEXT,
-            priority INTEGER,
-            deleted_at TEXT
-        );
-        CREATE TABLE vector_chunks_v2 (
-            id INTEGER PRIMARY KEY,
-            chunk_id INTEGER NOT NULL,
-            model TEXT NOT NULL,
-            vector_blob BLOB NOT NULL,
-            mood TEXT,
-            priority INTEGER
-        );
-        """
-    )
-    return conn
+    return make_db()
 
 
 def insert_vector_chunk(
@@ -113,32 +113,33 @@ def insert_vector_chunk(
     legacy: bool = False,
     qwen_v2: bool = False,
 ) -> None:
-    conn.execute(
-        """
-        INSERT INTO rag_chunks(
-            id, raw_turn_id, writer, project, subject, subtopic, chunk_text,
-            source_path, source_line_start, deleted_at
-        ) VALUES(?, ?, 'codex', 'toolq', 'qwen gate', 'vector api', ?, 'memory.md', 1, NULL)
-        """,
-        (chunk_id, 9000 + chunk_id, text),
+    raw_turn_id = 9000 + chunk_id
+    insert_chunk(
+        conn,
+        chunk_id=chunk_id,
+        raw_turn_id=raw_turn_id,
+        writer="codex",
+        project="toolq",
+        subject="qwen gate",
+        subtopic="vector api",
+        text=text,
+        source_path="memory.md",
+        line=1,
     )
     blob = vector.vec_to_blob(vector.embed(text))
-    if legacy:
-        conn.execute(
-            """
-            INSERT INTO vector_chunks(chunk_id, model, vector_blob, mood, priority, deleted_at)
-            VALUES(?, ?, ?, ?, 1, NULL)
-            """,
-            (chunk_id, vector.MODEL, blob, mood),
-        )
-    if qwen_v2:
-        conn.execute(
-            """
-            INSERT INTO vector_chunks_v2(chunk_id, model, vector_blob, mood, priority)
-            VALUES(?, ?, ?, ?, 9)
-            """,
-            (chunk_id, vector.MODEL_V2, blob, mood),
-        )
+    for enabled, table, model, priority in (
+        (legacy, "vector_chunks", vector.MODEL, 1),
+        (qwen_v2, "vector_chunks_v2", vector.MODEL_V2, 9),
+    ):
+        if enabled:
+            conn.execute(
+                f"""
+                INSERT INTO {table}(chunk_id, point_id, raw_turn_id, model, dim, vector_blob,
+                                    text_sha256, mood, priority, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, 'sha', ?, ?, ?)
+                """,
+                (chunk_id, chunk_id, raw_turn_id, model, vector.DIM, blob, mood, priority, NOW),
+            )
 
 
 class SchemaHintFastPathTests(unittest.TestCase):
@@ -430,6 +431,50 @@ class NegationGateTests(unittest.TestCase):
     def test_non_negated_query_is_not_flagged(self) -> None:
         gate = api.negation_gate("Gemma4 gatekeeper pipeline", [{"id": 10, "score": 0.9}])
         self.assertFalse(gate["flagged"])
+
+
+class ServablePointFilterTests(unittest.TestCase):
+    # F4: the fts, hash-vector and schema-hint reads are serving producers. A
+    # rejected/quarantine verdict on EITHER column must hide the chunk from each.
+    # Every case asserts the chunk IS served first: vector_query swallows errors
+    # into [], so an empty answer alone would pass on a broken fixture.
+    NON_SERVABLE = [
+        (column, status)
+        for column in ("verify_status", "qwen_verify_status")
+        for status in ("rejected", "quarantine")
+    ]
+
+    @staticmethod
+    def _hide(conn: sqlite3.Connection, point_id: int, column: str, status: str) -> None:
+        conn.execute(f"UPDATE distilled_points SET {column}=? WHERE id=?", (status, point_id))
+
+    def test_schema_hint_skips_non_servable_point(self) -> None:
+        query = "[A] SCHEMA_VIOLATION GET /api/tools payload_example ca_next_action"
+        for column, status in self.NON_SERVABLE:
+            with self.subTest(column=column, status=status):
+                conn = make_conn()
+                self.assertIn(1, [hit["id"] for hit in api.schema_hint_fast_path(conn, query, 5)])
+                self._hide(conn, 1, column, status)
+                self.assertNotIn(1, [hit["id"] for hit in api.schema_hint_fast_path(conn, query, 5)])
+
+    def test_fts_skips_non_servable_point(self) -> None:
+        for column, status in self.NON_SERVABLE:
+            with self.subTest(column=column, status=status):
+                conn = make_conn()
+                self.assertIn(1, [hit["id"] for hit in api.fts_query(conn, "payload_example", 5)])
+                self._hide(conn, 1, column, status)
+                self.assertNotIn(1, [hit["id"] for hit in api.fts_query(conn, "payload_example", 5)])
+
+    def test_vector_query_skips_non_servable_point(self) -> None:
+        text = "a quarantined point must never be served from either hash vector namespace"
+        for column, status in self.NON_SERVABLE:
+            for legacy in (True, False):
+                with self.subTest(column=column, status=status, legacy=legacy):
+                    conn = make_vector_conn()
+                    insert_vector_chunk(conn, chunk_id=40, text=text, legacy=legacy, qwen_v2=not legacy)
+                    self.assertEqual([hit["id"] for hit in api.vector_query(conn, text, top_k=5)], [40])
+                    self._hide(conn, 40, column, status)
+                    self.assertEqual(api.vector_query(conn, text, top_k=5), [])
 
 
 if __name__ == "__main__":

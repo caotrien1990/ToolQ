@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request
 from urllib.parse import urlparse
+from clm_lib.schema import servable_point_sql
 MODEL="bge-m3"; ROOT=Path(__file__).resolve().parents[2]; DEFAULT=ROOT/"sparse_index_v2.db"
 CV=threading.Condition(); BUILDING=False; INDEX=None; FP=None; BAD_FP=None; TELEMETRY={}
 CB_LOCK=threading.Lock(); CB_FAIL=0; CB_UNTIL=0.0; CB_PROBE=False
@@ -154,7 +155,8 @@ def _rank(index,qw):
 def _rows(conn,ids):
  if not ids:return {}
  ph=",".join("?"*len(ids))
- sql="SELECT r.id,r.raw_turn_id,r.writer,r.project,r.subject,r.subtopic,r.chunk_text,r.source_path,r.source_line_start,COALESCE(v.mood,'neutral') mood,COALESCE(v.priority,1) priority FROM rag_chunks r JOIN distilled_points dp ON dp.id=r.point_id JOIN raw_turns rt ON rt.id=r.raw_turn_id LEFT JOIN vector_chunks v ON v.chunk_id=r.id AND v.deleted_at IS NULL WHERE r.id IN ("+ph+") AND r.deleted_at IS NULL AND dp.deleted_at IS NULL AND rt.deleted_at IS NULL"
+ cols={str(r[1]) for r in conn.execute("PRAGMA table_info(distilled_points)")}
+ sql="SELECT r.id,r.raw_turn_id,r.writer,r.project,r.subject,r.subtopic,r.chunk_text,r.source_path,r.source_line_start,COALESCE(v.mood,'neutral') mood,COALESCE(v.priority,1) priority FROM rag_chunks r JOIN distilled_points dp ON dp.id=r.point_id JOIN raw_turns rt ON rt.id=r.raw_turn_id LEFT JOIN vector_chunks v ON v.chunk_id=r.id AND v.deleted_at IS NULL WHERE r.id IN ("+ph+") AND r.deleted_at IS NULL AND dp.deleted_at IS NULL AND rt.deleted_at IS NULL"+servable_point_sql(cols)
  return {int(r["id"]):r for r in conn.execute(sql,ids).fetchall()}
 def _clean(v,n):return " ".join(str(v or "").split())[:n]
 def sparse_query(conn,query,top_k,trace=None):
