@@ -268,16 +268,10 @@ def _llama_pid_on_port(port: int = PORT) -> int | None:
 
 def _llama_proc_alive(pid: int | None = None) -> bool:
     if pid:
-        try:
-            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                                 capture_output=True, text=True, timeout=10,
-                                 creationflags=_no_window_flags())
-            # H2 fix (2026-07-12 stress-test): exact CSV-quoted PID match, mirroring
-            # resident.py — avoids a superstring false-positive (pid 123 matching a
-            # "1,234 K" memory column) even though /FI already scopes the query.
-            return f'"{pid}"' in (out.stdout or "")
-        except Exception:
-            return False
+        # A pid that cannot be inspected is NOT a stopped Qwen: the tasklist copy
+        # here answered False on any exception, so kill_llama_checked() reported
+        # stopped:True for a llama-server it never saw exit.
+        return _owner_alive(pid)
     # legacy fallback: any llama-server.exe (broad; only used when pid unknown)
     out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq llama-server.exe", "/FO", "CSV", "/NH"],
                          capture_output=True, text=True, creationflags=_no_window_flags())
@@ -364,11 +358,14 @@ def _job_running(*, cleanup_stale: bool) -> bool:
         # qnight pass skip p2_dedup with job_running:qsleep and fail forever.
         # Self-heal: reclaim the stale lock so the pipeline recovers, same shape
         # as clm_qnight_resident.qsleep_active().
+        # #41 follow-up: the record's create_time/written_at also prove a REUSED
+        # pid gone; the bare pid probe read the reuser as the live owner.
         try:
-            _pid = int(json.loads(qlock.read_text(encoding="utf-8")).get("pid") or 0)
-        except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
-            _pid = 0
-        if _pid > 0 and _proc_name(_pid):
+            _q = json.loads(qlock.read_text(encoding="utf-8"))
+            _pid = int(_q.get("pid") or 0)
+        except (OSError, ValueError, AttributeError, TypeError, json.JSONDecodeError, UnicodeError):
+            _q, _pid = {}, 0
+        if _pid > 0 and _owner_alive(_pid, _q):
             return True
         if cleanup_stale:
             try:
