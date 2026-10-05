@@ -1,4 +1,8 @@
-"""Shared ST11-25 HTTP header/body deadlines, framing and size limits."""
+"""Shared ST11-25 HTTP header/body deadlines, framing and size limits.
+
+The ONE implementation. ``qsleep/controller/_http_deadline.py`` only re-exports
+this file, so edit here: two byte-copies drifted once (FIX_TOOLQ_1809 #44).
+"""
 from __future__ import annotations
 
 import gzip
@@ -276,3 +280,27 @@ def urlopen_deadline(req, deadline: float, urlopen=None):
         raise TimeoutError("HTTP_REQUEST_DEADLINE") from exc
     finally:
         restore_begin_deadline(prev)
+
+
+def transient_transport_kind(exc: BaseException) -> str | None:
+    """Name the transport fault in ``exc``; None when the wire did not fail.
+
+    ONE type-based answer to "did the transport fail, or the data?" (FIX_TOOLQ_1809
+    #44). Callers used to stringify the exception and let a substring table guess:
+    ``TimeoutError('HTTP_REQUEST_DEADLINE')`` matched no transient token there, so a
+    proxy outage was recorded as a bad raw group and quarantined after 3 nights.
+    HTTPError is checked first because it subclasses URLError and OSError, and only
+    5xx/429 are the server's fault -- a 4xx is a request the same data repeats.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", None)
+        if isinstance(code, int) and (code >= 500 or code == 429):
+            return "unavailable"
+        return None
+    if isinstance(exc, TimeoutError):  # socket.timeout is this class since 3.10
+        return "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        return "timeout" if isinstance(exc.reason, TimeoutError) else "connection"
+    if isinstance(exc, (ConnectionError, http.client.IncompleteRead)):
+        return "connection"
+    return None
