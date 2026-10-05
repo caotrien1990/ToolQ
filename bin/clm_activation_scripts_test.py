@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -128,6 +131,111 @@ class ActivationScriptsTest(unittest.TestCase):
         self.assertEqual(info["logon_type"], "Interactive")
         self.assertEqual(info["user_id"], os.environ["USERNAME"])
         self.assertIn("SOT: bin\\Q_S_install_task.ps1", info["description"])
+    # ---- B12: clm_run_hidden.vbs /wait flag + installer wiring ----
+
+    def test_run_hidden_vbs_wait_flag_static_contract(self) -> None:
+        # B12: the default (no second argument) path must stay fire-and-forget, and the
+        # /wait branch must wait and WScript.Quit the child's exit code.
+        text = (ROOT / "clm_run_hidden.vbs").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('LCase(WScript.Arguments(1)) = "/wait"', text)
+        self.assertIn("exitCode = sh.Run(cmd, 0, True)", text)
+        self.assertIn("WScript.Quit exitCode", text)
+        self.assertIn("sh.Run cmd, 0, False", text)
+
+    def _run_vbs(self, vbs_path: Path, runner: Path, *extra: str) -> int:
+        proc = subprocess.run(
+            ["cscript.exe", "//NoLogo", str(vbs_path), str(runner), *extra],
+            capture_output=True, text=True, timeout=120,
+        )
+        return proc.returncode
+
+    def _wait_marker(self, marker: Path) -> None:
+        # Fire-and-forget returns BEFORE the child finishes; the marker proves the
+        # child actually ran and keeps temp-dir cleanup from racing a live powershell.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if marker.exists():
+                return
+            time.sleep(0.2)
+        self.fail(f"child marker never appeared: {marker}")
+
+    def _fake_runner(self, tmp_path: Path, marker: Path) -> Path:
+        runner = tmp_path / "fake_runner.ps1"
+        runner.write_text(
+            '"done" | Out-File -LiteralPath "' + str(marker) + '" -Encoding ascii\nexit 7\n',
+            encoding="utf-8",
+        )
+        return runner
+
+    def test_run_hidden_vbs_wait_propagates_child_exit_code(self) -> None:
+        # B12: /wait makes the vbs exit with the runner's code; without it the vbs
+        # stays fire-and-forget and exits 0 even when the runner exits 7.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp_path = Path(tmp)
+            vbs_copy = tmp_path / "clm_run_hidden.vbs"
+            shutil.copy2(ROOT / "clm_run_hidden.vbs", vbs_copy)
+            marker = tmp_path / "done_wait.txt"
+            runner = self._fake_runner(tmp_path, marker)
+            self.assertEqual(self._run_vbs(vbs_copy, runner, "/wait"), 7)
+            self._wait_marker(marker)
+            marker2 = tmp_path / "done_nowait.txt"
+            runner2 = self._fake_runner(tmp_path, marker2)
+            self.assertEqual(self._run_vbs(vbs_copy, runner2), 0)
+            self._wait_marker(marker2)
+
+    def test_run_hidden_vbs_unknown_second_argument_stays_fire_and_forget(self) -> None:
+        # B12: a second argument other than /wait must not change the default path.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp_path = Path(tmp)
+            vbs_copy = tmp_path / "clm_run_hidden.vbs"
+            shutil.copy2(ROOT / "clm_run_hidden.vbs", vbs_copy)
+            marker = tmp_path / "done_bogus.txt"
+            runner = self._fake_runner(tmp_path, marker)
+            self.assertEqual(self._run_vbs(vbs_copy, runner, "/bogus"), 0)
+            self._wait_marker(marker)
+
+    def test_q_capture_installer_printonly_wait_arguments(self) -> None:
+        # B12: both Q capture tasks get the /wait flag so LastTaskResult shows a failed
+        # capture/distill. -PrintOnly builds each action and prints ONE JSON object per
+        # task without any scheduler contact.
+        installer = ROOT / "Q_capture_install_tasks.ps1"
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-PrintOnly"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        decoder = json.JSONDecoder()
+        infos = []
+        rest = proc.stdout.lstrip()
+        while rest:
+            obj, end = decoder.raw_decode(rest)
+            infos.append(obj)
+            rest = rest[end:].lstrip()
+        runners = {
+            "ClaudeMemLibrarianCapture": "clm_librarian_capture_runner.ps1",
+            "ClaudeMemLibrarianDistill": "clm_librarian_distill_runner.ps1",
+        }
+        self.assertEqual([i["task_name"] for i in infos], list(runners))
+        for info in infos:
+            self.assertEqual(info["execute"], "wscript.exe")
+            self.assertIn(str(ROOT / "clm_run_hidden.vbs"), info["arguments"])
+            self.assertIn(runners[info["task_name"]], info["arguments"])
+            self.assertTrue(info["arguments"].endswith(" /wait"), info["arguments"])
+
+    def test_autostart_installer_printonly_arguments_wait_flag(self) -> None:
+        # B12: ToolQ-AutoStart also gets /wait; the runner is bounded-long (it exits
+        # when the startup chain returns) and ExecutionTimeLimit is PT0S, so the wait
+        # cannot be killed by Task Scheduler.
+        installer = ROOT / "ToolQ_AutoStart_install_task.ps1"
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-PrintOnly"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        info = json.loads(proc.stdout)
+        self.assertTrue(info["arguments"].endswith(" /wait"), info["arguments"])
 
 
 if __name__ == "__main__":

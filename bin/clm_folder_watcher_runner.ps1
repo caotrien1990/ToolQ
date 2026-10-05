@@ -39,10 +39,17 @@ function Write-Log([string]$Text) {
 $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 Write-Log "[$ts] folder_watcher start"
 # Watcher chay trong try RIENG: loi ghi log o tren khong con lan xuong day nua.
+$code = 0
 try {
     $output = & $PY "$BIN\\clm_folder_watcher.py" --db "$DB" 2>&1
+    $code = $LASTEXITCODE
     Write-Log ($output | Out-String)
     Write-Log "[$ts] folder_watcher done OK"
 } catch {
+    $code = 1
     Write-Log "[$ts] folder_watcher ERROR: $_"
 }
+
+# B12: surface the cycle's exit code so clm_run_hidden.vbs /wait reports it as the
+# task's LastTaskResult. A nonzero exit does NOT stop future 10-minute triggers.
+exit $code

@@ -22,8 +22,13 @@ $UserId   = "$env:USERDOMAIN\$env:USERNAME"
 # NOTE: 'no limit' MUST be (New-TimeSpan -Hours 0) -- bare 'New-TimeSpan 0' binds 0 to
 # -Start (DateTime year 1) and yields a ~2000-year span, NOT PT0S (measured 2026-09-28).
 # WHY -DontStopIfGoingOnBatteries: New-ScheduledTaskSettingsSet defaults StopIfGoingOnBatteries=TRUE, the measured task had FALSE (XML diff 2026-09-28).
+# B12: /wait makes clm_run_hidden.vbs wait for ToolQStartupRunner.ps1 and WScript.Quit
+# its exit code, so a failed toolq_startup.bat surfaces as LastTaskResult != 0 instead of
+# the fire-and-forget always-0. The runner is bounded-long (it exits when the startup
+# chain returns, and the chain waits up to 36x10s for Qwen) and ExecutionTimeLimit is
+# PT0S, so Task Scheduler never kills the wait; the task shows Running until startup ends.
 $Action = New-ScheduledTaskAction -Execute 'wscript.exe' `
-    -Argument ('"{0}" "{1}"' -f $Vbs, $Runner)
+    -Argument ('"{0}" "{1}" /wait' -f $Vbs, $Runner)
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $UserId
 $Trigger.Delay = 'PT1M'
 $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `

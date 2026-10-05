@@ -1,7 +1,8 @@
 # Hidden runner for the code-distill maintenance scheduled task
 # (ClaudeMemLibrarianCodeDistillMaintenance). Invoked via clm_run_hidden.vbs so
 # no console flashes. Runs bin/clm_cd_maintenance.py and appends the JSON line to
-# logs/cd_maintenance.log. Fail-open: any error is logged, never surfaced.
+# logs/cd_maintenance.log. Errors are logged AND surfaced as this runner's exit
+# code, so clm_run_hidden.vbs /wait reports them as the task's LastTaskResult.
 $ErrorActionPreference = "Stop"
 
 $MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent (Split-Path -Parent $PSCommandPath) }
@@ -33,6 +34,7 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError  = $true
 
 $stamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
+$code = 1
 try {
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
@@ -40,9 +42,15 @@ try {
     $out = $proc.StandardOutput.ReadToEnd()
     $err = $proc.StandardError.ReadToEnd()
     $proc.WaitForExit()
-    "[$stamp] cd_maintenance exit=$($proc.ExitCode)" | Out-File -FilePath $Log -Append -Encoding utf8
+    $code = $proc.ExitCode
+    "[$stamp] cd_maintenance exit=$code" | Out-File -FilePath $Log -Append -Encoding utf8
     if ($out) { $out.Trim() | Out-File -FilePath $Log -Append -Encoding utf8 }
     if ($err) { "[stderr] $($err.Trim())" | Out-File -FilePath $Log -Append -Encoding utf8 }
 } catch {
     "[$stamp] cd_maintenance FATAL $($_.Exception.Message)" | Out-File -FilePath $Log -Append -Encoding utf8
 }
+
+# B12: exit with the child's code (1 when the launch itself died) so that
+# clm_run_hidden.vbs /wait turns it into an honest LastTaskResult. Nothing else
+# consumes this runner's exit code; logging behaviour is unchanged.
+exit $code

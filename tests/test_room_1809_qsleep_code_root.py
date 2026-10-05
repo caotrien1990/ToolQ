@@ -1055,3 +1055,31 @@ def test_w5e_no_literal_install_path_in_scripts():
         for rel in files for line in _w5e_lines(rel) if "21. ToolQ" in line
     ]
     assert not violations, "\n".join(violations)
+
+
+# B12: scheduled runners must exit with their child's code so clm_run_hidden.vbs
+# /wait can surface a failed cycle as the task's LastTaskResult.
+
+
+def _b12_lines(rel):
+    return [
+        line for line in (ROOT / rel).read_text(encoding="utf-8-sig").replace("\r", "").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+
+
+def test_b12_cd_maintenance_runner_exits_child_code():
+    lines = _b12_lines("bin/clm_cd_maintenance_runner.ps1")
+    assert sum("$code = $proc.ExitCode" in line for line in lines) == 1
+    assert sum(line.strip() == "$code = 1" for line in lines) == 1
+    # The exit must come AFTER the try/catch so a FATAL launch still reports 1.
+    exit_lines = [line.strip() for line in lines if line.strip() == "exit $code"]
+    assert exit_lines == ["exit $code"]
+    assert lines[-1].strip() == "exit $code"
+
+
+def test_b12_folder_watcher_runner_exits_child_code():
+    lines = _b12_lines("bin/clm_folder_watcher_runner.ps1")
+    assert sum("$code = $LASTEXITCODE" in line for line in lines) == 1
+    assert sum(line.strip() == "$code = 1" for line in lines) == 1
+    assert lines[-1].strip() == "exit $code"

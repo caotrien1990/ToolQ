@@ -160,3 +160,14 @@ def test_printonly_exit_comes_before_register_in_source():
     # WHY: the -PrintOnly branch must leave the script BEFORE the first Register-ScheduledTask
     # occurrence, proving print mode can never reach the scheduler.
     assert printonly_at < exit_at < register_at
+
+
+def test_action_arguments_carry_no_wait_flag(printed):
+    root = printed
+    exec_node = _child(_child(root, "Actions"), "Exec")
+    args = _child(exec_node, "Arguments").text or ""
+    # B12: IdleWatcherRunner.ps1 is a launcher (Start-Process, no -Wait, returns in
+    # <1s) with no child exit code to propagate, so this action deliberately keeps
+    # the default fire-and-forget: no /wait flag, exactly the two quoted paths.
+    assert "/wait" not in args, args
+    assert args.strip().endswith('"'), args
