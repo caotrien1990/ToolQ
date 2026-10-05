@@ -272,6 +272,45 @@ def handle_filter_delete(body: dict[str, Any]) -> dict[str, Any]:
         log_event({"kind": "filter_delete_error", "error": str(exc)})
         return {"ok": False, "result": "error", "error": str(exc)}
 
+def _restore_deleted_zone_metadata(conn, match, affected, event):
+    """Reject newer scope/ownership before restoring a deleted zone in this txn."""
+    zone = match["zone_delete"]
+    if conn.execute("SELECT 1 FROM zones WHERE name=?", (zone[0],)).fetchone():
+        raise RuntimeError("zone undo conflict: zone name is already in use")
+    for table, ids in affected.items():
+        if table not in ("raw_turns", "distilled_points", "rag_chunks",
+                         "vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+            raise RuntimeError("zone undo contains an unknown lineage table")
+        owned = conn.execute(
+            f"SELECT count(*) FROM {quote_ident(table)} WHERE id IN (SELECT value FROM json_each(?)) "
+            "AND deleted_at=? AND deleted_by IS ? AND deleted_reason IS ?",
+            (json.dumps(ids), event["created_at"], match["delete_owner"], event["reason"]),
+        ).fetchone()[0]
+        if owned != len(set(ids)):
+            raise RuntimeError("zone undo conflict: tombstone ownership changed")
+    memberships = json.dumps(match.get("zone_index", []))
+    if conn.execute(
+            "SELECT 1 FROM json_each(?) m WHERE json_extract(m.value,'$[1]')<>? "
+            "AND NOT EXISTS(SELECT 1 FROM zones z WHERE z.name=json_extract(m.value,'$[1]')) LIMIT 1",
+            (memberships, zone[0])).fetchone():
+        raise RuntimeError("zone undo conflict: another membership zone no longer exists")
+    if conn.execute(
+            "SELECT 1 FROM json_each(?) m JOIN zone_index z "
+            "ON z.raw_turn_id=json_extract(m.value,'$[0]') AND z.zone=json_extract(m.value,'$[1]') LIMIT 1",
+            (memberships,)).fetchone():
+        raise RuntimeError("zone undo conflict: membership already exists")
+    watches = match.get("watched_folders", [])
+    if conn.execute(
+            "SELECT 1 FROM json_each(?) w JOIN watched_folders f "
+            "ON f.path=json_extract(w.value,'$[0]') LIMIT 1", (json.dumps(watches),)).fetchone():
+        raise RuntimeError("zone undo conflict: watched path is already in use")
+    conn.execute("INSERT INTO zones(name,description,subzones_json,auto_update,rank,created_at)"
+                 " VALUES(?,?,?,?,?,?)", zone)
+    conn.executemany(
+        "INSERT INTO watched_folders(path,db_path,zone,subzone,recursive,"
+        "auto_delete_after_hours,added_at,last_scanned_at) VALUES(?,?,?,?,?,?,?,?)", watches)
+
+
 def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
     start = time.perf_counter()
@@ -319,6 +358,8 @@ def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
             if missing:
                 return {"ok": False, "result": "already_purged" if missing == recorded else "partially_purged",
                         "event_id": event_id, "missing_rows": missing, "total": 0}
+            if match.get("zone_delete"):
+                _restore_deleted_zone_metadata(conn, match, affected, row)
             for table in tables:
                 ids = affected.get(table) or []
                 if not ids:
@@ -391,6 +432,14 @@ def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
                         subzone = original[2]
                     _upsert_zone_index(conn, raw_id, zone, subzone,
                                        (original[3] if original else None) or created_at or now)
+            if match.get("zone_delete"):
+                for membership in match.get("zone_index", []):
+                    # A zone-only deletion may also remove pre-existing tombstone
+                    # memberships; restore those only when their raw row exists.
+                    conn.execute(
+                        "INSERT OR IGNORE INTO zone_index(raw_turn_id,zone,subzone,ingested_at)"
+                        " SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM raw_turns WHERE id=?)",
+                        [*membership, membership[0]])
             conn.execute(
                 "UPDATE filter_events SET undone_at=?, undone_by=? WHERE event_id=?",
                 (now, actor, event_id),
@@ -402,6 +451,8 @@ def handle_filter_undo(body: dict[str, Any]) -> dict[str, Any]:
                  json.dumps(restored_ids), sum(restored.values()), now),
             )
             conn.commit()
+        if match.get("zone_delete"):
+            invalidate_zone_cache()
         log_event({"kind": "filter_undo", "event_id": event_id, "restored": restored})
         return {
             "ok": True,
@@ -497,6 +548,12 @@ def handle_filter_purge(body: dict[str, Any]) -> dict[str, Any]:
                     conn.execute("DELETE FROM memory_tags WHERE point_id IN (SELECT value FROM json_each(?))", [json.dumps(removed)])
                 if removed and table == "raw_turns":
                     conn.execute("DELETE FROM zone_index WHERE raw_turn_id IN (SELECT value FROM json_each(?))", [json.dumps(removed)])
+                if removed and table == "rag_chunks" and "rag_chunks_fts" in available_tables:
+                    # Keep source and index deletion atomic without a full-index
+                    # scan/rebuild while the purge owns SQLite's writer lock.
+                    conn.execute(
+                        "DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT value FROM json_each(?))",
+                        [json.dumps(removed)])
                 deleted = len(removed)
                 purged[table] = deleted
                 purge_detail[table] = {
@@ -504,7 +561,6 @@ def handle_filter_purge(body: dict[str, Any]) -> dict[str, Any]:
                     "status": "purged_all_soft_deleted" if not event_id else
                               "purged" if deleted == requested else "partial_or_not_owned",
                 }
-            _rebuild_rag_fts(conn)
             now = utc_now()
             if event_id and sum(purged.values()):
                 delete_match["purged_at"] = now
@@ -2263,17 +2319,24 @@ def handle_qjobs_pause(body):
                     "error": f"source={raw_src} not in allowlist ui_pause|a_council_auto"}
         src = raw_src
         p = HOME / "qsleep" / "ledger" / "qnight_pause.json"
-        if src == "a_council_auto" and p.exists():
+        # One latch writer for every source (_write_qnight_pause): the file is
+        # published complete, and a_council_auto publishes exclusively. The old
+        # read-then-write_text let a ui_pause/ops_qpause landing between the read
+        # and the write be replaced by a_council_auto, which auto-resume
+        # (only_source=a_council_auto) then deleted: a manual pause silently cleared.
+        auto = src == "a_council_auto"
+        if not _write_qnight_pause(src, preserve_existing=auto):
+            return {"ok": False, "result": "error", "error_name": "PAUSE_WRITE_FAILED",
+                    "error": "qnight_pause.json was not published"}
+        if auto:
             try:
                 cur = json.loads(p.read_text(encoding="utf-8")).get("source", "")
             except Exception:
-                cur = ""
-            if cur and cur != "a_council_auto":
+                cur = ""  # unreadable stays as-is; only a manual resume clears it
+            if cur != "a_council_auto":
                 return {"ok": True, "result": "qpause_signal", "paused": True,
-                        "kept_source": cur, "note": "pause nguon khac dang co — giu nguyen"}
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"paused_at": datetime.now(timezone.utc).isoformat(),
-                                 "source": src}), encoding="utf-8")
+                        "kept_source": cur or "unreadable",
+                        "note": "pause nguon khac dang co - giu nguyen"}
         return {"ok": True, "result": "qpause_signal", "paused": True, "source": src}
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
@@ -2628,8 +2691,11 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error_name": "BuiltinZoneProtected", "error": f"cannot delete built-in zone {name} without force=true"}
     conn = connect()
     try:
-        conn.execute("BEGIN")
-        existing = conn.execute("SELECT 1 FROM zones WHERE name=?", (name,)).fetchone()
+        ensure_filter_schema(conn)
+        _begin_immediate_with_retry(conn)
+        existing = conn.execute(
+            "SELECT name,description,subzones_json,auto_update,rank,created_at FROM zones WHERE name=?",
+            (name,)).fetchone()
         if not existing:
             conn.rollback()
             return {"ok": False, "error": f"zone {name} not found", "error_name": "ZoneNotFound"}
@@ -2672,6 +2738,13 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
                 "references": references,
             }
 
+        now, event_id = utc_now(), uuid.uuid4().hex
+        delete_owner, reason = f"filter:{event_id}", f"zone {name} deleted"
+        affected: dict[str, list[int]] = {}
+        zone_snapshot = []
+        watch_snapshot = [list(r) for r in conn.execute(
+            "SELECT path,db_path,zone,subzone,recursive,auto_delete_after_hours,added_at,last_scanned_at "
+            "FROM watched_folders WHERE zone=?", (name,))] if "watched_folders" in tables else []
         purged = 0
         if purge_data:
             rt_ids = [
@@ -2684,16 +2757,30 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
                     (name, name),
                 ).fetchall()
             ]
+            if "zone_index" in tables:
+                zone_snapshot = [list(r) for r in conn.execute(
+                    "SELECT raw_turn_id,zone,subzone,ingested_at FROM zone_index "
+                    "WHERE zone=? OR raw_turn_id IN (SELECT value FROM json_each(?))",
+                    (name, json.dumps(rt_ids)))]
             if rt_ids:
                 for offset in range(0, len(rt_ids), 500):
                     batch = rt_ids[offset:offset + 500]
-                    soft_delete_subtree(conn, raw_turn_ids=batch, actor="zone_delete", reason=f"zone {name} deleted")
+                    soft_delete_subtree(conn, raw_turn_ids=batch, actor=delete_owner,
+                                        reason=reason, stamp=now, affected=affected)
                 purged = len(rt_ids)
             if "zone_index" in tables:
                 conn.execute("DELETE FROM zone_index WHERE zone=?", (name,))
             if "watched_folders" in tables:
                 conn.execute("DELETE FROM watched_folders WHERE zone=?", (name,))
 
+        conn.execute(
+            "INSERT INTO filter_events(event_id,action,actor,reason,query,match_json,"
+            "affected_json,affected_count,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (event_id, "delete", "zone_delete", reason, "", json.dumps({
+                "delete_owner": delete_owner, "zone_delete": list(existing),
+                "zone_index": zone_snapshot, "watched_folders": watch_snapshot,
+            }), json.dumps(affected), sum(len(ids) for ids in affected.values()), now),
+        )
         conn.execute("DELETE FROM zones WHERE name=?", (name,))
         conn.commit()
         invalidate_zone_cache()
@@ -2703,6 +2790,7 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
             "zone": name,
             "purged_raw_turns": purged,
             "removed_references": references if purge_data else {},
+            "event_id": event_id,
         }
     except Exception as exc:
         try:
@@ -2796,6 +2884,9 @@ def handle_clear_zone(body: dict[str, Any]) -> dict[str, Any]:
     purge = body.get("purge", False)
     if not isinstance(purge, bool):
         return {"ok": False, "error_name": "InvalidBoolean", "error": "purge must be a boolean"}
+    if purge and body.get("confirm") != f"PURGE_ZONE:{zone}":
+        return {"ok": False, "error_name": "ConfirmationRequired",
+                "error": f"Hard purge requires confirm=PURGE_ZONE:{zone}"}
     older_than_hours = body.get("older_than_hours")
     older_cond = ""
     params: list = [zone]
@@ -3149,6 +3240,7 @@ def handle_ask_pref(body):
     """Get/set saved Ask models under the singleton server's shared thread lock."""
     _bind_api_globals()
     import json as _j
+    from clm_lib.error_format import err_type_and_tail
 
     led = HOME / "qsleep" / "ledger"
     pf = led / "ask_pref.json"
