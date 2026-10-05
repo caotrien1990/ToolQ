@@ -1751,7 +1751,7 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         return {
             "ok": False, "result": "maintenance_diagnostics", "status": "failed",
-            "error_name": type(exc).__name__, "error": str(exc), "read_only": True,
+            "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160), "read_only": True,
         }
     finally:
         conn.close()
@@ -3063,7 +3063,7 @@ def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
         log_event(exception_event("browse_error", exc, zone=zone_filter, limit=limit))
         return {
             "ok": False, "result": "error", "error_name": type(exc).__name__,
-            "error": str(exc), "read_only": True,
+            "error": err_type_and_tail(exc, 160), "read_only": True,
         }
     finally:
         conn.close()

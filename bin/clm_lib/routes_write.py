@@ -16,6 +16,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from contextlib import closing
@@ -1835,18 +1836,37 @@ def handle_review_reject(body: dict[str, Any]) -> dict[str, Any]:
     finally:
         conn.close()
 
-def _write_qnight_pause(source: str) -> bool:
-    """C-A fix 12-07: qpause/qwake phai dung ca QNight resident/runner. Ghi pause-signal
-    ma clm_qnight_common.qpause_requested() doc; thieu no thi resident (poll 90s)
-    coi 'qpause xong' la resume va relaunch model vua bi kill (instability goc).
-    Resume = /qjobs/resume | /ops_qsleep | /qjobs/run_qnight (deu xoa file nay)."""
+def _write_qnight_pause(source: str, *, preserve_existing: bool = False) -> bool:
+    """Publish the pause before teardown; preserve an earlier owner when asked."""
+    temp_path = None
     try:
         p = HOME / "qsleep" / "ledger" / "qnight_pause.json"
-        p.write_text(json.dumps({"paused_at": datetime.now(timezone.utc).isoformat(),
-                                 "source": source}), encoding="utf-8")
+        payload = json.dumps({"paused_at": datetime.now(timezone.utc).isoformat(),
+                              "source": source})
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=p.parent, prefix=".qnight_pause.", suffix=".tmp",
+                                         delete=False) as handle:
+            temp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if preserve_existing:
+            try:
+                os.link(temp_path, p)  # complete file, exclusive publish
+            except FileExistsError:
+                return p.is_file()
+        else:
+            os.replace(temp_path, p)
         return True
     except Exception:
         return False
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _clear_qnight_pause() -> bool:
@@ -1870,10 +1890,26 @@ def handle_ops_qsleep(body: dict[str, Any]) -> dict[str, Any]:
 
 def handle_ops_qwake(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
-    out = _run_ops_bat("QWake.bat")
-    paused = _write_qnight_pause("ops_qwake")  # C-A: resident khong tu chay lai sau qwake
-    if isinstance(out, dict):
-        out["qnight_paused"] = paused
+    # Establish the durable latch before detached QWake can stop the model.
+    # Never replace a pause that already belongs to Anh or another source.
+    paused = _write_qnight_pause("ops_qwake", preserve_existing=True)
+    if not paused:
+        return {"ok": False, "result": "error", "error_name": "QPAUSE_WRITE_FAILED",
+                "error": "QWake was not launched because the QNight pause signal is unavailable",
+                "qnight_pause_requested": False, "resident_stopped": None,
+                "teardown_complete": False}
+    try:
+        out = _run_ops_bat("QWake.bat")
+    except Exception as exc:
+        out = {"ok": False, "result": "error", "error_name": "LAUNCH_FAILED",
+               "error": err_type_and_tail(exc, 160)}
+    if not isinstance(out, dict):
+        out = {"ok": False, "result": "error", "error_name": "LAUNCH_RESULT_INVALID"}
+    out["qnight_paused"] = True  # Compatibility: this is a signal, not an ACK.
+    out["qnight_pause_requested"] = True
+    out["pause_semantics"] = "signal_only"
+    out["resident_stopped"] = None
+    out["teardown_complete"] = False
     return out
 
 def handle_ops_set_mode(body: dict[str, Any]) -> dict[str, Any]:
@@ -2062,6 +2098,7 @@ def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
         return result
     except Exception as exc:
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+
 
 def handle_qjobs_run(body):
     """Launch 1 P-job generator detached. body: {job, mode?, llm?, release_after?}"""
@@ -3028,33 +3065,52 @@ def handle_qnight_backend(body):
              "gen_gateway_8090_up": gw_ok, "options": ["local", "api", "cli"]}
 
 
+_ASK_PREF_LOCK = threading.RLock()
+
+
 def handle_ask_pref(body):
-    """Get/set model-id da luu cho Ask/query (api_model, cli_model, last_backend).
-    UI nap model -> POST vao day -> ghi ledger; CA/query doc chung file nay."""
+    """Get/set saved Ask models under the singleton server's shared thread lock."""
     _bind_api_globals()
     import json as _j
+
     led = HOME / "qsleep" / "ledger"
     pf = led / "ask_pref.json"
-    cur = {"api_model": "", "cli_model": "", "last_backend": "auto"}
-    try:
-        _d = _j.loads(pf.read_text(encoding="utf-8"))
-        if isinstance(_d, dict):
-            cur.update({k: _d.get(k, cur[k]) for k in cur})
-    except Exception:
-        pass
-    if isinstance(body, dict) and any(k in body for k in ("api_model", "cli_model", "last_backend")):
-        if "api_model" in body:
-            cur["api_model"] = str(body.get("api_model") or "").strip()
-        if "cli_model" in body:
-            cur["cli_model"] = str(body.get("cli_model") or "").strip()
-        if body.get("last_backend") in ("auto", "local", "api", "cli"):
-            cur["last_backend"] = body["last_backend"]
+    # GET and POST share the complete transaction, including partial updates.
+    with _ASK_PREF_LOCK:
+        cur = {"api_model": "", "cli_model": "", "last_backend": "auto"}
         try:
-            led.mkdir(parents=True, exist_ok=True)
-            tmp = pf.with_suffix(".json.tmp")
-            tmp.write_text(_j.dumps(cur, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(pf)
-        except Exception as exc:
-            return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
-        return {"ok": True, "result": "ask_pref_saved", **cur}
-    return {"ok": True, "result": "ask_pref", **cur}
+            _d = _j.loads(pf.read_text(encoding="utf-8"))
+            if isinstance(_d, dict):
+                cur.update({k: _d.get(k, cur[k]) for k in cur})
+        except Exception:
+            pass
+        if isinstance(body, dict) and any(k in body for k in ("api_model", "cli_model", "last_backend")):
+            if "api_model" in body:
+                cur["api_model"] = str(body.get("api_model") or "").strip()
+            if "cli_model" in body:
+                cur["cli_model"] = str(body.get("cli_model") or "").strip()
+            if body.get("last_backend") in ("auto", "local", "api", "cli"):
+                cur["last_backend"] = body["last_backend"]
+            tmp = None
+            try:
+                led.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=led,
+                    prefix=".ask_pref.", suffix=".tmp", delete=False,
+                ) as stream:
+                    tmp = Path(stream.name)
+                    stream.write(_j.dumps(cur, ensure_ascii=False))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, pf)
+                tmp = None
+            except Exception as exc:
+                return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # Preserve the original persistence error.
+            return {"ok": True, "result": "ask_pref_saved", **cur}
+        return {"ok": True, "result": "ask_pref", **cur}

@@ -1742,6 +1742,40 @@ def _select_qsleep_groups(
     }
 
 
+def _drain_published_queues(qroot):
+    """Land every published redistill queue: review_ingest, then apply_all.
+
+    Both are idempotent (queue_id dedup), so a pass runs this before it selects
+    groups and again after them. Returns (review_ingest, redistill_apply,
+    paused, error); error is None when both calls answered ok.
+    """
+    review_ingest = {}
+    redistill_apply = {}
+    try:
+        review_ingest = json.loads(_ka_post(
+            "http://127.0.0.1:8082/review_ingest",
+            json.dumps({"queue_dir": str(qroot / "queue")}).encode(),
+            120,
+        ).decode())
+        if not review_ingest.get("ok"):
+            raise RuntimeError("review_ingest_failed:%s" % review_ingest.get("error"))
+        # R31-04: recheck pause before every mutation (apply_all / server commit).
+        if qpause_requested():
+            return review_ingest, {"ok": True, "skipped": "paused"}, True, None
+        redistill_apply = json.loads(_ka_post(
+            "http://127.0.0.1:8082/qjobs/apply_all",
+            json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode(),
+            1800,
+        ).decode())
+        if not redistill_apply.get("ok"):
+            raise RuntimeError("redistill_apply_failed:%s" % redistill_apply.get("error"))
+    except Exception as exc:
+        if not redistill_apply:
+            redistill_apply = {"ok": False, "error": err_type_and_tail(exc, 200)}
+        return review_ingest, redistill_apply, False, err_type_and_tail(exc, 200)
+    return review_ingest, redistill_apply, False, None
+
+
 def run_qsleep_loop(max_clusters):
     """Zone-fair QSleep redistill for active raw rows that still lack live distilled_points."""
     qroot = HOME / "qsleep"
@@ -1843,30 +1877,9 @@ def run_qsleep_loop(max_clusters):
         review_ingest = {"ok": True, "skipped": "paused"}
         redistill_apply = {"ok": True, "skipped": "paused"}
     else:
-        try:
-            review_ingest = json.loads(_ka_post(
-                "http://127.0.0.1:8082/review_ingest",
-                json.dumps({"queue_dir": str(qroot / "queue")}).encode(),
-                120,
-            ).decode())
-            if not review_ingest.get("ok"):
-                raise RuntimeError("review_ingest_failed:%s" % review_ingest.get("error"))
-            # R31-04: recheck pause before every mutation (apply_all / server commit).
-            if qpause_requested():
-                paused = True
-                redistill_apply = {"ok": True, "skipped": "paused"}
-            else:
-                redistill_apply = json.loads(_ka_post(
-                    "http://127.0.0.1:8082/qjobs/apply_all",
-                    json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode(),
-                    1800,
-                ).decode())
-                if not redistill_apply.get("ok"):
-                    raise RuntimeError("redistill_apply_failed:%s" % redistill_apply.get("error"))
-        except Exception as exc:
+        review_ingest, redistill_apply, paused, drain_fault = _drain_published_queues(qroot)
+        if drain_fault:
             errors += 1
-            if not redistill_apply:
-                redistill_apply = {"ok": False, "error": str(exc)[:200]}
     # Completion is database truth after review ingest/apply, never queue receipts.
     post_apply = _select_qsleep_groups(
         db, processed_raw=set(), deferred_raw=_load_deferred_raw(failed_path),
