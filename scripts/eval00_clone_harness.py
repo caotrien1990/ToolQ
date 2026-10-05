@@ -18,9 +18,9 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 def freeze_manifest(root: Path, output: Path, *, seed: int = 42) -> dict:
-    labeled = root/"_iso_campaign/st11_isolated/real_golden_queries_v2_labeled.json"
+    labeled = root/"tests/fixtures/eval00/real_golden_queries_v2_labeled.json"
     stats = root/"metrics/benchmark_v1_stats.json"
-    split = root/"_iso_campaign/st11_isolated/benchmark_v1_seed_split.json"
+    split = root/"tests/fixtures/eval00/benchmark_v1_seed_split.json"
     labels = json.loads(labeled.read_text(encoding="utf-8-sig"))
     counts = json.loads(stats.read_text(encoding="utf-8-sig"))
     ids = [row["id"] for row in labels]

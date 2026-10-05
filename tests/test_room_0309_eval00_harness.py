@@ -12,10 +12,10 @@ h=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(h)
 
 def test_manifest_preserves_500_and_refuses_overwrite(tmp_path):
-    # Deterministic synthetic stand-in for the untracked _iso_campaign data: 500
+    # Deterministic synthetic stand-in for the tracked eval00 fixture data: 500
     # unique labelled query ids and the matching 380/120 stats block. freeze_manifest
     # only reads the three files below and hashes their bytes; the path under root
-    # (metrics/, _iso_campaign/st11_isolated/) is what goes into the manifest, so
+    # (metrics/, tests/fixtures/eval00/) is what goes into the manifest, so
     # building the fixture inside tmp_path keeps the test machine-independent.
     labels = [{"id": f"q{i:04d}", "qtype": "paraphrase", "alive": i < 380} for i in range(500)]
     stats = {"source_table": "real_golden_queries", "total_rows": 500,
@@ -23,7 +23,7 @@ def test_manifest_preserves_500_and_refuses_overwrite(tmp_path):
     split = {"seed": 42, "train": [row["id"] for row in labels[:250]],
              "dev": [row["id"] for row in labels[250:375]],
              "test": [row["id"] for row in labels[375:]]}
-    iso = tmp_path / "_iso_campaign" / "st11_isolated"
+    iso = tmp_path / "tests" / "fixtures" / "eval00"
     iso.mkdir(parents=True)
     (iso / "real_golden_queries_v2_labeled.json").write_text(
         json.dumps(labels), encoding="utf-8")

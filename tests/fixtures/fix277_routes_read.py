@@ -1,0 +1,3996 @@
+# pyright: reportUndefinedVariable=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportPossiblyUnboundVariable=false
+# Justification: this module intentionally late-binds globals from the active
+# clm_librarian_api module via _bind_api_globals() at runtime, so symbols such
+# as clamp_int / DEFAULT_TOP_K / log_event / connect_readonly / HOME / connect /
+# ensure_bin_path are NOT visible to static analysis. Their absence cascades:
+# unknown names become Unknown/object, which then trips reportArgumentType on
+# int(x)/float(x) coercions and reportGeneralTypeIssues on member access. All
+# three rules are therefore disabled only for THIS file (HEAD had 145+14 such
+# errors before any 2026-08-07 edit). KEEP the pragma: re-enabling
+# reportUndefinedVariable floods 145+ late-bind errors. Other files remain
+# fully type-checked under the repo's standard mode; this commit changes
+# zero runtime behaviour.
+"""Read-only route handlers split from clm_librarian_api.
+
+These handlers intentionally late-bind globals from the active clm_librarian_api
+module. Q launches clm_librarian_api.py as __main__, so importing that module
+inside this split file would create a second copy of module state.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+
+def _hint_of(hit: Any) -> dict[str, Any]:
+    if not isinstance(hit, dict):
+        return {"id": None, "score": None, "subject": None, "source": None, "mood": None}
+    return {
+        "id": hit.get("id"),
+        "score": hit.get("score"),
+        "subject": hit.get("subject"),
+        "source": hit.get("source"),
+        "mood": hit.get("mood"),
+    }
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = str(os.environ.get(name, "1" if default else "0") or "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no", ""):
+        return False
+    return default
+
+
+def _bench_hit_id(hit: Any) -> int | None:
+    try:
+        return int(hit["id"])
+    except Exception:
+        return None
+
+
+_FEEDBACK_POOL = None
+_FEEDBACK_POOL_LOCK = threading.Lock()
+_FEEDBACK_MAX_PENDING = 32
+_FEEDBACK_PENDING = threading.BoundedSemaphore(_FEEDBACK_MAX_PENDING)
+
+
+def _feedback_pool():
+    global _FEEDBACK_POOL
+    if _FEEDBACK_POOL is None:
+        with _FEEDBACK_POOL_LOCK:
+            if _FEEDBACK_POOL is None:
+                _FEEDBACK_POOL = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="retrieval-feedback"
+                )
+    return _FEEDBACK_POOL
+
+
+def _active_api_module():
+    for name in ("clm_librarian_api", "__main__"):
+        mod = sys.modules.get(name)
+        if mod is None:
+            continue
+        path = str(getattr(mod, "__file__", "") or "").replace("\\", "/")
+        if path.rsplit("/", 1)[-1] == "clm_librarian_api.py":
+            return mod
+    raise RuntimeError("active clm_librarian_api module is not loaded")
+
+
+def _bind_api_globals():
+    mod = _active_api_module()
+    _local = set(globals())
+    for key, value in vars(mod).items():
+        if key.startswith("__") or key in _local:
+            continue
+        globals()[key] = value
+    return mod
+
+
+def _feedback_busy_timeout_ms() -> int:
+    try:
+        return max(200, min(8000, int(str(os.environ.get("CLM_FEEDBACK_BUSY_MS") or "").strip() or 1500)))
+    except (TypeError, ValueError):
+        return 1500
+
+
+def _is_sqlite_busy(exc: BaseException) -> bool:
+    import sqlite3 as _sq
+    if not isinstance(exc, _sq.OperationalError):
+        return False
+    msg = str(exc).casefold()
+    return "locked" in msg or "busy" in msg
+
+
+def _live_deleted_at(alias: str = "") -> str:
+    """SQL fragment: row is live (deleted_at IS NULL). Cache + semantic share this."""
+    prefix = (alias + ".") if alias else ""
+    return "%sdeleted_at IS NULL" % prefix
+
+
+def _retrieve_lock_fail_open(exc: BaseException, *, start: float, extra: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Ask/pre_search/query: do not sit on SQLITE_BUSY. Empty hits, ok=true."""
+    if not _is_sqlite_busy(exc):
+        return None
+    out: dict[str, Any] = {
+        "ok": True,
+        "result": "degraded",
+        "reason": "database_locked",
+        "error_name": "DATABASE_LOCKED",
+        "hits": [],
+        "memory_ids": [],
+        "degraded": True,
+        "elapsed_ms": int((time.perf_counter() - start) * 1000),
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, events=None):
+    """Cooperative SQLite guard inside the process wall at the public route."""
+    events = events if events is not None else []
+    if leftover < 0.15:
+        events.append({"stage": stage_key, "action": "skipped",
+                       "event": "budget_skipped_channel",
+                       "budget_left_ms": round(leftover * 1000, 1)})
+        return [], "deadline_skipped"
+    done = threading.Event()
+    timed_out = threading.Event()
+    lock = threading.Lock()
+
+    def _watchdog():
+        if done.wait(timeout=leftover):
+            return
+        with lock:
+            if done.is_set():
+                return
+            timed_out.set()
+            try:
+                conn.interrupt()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=_watchdog, name=f"hyb-{stage_key}", daemon=True)
+    worker.start()
+    try:
+        value = fn(*args)
+    except Exception:
+        if not timed_out.is_set():
+            raise
+        value = []
+    finally:
+        with lock:
+            done.set()
+        worker.join(timeout=0.05)
+    if timed_out.is_set():
+        events.append({"stage": stage_key, "action": "interrupted",
+                       "event": "budget_skipped_channel", "budget_left_ms": 0.0})
+        return [], "deadline_interrupted"
+    return value, None
+
+
+def _record_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
+    """Q-5 (2026-07-25): cheap, non-fatal retrieval-feedback log.
+
+    For every hit returned by the retrieval path, append a row to retrieval_log
+    AND bump distilled_points.retrieval_hits / last_retrieved_at. The point_id
+    resolution is best-effort: a hit may carry a chunk_id; we look up the
+    owning distilled_point via rag_chunks. Any exception is swallowed — a
+    logging failure must NEVER break retrieval.
+
+    2026-09-01: RW connect used 30s busy_timeout and ran on the request thread.
+    Under P5 embed that blocked /pre_search+/query past the council client
+    (~15-20s) and made P5 print [WARN] chunk_id=... database is locked.
+    Connect now uses a short busy_timeout so a contended writer fails open
+    instead of holding the request or fighting P5 for 30s.
+    """
+    if not hits:
+        return
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        from .store import connect as _connect_rw
+        _ts = _dt.now(_tz.utc).isoformat()
+        _q = (query or "")[:1024]
+        _rows: list[tuple[int, int, str, int, int, str]] = []
+        _chunk_ids: list[int] = []
+        _seen_chunk: set[int] = set()
+        for _h in hits:
+            try:
+                _cid = int(_h.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not _cid or _cid in _seen_chunk:
+                continue
+            try:
+                _rank = int(_h.get("rank") or 0)
+            except (TypeError, ValueError):
+                _rank = 0
+            if not _rank:
+                _rank = len(_seen_chunk) + 1
+            _seen_chunk.add(_cid)
+            _chunk_ids.append(_cid)
+            _used = 1 if _h.get("used") else 0
+            _rows.append((0, _cid, _q, _rank, _used, _ts))  # point_id=0 placeholder
+        if not _chunk_ids:
+            return
+        _conn = _connect_rw()
+        try:
+            try:
+                _conn.execute("PRAGMA busy_timeout=%d" % _feedback_busy_timeout_ms())
+            except Exception:
+                pass
+            # P1-#7 / R1-g: one IMMEDIATE txn so SELECT+INSERT+UPDATE+recompute
+            # cannot interleave with another writer. Request thread never waits
+            # (job is off-thread); busy → retrieval_feedback_busy + drop.
+            _conn.execute("BEGIN IMMEDIATE")
+            try:
+                _ph = ",".join("?" * len(_chunk_ids))
+                _mapping = {
+                    int(r[0]): int(r[1])
+                    for r in _conn.execute(
+                        f"SELECT id, point_id FROM rag_chunks WHERE id IN ({_ph}) AND deleted_at IS NULL",
+                        _chunk_ids,
+                    ).fetchall()
+                }
+                _final_rows: list[tuple[int, str, int, int, str]] = []
+                _point_ids: set[int] = set()
+                for _i, _cid in enumerate(_chunk_ids):
+                    _pid = _mapping.get(_cid)
+                    if not _pid:
+                        continue
+                    _point_ids.add(_pid)
+                    _rank, _used, _ts2 = _rows[_i][3], _rows[_i][4], _rows[_i][5]
+                    _final_rows.append((_pid, _q, _rank, _used, _ts2))
+                if _final_rows:
+                    _conn.executemany(
+                        "INSERT INTO retrieval_log(point_id, query, rank, used, ts) VALUES(?,?,?,?,?)",
+                        _final_rows,
+                    )
+                if _point_ids:
+                    _pph = ",".join("?" * len(_point_ids))
+                    _conn.execute(
+                        f"UPDATE distilled_points SET retrieval_hits = COALESCE(retrieval_hits,0)+1, "
+                        f"last_retrieved_at = ? WHERE id IN ({_pph}) AND deleted_at IS NULL",
+                        [_ts, *sorted(_point_ids)],
+                    )
+                    # Q-8 (2026-07-25): refresh posterior confidence for every
+                    # point that was just served by retrieval. The base stays
+                    # whatever the extractor assigned; this only nudges the
+                    # score using observation/retrieval/authority/age signals.
+                    try:
+                        from .posterior import recompute_confidence
+                        recompute_confidence(_conn, sorted(_point_ids), now_iso=_ts)
+                    except Exception:
+                        pass
+                _conn.commit()
+            except Exception:
+                try:
+                    _conn.rollback()
+                except Exception:
+                    pass
+                raise
+        finally:
+            _conn.close()
+    except Exception as exc:
+        try:
+            _log = globals().get("log_event")
+            kind = "retrieval_feedback_busy" if _is_sqlite_busy(exc) else "retrieval_feedback_error"
+            if callable(_log):
+                _log({"kind": kind, "error": repr(exc)[:300]})
+        except Exception:
+            pass
+        return
+
+
+def _schedule_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None:
+    """Queue Q-5 logging off the request thread. Drop if the pool is busy.
+
+    Handlers must not wait on the RW connect: P5 holds the WAL write-lock for
+    tens of seconds on HDD. Tests that patch store.connect still drive
+    _record_retrieval_feedback directly (sync, deterministic).
+    """
+    if not hits:
+        return
+    acquired = False
+    try:
+        snapshot = [dict(_h) for _h in hits]
+        qcopy = str(query or "")
+        if not _FEEDBACK_PENDING.acquire(blocking=False):
+            return
+        acquired = True
+
+        def _job() -> None:
+            try:
+                _record_retrieval_feedback(snapshot, qcopy)
+            finally:
+                _FEEDBACK_PENDING.release()
+
+        _feedback_pool().submit(_job)
+        acquired = False
+    except Exception:
+        if acquired:
+            try:
+                _FEEDBACK_PENDING.release()
+            except Exception:
+                pass
+        return
+
+
+def _scoped_candidate_limit(
+    conn: Any,
+    top_k: int,
+    zones: list[str],
+    subzones: list[str] | None,
+) -> int:
+    """Return an exact candidate bound before applying a zone filter.
+
+    Retrieval helpers apply LIMIT before zone metadata is filtered. For scoped
+    searches, using the live chunk count prevents a rare/old zone from being
+    starved by globally higher-ranked rows. Unscoped searches deliberately use
+    a wider pool than the final result count: cutting every channel at top_k
+    made a relevant rank-12 memory impossible for RRF/rerank to recover.
+    """
+    try:
+        configured = int(os.environ.get("CLM_QUERY_CANDIDATE_K", "50"))
+    except (TypeError, ValueError):
+        configured = 50
+    base_k = max(top_k, min(200, max(10, configured)))
+    # P2-#7: scoped uses the same cap as unscoped. Zone starve is handled
+    # by filtering fused hits before the rerank-pool cut (P2-#1).
+    if _env_flag("CLM_CAND_DEPTH", False):
+        base_k = min(200, base_k * 2)
+    return base_k
+
+
+def _read_rerank_cache(
+    conn: Any,
+    query: str,
+    cand_ids: set[int],
+    min_hits: int,
+    ttl_hours: float = 24.0,
+) -> tuple[dict[int, int], str]:
+    """Read P3 rerank_cache rows for *query* that are still valid for *cand_ids*.
+
+    Cache key = sha256(query) using the exact P3 writer convention (utf-8, no
+    normalization) so live reads match the rows clm_qtask_rerank.py writes.
+    A row is valid only when (a) created_at >= now - ttl_hours, (b) the chunk
+    still exists in rag_chunks with deleted_at IS NULL, and (c) the chunk is
+    inside the current candidate pool. Rank semantics: lower = better (1-based).
+
+    Returns (cached_ranks, source_tag) where cached_ranks maps chunk_id -> rank
+    and source_tag is one of "cache_full", "cache_partial", "cache_miss". A
+    "cache_full" tag means we have at least *min_hits* valid rows inside the
+    pool, so the caller can skip the online reranker entirely.
+    """
+    import hashlib as _hl
+    from datetime import datetime as _dt, timezone as _tz
+    try:
+        qid = _hl.sha256(query.encode("utf-8")).hexdigest()
+        cutoff = _dt.now(_tz.utc).timestamp() - ttl_hours * 3600.0
+        rows = conn.execute(
+            "SELECT c.chunk_id, c.rank, c.created_at FROM rerank_cache c "
+            "JOIN rag_chunks r ON r.id = c.chunk_id AND " + _live_deleted_at("r") + " "
+            "WHERE c.query_sha256 = ?",
+            (qid,),
+        ).fetchall()
+        valid: dict[int, int] = {}
+        for chunk_id, rank, created_at in rows:
+            try:
+                cid = int(chunk_id)
+                if cid not in cand_ids:
+                    continue
+                # created_at is ISO-8601; naive values are treated as UTC
+                # so TTL compare matches P3 writer (datetime.now(timezone.utc)).
+                _created = _dt.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                if _created.tzinfo is None:
+                    _created = _created.replace(tzinfo=_tz.utc)
+                ts = _created.timestamp()
+                if ts < cutoff:
+                    continue
+                valid[cid] = int(rank)
+            except Exception:
+                continue
+        if len(valid) >= min_hits:
+            return valid, "cache_full"
+        if valid:
+            return valid, "cache_partial"
+        return valid, "cache_miss"
+    except Exception:
+        return {}, "cache_miss"
+
+
+class _RerankDisabled(Exception):
+    """Internal signal: the reranker kill-switch (CLM_RERANK_DISABLED) is on.
+
+    Raised and caught within _hybrid_retrieve so the reranker network call is
+    skipped while the rest of the pipeline (zone/class filter, finalize) runs
+    unchanged. Never propagates to a caller.
+    """
+
+
+def _hybrid_retrieve(
+    conn: Any,
+    query: str,
+    top_k: int,
+    zones: list[str],
+    subzones: list[str] | None,
+    candidate_k: int,
+    trace: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Shared hybrid-retrieval core for /query and /pre_search.
+
+    Multi-branch (raw + expansion) search across schema/fts/hash-vector plus the
+    live-chain semantic channel, fused with weighted RRF, then the P3 rerank
+    cache, zone filter, and final ranking. Both endpoints call this so
+    /pre_search and /query never disagree for the same question. When *trace*
+    is provided it is filled in place with per-branch/channel timing and counts.
+    """
+    if trace is None:
+        trace = {}
+    trace.setdefault("candidate_k", candidate_k)
+    trace.setdefault("final_top_k", top_k)
+    trace.setdefault("channels", {})
+    trace.setdefault("stage_ms", {})
+    trace.setdefault("semantic_errors", [])
+    trace.setdefault("sparse_errors", [])
+    trace.setdefault("bench", None)
+    # FixQ-2612 (ISSUE-10): a whole-query wall-clock budget. Callers were seeing
+    # 35 s hangs while /health stayed green, because each stage had its own
+    # generous timeout and nothing bounded their sum. The reranker (the dominant
+    # cost) now only gets whatever is left of this budget, and the deadline event
+    # is recorded in the trace so a slow query is diagnosable instead of silent.
+    _query_start = time.perf_counter()
+    trace.setdefault("deadline_events", [])
+    # 12 s default: callers (the benchmark harness, CA tooling) use a 15 s client
+    # deadline. A server budget above that guarantees the *client* gives up
+    # first, so the request is recorded as a hard timeout instead of returning
+    # the lexical/sparse results already in hand. Stay under the caller's limit
+    # with room for response serialisation.
+    # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, this retrieve+rerank wall is
+    # pre_search_s + rerank_s (S0=15 / S1=8 / S2=5). LLM leftover stays outside.
+    # Flag off keeps the 12s wall-clock path.
+    _stage_budget = None
+    try:
+        from clm_lib.stage_budget import get_budget, stage_budget_enabled
+        if stage_budget_enabled():
+            _stage_budget = get_budget()
+            trace["retrieve_stage"] = _stage_budget.stage
+            trace["stage_budget"] = _stage_budget.as_dict()
+    except Exception:
+        _stage_budget = None
+    try:
+        if _stage_budget is not None:
+            _budget_ms = int((_stage_budget.pre_search_s + _stage_budget.rerank_s) * 1000)
+        else:
+            _budget_ms = int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
+                             or 12000)
+    except (TypeError, ValueError):
+        _budget_ms = 12000
+    _budget_ms = max(2000, min(120000, _budget_ms))
+    _query_budget_s = _budget_ms / 1000.0
+    trace["query_budget_ms"] = _budget_ms
+
+    def _budget_left() -> float:
+        from clm_lib.retrieval_deadline import _WORKER_DEADLINE
+        local_left = _query_budget_s - (time.perf_counter() - _query_start)
+        return min(local_left, _WORKER_DEADLINE - time.monotonic()) if _WORKER_DEADLINE else local_left
+
+    def _run_channel_bounded(stage_key: str, fn, *args):
+        from clm_lib.retrieval_deadline import checkpoint
+        leftover = _budget_left()
+        events = trace.setdefault("deadline_events", [])
+        checkpoint(stage_key, trace)
+        return run_channel_bounded(
+            conn, leftover, stage_key, fn, *args, events=events,
+        )
+    if os.environ.get("CLM_BENCH_TRACE", "0") == "1":
+        trace["bench"] = {
+            "channel_candidates": {}, "rrf_fused": [],
+            "rerank_input": [], "rerank_output": [],
+            "pre_rerank_top5": [], "post_rerank_top5": [],
+        }
+    # Expansion ON by default. A/B on 70 golden queries: expansion was neutral-to-
+    # slightly-helpful (+1.4pt @5 vs raw-only), so the audit's "expansion hurts" did
+    # not generalize here. Set CLM_QUERY_EXPAND=0 to force the raw query only.
+    branches = [("raw", query, 1.0)]
+    if _env_flag("CLM_QUERY_EXPAND", True):
+        try:
+            from clm_query_expand import build_search_branches
+            branches = build_search_branches(query) or branches
+        except Exception:
+            pass
+    trace["mode"] = "hybrid_rrf"
+    trace["branches"] = [
+        {"name": name, "weight": weight, "expanded": name != "raw"}
+        for name, _branch_query, weight in branches
+    ]
+
+    hit_lists: list[list[dict[str, Any]]] = []
+    weights: list[float] = []
+    labels: list[str] = []
+    channel_weights = {
+        "schema": 1.15,
+        "fts": 1.0,
+        "hash_vector": 0.9,
+        "semantic": 1.0,
+        "sparse": 0.9,
+    }
+    for branch_name, branch_query, branch_weight in branches:
+        # FIX277-C: budget discipline. run_channel_bounded's watchdog only
+        # interrupts SQLite — once rows are inside Python the channel runs to
+        # completion, so the old loop overshot the stage budget (measured
+        # 21.5s vs 15.0s on /pre_search, client hard-timeout lost FTS results
+        # already in hand). Gate BEFORE starting work instead of relying on
+        # interrupt-after-the-fact: expansion branches only start with >=1.0s
+        # left. The raw branch always runs (its channels stay individually
+        # bounded). Skipping is recorded, never silent.
+        if branch_name != "raw" and _budget_left() < 1.0:
+            trace.setdefault("deadline_events", []).append({
+                "stage": f"{branch_name}.*",
+                "event": "budget_skipped_branch",
+                "budget_left_ms": round(_budget_left() * 1000, 1),
+            })
+            continue
+        branch_channels = (
+            ("schema", schema_hint_fast_path)
+            if branch_name == "raw"
+            else None
+        )
+        call_specs: list[tuple[str, Any]] = []
+        if branch_channels is not None:
+            call_specs.append(branch_channels)
+        call_specs.extend([
+            ("fts", fts_query),
+            ("hash_vector", vector_query),
+        ])
+        for channel_name, search_fn in call_specs:
+            stage_start = time.perf_counter()
+            stage_key = f"{branch_name}.{channel_name}"
+            channel_hits, ch_deadline = _run_channel_bounded(
+                stage_key, search_fn, conn, branch_query, candidate_k,
+            )
+            if ch_deadline:
+                channel_hits = []
+            trace["stage_ms"][stage_key] = round(
+                (time.perf_counter() - stage_start) * 1000, 3
+            )
+            trace["channels"][stage_key] = len(channel_hits)
+            if channel_name == "fts" and channel_hits:
+                _checkpoint_fts(conn, channel_hits, zones, subzones, top_k, stage_key, trace)
+            if trace["bench"] is not None:
+                trace["bench"]["channel_candidates"][stage_key] = [
+                    {"id": _bid, "score": h.get("score")}
+                    for h in channel_hits
+                    if (_bid := _bench_hit_id(h)) is not None
+                ]
+            hit_lists.append(channel_hits)
+            weights.append(branch_weight * channel_weights[channel_name])
+            labels.append(stage_key)
+            if ch_deadline:
+                break
+
+        stage_start = time.perf_counter()
+        stage_key = f"{branch_name}.semantic"
+        if _budget_left() < 1.0:
+            # FIX277-C: semantic is the heaviest channel (full live-rows scan
+            # + scoring). Starting it with <1s left guarantees an interrupt
+            # mid-loop and 0 hits anyway — skip it cleanly and keep the FTS /
+            # hash_vector results already collected.
+            trace.setdefault("deadline_events", []).append({
+                "stage": stage_key,
+                "event": "budget_skipped_semantic",
+                "budget_left_ms": round(_budget_left() * 1000, 1),
+            })
+            semantic_hits, semantic_error = [], "budget_skipped_semantic"
+        else:
+            sem_out, sem_deadline = _run_channel_bounded(
+                stage_key, _semantic_hits, conn, branch_query, candidate_k,
+            )
+            if sem_deadline:
+                semantic_hits, semantic_error = [], sem_deadline
+            else:
+                semantic_hits, semantic_error = sem_out
+        trace["stage_ms"][stage_key] = round(
+            (time.perf_counter() - stage_start) * 1000, 3
+        )
+        trace["channels"][stage_key] = len(semantic_hits)
+        if trace["bench"] is not None:
+            trace["bench"]["channel_candidates"][stage_key] = [
+                {"id": _bid, "score": h.get("score")}
+                for h in semantic_hits
+                if (_bid := _bench_hit_id(h)) is not None
+            ]
+        if semantic_error:
+            trace["semantic_errors"].append({
+                "branch": branch_name,
+                "error": semantic_error,
+            })
+        hit_lists.append(semantic_hits)
+        weights.append(branch_weight * channel_weights["semantic"])
+        labels.append(stage_key)
+
+        if _env_flag("CLM_SPARSE", True):
+            stage_start = time.perf_counter()
+            stage_key = f"{branch_name}.sparse"
+            if _budget_left() < 0.5:
+                # FIX277-C: sparse rebuild alone measured ~7s mid-request;
+                # don't start it without at least 0.5s of budget. Set
+                # sp_deadline so the existing skip bookkeeping below handles
+                # hits/errors identically to a deadline skip.
+                trace.setdefault("deadline_events", []).append({
+                    "stage": stage_key,
+                    "event": "budget_skipped_sparse",
+                    "budget_left_ms": round(_budget_left() * 1000, 1),
+                })
+                sp_deadline = "budget_skipped_sparse"
+            else:
+                sp_out, sp_deadline = _run_channel_bounded(
+                    stage_key, sparse_query, conn, branch_query, candidate_k, trace,
+                )
+            if sp_deadline:
+                sparse_hits, sparse_error = [], sp_deadline
+            else:
+                sparse_hits, sparse_error = sp_out
+            trace["stage_ms"][stage_key] = round(
+                (time.perf_counter() - stage_start) * 1000, 3
+            )
+            trace["channels"][stage_key] = len(sparse_hits)
+            if trace["bench"] is not None:
+                trace["bench"]["channel_candidates"][stage_key] = [
+                    {"id": _bid, "score": h.get("score")}
+                    for h in sparse_hits
+                    if (_bid := _bench_hit_id(h)) is not None
+                ]
+            if sparse_error:
+                trace["sparse_errors"].append({
+                    "branch": branch_name,
+                    "error": sparse_error,
+                })
+            hit_lists.append(sparse_hits)
+            weights.append(branch_weight * channel_weights["sparse"])
+            labels.append(stage_key)
+
+    try:
+        from clm_lib.embed import rrf_fuse as _rrf_fuse
+        fuse_start = time.perf_counter()
+        hits = _rrf_fuse(
+            *hit_lists,
+            k=60,
+            top_k=candidate_k,
+            weights=weights,
+            labels=labels,
+        )
+        trace["stage_ms"]["rrf"] = round(
+            (time.perf_counter() - fuse_start) * 1000, 3
+        )
+    except Exception as fuse_exc:
+        trace["rrf_fallback"] = (
+            f"{type(fuse_exc).__name__}: {fuse_exc}"
+        )
+        hits = merge_hits(*hit_lists, top_k=candidate_k)
+    if trace["bench"] is not None:
+        trace["bench"]["rrf_fused"] = [
+            _bid for h in hits if (_bid := _bench_hit_id(h)) is not None
+        ]
+    if hits:
+        if zones or subzones:
+            zone_start = time.perf_counter()
+            hits = filter_hits_by_zone(conn, hits, zones, subzones)
+            trace["stage_ms"]["zone_filter"] = round(
+                (time.perf_counter() - zone_start) * 1000, 3
+            )
+            trace["zone_filter_pre_pool"] = True
+        # P1b Lever A pool-size gate (2026-08-10): P1a lifted recall to 0.726
+        # but re-bucket showed C_pool_cutoff=12 deterministic misses where the
+        # gold sat at rrf_fused rank 31-88 and was cut by the pool-30 bound.
+        # CLM_POOL_SIZE selects the rerank pool bound: default "30" is
+        # byte-identical to P1a; "50" widens the pool so a gold at fused
+        # rank 31-50 can enter the reranker. Values outside {30,50} fall back
+        # to 30. Served top_k and candidate-gen/RRF weights are unchanged.
+        try:
+            _pool_size_cfg = int(str(os.environ.get("CLM_POOL_SIZE", "30") or "30").strip())
+        except (TypeError, ValueError):
+            _pool_size_cfg = 30
+        _cfg_pool = _pool_size_cfg if _pool_size_cfg in (30, 50) else 30
+        # R1-h / P2-#4: never cut the rerank pool below served top_k.
+        # Default live (top_k 1–10, pool 30/50) is byte-identical.
+        _RERANK_TOPN = max(int(top_k or 0), _cfg_pool)
+        # P0 pool-mode gate (2026-08-10): re-bucket of 73 deterministic misses
+        # showed C_pool_cutoff 41/56% — gold was inside rrf_fused but was evicted
+        # from the rerank pool because the pool was built in channel baseline
+        # order (fts→semantic→schema→hash) + a sparse reserve, not in rrf_fused
+        # order. Default is now "rrf" (pool = deduplicated rrf_fused[:30]);
+        # CLM_POOL_MODE=legacy restores the pre-fix channel-order + sparse
+        # reserve behaviour for one-step rollback. Read lazily so tests can
+        # toggle per-call via monkeypatch.setenv.
+        _pool_mode = str(os.environ.get("CLM_POOL_MODE", "rrf") or "rrf").strip().lower()
+        if _pool_mode not in ("rrf", "legacy"):
+            _pool_mode = "rrf"
+        trace["pool_mode"] = _pool_mode
+        # Build the legacy rerank pool without sparse candidates.  Keeping this
+        # channel order isolated makes CLM_SPARSE=0 byte-for-byte equivalent in
+        # membership and ordering to the pre-reservation production behavior.
+        _baseline_order = {"fts": 0, "semantic": 1, "schema": 2, "hash_vector": 3}
+        _baseline_seen: set[int] = set()
+        _baseline_pool: list[dict[str, Any]] = []
+        for _li in sorted(
+            (
+                i for i in range(len(hit_lists))
+                if str(labels[i]).split(".")[-1] != "sparse"
+            ),
+            key=lambda i: _baseline_order.get(str(labels[i]).split(".")[-1], 9),
+        ):
+            for _h in hit_lists[_li]:
+                try:
+                    _hid = int(_h["id"])
+                except Exception:
+                    continue
+                if _hid not in _baseline_seen:
+                    _baseline_seen.add(_hid)
+                    _baseline_pool.append(_h)
+                    if len(_baseline_pool) >= _RERANK_TOPN:
+                        break
+            if len(_baseline_pool) >= _RERANK_TOPN:
+                break
+        if _pool_mode == "rrf":
+            # rrf_fuse already returns one row per chunk id (best original
+            # score kept) sorted by fused RRF score desc, so hits[:30] IS the
+            # deduplicated rrf_fused top-30 — the occurrence with the highest
+            # fusion rank is preserved by construction. We still dedup
+            # defensively (canonical chunk id, first-occurrence-wins) so a
+            # future upstream regression cannot silently re-introduce dupes
+            # into the pool. When the fused list is shorter than the pool we
+            # backfill from the legacy channel-union (skipping ids already
+            # present, never replacing an rrf_fused occupant) so the reranker
+            # still sees a full 30-doc pool on sparse corpora.
+            _cand: list[dict[str, Any]] = []
+            _in_pool: set[int] = set()
+            for _h in hits:
+                if len(_cand) >= _RERANK_TOPN:
+                    break
+                try:
+                    _hid = int(_h["id"])
+                except Exception:
+                    continue
+                if _hid in _in_pool:
+                    continue
+                _in_pool.add(_hid)
+                _cand.append(_h)
+            if len(_cand) < _RERANK_TOPN:
+                for _h in _baseline_pool:
+                    if len(_cand) >= _RERANK_TOPN:
+                        break
+                    _hid = int(_h["id"])
+                    if _hid in _in_pool:
+                        continue
+                    _in_pool.add(_hid)
+                    _cand.append(_h)
+            # Telemetry parity with legacy mode: report how many sparse-channel
+            # candidates made it into the rrf-driven pool without any reserve.
+            _sparse_ids: set[int] = set()
+            _sparse_retrieved_rrf = 0
+            for _li, _label in enumerate(labels):
+                if str(_label).split(".")[-1] != "sparse":
+                    continue
+                _sparse_retrieved_rrf += len(hit_lists[_li])
+                for _h in hit_lists[_li]:
+                    try:
+                        _sparse_ids.add(int(_h["id"]))
+                    except Exception:
+                        continue
+            trace["sparse_admission"] = {
+                "retrieved": _sparse_retrieved_rrf,
+                "sparse_only_available": 0,
+                "sparse_only_admitted": 0,
+                "sparse_in_final_top_k": 0,
+                "baseline_displacement": 0,
+                "pool_mode": "rrf",
+                "sparse_in_pool": sum(
+                    1 for _h in _cand if int(_h["id"]) in _sparse_ids
+                ),
+            }
+        else:
+            _cand = list(_baseline_pool)
+            _sparse_ids = set()
+            if _env_flag("CLM_SPARSE", True):
+                _sparse_by_id: dict[int, tuple[float, dict[str, Any]]] = {}
+                _sparse_retrieved = 0
+                for _li, _label in enumerate(labels):
+                    if str(_label).split(".")[-1] != "sparse":
+                        continue
+                    _sparse_retrieved += len(hit_lists[_li])
+                    for _h in hit_lists[_li]:
+                        try:
+                            _hid = int(_h["id"])
+                            _score = float(_h.get("score", 0.0))
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            continue
+                        if not (-float("inf") < _score < float("inf")):
+                            continue
+                        _sparse_ids.add(_hid)
+                        if _hid not in _sparse_by_id:
+                            _sparse_by_id[_hid] = (_score, _h)
+                _sparse_only = sorted(
+                    (
+                        (_score, _h)
+                        for _hid, (_score, _h) in _sparse_by_id.items()
+                        if _hid not in _baseline_seen
+                    ),
+                    key=lambda item: (-item[0], int(item[1]["id"])),
+                )
+                _sparse_only = [_h for _score, _h in _sparse_only]
+                _sparse_admitted = _sparse_only[:5]
+                _baseline_head = _baseline_pool[:25]
+                _cand = _baseline_head + _sparse_admitted
+                _cand.extend(
+                    _baseline_pool[len(_baseline_head):
+                                   len(_baseline_head) + (_RERANK_TOPN - len(_cand))]
+                )
+                trace["sparse_admission"] = {
+                    "retrieved": _sparse_retrieved,
+                    "sparse_only_available": len(_sparse_only),
+                    "sparse_only_admitted": len(_sparse_admitted),
+                    "sparse_in_final_top_k": 0,
+                    "baseline_displacement": max(0, len(_baseline_pool) - len(_cand) + len(_sparse_admitted)),
+                    "pool_mode": "legacy",
+                }
+        if not _cand:
+            _cand = hits[:_RERANK_TOPN]
+        if trace["bench"] is not None:
+            trace["bench"]["rerank_input"] = [
+                _bid for h in _cand if (_bid := _bench_hit_id(h)) is not None
+            ]
+            trace["bench"]["pre_rerank_top5"] = [
+                _bid for h in _cand[:5] if (_bid := _bench_hit_id(h)) is not None
+            ]
+        # Online reranker (fail-open): on success the reranked pool BECOMES the
+        # candidate list so finalize ranks it; if the service is down rerank()
+        # returns None and the RRF-fused order stands.
+        #
+        # FixQ-2630 (ISSUE-10): a hard kill-switch. If the reranker process is
+        # wedged (e.g. a thread leak leaves it accepting sockets but never
+        # answering), every /query would otherwise block on it until the socket
+        # timeout and pile threads up in this API. CLM_RERANK_DISABLED=1 skips it
+        # entirely and serves the RRF-fused order, which keeps retrieval alive
+        # (at some MRR cost) while the reranker is recovered out of band.
+        _rerank_disabled = _env_flag("CLM_RERANK_DISABLED", False)
+        try:
+            if _rerank_disabled:
+                # Skip only the reranker network call; the RRF-fused order in
+                # `hits` stands and the rest of the pipeline (zone filter,
+                # class filter, finalize) runs exactly as in the fail-open path.
+                raise _RerankDisabled()
+            from clm_lib.rerank import rerank as _online_rerank
+            _cand_ids = {int(h["id"]) for h in _cand}
+            _min_cache = max(1, len(_cand_ids))
+            _cached_ranks, _cache_src = _read_rerank_cache(
+                conn, query, _cand_ids, _min_cache,
+            )
+            _rstart = time.perf_counter()
+            _ranked: list[tuple[int, float]] | None = None
+            _rerank_source = _cache_src
+            if _cache_src == "cache_full":
+                # Full cache hit: rebuild the ranked list from cache rows that
+                # point at the current pool. Rank is 1-based, lower = better;
+                # convert to a synthetic descending score so downstream merge
+                # logic can treat cache and online rows uniformly.
+                _sorted_cached = sorted(
+                    _cached_ranks.items(), key=lambda kv: (kv[1], kv[0]),
+                )
+                _total = max(len(_sorted_cached), 1)
+                _cand_index_by_id = {int(h["id"]): i for i, h in enumerate(_cand)}
+                _ranked = [
+                    (_cand_index_by_id[cid], float(_total - pos))
+                    for pos, (cid, _rk) in enumerate(_sorted_cached)
+                    if cid in _cand_index_by_id
+                ]
+                trace["stage_ms"]["online_rerank"] = round(
+                    (time.perf_counter() - _rstart) * 1000, 3
+                )
+            else:
+                # Partial or miss: keep the live fail-open online rerank. We do
+                # NOT blend cache rows into the online result, because P3 ranks
+                # were computed against an FTS-only pool with Qwen semantics;
+                # mixing score scales would corrupt the merge.
+                _rtext: dict[int, str] = {}
+                _rids = [int(h["id"]) for h in _cand]
+                for _off in range(0, len(_rids), 500):
+                    _b = _rids[_off:_off + 500]
+                    _ph = ",".join("?" * len(_b))
+                    for _row in conn.execute(
+                        "SELECT id, COALESCE(chunk_text,'') FROM rag_chunks "
+                        "WHERE id IN (" + _ph + ")", _b,
+                    ).fetchall():
+                        _rtext[int(_row[0])] = _row[1]
+                _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
+                # Reranking is a refinement, not a requirement: give it only the
+                # remaining query budget and fall back to the fused ranking when
+                # there is no time left (FixQ-2612).
+                # Reserve time for response assembly so the reranker cannot use
+                # the entire remaining budget and still overshoot the caller.
+                _rerank_budget = min(15.0, max(0.0, _budget_left() - 1.0))
+                if _rerank_budget < 0.5:
+                    _ranked = None
+                    _rerank_source = "deadline_skipped"
+                    trace["deadline_events"].append(
+                        {"stage": "online_rerank", "action": "skipped",
+                         "budget_left_ms": round(_budget_left() * 1000, 1)})
+                else:
+                    _ranked = _online_rerank(
+                        query, _docs, top_n=len(_docs), timeout=_rerank_budget)
+                trace["stage_ms"]["online_rerank"] = round(
+                    (time.perf_counter() - _rstart) * 1000, 3
+                )
+                if _rerank_source == "deadline_skipped":
+                    pass
+                elif _ranked:
+                    _rerank_source = "online_success"
+                else:
+                    # rerank() collapses every failure into None, so the only way
+                    # to distinguish timeout vs transport vs parse vs circuit is
+                    # the module-level _last_error it writes before returning.
+                    # Read it BEFORE we pick a source tag.
+                    import clm_lib.rerank as _rmod_early
+                    _last_err = getattr(_rmod_early, "_last_error", None) or ""
+                    _last_err_l = str(_last_err).lower()
+                    if _ranked is None and (
+                        "timeouterror" in _last_err_l or "timed out" in _last_err_l
+                    ):
+                        _rerank_source = "online_timeout"
+                    elif _ranked is None:
+                        # circuit_open / http_5xx / results_not_list / JSON parse
+                        # / connection refused / anything else: not a timeout.
+                        _rerank_source = "online_error"
+                    else:
+                        # _ranked == [] (empty list) means the call succeeded but
+                        # returned no usable rows — treat as error, not timeout.
+                        _rerank_source = "online_error"
+            if _ranked:
+                if trace["bench"] is not None:
+                    trace["bench"]["rerank_output"] = [
+                        int(_cand[_oi]["id"]) for _oi, _sc in _ranked
+                        if 0 <= _oi < len(_cand)
+                    ]
+                    trace["bench"]["post_rerank_top5"] = (
+                        trace["bench"]["rerank_output"][:5]
+                    )
+                _cand = [dict(h) for h in _cand]
+                for _pos, (_oi, _sc) in enumerate(_ranked):
+                    if 0 <= _oi < len(_cand):
+                        _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
+                        _cand[_oi]["online_rerank_pos"] = _pos
+                # P1b Lever B rerank-border refinement (2026-08-10): D_rank_gt5=13
+                # deterministic misses after P1a; in 8/13 the gold sat at pool
+                # (rrf_fused) rank 6-10 but the online reranker did not promote
+                # it into the served top-5 (only 1/13 promoted). When
+                # CLM_RERANK_BORDER=1 we add a small additive boost to the
+                # online_rerank_score of candidates whose pool rank is in
+                # [6..10] AND whose rerank position is outside the top-5 (i.e.
+                # the reranker did not already place them in the served band).
+                # Boost decays linearly with pool rank (0.25 at rank 6 down to
+                # 0.05 at rank 10) and is far smaller than the typical top-5
+                # rerank score, so it can tip a borderline gold across the
+                # cutoff without demoting candidates the reranker correctly
+                # placed at rank 1-5 (E protection). Default "0" is
+                # byte-identical to P1a. Served top_k is unchanged.
+                if _env_flag("CLM_RERANK_BORDER", False):
+                    _border_boosted = 0
+                    for _pi, _cand_hit in enumerate(_cand):
+                        _rrf_rank = _pi + 1  # 1-based pool (rrf_fused) rank
+                        if not (6 <= _rrf_rank <= 10):
+                            continue
+                        _rerank_pos = _cand_hit.get("online_rerank_pos")
+                        if _rerank_pos is None:
+                            continue
+                        if int(_rerank_pos) + 1 <= 5:
+                            # Reranker already promoted into the served band;
+                            # leave E-style correct placements untouched.
+                            continue
+                        _boost = 0.05 * (11 - _rrf_rank)
+                        _cand_hit["online_rerank_score"] = round(
+                            float(_cand_hit.get("online_rerank_score") or 0.0) + _boost, 6,
+                        )
+                        _border_boosted += 1
+                    if _border_boosted:
+                        trace.setdefault("rerank_border", {})["boosted"] = _border_boosted
+                hits = _cand
+                trace["reranker"] = {
+                    "applied": True,
+                    "source": _rerank_source,
+                    "n": len(_ranked),
+                }
+            else:
+                import clm_lib.rerank as _rmod
+                _reason = getattr(_rmod, "_last_error", None)
+                # An empty successful response is distinct from transport/model
+                # failure: keep fail-open ordering, but make the trace explain it.
+                if _ranked == [] and not _reason:
+                    _reason = "empty_results"
+                trace["reranker"] = {
+                    "applied": False,
+                    "source": _rerank_source,
+                    "reason": _reason,
+                    "ndocs": len(_cand),
+                }
+        except _RerankDisabled:
+            # FixQ-2630 (ISSUE-10): reranker turned off by kill-switch. Keep the
+            # RRF-fused ordering (hits unchanged) and continue the pipeline.
+            trace["reranker"] = {
+                "applied": False,
+                "source": "disabled",
+                "reason": "CLM_RERANK_DISABLED",
+            }
+        except Exception as _rex:
+            trace["reranker"] = {
+                "applied": False,
+                "source": "online_error",
+                "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150],
+            }
+        try:
+            _hid = [int(h["id"]) for h in hits]
+            _asc: dict[int, Any] = {}
+            for _off in range(0, len(_hid), 500):
+                _batch = _hid[_off:_off + 500]
+                _ph = ",".join("?" * len(_batch))
+                _asc.update({
+                    int(r[0]): r[1]
+                    for r in conn.execute(
+                        "SELECT r.id, d.assist_score FROM rag_chunks r "
+                        "LEFT JOIN distilled_points d ON d.id = r.point_id "
+                        "WHERE r.id IN (" + _ph + ")", _batch,
+                    ).fetchall()
+                })
+            for _h in hits:
+                _h["assist_score"] = _asc.get(int(_h["id"]))
+        except Exception:
+            pass
+        if not trace.get("zone_filter_pre_pool"):
+            zone_start = time.perf_counter()
+            hits = filter_hits_by_zone(conn, hits, zones, subzones)
+            trace["stage_ms"]["zone_filter"] = round(
+                (time.perf_counter() - zone_start) * 1000, 3
+            )
+        # CD-P0-A containment (2026-08-11): retrieval_class filter, feature-
+        # gated OFF by default. When CODE_MEMORY_FILTER_ENABLED=0 (default)
+        # this block is skipped entirely and the hit list that reaches
+        # _finalize_hit_ranking is byte-identical to P1a. When the operator
+        # enables the filter, we post-filter the post-zone candidate list by
+        # the distilled_points.retrieval_class column joined through
+        # rag_chunks.point_id. Policy:
+        #   * query intent "conversation" -> keep rows whose class is
+        #     "conversation" or "documentation" or "mixed". Code-class rows
+        #     are dropped (no code intent detected). The "conversation" intent
+        #     is reachable ONLY via an explicit conversational signal; it is
+        #     never the default for an unmatched non-empty query.
+        #   * query intent "code"          -> keep "code" / "mixed" / "documentation".
+        #   * query intent "documentation" -> keep "documentation" / "mixed".
+        #   * query intent "mixed" / unset -> keep everything (no filtering).
+        #   * legacy rows (retrieval_class='legacy' or NULL) are ALWAYS kept
+        #     when CODE_MEMORY_LEGACY_COMPAT=1 (default ON), regardless of
+        #     intent. This preserves recall on pre-taxonomy corpora.
+        # Intent detection is lexical-only, no LLM, fail-open to "mixed".
+        #
+        # B-03 fix (2026-08-11): resolve whether the filter is enabled WITHOUT
+        # importing clm_lib.code_classifier when it is OFF. The flags-OFF
+        # production path must never import, never call the helper module.
+        # Read the env var directly here; only import code_classifier inside
+        # the enabled branch, and let any ImportError propagate (fail loud,
+        # per repo convention) rather than silently degrading to "off".
+        if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
+            # Import inside the enabled branch only. An ImportError here is a
+            # real misconfiguration (filter enabled but helper missing) and
+            # MUST propagate — silently degrading to "off" would mask it.
+            from clm_lib.code_classifier import (
+                legacy_compat_enabled as _rc_legacy_compat,
+            )
+            _rc_start = time.perf_counter()
+            _rc_intent = _detect_query_intent(query)
+            _rc_legacy_on = _rc_legacy_compat()
+            _rc_dropped = 0
+            _rc_kept_legacy = 0
+            if _rc_intent != "mixed" and hits:
+                _rc_ids = [int(h["id"]) for h in hits]
+                _rc_class_by_chunk: dict[int, str] = {}
+                for _rc_off in range(0, len(_rc_ids), 500):
+                    _rc_batch = _rc_ids[_rc_off:_rc_off + 500]
+                    _rc_ph = ",".join("?" * len(_rc_batch))
+                    try:
+                        for _rc_row in conn.execute(
+                            "SELECT r.id, COALESCE(d.retrieval_class, 'legacy') "
+                            "FROM rag_chunks r "
+                            "LEFT JOIN distilled_points d ON d.id = r.point_id "
+                            "WHERE r.id IN (" + _rc_ph + ")",
+                            _rc_batch,
+                        ).fetchall():
+                            _rc_class_by_chunk[int(_rc_row[0])] = (
+                                str(_rc_row[1] or "legacy")
+                            )
+                    except Exception:
+                        # Column missing on a pre-migration DB: treat every row
+                        # as legacy so flags stay byte-identical. This is the
+                        # additive-schema guarantee.
+                        _rc_class_by_chunk = {}
+                        break
+                _rc_allowed = _retrieval_class_allowlist(_rc_intent)
+                _rc_filtered: list[dict[str, Any]] = []
+                for _h in hits:
+                    _rc_cid = int(_h["id"])
+                    _rc_cls = _rc_class_by_chunk.get(_rc_cid, "legacy")
+                    if _rc_cls == "legacy" and _rc_legacy_on:
+                        _rc_filtered.append(_h)
+                        _rc_kept_legacy += 1
+                        continue
+                    if _rc_cls in _rc_allowed:
+                        _rc_filtered.append(_h)
+                    else:
+                        _rc_dropped += 1
+                hits = _rc_filtered
+            trace["retrieval_class_filter"] = {
+                "applied": True,
+                "intent": _rc_intent,
+                "dropped": _rc_dropped,
+                "kept_legacy": _rc_kept_legacy,
+                "legacy_compat": _rc_legacy_on,
+            }
+            trace["stage_ms"]["retrieval_class_filter"] = round(
+                (time.perf_counter() - _rc_start) * 1000, 3
+            )
+            # CD-P3 containment (2026-08-11): graph-anchored candidate supply,
+            # feature-gated OFF by default. This block runs ONLY when ALL of
+            # the following hold — belt-and-braces so default flags stay
+            # byte-identical to P1a:
+            #   * CODE_MEMORY_FILTER_ENABLED=1 (we are already inside the
+            #     CD-P0-A gate above — this block is unreachable when the
+            #     filter flag is OFF);
+            #   * CODE_MEMORY_GRAPH_SUPPLY=1 (new flag, default 0);
+            #   * _rc_intent is "code" or "documentation" (mixed/conversation
+            #     queries see zero behaviour change).
+            # When the gate passes we batch-join the surviving candidate ids
+            # to distilled_points.anchor_symbol (the same rag_chunks.point_id
+            # join CD-P0-A already uses — NO new schema, NO ToolA call, NO AST
+            # rebuild) and additively boost anchored hits' ranking_score via
+            # the pure clm_lib.graph_supply.apply_graph_supply helper. The
+            # boost is applied BEFORE _finalize_hit_ranking so the existing
+            # ranker sorts on the augmented score. The whole block is wrapped
+            # fail-open: ANY exception leaves `hits` untouched and retrieval
+            # continues as if the feature were OFF.
+            _gs_env = str(
+                os.environ.get("CODE_MEMORY_GRAPH_SUPPLY", "0") or "0"
+            ).strip().lower()
+            if _gs_env in ("1", "true", "on", "yes") and _rc_intent in (
+                "code", "documentation",
+            ):
+                try:
+                    from clm_lib.graph_supply import (
+                        apply_graph_supply as _gs_apply,
+                    )
+                    _gs_start = time.perf_counter()
+                    _gs_ids: list[int] = []
+                    for _h in hits:
+                        try:
+                            _gs_ids.append(int(_h["id"]))
+                        except Exception:
+                            continue
+                    _gs_anchor_by_chunk: dict[int, Any] = {}
+                    for _gs_off in range(0, len(_gs_ids), 500):
+                        _gs_batch = _gs_ids[_gs_off:_gs_off + 500]
+                        if not _gs_batch:
+                            continue
+                        _gs_ph = ",".join("?" * len(_gs_batch))
+                        try:
+                            for _gs_row in conn.execute(
+                                "SELECT r.id, d.anchor_symbol "
+                                "FROM rag_chunks r "
+                                "LEFT JOIN distilled_points d "
+                                "ON d.id = r.point_id "
+                                "WHERE r.id IN (" + _gs_ph + ")",
+                                _gs_batch,
+                            ).fetchall():
+                                _gs_anchor_by_chunk[int(_gs_row[0])] = _gs_row[1]
+                        except Exception:
+                            # anchor_symbol column missing on a pre-CD-P2 DB:
+                            # treat every row as un-anchored (no boost). This
+                            # preserves the additive-schema guarantee and is
+                            # fail-open by construction.
+                            _gs_anchor_by_chunk = {}
+                            break
+                    hits, _gs_stats = _gs_apply(
+                        hits, _gs_anchor_by_chunk, _rc_intent,
+                    )
+                    trace["graph_supply"] = _gs_stats
+                    trace["stage_ms"]["graph_supply"] = round(
+                        (time.perf_counter() - _gs_start) * 1000, 3
+                    )
+                except Exception as _gs_exc:
+                    # Fail-open: never let a graph-supply error break
+                    # retrieval. Record a minimal trace marker so operators
+                    # can see the block was attempted; hits stay untouched.
+                    trace["graph_supply"] = {
+                        "applied": False,
+                        "intent": _rc_intent,
+                        "boosted": 0,
+                        "no_anchor": 0,
+                        "total": len(hits),
+                        "error": (
+                            type(_gs_exc).__name__ + ":" + str(_gs_exc)[:150]
+                        ),
+                    }
+        hits = _finalize_hit_ranking(hits, query, top_k)
+        if "sparse_admission" in trace:
+            trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
+                1 for _h in hits if int(_h["id"]) in _sparse_ids
+            )
+    if "reranker" not in trace:
+        trace["reranker"] = {
+            "applied": False,
+            "source": "skipped",
+            "reason": "empty_hits",
+        }
+    return hits
+
+def _semantic_hits(
+    conn: Any,
+    query: str,
+    top_k: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Return semantic hits with an intact raw -> point -> RAG live chain."""
+    try:
+        from clm_lib.embed import semantic_search as _sem_search
+
+        sem_raw = _sem_search(conn, query, top_k)
+        if not sem_raw:
+            return [], None
+        sem_ids = list(dict.fromkeys(int(row["chunk_id"]) for row in sem_raw))
+        enriched: dict[int, Any] = {}
+        for offset in range(0, len(sem_ids), 500):
+            batch = sem_ids[offset:offset + 500]
+            placeholders = ",".join("?" * len(batch))
+            for row in conn.execute(
+                "SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic, "
+                "r.chunk_text, r.source_path, r.source_line_start, rt.created_at AS rt_created_at, "
+                "COALESCE(v.mood, 'neutral') AS mood, "
+                "COALESCE(v.priority, 1) AS priority "
+                "FROM rag_chunks r "
+                "JOIN distilled_points dp ON dp.id = r.point_id "
+                "JOIN raw_turns rt ON rt.id = r.raw_turn_id "
+                "LEFT JOIN vector_chunks v ON v.chunk_id = r.id AND " + _live_deleted_at("v") + " "
+                "WHERE r.id IN (" + placeholders + ") "
+                "AND " + _live_deleted_at("r") + " AND " + _live_deleted_at("dp") + " AND " + _live_deleted_at("rt"),
+                batch,
+            ).fetchall():
+                enriched[int(row["id"])] = row
+        hits: list[dict[str, Any]] = []
+        for sem_row in sem_raw:
+            chunk_id = int(sem_row["chunk_id"])
+            row = enriched.get(chunk_id)
+            if row is None:
+                continue
+            hits.append({
+                "id": chunk_id,
+                "raw_turn_id": int(row["raw_turn_id"]),
+                "score": float(sem_row["score"]),
+                "source": "semantic",
+                "writer": row["writer"],
+                "project": row["project"],
+                "subject": row["subject"],
+                "subtopic": clean_space(row["subtopic"])[:180],
+                "snippet": clean_space(row["chunk_text"])[:700],
+                "source_ref": f"{row['source_path']}:{row['source_line_start']}",
+                "source_path": row["source_path"],
+                "source_line_start": row["source_line_start"],
+                "mood": row["mood"],
+                "created_at": row["rt_created_at"],
+                "priority": int(row["priority"] or 1),
+            })
+        return hits, None
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+
+
+# CD-P0-A containment (2026-08-11): query-intent detection for the feature-
+# gated retrieval_class filter. Lexical only, fail-open to "mixed" so a query
+# that matches no signal is never filtered. All keywords are lowercase ASCII
+# plus a small Vietnamese subset; the regex is anchored on word boundaries so
+# substrings ("codebase" inside "encoded") do not trigger.
+_QUERY_INTENT_CODE_RE = re.compile(
+    r"\b(def|class|import|function|method|traceback|stack\s*trace|exception|"
+    r"bug|fix|refactor|regex|sql|select\s+\w+\s+from|insert\s+into|update\s+\w+\s+set|"
+    r"delete\s+from|create\s+table|typescript|javascript|python|java|golang|rust|"
+    r"c\+\+|csharp|\.py\b|\.js\b|\.ts\b|\.java\b|\.go\b|\.rs\b|"
+    r"lỗi\s*code|sửa\s*code|hàm|lớp|biến|stacktrace)\b",
+    re.I,
+)
+_QUERY_INTENT_DOC_RE = re.compile(
+    r"\b(doc|docs|documentation|readme|brief|plan|spec|design\s*doc|adr|"
+    r"tài\s*liệu|kế\s*hoạch|đặc\s*tả)\b",
+    re.I,
+)
+
+# Vision query-time (2026-08-18): cap images per /ask turn. Each image costs a
+# full CLIP encode plus ~1k prompt tokens on :8088, so an unbounded list would
+# let one request monopolise the single-slot llama-server.
+_ASK_MAX_IMAGES = 4
+
+
+def _detect_query_intent(query: str) -> str:
+    """Return one of 'code' | 'documentation' | 'mixed'.
+
+    NOTE: this function NEVER returns 'conversation'. The 'conversation'
+    label exists only as an allowlist policy input consumed by
+    _retrieval_class_allowlist when an upstream caller passes it explicitly.
+    No conversational detector is currently wired here; a future explicit
+    conversational signal (dedicated regex) MAY re-introduce 'conversation'
+    as an opt-in intent — it must NOT be the default for an unmatched query.
+
+    Priority among the returned labels: code > documentation > mixed. A
+    query that hits BOTH code and doc signals is treated as 'mixed' (no
+    filter) — choosing one would silently drop the other class.
+
+    Fail-open semantics (B-01 fix, 2026-08-11): empty / whitespace-only
+    queries return 'mixed', and an unmatched non-empty query ALSO returns
+    'mixed'. Returning 'conversation' as the unmatched default contradicted
+    the fail-open contract: it applied the restrictive conversation
+    allowlist {"conversation","documentation","mixed"} and silently dropped
+    'code'-class rows for ordinary ambiguous queries — exactly the recall-
+    loss the fail-open design was meant to prevent. Failing open to 'mixed'
+    disables filtering so the flag is a strict no-op for ambiguous queries."""
+    q = (query or "").strip()
+    if not q:
+        return "mixed"
+    has_code = bool(_QUERY_INTENT_CODE_RE.search(q))
+    has_doc = bool(_QUERY_INTENT_DOC_RE.search(q))
+    if has_code and has_doc:
+        return "mixed"
+    if has_code:
+        return "code"
+    if has_doc:
+        return "documentation"
+    # Fail-open default: an unmatched non-empty query is NOT conversational
+    # by default. Returning "mixed" disables filtering so the flag is a
+    # strict no-op for ambiguous queries — the safe, recall-preserving
+    # containment posture.
+    return "mixed"
+
+
+def _retrieval_class_allowlist(intent: str) -> frozenset[str]:
+    """Map a query intent to the set of retrieval_class values admitted.
+
+    'legacy' is intentionally NOT in any of these sets — legacy admission is
+    governed separately by CODE_MEMORY_LEGACY_COMPAT so the policy can be
+    toggled without editing the allowlists. 'mixed' intent returns all non-
+    legacy classes (i.e. no effective filter)."""
+    if intent == "code":
+        return frozenset({"code", "mixed", "documentation"})
+    if intent == "documentation":
+        return frozenset({"documentation", "mixed"})
+    if intent == "conversation":
+        return frozenset({"conversation", "documentation", "mixed"})
+    # "mixed" or unknown intent — admit every taxonomy class (legacy still
+    # handled separately by the legacy-compat flag).
+    return frozenset({"conversation", "code", "documentation", "mixed"})
+
+
+def _literal_anchors(query: str) -> tuple[list[str], list[str]]:
+    """Extract exact phrases and identifier-like anchors for a small rank boost."""
+    phrases = [
+        clean_space(value).casefold()
+        for value in re.findall(r'"([^"]{2,})"', query or "")
+        if clean_space(value)
+    ]
+    tokens = re.findall(r"[\w./:+@#%\\-]+", query or "", flags=re.UNICODE)
+    identifiers: list[str] = []
+    for token in tokens:
+        has_signal = (
+            any(ch.isdigit() for ch in token)
+            or any(ch in "./:+@#%\\-" for ch in token)
+            or (any(ch.islower() for ch in token) and any(ch.isupper() for ch in token))
+        )
+        key = token.casefold()
+        if has_signal and len(key) >= 2 and key not in identifiers:
+            identifiers.append(key)
+    return phrases[:4], identifiers[:12]
+
+
+def _finalize_hit_ranking(
+    hits: list[dict[str, Any]],
+    query: str,
+    top_k: int,
+    *,
+    max_per_raw_turn: int = 2,
+) -> list[dict[str, Any]]:
+    """Apply literal boosts and keep one raw turn from flooding the answer."""
+    phrases, identifiers = _literal_anchors(query)
+    try:
+        _rec_max = float(os.environ.get("CLM_RECENCY_BOOST", "0.02") or 0.02)
+    except (TypeError, ValueError):
+        _rec_max = 0.02
+    try:
+        _hl = float(os.environ.get("CLM_RECENCY_HALFLIFE_DAYS", "30") or 30)
+    except (TypeError, ValueError):
+        _hl = 30.0
+    _hl = _hl if _hl > 0 else 30.0
+    from datetime import datetime as _rdt
+
+    def _priority_of(hit: dict[str, Any]) -> int:
+        try:
+            return int(hit.get("priority") or 1)
+        except (TypeError, ValueError):
+            return 1
+
+    for hit in hits:
+        haystack = " ".join(
+            str(hit.get(key) or "")
+            for key in ("subject", "subtopic", "snippet", "project", "source_ref")
+        ).casefold()
+        phrase_hits = [phrase for phrase in phrases if phrase in haystack]
+        identifier_hits = [identifier for identifier in identifiers if identifier in haystack]
+        rerank_rank = int(hit.get("rerank_rank") or 0)
+        rank_score = float(hit.get("rrf_score") or 0.0)
+        online_rerank = hit.get("online_rerank_score")
+        if online_rerank is not None:
+            # Local Qwen3 reranker is the dominant relevance signal when present
+            # (0..1); RRF order and literal boosts act as tie-breakers below.
+            rank_score += float(online_rerank)
+        rank_score += 0.018 * len(phrase_hits)
+        rank_score += 0.006 * len(identifier_hits)
+        if rerank_rank > 0:
+            rank_score += 0.015 / rerank_rank
+        # Recency boost (2026-08-18, Anh): when several memories are similarly
+        # relevant, newer knowledge should surface first — the store has no
+        # supersede-by-recency at cleanup, so a stale fact otherwise outranks the
+        # current one forever. Exponential decay by age (half-life ~30d), capped
+        # at +0.02 (~one literal-phrase hit) so it breaks ties without overriding
+        # a genuinely more relevant older memory. Tunable via CLM_RECENCY_BOOST
+        # (max, default 0.02) and CLM_RECENCY_HALFLIFE_DAYS (default 30); set the
+        # max to 0 to disable.
+        if _rec_max > 0:
+            _ca = hit.get("created_at")
+            if _ca:
+                try:
+                    _age_days = max(0.0, (time.time() - _rdt.fromisoformat(str(_ca)).timestamp()) / 86400.0)
+                    rank_score += _rec_max * (0.5 ** (_age_days / _hl))
+                except (ValueError, OverflowError, OSError, TypeError):
+                    pass
+        hit["literal_phrase_matches"] = phrase_hits
+        hit["identifier_matches"] = identifier_hits
+        hit["ranking_score"] = round(rank_score, 6)
+    hits.sort(
+        key=lambda hit: (
+            float(hit.get("ranking_score") or 0.0),
+            float(hit.get("rrf_score") or 0.0),
+            _priority_of(hit),
+        ),
+        reverse=True,
+    )
+    # Result cleanliness (2026-08-14): collapse near-duplicate / duplicate-value
+    # hits and drop meaningless (too-short) ones so the returned list is clean.
+    # The corpus carries many near-identical chunks (high-overlap distilled points
+    # from repeated council/session turns); without this, top_k fills with echoes
+    # of the same content. Hits are already sorted by ranking_score above, so we
+    # keep the HIGHEST-ranked member of each duplicate group and let the freed
+    # slots surface genuinely distinct results. Env-gated CLM_RESULT_DEDUP
+    # (default ON); fully fail-open (any error on a hit => it is kept, never
+    # dropped by a dedup bug).
+    try:
+        _dedup_on = str(os.environ.get("CLM_RESULT_DEDUP", "1") or "1").strip().lower() \
+            not in ("0", "false", "off", "no")
+    except Exception:
+        _dedup_on = True
+
+    def _has_provenance(hit: dict[str, Any]) -> bool:
+        """A short hit is still valid when it can be traced back to real memory."""
+        for _k in ("point_id", "anchor_symbol", "source_ref", "raw_turn_id"):
+            _v = hit.get(_k)
+            if _v not in (None, "", 0, "0"):
+                return True
+        return False
+
+    _DEDUP_JACCARD = 0.85
+    selected: list[dict[str, Any]] = []
+    raw_counts: dict[int, int] = {}
+    _seen_points: set[int] = set()
+    _kept_toksets: list[frozenset] = []
+    for hit in hits:
+        raw_id = int(hit.get("raw_turn_id") or 0)
+        if raw_id and raw_counts.get(raw_id, 0) >= max_per_raw_turn:
+            continue
+        _pid = 0
+        _toks = None
+        if _dedup_on:
+            try:
+                _sig = " ".join(
+                    str(hit.get(_k) or "")
+                    for _k in ("subtopic", "snippet", "subject")
+                ).casefold()
+                _sig = re.sub(r"\s+", " ", _sig).strip()
+                if not _sig and not _has_provenance(hit):
+                    # Empty, untraceable placeholders are noise. A non-empty hit
+                    # must never be dropped solely because it is shorter than an
+                    # arbitrary character threshold (for example "foo()" or "x").
+                    continue
+                _pid = int(hit.get("point_id") or 0)
+                if _pid and _pid in _seen_points:
+                    continue  # duplicate value: same distilled point already kept
+                _toks = frozenset(re.findall(r"\w+", _sig))
+                if _toks and any(
+                    (len(_toks & _kt) / len(_toks | _kt)) >= _DEDUP_JACCARD
+                    for _kt in _kept_toksets
+                ):
+                    continue  # near-duplicate text of an already-selected hit
+            except Exception:
+                _pid = 0
+                _toks = None
+        selected.append(hit)
+        if raw_id:
+            raw_counts[raw_id] = raw_counts.get(raw_id, 0) + 1
+        if _dedup_on:
+            if _pid:
+                _seen_points.add(_pid)
+            if _toks:
+                _kept_toksets.append(_toks)
+        if len(selected) >= top_k:
+            break
+    return selected
+
+
+def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
+    """Read-only integrity, zone, coverage, and review diagnostics."""
+    _bind_api_globals()
+    import sqlite3 as _sq
+
+    sample_limit = 20
+    want_integrity = False
+    if isinstance(body, dict):
+        try:
+            sample_limit = max(0, min(100, int(body.get("samples", 20))))
+        except (TypeError, ValueError):
+            sample_limit = 20
+        want_integrity = bool(body.get("integrity_check"))
+    conn = connect_readonly()
+    try:
+        conn.row_factory = _sq.Row
+        conn.execute("PRAGMA query_only=ON")
+
+        def columns(table: str) -> set[str]:
+            return {str(row[1]) for row in conn.execute("PRAGMA table_info(%s)" % table)}
+
+        def table_exists(table: str) -> bool:
+            return conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?", (table,)
+            ).fetchone() is not None
+
+        def live_where(table: str, alias: str = "") -> str:
+            prefix = (alias + ".") if alias else ""
+            return "COALESCE(%sdeleted_at,'')=''" % prefix if "deleted_at" in columns(table) else "1=1"
+
+        required = ("raw_turns", "distilled_points", "rag_chunks", "vector_chunks")
+        missing_tables = [table for table in required if not table_exists(table)]
+        if missing_tables:
+            return {
+                "ok": False, "result": "maintenance_diagnostics", "status": "degraded",
+                "read_only": True, "query_only": True,
+                "schema_issues": ["required table missing: %s" % table for table in missing_tables],
+            }
+
+        counts = {
+            table: int(conn.execute(
+                "SELECT COUNT(*) FROM %s WHERE %s" % (table, live_where(table))
+            ).fetchone()[0])
+            for table in required
+        }
+        raw_cols = columns("raw_turns")
+        zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'unknown_source')" if "zone" in raw_cols else "'unknown_source'"
+        zone_rows = [dict(row) for row in conn.execute(
+            "SELECT %s AS zone, COUNT(*) AS raw_turns FROM raw_turns rt WHERE %s GROUP BY 1 ORDER BY 1"
+            % (zone_expr, live_where("raw_turns", "rt"))
+        )]
+        source_expr = "COALESCE(NULLIF(TRIM(rt.writer),''),'unknown_source')" if "writer" in raw_cols else "'unknown_source'"
+        sources = [dict(row) for row in conn.execute(
+            "SELECT %s AS source, COUNT(*) AS raw_turns FROM raw_turns rt WHERE %s GROUP BY 1 ORDER BY raw_turns DESC"
+            % (source_expr, live_where("raw_turns", "rt"))
+        )]
+
+        dp_cols = columns("distilled_points")
+        eligible_predicates = [live_where("distilled_points", "dp")]
+        if "vector_eligible" in dp_cols:
+            eligible_predicates.append("COALESCE(dp.vector_eligible,1)=1")
+        eligible_where = " AND ".join(eligible_predicates)
+        eligible = int(conn.execute(
+            "SELECT COUNT(*) FROM distilled_points dp WHERE " + eligible_where
+        ).fetchone()[0])
+        with_rag = int(conn.execute(
+            "SELECT COUNT(DISTINCT dp.id) FROM distilled_points dp JOIN rag_chunks rc ON rc.point_id=dp.id "
+            "WHERE %s AND %s" % (eligible_where, live_where("rag_chunks", "rc"))
+        ).fetchone()[0])
+        rag_live = counts["rag_chunks"]
+        # rag_to_vector measures the PRIMARY semantic retrieval store (bge-m3,
+        # vector_chunks_semantic) that backs semantic search and covers ~all live chunks.
+        # The legacy `vector_chunks` (v1) and the hybrid `vector_chunks_v2` index only a
+        # narrow subset, so reading them here reported a false ~8% coverage while retrieval
+        # was actually ~99% healthy.
+        vtable = "vector_chunks_semantic" if table_exists("vector_chunks_semantic") else "vector_chunks"
+        vector_cols = columns(vtable)
+        vector_chunk_key = "chunk_id" if "chunk_id" in vector_cols else (
+            "rag_chunk_id" if "rag_chunk_id" in vector_cols else None
+        )
+        if vector_chunk_key:
+            with_vector = int(conn.execute(
+                "SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN %s vc ON vc.%s=rc.id "
+                "WHERE %s AND %s" % (vtable, vector_chunk_key, live_where("rag_chunks", "rc"),
+                                      live_where(vtable, "vc"))
+            ).fetchone()[0])
+        else:
+            with_vector = 0
+        raw_with_distilled = int(conn.execute(
+            "SELECT COUNT(DISTINCT rt.id) FROM raw_turns rt JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
+            "WHERE %s AND %s" % (live_where("raw_turns", "rt"), live_where("distilled_points", "dp"))
+        ).fetchone()[0])
+
+        def metric(numerator: int, denominator: int, threshold: float) -> dict[str, Any]:
+            ratio = (numerator / denominator) if denominator else None
+            return {
+                "numerator": numerator, "denominator": denominator, "ratio": ratio,
+                "threshold": threshold,
+                "status": "unknown" if ratio is None else ("healthy" if ratio >= threshold else "degraded"),
+            }
+
+        thresholds = {"raw_to_distilled": 0.90, "distilled_to_rag": 0.90, "rag_to_vector": 0.90}
+        if isinstance(body, dict) and isinstance(body.get("thresholds"), dict):
+            for key in thresholds:
+                try:
+                    thresholds[key] = max(0.0, min(1.0, float(body["thresholds"].get(key, thresholds[key]))))
+                except (TypeError, ValueError):
+                    pass
+        coverage = {
+            "raw_to_distilled": metric(raw_with_distilled, counts["raw_turns"], thresholds["raw_to_distilled"]),
+            "distilled_to_rag": metric(with_rag, eligible, thresholds["distilled_to_rag"]),
+            "rag_to_vector": metric(with_vector, rag_live, thresholds["rag_to_vector"]),
+        }
+
+        orphan_rag = int(conn.execute(
+            "SELECT COUNT(*) FROM rag_chunks rc LEFT JOIN distilled_points dp "
+            "ON dp.id=rc.point_id AND %s WHERE %s AND dp.id IS NULL" % (
+                live_where("distilled_points", "dp"), live_where("rag_chunks", "rc"))
+        ).fetchone()[0])
+        orphan_distilled = int(conn.execute(
+            "SELECT COUNT(*) FROM distilled_points dp LEFT JOIN raw_turns rt "
+            "ON rt.id=dp.raw_turn_id AND %s WHERE %s AND rt.id IS NULL" % (
+                live_where("raw_turns", "rt"), live_where("distilled_points", "dp"))
+        ).fetchone()[0])
+        unknown_source = sum(int(row["raw_turns"]) for row in zone_rows if row["zone"] == "unknown_source")
+        zone_index_orphans = 0
+        if table_exists("zone_index"):
+            zone_index_orphans = int(conn.execute(
+                "SELECT COUNT(*) FROM zone_index zi LEFT JOIN raw_turns rt ON rt.id=zi.raw_turn_id WHERE rt.id IS NULL"
+            ).fetchone()[0])
+
+        integrity_rows = ["skipped"]
+        if want_integrity:
+            integrity_rows = [str(row[0]) for row in conn.execute("PRAGMA integrity_check")]
+        fk_count = 0
+        fk_rows = []
+        for row in conn.execute("PRAGMA foreign_key_check"):
+            fk_count += 1
+            if len(fk_rows) < sample_limit:
+                fk_rows.append(dict(row))
+        review_counts = {}
+        accepted = 0
+        if table_exists("review_queue"):
+            review_counts = {str(row[0]): int(row[1]) for row in conn.execute(
+                "SELECT status,COUNT(*) FROM review_queue GROUP BY status"
+            )}
+            accepted = review_counts.get("applied", 0)
+        schema_issues = [] if vector_chunk_key else ["vector_chunks has no chunk reference column"]
+        failure_reasons = []
+        if want_integrity and integrity_rows != ["ok"]:
+            failure_reasons.append("integrity_check_failed")
+        if fk_count > 0:
+            failure_reasons.append("foreign_key_violations=%d" % fk_count)
+        if orphan_rag > 0:
+            failure_reasons.append("orphan_rag_chunks=%d" % orphan_rag)
+        if orphan_distilled > 0:
+            failure_reasons.append("orphan_distilled_points=%d" % orphan_distilled)
+        if zone_index_orphans > 0:
+            failure_reasons.append("orphan_zone_index=%d" % zone_index_orphans)
+        failures = bool(failure_reasons)
+        degraded_coverage = any(item["status"] == "degraded" for item in coverage.values())
+        empty_db = all(int(counts.get(table, 0) or 0) == 0 for table in required)
+        if failures:
+            status = "failed"
+        elif degraded_coverage or unknown_source or schema_issues:
+            status = "degraded"
+        elif empty_db:
+            status = "empty"
+        else:
+            status = "healthy"
+        return {
+            "ok": not failures, "result": "maintenance_diagnostics", "status": status,
+            "failures": failure_reasons,
+            "read_only": True, "query_only": bool(conn.execute("PRAGMA query_only").fetchone()[0]),
+            "counts": counts, "zones": zone_rows, "source_breakdown": sources,
+            "coverage": coverage,
+            "review": {"counts": review_counts, "accepted_only": {"status": "applied", "count": accepted}},
+            "integrity_check": integrity_rows,
+            "foreign_key_violations": {"count": fk_count, "sample": fk_rows},
+            "orphans": {"rag_chunks": orphan_rag, "distilled_points": orphan_distilled,
+                        "zone_index": zone_index_orphans},
+            "contamination": {"unknown_source": unknown_source,
+                              "orphan_total": orphan_rag + orphan_distilled + zone_index_orphans},
+            "schema_issues": schema_issues,
+        }
+    except Exception as exc:
+        return {
+            "ok": False, "result": "maintenance_diagnostics", "status": "failed",
+            "error_name": type(exc).__name__, "error": str(exc), "read_only": True,
+        }
+    finally:
+        conn.close()
+
+
+def semantic_capability() -> dict[str, Any]:
+    """Report whether the semantic vector channel can actually run.
+
+    FixQ-2608 (ISSUE-01): the semantic branch depends on numpy inside the very
+    interpreter that serves :8082. When numpy is missing the branch raises and
+    contributes zero candidates, yet /health still answered "healthy" — so a
+    whole retrieval channel could be dead while every probe stayed green.
+    """
+    try:
+        import clm_semantic_embed as _cse
+    except Exception as exc:
+        return {"semantic_ready": False,
+                "last_semantic_error": f"{type(exc).__name__}: {exc}"}
+    try:
+        _cse._require_numpy()
+    except Exception as exc:
+        return {"semantic_ready": False,
+                "last_semantic_error": f"{type(exc).__name__}: {exc}"}
+    return {"semantic_ready": True, "last_semantic_error": None}
+
+
+def handle_health() -> dict[str, Any]:
+    _bind_api_globals()
+    ok = DB_PATH.exists()
+    error = None
+    if ok:
+        try:
+            with closing(connect_readonly()) as conn:
+                conn.execute("SELECT 1").fetchone()
+        except Exception as exc:
+            ok = False
+            error = f"{type(exc).__name__}: {exc}"
+    log_event_failures, last_log_event_error = get_log_event_status()
+    _sem = semantic_capability()
+    if ok and not _sem["semantic_ready"]:
+        status = "degraded"
+    elif ok:
+        status = "healthy"
+    else:
+        status = "unavailable"
+    result = {
+        "ok": ok,
+        "status": status,
+        "service": "clm-librarian-api",
+        "port": DEFAULT_PORT,
+        "db": str(DB_PATH),
+        "source_path": str(Path(__file__).resolve()),
+        "source_sha256": source_sha256(),
+        "runtime_source_sha256": RUNTIME_SOURCE_SHA256,
+        "features": {"schema_hint_fast_path": True, "zone_diagnostics": True},
+        "semantic_ready": _sem["semantic_ready"],
+        "last_semantic_error": _sem["last_semantic_error"],
+        "log_event_failures": log_event_failures,
+        "last_log_event_error": last_log_event_error,
+        "generation": str(globals().get("SERVER_GENERATION") or os.getpid()),
+    }
+    if error:
+        result["error"] = error
+    return result
+
+
+def handle_help() -> dict[str, Any]:
+    _bind_api_globals()
+    return {
+        "ok": True,
+        "service": "clm-librarian-api",
+        "endpoints": {
+            "POST /pre_search": {
+                "required_any": ["planned_action", "action", "prompt", "prompt_or_intent", "q", "query"],
+                "returns": ["result", "reason", "suggested_query", "memory_ids", "hints", "hits", "auto_queried", "chunks_checked", "gatekeeper", "hit_gate", "negation_gate", "elapsed_ms"],
+                "result_values": ["no", "hint", "weak_hit", "negation_review", "error"],
+                "search_tips": 'Wrap a meaningful 2+ char term in double quotes (e.g. "CA") to force exact lexical matching/scoring; 1-char quoted terms are still ignored.',
+            },
+            "POST /query": {
+                "required_any": ["q", "query", "prompt", "prompt_or_intent"],
+                "returns": ["result", "query", "memory_ids", "hints", "hits", "hit_gate", "negation_gate", "elapsed_ms"],
+                "result_values": ["no", "hit", "weak_hit", "negation_review", "error"],
+                "search_tips": 'Wrap a meaningful 2+ char term in double quotes (e.g. "CA") to force exact lexical matching/scoring; 1-char quoted terms are still ignored.',
+            },
+            "POST /machine_cluster_report": {
+                **machine_cluster_report_help_contract(),
+            },
+            "POST /librarian_adjudication": {
+                **librarian_adjudication_help_contract(),
+            },
+            "POST /candidate_queue_preview": {
+                **candidate_queue_preview_help_contract(),
+            },
+            "POST /filter_preview": {
+                "selector_any": ["query", "q", "raw_turn_id", "raw_turn_ids", "id", "chunk_ids"],
+                "read_only": True,
+                "returns": ["result", "counts", "total", "targets", "samples", "filter_fields", "hint"],
+            },
+            "POST /filter_delete": {
+                "selector_any": ["query", "q", "raw_turn_ids", "chunk_ids"],
+                "optional": ["actor", "reason"],
+                "effect": "soft-delete only (reversible)",
+                "returns": ["result", "event_id", "affected", "counts"],
+            },
+            "POST /filter_undo": {
+                "required": ["event_id"],
+                "returns": ["result", "restored", "total"],
+            },
+            "POST /filter_purge": {
+                "required": ["confirm=PURGE"],
+                "effect": "physically delete soft-deleted rows + rebuild FTS + WAL checkpoint",
+                "returns": ["result", "purged", "purge_detail", "total", "fts_rebuilt", "wal_checkpoint"],
+            },
+        },
+        "hit_gate": {
+            "weak_hit_score_threshold": WEAK_HIT_SCORE_THRESHOLD,
+            "vector_score_min": VECTOR_SCORE_MIN,
+            "schema_hint_base_score": SCHEMA_HINT_BASE_SCORE,
+            "schema_hint_term_bonus": SCHEMA_HINT_TERM_BONUS,
+            "schema_hint_tools_bonus": SCHEMA_HINT_TOOLS_BONUS,
+            "schema_hint_payload_bonus": SCHEMA_HINT_PAYLOAD_BONUS,
+            "rule": "top_score below threshold => weak_hit (not accepted)",
+        },
+        "default_top_k": DEFAULT_TOP_K,
+        "max_query_chars": MAX_QUERY_CHARS,
+        "max_body_bytes": MAX_BODY_BYTES,
+    }
+def handle_filter_preview(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    _lim = body.get("limit")
+    if _lim is None:
+        _lim = body.get("top_k")
+    limit = clamp_int(_lim, 10, 1, 50)
+    try:
+        with closing(connect_readonly()) as conn:
+            targets, raw_ids, query = resolve_filter_targets(conn, body)
+            counts = {t: len(v) for t, v in targets.items()}
+            samples = _preview_samples(conn, targets, limit)
+        total = sum(counts.values())
+        log_event({"kind": "filter_preview", "agent_id": norm_agent(body.get("agent_id")), "total": total, "counts": counts})
+        return {
+            "ok": True,
+            "result": "match" if total else "no_match",
+            "query": query,
+            "raw_turn_ids": raw_ids,
+            "counts": counts,
+            "total": total,
+            "targets": targets,
+            "samples": samples,
+            "read_only": True,
+            "filter_fields": filter_preview_field_hint(),
+            "hint": filter_preview_no_match_hint() if not total else None,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    except Exception as exc:
+        log_event({"kind": "filter_preview_error", "error": str(exc)})
+        return {"ok": False, "result": "error", "error": str(exc)}
+
+def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
+    """Q-3/Q-7 (2026-07-12): format=ca — agent-compact reply contract. Each hit
+    shrinks to 6 fields (id, score, zone, snippet, source, ts) and the gate/graph
+    wrapper is dropped. Errors and debug=true keep the full response. Default
+    (no format param) stays byte-identical for the UI and old callers."""
+    if str(body.get("format") or body.get("fmt") or "").strip().lower() != "ca":
+        return response
+    if bool(body.get("debug")) or not response.get("ok") or response.get("result") == "error":
+        return response
+    compact = []
+    for h in (response.get("hits") or []):
+        sc = h.get("snippet_clean") if isinstance(h.get("snippet_clean"), dict) else {}
+        # P0 surface (2026-07-14): CA primary text = dialog point, not path wrapper.
+        primary = (
+            h.get("primary_text")
+            or sc.get("point")
+            or sc.get("evidence")
+            or clean_space(h.get("snippet"))[:500]
+        )
+        compact.append({
+            "id": h.get("id"),
+            "score": h.get("score"),
+            "zone": h.get("zone"),
+            "snippet": primary,
+            "source": h.get("source_friendly") or h.get("source"),
+            "writer": h.get("writer"),
+            "ts": h.get("created_at"),
+        })
+    slim: dict[str, Any] = {"ok": response.get("ok"), "result": response.get("result"), "hits": compact}
+    for key in ("reason", "suggested_query", "query", "elapsed_ms"):
+        if key in response:
+            slim[key] = response[key]
+    return slim
+
+def _parse_search_scope(body: dict[str, Any], max_top_k: int):
+    """Shared top_k/limit + zone parse. Keep both public handlers."""
+    _tk = body.get("top_k")
+    if _tk is None:
+        _tk = body.get("limit")
+    top_k = clamp_int(_tk, DEFAULT_TOP_K, 1, max_top_k)
+    zones = requested_zones(body)
+    subzones = requested_subzones(body, zones)
+    return top_k, zones, subzones
+def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
+    # Retrieval-only. No LLM / enable_thinking / max_tokens. Interactive class
+    # (admission + InteractiveHold) matches Ask; if a future hop generates,
+    # reuse the Ask reasoning contract (T1-T6) instead of adding flags here.
+    _bind_api_globals()
+    start = time.perf_counter()
+    # limit=0 fix (2026-07-12 stress-test): see handle_query — accept `limit` alias,
+    try:
+        top_k, zones, subzones = _parse_search_scope(body, 32)
+    except InvalidSubzone as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": "InvalidSubzone",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    raw_query = clean_space(body.get("prompt") or body.get("prompt_or_intent") or body.get("q") or body.get("query") or body.get("planned_action") or body.get("action") or "")
+    needed, query, reason, chunks, gatekeeper = should_pre_search(body)
+    raw_neg_gate = negation_gate(raw_query, [])
+    if raw_neg_gate["flagged"] and not needed:
+        response = {
+            "ok": True,
+            "result": "negation_review",
+            "reason": raw_neg_gate["reason_code"],
+            "suggested_query": "",
+            "memory_ids": [],
+            "auto_queried": False,
+            "hits": [],
+            "hit_gate": evaluate_hit_gate([]),
+            "negation_gate": raw_neg_gate,
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "negation_gate", "endpoint": "pre_search", "agent_id": body.get("agent_id"), "hits": 0, "top_hit_id": None})
+        return _apply_ca_format(body, response)
+    if not needed:
+        response = {
+            "ok": True,
+            "result": "no",
+            "reason": reason,
+            "suggested_query": "",
+            "memory_ids": [],
+            "auto_queried": False,
+            "hits": [],
+            "hit_gate": evaluate_hit_gate([]),
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "pre_search", "result": "no", "reason": reason, "agent_id": body.get("agent_id"), "hits": 0, "gatekeeper": gatekeeper})
+        return _apply_ca_format(body, response)
+    try:
+        retrieval_trace: dict[str, Any] = {
+            "candidate_k": 0,
+            "final_top_k": top_k,
+            "channels": {},
+            "stage_ms": {},
+            "semantic_errors": [],
+            "deadline_events": [],
+        }
+        with closing(connect_readonly()) as conn:
+            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            retrieval_trace["candidate_k"] = candidate_k
+            if query_is_latest_responses(query):
+                retrieval_trace["mode"] = "latest_responses"
+                hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+            elif body.get("fts_only") and callable(globals().get("fts_query")):
+                # Cheap fallback: 4s cap so FTS cannot add a second hybrid wall.
+                retrieval_trace["mode"] = "fts_only"
+                _fts_budget_ms = 4000
+                retrieval_trace["query_budget_ms"] = _fts_budget_ms
+                _t_fts = time.perf_counter()
+                hits, _fts_deadline = run_channel_bounded(
+                    conn, _fts_budget_ms / 1000.0, "fts_only",
+                    fts_query, conn, query, candidate_k,
+                    events=retrieval_trace["deadline_events"],
+                )
+                if not isinstance(hits, list):
+                    hits = []
+                if _fts_deadline:
+                    retrieval_trace["fts_deadline"] = _fts_deadline
+                if (zones or subzones) and hits:
+                    hits = filter_hits_by_zone(conn, hits, zones, subzones)
+                if hits:
+                    hits = hits[:top_k]
+                retrieval_trace.setdefault("stage_ms", {})["fts_only"] = round(
+                    (time.perf_counter() - _t_fts) * 1000, 3)
+            else:
+                hits = _hybrid_retrieve(
+                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
+                )
+            # Q-4 (2026-07-12): pre_search hits carry the same enrichment
+            # contract as /query (snippet_clean, source_friendly, zone, ts).
+            try:
+                hits = enrich_query_hits(conn, query, hits)
+            except Exception:
+                pass
+        _schedule_retrieval_feedback(hits, query)
+        graph_meta = graph_presearch(raw_query or query, top_k)
+        hit_gate = evaluate_hit_gate(hits)
+        neg_gate = negation_gate(raw_query or query, hits)
+        accepted = hit_gate["accepted"] and not neg_gate["flagged"]
+        result = "hint" if accepted else ("negation_review" if neg_gate["flagged"] else ("weak_hit" if hits else "no"))
+        if neg_gate["flagged"]:
+            log_event({"kind": "negation_gate", "endpoint": "pre_search", "agent_id": body.get("agent_id"), "hits": len(hits), "top_hit_id": neg_gate.get("top_hit_id")})
+        response = {
+            "ok": True,
+            "result": result,
+            "reason": "memory_candidates_found" if accepted else (neg_gate["reason_code"] if neg_gate["flagged"] else hit_gate["reason_code"]),
+            "suggested_query": query[:MAX_QUERY_CHARS] if accepted else "",
+            "memory_ids": [hit["id"] for hit in hits],
+            "auto_queried": bool(accepted),
+            "hits": hits,
+            "hit_gate": hit_gate,
+            "negation_gate": neg_gate,
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+            "graph_status": graph_meta["graph_status"],
+            "graph_used": graph_meta["graph_used"],
+            "graph_degraded_reason": graph_meta["graph_degraded_reason"],
+            "graph_hits": graph_meta["graph_hits"],
+            "retrieval_trace": retrieval_trace,
+            "hints": [_hint_of(hit) for hit in hits],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "pre_search", "result": result, "agent_id": body.get("agent_id"), "hits": len(hits), "gatekeeper": gatekeeper})
+        return _apply_ca_format(body, response)
+    except Exception as exc:
+        log_event(exception_event(
+            "pre_search_error",
+            exc,
+            agent_id=body.get("agent_id"),
+            top_k=top_k,
+            chunks_checked=len(chunks),
+            query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else "",
+        ))
+        locked = _retrieve_lock_fail_open(exc, start=start, extra={
+            "suggested_query": "",
+            "auto_queried": False,
+            "chunks_checked": len(chunks),
+            "gatekeeper": gatekeeper,
+        })
+        if locked is not None:
+            return _apply_ca_format(body, locked)
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": type(exc).__name__,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_query(body: dict[str, Any]) -> dict[str, Any]:
+    # Retrieval-only. No LLM / enable_thinking / max_tokens. Interactive class
+    # (admission + InteractiveHold) matches Ask; if a future hop generates,
+    # reuse the Ask reasoning contract (T1-T6) instead of adding flags here.
+    _bind_api_globals()
+    start = time.perf_counter()
+    query = require_text(body, ("q", "query", "prompt", "prompt_or_intent"))
+    # limit=0 fix (2026-07-12 stress-test): honor `limit` as an alias for `top_k`
+    # and distinguish "not provided" (None -> default) from an explicit 0 (clamps to
+    # the min of 1, instead of silently falling through to the default).
+    try:
+        top_k, zones, subzones = _parse_search_scope(body, 10)
+    except InvalidSubzone as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "query": query,
+            "reason": str(exc),
+            "error_name": "InvalidSubzone",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    try:
+        with closing(connect_readonly()) as conn:
+            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            retrieval_trace: dict[str, Any] = {
+                "candidate_k": candidate_k,
+                "final_top_k": top_k,
+                "channels": {},
+                "stage_ms": {},
+                "semantic_errors": [],
+            }
+            if query_is_latest_responses(query):
+                hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+                retrieval_trace["mode"] = "latest_responses"
+            else:
+                hits = _hybrid_retrieve(
+                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
+                )
+            _t_enrich = time.perf_counter()
+            hits = enrich_query_hits(conn, query, hits)
+            retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
+                (time.perf_counter() - _t_enrich) * 1000, 3)
+        _t_post = time.perf_counter()
+        _schedule_retrieval_feedback(hits, query)
+        graph_meta = graph_presearch(query, top_k)
+        hit_gate = evaluate_hit_gate(hits)
+        neg_gate = negation_gate(query, hits)
+        retrieval_trace.setdefault("stage_ms", {})["post_search"] = round(
+            (time.perf_counter() - _t_post) * 1000, 3)
+        accepted = hit_gate["accepted"] and not neg_gate["flagged"]
+        if neg_gate["flagged"]:
+            log_event({"kind": "negation_gate", "endpoint": "query", "agent_id": body.get("agent_id"), "hits": len(hits), "top_hit_id": neg_gate.get("top_hit_id")})
+        response = {
+            "ok": True,
+            "result": "hit" if accepted else ("negation_review" if neg_gate["flagged"] else ("weak_hit" if hits else "no")),
+            "query": query,
+            "memory_ids": [hit["id"] for hit in hits],
+            "hits": hits,
+            "hit_gate": hit_gate,
+            "negation_gate": neg_gate,
+            "graph_status": graph_meta["graph_status"],
+            "graph_used": graph_meta["graph_used"],
+            "graph_degraded_reason": graph_meta["graph_degraded_reason"],
+            "graph_hits": graph_meta["graph_hits"],
+            "retrieval_trace": retrieval_trace,
+            "hints": [_hint_of(hit) for hit in hits],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        if graph_meta["graph_hits"]:
+            response["graph_viz"] = graph_hits_to_mermaid(graph_meta["graph_hits"])
+        try:
+            import hashlib as _hl2
+            _qlp = os.path.join(os.path.dirname(DB_PATH) if "DB_PATH" in globals() else str(HOME), "qsleep", "ledger", "query_log.jsonl")
+            os.makedirs(os.path.dirname(_qlp), exist_ok=True)
+            with open(_qlp, "a", encoding="utf-8") as _qf:
+                _qf.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "query": query,
+                    "query_sha256": _hl2.sha256(query.encode("utf-8")).hexdigest(),
+                    "hits": len(hits), "top_ids": [h["id"] for h in hits[:8]],
+                    "result": response["result"]}, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        log_event({"kind": "query", "result": response["result"], "agent_id": body.get("agent_id"), "hits": len(hits)})
+        return _apply_ca_format(body, response)
+    except Exception as exc:
+        log_event(exception_event(
+            "query_error",
+            exc,
+            agent_id=body.get("agent_id"),
+            top_k=top_k,
+            query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else "",
+        ))
+        locked = _retrieve_lock_fail_open(exc, start=start, extra={"query": query})
+        if locked is not None:
+            return _apply_ca_format(body, locked)
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": type(exc).__name__,
+            "hits": [],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_machine_cluster_report(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    raw_ids = normalize_ints(body.get("raw_ids") or body.get("raw_turn_ids") or body.get("raw_id") or body.get("raw_turn_id"))
+    query = clean_space(body.get("query") or body.get("q") or "")
+    _lim = body.get("limit")
+    if _lim is None:
+        _lim = body.get("top_k")
+    limit = clamp_int(_lim, 10, 1, 50)
+    recent_n = clamp_int(body.get("recent_n"), 0, 0, 100)
+    zone = clean_space(body.get("zone") or "").upper() or None
+    if recent_n and not raw_ids:
+        with closing(connect_readonly()) as _rc:
+            raw_ids = [int(r[0]) for r in _rc.execute(
+                "SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')='' ORDER BY id DESC LIMIT ?",
+                (recent_n,)).fetchall()]
+    if not raw_ids and not query:
+        if recent_n:
+            return {
+                "ok": True,
+                "result": "machine_cluster_report",
+                "raw_ids": [],
+                "warnings": ["recent_n produced no live raw_turns"],
+                "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                "candidate_only": True,
+                "read_only": True,
+                "schema_issues": [],
+            }
+        raise ValueError("missing required field: raw_ids/raw_turn_ids or query/q")
+    try:
+        ensure_bin_path()
+        from clm_machine_cluster_report import build_report
+
+        with closing(connect_readonly()) as conn:
+            report = build_report(
+                conn,
+                cluster_id=clean_space(body.get("cluster_id") or "") or None,
+                raw_ids=raw_ids or None,
+                query=query,
+                limit=limit,
+                zone=zone,
+            )
+        report["ok"] = True
+        report["result"] = "machine_cluster_report"
+        report["elapsed_ms"] = int((time.perf_counter() - start) * 1000)
+        log_event({"kind": "machine_cluster_report", "agent_id": body.get("agent_id"), "raw_count": len(report.get("raw_ids", [])), "warnings": report.get("warnings", [])})
+        return report
+    except Exception as exc:
+        log_event(exception_event("machine_cluster_report_error", exc, agent_id=body.get("agent_id"), raw_ids=raw_ids, query_sha256=hashlib.sha256(query.encode("utf-8", errors="replace")).hexdigest() if query else ""))
+        return {
+            "ok": False,
+            "result": "error",
+            "error": str(exc),
+            "error_name": type(exc).__name__,
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "schema_issues": [],
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
+    """Nodes+links for the interactive 3D data-graph card (2026-07-11).
+
+    Render-on-demand: caller narrows by zone and/or FTS query; returns a
+    bounded subgraph raw_turns -> distilled_points -> rag_chunks plus
+    max_raw_id so the UI can cheap-poll for live updates."""
+    _bind_api_globals()
+    start = time.perf_counter()
+    zone = clean_space(body.get("zone") or "").upper()
+    query = clean_space(body.get("query") or body.get("q") or "")
+    limit = clamp_int(body.get("limit"), 3000, 5, 3000)
+    raw_budget = max(1, limit // 3)
+    dp_budget_target = max(1, limit // 3)
+
+    def _snip(s: Any, n: int) -> str:
+        """Human-first one-liner: strip markdown/code noise so a person reads
+        CONTENT, not syntax (Anh 11-07: 'chỉ cần đọc nội dung chính')."""
+        import re as _re
+        t = str(s or "")
+        t = _re.sub(r"```.*?```", " ", t, flags=_re.S)       # code blocks
+        t = _re.sub(r"`[^`]*`", " ", t)                       # inline code
+        t = _re.sub(r"https?://\S+", " ", t)                  # urls
+        t = _re.sub(r"[#*|>~\[\]{}]{1,}", " ", t)             # md tokens
+        t = _re.sub(r"[=-]{3,}", " ", t)                      # md rulers
+        t = " ".join(t.split())
+        return t[:n]
+
+    def _fair(rows, key, budget):
+        from collections import defaultdict, deque
+        groups = defaultdict(deque)
+        for row in rows:
+            groups[key(row)].append(row)
+        result = []
+        while groups and len(result) < budget:
+            for name in list(groups):
+                result.append(groups[name].popleft())
+                if not groups[name]:
+                    del groups[name]
+                if len(result) >= budget:
+                    break
+        return result
+    try:
+        with closing(connect_readonly()) as conn:
+            raw_rows = []
+            if query:
+                match = '"' + query.replace('"', '""') + '"'
+                sql = ("SELECT DISTINCT rt.id, rt.writer, rt.session_id, rt.zone, rt.source_type, "
+                       "substr(COALESCE(rt.user_prompt,''),1,240) "
+                       "FROM rag_chunks_fts f JOIN rag_chunks rc ON rc.id=f.rowid "
+                       "JOIN raw_turns rt ON rt.id=rc.raw_turn_id "
+                       "LEFT JOIN distilled_points dp ON dp.raw_turn_id = rt.id AND dp.id = rc.point_id "
+                       "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' "
+                       "AND COALESCE(rc.deleted_at,'')='' "
+                       "AND (dp.id IS NULL OR COALESCE(dp.deleted_at,'')='') ")
+                params: list[Any] = [match]
+                if zone:
+                    sql += "AND rt.zone=? "
+                    params.append(zone)
+                sql += "ORDER BY rt.id DESC LIMIT ?"
+                params.append(raw_budget)
+                raw_rows = conn.execute(sql, params).fetchall()
+            if query and not raw_rows:
+                max_raw = conn.execute(
+                    "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
+                return {"ok": True, "nodes": [], "links": [],
+                        "counts": {"raw": 0, "dp": 0, "rc": 0},
+                        "max_raw_id": int(max_raw), "zone": zone or None,
+                        "query": query, "reason": "no_match",
+                        "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+            if not raw_rows:
+                # default view: PREFER turns that already have distilled
+                # knowledge — a graph of structure, not a star of raw backlog
+                # (Anh 11-07: 'chưa thật sự graph, rời rạc').
+                base = ("SELECT id, writer, session_id, zone, source_type, "
+                        "substr(COALESCE(user_prompt,''),1,240) FROM raw_turns rt "
+                        "WHERE COALESCE(deleted_at,'')='' ")
+                dp_exists = ("AND EXISTS(SELECT 1 FROM distilled_points dp "
+                             "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='') ")
+                if zone:
+                    raw_rows = conn.execute(
+                        base + "AND zone=? " + dp_exists
+                        + "ORDER BY id DESC LIMIT ?", [zone, raw_budget]).fetchall()
+                    if not raw_rows:  # nothing distilled yet in scope -> recent raws
+                        raw_rows = conn.execute(
+                            base + "AND zone=? ORDER BY id DESC LIMIT ?",
+                            [zone, raw_budget]).fetchall()
+                else:
+                    # all-zone view: fair per-zone slice so the OLDEST zone (small
+                    # ids) is never starved by newer zones under a global id-DESC
+                    # LIMIT (Anh 13-07: 'render all zone thi mat 1 zone'). Each zone
+                    # keeps its newest `per` distilled turns; `limit` is the total
+                    # node budget spread across the zones that exist.
+                    nz = conn.execute(
+                        "SELECT COUNT(DISTINCT COALESCE(zone,'')) FROM raw_turns "
+                        "WHERE COALESCE(deleted_at,'')=''").fetchone()[0] or 1
+                    per = max(1, (raw_budget + nz - 1) // nz)
+                    fair = (
+                        "SELECT id, writer, session_id, zone, source_type, snip FROM ("
+                        "SELECT id, writer, session_id, zone, source_type, "
+                        "substr(COALESCE(user_prompt,''),1,240) AS snip, "
+                        "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
+                        "ORDER BY EXISTS(SELECT 1 FROM distilled_points dp "
+                        "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='') DESC, id DESC) AS rn FROM raw_turns rt "
+                        "WHERE COALESCE(deleted_at,'')='' " +
+                        ") WHERE rn<=? ORDER BY id DESC")
+                    raw_rows = conn.execute(fair, [per]).fetchall()
+                    if not raw_rows:  # nothing distilled yet -> recent raws per zone
+                        fair2 = (
+                            "SELECT id, writer, session_id, zone, source_type, snip FROM ("
+                            "SELECT id, writer, session_id, zone, source_type, "
+                            "substr(COALESCE(user_prompt,''),1,240) AS snip, "
+                            "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
+                            "ORDER BY id DESC) AS rn FROM raw_turns rt "
+                            "WHERE COALESCE(deleted_at,'')='' "
+                            ") WHERE rn<=? ORDER BY id DESC")
+                        raw_rows = conn.execute(fair2, [per]).fetchall()
+            raw_rows = _fair(raw_rows, lambda r: r[3] or '', raw_budget)
+            nodes: list[dict[str, Any]] = []
+            links: list[dict[str, Any]] = []
+            raw_ids = [int(r[0]) for r in raw_rows]
+            for r in raw_rows:
+                # human label = actual content snippet; ids/writer live in meta
+                text = _snip(r[5], 70) or f"{r[1] or r[4] or 'turn'} · {_snip(r[2], 30)}"
+                nodes.append({"id": f"r{r[0]}", "group": "raw", "zone": r[3],
+                              "label": text,
+                              "meta": f"Hội thoại gốc · RT {r[0]} · {r[1] or r[4] or ''} · zone {r[3] or '-'}",
+                              "detail": _snip(r[5], 240), "val": 3})
+            raw_zone = {int(r[0]): (r[3] or "") for r in raw_rows}
+            # semantic edge 1: cùng phiên hội thoại (thread) — nối tuần tự
+            by_session: dict[str, list[int]] = {}
+            for r in raw_rows:
+                by_session.setdefault(str(r[2] or ""), []).append(int(r[0]))
+            for _sid, _ids in by_session.items():
+                if _sid and len(_ids) > 1:
+                    _ids.sort()
+                    for _a, _b in zip(_ids, _ids[1:]):
+                        links.append({"source": f"r{_a}", "target": f"r{_b}",
+                                      "kind": "session"})
+            dp_count = rc_count = 0
+            if raw_ids:
+                # (a) budget dp theo limit: dp_budget = limit - len(raw_ids), cho phép 0
+                dp_budget = min(dp_budget_target, max(0, limit - len(raw_ids)))
+                dp_rows = []
+                if dp_budget > 0:
+                    # (IN-list chunk) chunk raw_ids thành nhóm ≤500 để tránh SQLITE_MAX_VARIABLE_NUMBER
+                    _CHUNK = 500
+                    dp_rows_all = []
+                    for _i in range(0, len(raw_ids), _CHUNK):
+                        _chunk = raw_ids[_i:_i + _CHUNK]
+                        _ph = ",".join("?" * len(_chunk))
+                        dp_rows_all.extend(conn.execute(
+                            f"SELECT id, raw_turn_id, subject, snip FROM ("
+                            f"SELECT id, raw_turn_id, subject, substr(COALESCE(point,''),1,260) AS snip, "
+                            f"ROW_NUMBER() OVER (PARTITION BY raw_turn_id ORDER BY "
+                            f"EXISTS(SELECT 1 FROM rag_chunks rc WHERE rc.point_id=dp.id "
+                            f"AND COALESCE(rc.deleted_at,'')='') DESC, id DESC) AS rn "
+                            f"FROM distilled_points dp WHERE raw_turn_id IN ({_ph}) "
+                            f"AND COALESCE(deleted_at,'')='') ORDER BY rn, id DESC LIMIT ?",
+                            _chunk + [dp_budget]).fetchall())
+                    # gộp và sort lại theo id DESC (vì từng chunk đã sort nhưng gộp cần re-sort)
+                    dp_rows_all.sort(key=lambda x: int(x[0]), reverse=True)
+                    dp_rows = _fair(dp_rows_all, lambda d: raw_zone.get(int(d[1]), ''), dp_budget)
+                dp_ids = []
+                dp_zone = {}
+                by_subject: dict[str, list[int]] = {}
+                for d in dp_rows:
+                    dp_ids.append(int(d[0]))
+                    dp_zone[int(d[0])] = raw_zone.get(int(d[1]), "")
+                    _subj = " ".join(str(d[2] or "").split()).lower()
+                    if _subj:
+                        by_subject.setdefault(_subj, []).append(int(d[0]))
+                    nodes.append({"id": f"d{d[0]}", "group": "dp",
+                                  "zone": raw_zone.get(int(d[1]), ""),
+                                  "label": _snip(d[2], 48) or _snip(d[3], 48) or f"điểm {d[0]}",
+                                  "meta": f"Điểm chưng cất · DP {d[0]}",
+                                  "detail": _snip(d[3], 260), "val": 2})
+                    links.append({"source": f"r{d[1]}", "target": f"d{d[0]}",
+                                  "kind": "derive"})
+                # semantic edge 2: cùng chủ đề (subject) — nối chuỗi các điểm
+                # chưng cất chung subject, kể cả khác hội thoại/zone
+                for _subj, _dids in by_subject.items():
+                    if len(_dids) > 1:
+                        _dids.sort()
+                        for _a, _b in zip(_dids, _dids[1:]):
+                            links.append({"source": f"d{_a}", "target": f"d{_b}",
+                                          "kind": "subject"})
+                dp_count = len(dp_ids)
+                if dp_ids:
+                    # (a) budget rc theo limit: rc_budget = limit - len(raw_ids) - len(dp_ids)
+                    rc_budget = max(0, limit - len(raw_ids) - len(dp_ids))
+                    if rc_budget > 0:
+                        # (IN-list chunk) chunk dp_ids thành nhóm ≤500
+                        _CHUNK = 500
+                        rc_rows_all = []
+                        for _i in range(0, len(dp_ids), _CHUNK):
+                            _chunk = dp_ids[_i:_i + _CHUNK]
+                            _ph2 = ",".join("?" * len(_chunk))
+                            rc_rows_all.extend(conn.execute(
+                                f"SELECT id, point_id, snip FROM ("
+                                f"SELECT id, point_id, substr(COALESCE(chunk_text,''),1,220) AS snip, "
+                                f"ROW_NUMBER() OVER (PARTITION BY point_id ORDER BY id DESC) AS rn "
+                                f"FROM rag_chunks WHERE point_id IN ({_ph2}) "
+                                f"AND COALESCE(deleted_at,'')='') ORDER BY rn, id DESC LIMIT ?",
+                                _chunk + [rc_budget]).fetchall())
+                        rc_rows_all.sort(key=lambda x: int(x[0]), reverse=True)
+                        rc_rows = _fair(rc_rows_all, lambda c: dp_zone.get(int(c[1]), ''), rc_budget)
+                    else:
+                        rc_rows = []
+                    for c in rc_rows:
+                        nodes.append({"id": f"c{c[0]}", "group": "rc",
+                                      "zone": dp_zone.get(int(c[1]), ""),
+                                      "label": _snip(c[2], 60) or f"mảnh {c[0]}",
+                                      "meta": f"Mảnh RAG · RC {c[0]}",
+                                      "detail": _snip(c[2], 220), "val": 1})
+                        links.append({"source": f"d{c[1]}", "target": f"c{c[0]}",
+                                      "kind": "derive"})
+                    rc_count = len(rc_rows)
+            max_raw = conn.execute(
+                "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
+            # (b) post-cut hàng rào tuyệt đối: nếu tổng nodes > limit, cắt theo
+            # ưu tiên raw -> dp -> rc (nodes đã được append theo đúng thứ tự đó).
+            if len(nodes) > limit:
+                nodes = nodes[:limit]
+                _kept = {n["id"] for n in nodes}
+                links = [l for l in links
+                         if l.get("source") in _kept and l.get("target") in _kept]
+            raw_count = sum(1 for n in nodes if n.get("group") == "raw")
+            dp_count = sum(1 for n in nodes if n.get("group") == "dp")
+            rc_count = sum(1 for n in nodes if n.get("group") == "rc")
+        return {"ok": True, "nodes": nodes, "links": links,
+                "counts": {"raw": raw_count, "dp": dp_count, "rc": rc_count},
+                "max_raw_id": int(max_raw), "zone": zone or None,
+                "query": query or None,
+                "limit": limit, "sampled": True,
+                "sampling": "balanced_raw_dp_rc_by_zone",
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    except Exception as exc:
+        log_event(exception_event("graph3d_error", exc, agent_id=body.get("agent_id")))
+        return {"ok": False, "result": "error", "error": str(exc),
+                "error_name": type(exc).__name__,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+
+
+def _ask_fields(planned: dict[str, Any], result: str) -> dict[str, Any]:
+    """Ask diagnostic fields. Quality is not coverage %."""
+    pre = planned.get("pre") or {}
+    tr = pre.get("retrieval_trace") or {}
+    hits = planned.get("hits") or []
+    graph_hits = planned.get("graph_hits") or []
+    hit_count = len(hits) + len(graph_hits)
+    gate = pre.get("hit_gate") or {}
+    if result == "no_context":
+        gate_reason = gate.get("reason_code") or "no_hits"
+    elif planned.get("fallback_used"):
+        gate_reason = "fts_fallback"
+    else:
+        gate_reason = gate.get("reason_code") or "accepted"
+    out = {
+        "hit_count": hit_count,
+        "gate_reason": gate_reason,
+        "query_budget_ms": tr.get("query_budget_ms"),
+        "fallback_used": bool(planned.get("fallback_used")),
+        "ask_quality": {
+            "result": result,
+            "hit_count": hit_count,
+            "fallback_used": bool(planned.get("fallback_used")),
+            "plan_source": planned.get("plan_source"),
+        },
+    }
+    if tr.get("retrieve_stage") is not None:
+        out["retrieve_stage"] = tr.get("retrieve_stage")
+    return out
+def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
+    """Retrieval + context build cho Ask streaming (local SSE).
+
+    Tách phần pre-search + dùng context ra khỏi bước gọi model, để Handler có thể mở SSE
+    tới :8088 với idle-watchdog. Trả về: {ok, result, sys_prompt, user_prompt, sources,...}.
+    """
+    _bind_api_globals()
+    question = clean_space(body.get("question") or body.get("query") or body.get("q") or "")
+    if not question:
+        return {"ok": False, "result": "error", "error_name": "MissingField", "error": "question required"}
+    from clm_lib.ask_planner import run_planned_retrieval
+    planned = run_planned_retrieval(
+        question, body,
+        handle_pre_search=handle_pre_search,
+        graph_presearch=globals().get("graph_presearch"),
+        planner_text=str(body.get("planner_text") or ""),
+    )
+    pre = planned.get("pre") or {}
+    if not planned.get("ok"):
+        return {"ok": False, "result": "error",
+                "error_name": pre.get("error_name") or "PRE_SEARCH_ERROR",
+                "error": pre.get("reason") or pre.get("error") or "pre_search failed",
+                "question": question,
+                "plan": planned.get("plan"),
+                "plan_source": planned.get("plan_source")}
+    hits = planned.get("hits") or []
+    ctx_lines = planned.get("ctx_lines") or []
+    sources = planned.get("sources") or []
+    graph_hits = planned.get("graph_hits") or []
+    if not hits and not graph_hits and not ctx_lines:
+        return {"ok": True, "result": "no_context", "question": question, "sources": [],
+                "note": "Không tìm thấy context liên quan trong memory - thử câu hỏi khác hoặc bỏ filter zone.",
+                "plan": planned.get("plan"),
+                "plan_source": planned.get("plan_source"),
+                **_ask_fields(planned, "no_context")}
+    sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
+                  "được cung cấp - không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
+                  "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
+                  "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
+    user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
+    return {"ok": True, "result": "prepared", "question": question, "sources": sources,
+            "sys_prompt": sys_prompt, "user_prompt": user_prompt,
+            "model_target": clean_space(body.get("model_target") or "qnight").lower(),
+            "graph_status": (pre or {}).get("graph_status"),
+            "plan": planned.get("plan"),
+            "plan_source": planned.get("plan_source"),
+            **_ask_fields(planned, "prepared")}
+
+
+def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
+    """Second-brain RAG answer (phase 2, 2026-07-11).
+
+    pre_search top-k -> build cited CONTEXT -> local Qwen (8088, OpenAI-compat)
+    synthesizes a Vietnamese answer grounded ONLY in that context, citing [n].
+    Fail-loud when Qwen is down (no silent empty answer)."""
+    _bind_api_globals()
+    start = time.perf_counter()
+    question = clean_space(body.get("question") or body.get("query") or body.get("q") or "")
+    if not question:
+        return {"ok": False, "result": "error", "error": "question required",
+                "error_name": "MissingField"}
+    model_target = clean_space(body.get("model_target") or body.get("target") or "qnight").lower()
+    if model_target not in ("qnight", "qsleep"):
+        return {"ok": False, "result": "error", "error_name": "ASK_TARGET_INVALID",
+                "error": "model_target must be qnight or qsleep"}
+    backend = clean_space(body.get("backend") or "auto").lower()
+    if backend == "commandcode":
+        backend = "cli"
+    if backend not in ("auto", "local", "api", "cli"):
+        return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
+                "error": "backend must be auto, local, api, or cli",
+                "model_target": model_target}
+    from clm_lib.ask_planner import run_planned_retrieval
+    planned = run_planned_retrieval(
+        question, body,
+        handle_pre_search=handle_pre_search,
+        graph_presearch=globals().get("graph_presearch"),
+        planner_text=str(body.get("planner_text") or ""),
+    )
+    pre = planned.get("pre") or {}
+    if not planned.get("ok"):
+        return {
+            "ok": False,
+            "result": "error",
+            "error_name": pre.get("error_name") or "PRE_SEARCH_ERROR",
+            "error": pre.get("reason") or pre.get("error") or "pre_search failed",
+            "question": question,
+            "plan": planned.get("plan"),
+            "plan_source": planned.get("plan_source"),
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    hits = planned.get("hits") or []
+    ctx_lines = planned.get("ctx_lines") or []
+    sources = planned.get("sources") or []
+    graph_hits = planned.get("graph_hits") or []
+    if not hits and not graph_hits and not ctx_lines:
+        return {"ok": True, "result": "no_context", "answer": "",
+                "sources": [], "question": question,
+                "note": "Không tìm thấy context liên quan trong memory — thử câu hỏi khác hoặc bỏ filter zone.",
+                "plan": planned.get("plan"),
+                "plan_source": planned.get("plan_source"),
+                "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                **_ask_fields(planned, "no_context")}
+    sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
+                  "được cung cấp — không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
+                  "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
+                  "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
+    # Qwen thinking model: without this the think block eats the whole token
+    # budget and message.content comes back EMPTY (observed live 11-07;
+    # '/no_think' soft-switch is NOT honored by this template — the
+    # chat_template_kwargs flag is, verified against llama-server 8088).
+    user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
+    # Vision query-time (2026-08-18): body.images = list of data:/http(s) URLs.
+    # Images ride ALONGSIDE the retrieved CONTEXT, never replacing it. Only the
+    # local Qwen-VL (:8088 with mmproj) can see them; api/cli slots stay text.
+    # llama.cpp #24303: adjacent image parts merge into one "super-frame", so a
+    # "[ảnh k]" text part is inserted before every image to keep them separate.
+    _imgs_raw = body.get("images") or body.get("image_urls") or []
+    image_urls: list[str] = []
+    if isinstance(_imgs_raw, str):
+        _imgs_raw = [_imgs_raw]
+    if isinstance(_imgs_raw, list):
+        for _u in _imgs_raw[:_ASK_MAX_IMAGES]:
+            _u = str(_u or "").strip()
+            if not _u.startswith(("data:image/", "http://", "https://")):
+                continue
+            if _u.startswith("data:image/") and len(_u) > 1_500_000:
+                continue
+            image_urls.append(_u)
+    # model_target / backend already validated before retrieval (M-08 d).
+    try:
+        _slot_name = "qsleep_backend.json" if model_target == "qsleep" else "qnight_backend.json"
+        _slot = json.loads((HOME / "qsleep" / "ledger" / _slot_name).read_text(encoding="utf-8"))
+        if not isinstance(_slot, dict):
+            _slot = {}
+    except Exception:
+        _slot = {}
+    slot_backend = clean_space(_slot.get("backend") or "").lower()
+    slot_model = clean_space(_slot.get("model") or "")
+    _ask_model_id = clean_space(body.get("model_id") or body.get("ask_model") or "")
+    # Doc model-id da luu tu ledger ask_pref.json (UI/CA nap truoc, tu luu lan cuoi).
+    _pref_api = ""; _pref_cli = ""
+    try:
+        _pf = json.loads((HOME / "qsleep" / "ledger" / "ask_pref.json").read_text(encoding="utf-8"))
+        if isinstance(_pf, dict):
+            _pref_api = clean_space(_pf.get("api_model") or "")
+            _pref_cli = clean_space(_pf.get("cli_model") or "")
+    except Exception:
+        pass
+    # backend cu the (khong auto) can co model khi api/cli.
+    if backend in ("api", "cli"):
+        _eff = _ask_model_id or (_pref_api if backend == "api" else _pref_cli) or slot_model
+        if not _eff:
+            return {"ok": False, "result": "error", "error_name": "ASK_MODEL_NOT_CONFIGURED",
+                    "error": "%s chua co model (nap o tab Nha cung cap Cloud hoac gui model_id)" % backend,
+                    "model_target": model_target, "backend": backend}
+        if image_urls:
+            # H-03: images only attach on local; refuse silent drop on api/cli.
+            return {"ok": False, "result": "error",
+                    "error_name": "ASK_IMAGES_REQUIRE_LOCAL",
+                    "error": "images chi gui duoc qua backend=local (Qwen-VL)",
+                    "model_target": model_target, "backend": backend,
+                    "images_used": False}
+    _ask_max_tokens = clamp_int(os.environ.get("CLM_ASK_MAX_TOKENS"), 2048, 128, 8192)
+    import urllib.request as _ur
+    from clm_lib.admission import AdmissionRejected, get_pool
+    try:
+        _ticket = get_pool().acquire("ask")
+    except AdmissionRejected as _adm:
+        return {"ok": False, "result": "error", "error_name": _adm.error_name,
+                "error": str(_adm), "admission": _adm.as_dict(),
+                "question": question,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+
+    def _ask_once(_be, _model_id):
+        from clm_lib.backend_guard import resolve_backend
+        _dec = resolve_backend(
+            "ask", target=model_target,
+            backend_override=_be, model_override=_model_id,
+        )
+        _headers = {"Content-Type": "application/json"}
+        _headers.update(_dec["headers"])
+        _url = _dec["url"]
+        if _be in ("api", "cli"):
+            _payload = {"model": "q",
+                        "messages": [{"role": "system", "content": sys_prompt},
+                                     {"role": "user", "content": user_prompt}],
+                        "temperature": 0.3, "max_tokens": _ask_max_tokens}
+            _timeout = 600
+        else:
+            _uc = user_prompt
+            if image_urls:
+                _parts = [{"type": "text", "text": user_prompt}]
+                for _k, _u in enumerate(image_urls, 1):
+                    _parts.append({"type": "text", "text": "[anh %d]" % _k})
+                    _parts.append({"type": "image_url", "image_url": {"url": _u}})
+                _uc = _parts
+            _payload = {"model": "qwen-local",
+                        "messages": [{"role": "system", "content": sys_prompt},
+                                     {"role": "user", "content": _uc}],
+                        "temperature": 0.3, "max_tokens": _ask_max_tokens,
+                        "chat_template_kwargs": {"enable_thinking": True}}
+            _timeout = min(600, 180 + 120 * len(image_urls))
+        _timeout = min(_timeout, max(1, int(_ticket.remaining())))
+        _req = _ur.Request(_url, data=json.dumps(_payload).encode("utf-8"), headers=_headers, method="POST")
+        try:
+            with _ur.urlopen(_req, timeout=_timeout) as _fh:
+                _resp = json.loads(_fh.read().decode("utf-8"))
+        except Exception as _exc:
+            _en = {"api": "ASK_API_ERROR", "cli": "ASK_CLI_ERROR"}.get(_be, "QWEN_UNAVAILABLE")
+            _detail = "%s: %s" % (type(_exc).__name__, _exc)
+            if isinstance(_exc, _ur.HTTPError):
+                try:
+                    _detail = "HTTP %s: %s" % (
+                        _exc.code, _exc.read()[:300].decode("utf-8", "replace"),
+                    )
+                except Exception:
+                    pass
+            return False, "", "", _en, _detail, None, None, "", None
+        _choice = ((_resp.get("choices") or [{}])[0]) or {}
+        _m = _choice.get("message") or {}
+        _ans = (_m.get("content") or "").strip()
+        _rc = (_m.get("reasoning_content") or "").strip()
+        _finish = _choice.get("finish_reason")
+        _akind = "final"
+        if not _ans:
+            if _rc:
+                _ans = "(model chua chot cau tra loi cuoi - phan suy luan):" + chr(10) + _rc[-1200:]
+                _akind = "reasoning_fallback"
+        elif _finish == "length":
+            _akind = "truncated"
+        _mu = _resp.get("model") or ("qwen-local" if _be == "local" else "")
+        if not _ans.strip():
+            return False, "", _mu, "ASK_EMPTY_ANSWER", "backend tra loi rong", _resp.get("usage"), None, _rc, _finish
+        return True, _ans.strip(), _mu, None, None, _resp.get("usage"), _akind, _rc, _finish
+
+    # Fix-ZB 2026-08-21: slot (qnight/qsleep_backend.json) VAN la chu so huu
+    # backend+model. Ban chuoi-fallback truoc do chi doc ask_pref.json, nen mot
+    # slot da chon backend=api + model=laguna-s-2.1 lai gui request KHONG co
+    # X-QGen-Model -> gateway 8090 khong biet nap model nao. Nay slot_backend
+    # duoc thu DAU chuoi va slot_model la fallback cuoi cho moi chang api/cli.
+    try:
+        if backend == "auto":
+            # H-02: request model_id > ask_pref > slot (explicit branch already does this).
+            _mids = {"api": _ask_model_id or _pref_api or slot_model,
+                     "cli": _ask_model_id or _pref_cli or slot_model,
+                     "local": ""}
+            _order = ["api", "cli", "local"]
+            if image_urls:
+                # H-03: images only attach on local; try local first even if require=off.
+                _order = ["local", "api", "cli"]
+            elif slot_backend in _order:
+                _order.remove(slot_backend)
+                _order.insert(0, slot_backend)
+            _chain = [(_b, _mids[_b]) for _b in _order]
+        else:
+            _chain = [(backend, _ask_model_id
+                       or (_pref_api if backend == "api" else
+                           (_pref_cli if backend == "cli" else ""))
+                       or (slot_model if backend in ("api", "cli") else ""))]
+        _last = None; _tried = []; _skipped_cloud_local = False
+        for _be, _mid in _chain:
+            try:
+                _co2 = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
+            except Exception:
+                _co2 = False
+            if _be == "local" and _co2:
+                _skipped_cloud_local = True
+                continue
+            _ok, answer, model_used, _en, _er, usage, _akind, _reason, _finish = _ask_once(_be, _mid)
+            _tried.append(_be)
+            if _ok:
+                log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
+                           "retrieval": "librarian/pre_search", "backend": _be,
+                           "model_target": model_target, "model": model_used,
+                           "answer_chars": len(answer), "auto_chain": _tried,
+                           "answer_kind": _akind or "final",
+                           "finish_reason": _finish,
+                           "images_used": bool(image_urls) and _be == "local"})
+                _fields = _ask_fields(planned, "answer")
+                return {"ok": True, "result": "answer", "answer": answer,
+                        "reasoning": _reason or "",
+                        "finish_reason": _finish,
+                        "sources": sources, "question": question,
+                        "retrieval": "librarian/pre_search", "backend": _be,
+                        "model_target": model_target, "model": model_used, "usage": usage,
+                        "auto_chain": _tried,
+                        "answer_kind": _akind or "final",
+                        "images_used": bool(image_urls) and _be == "local",
+                        "graph_status": (pre or {}).get("graph_status"),
+                        "plan": planned.get("plan"),
+                        "plan_source": planned.get("plan_source"),
+                        "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                        **_fields}
+            _last = {"error_name": _en, "error": _er, "backend": _be}
+        if not _tried and _skipped_cloud_local:
+            return {"ok": False, "result": "error",
+                    "error_name": "LOCAL_DISABLED_CLOUD_ONLY",
+                    "error": "backend local bi tat (qbackend_cloud.flag)",
+                    "hint": "tat qbackend_cloud.flag hoac dung backend=api/cli",
+                    "sources": sources, "question": question, "backend": "local",
+                    "model_target": model_target, "auto_chain": _tried,
+                    "images_used": False,
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        return {"ok": False, "result": "error",
+                "error_name": (_last or {}).get("error_name") or "ASK_ALL_BACKENDS_FAILED",
+                "error": (_last or {}).get("error") or "tat ca backend deu loi",
+                "hint": "auto da thu: " + ", ".join(_tried),
+                "sources": sources, "question": question, "backend": (_last or {}).get("backend"),
+                "model_target": model_target, "auto_chain": _tried,
+                "images_used": False,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    finally:
+        _ticket.release()
+
+
+def handle_ingest_status(body: dict[str, Any]) -> dict[str, Any]:
+    """Query ingest job status by job_id.
+
+    GET/POST-compatible. Returns structured status for a known job_id,
+    or JobNotFound if the job never existed or was evicted.
+    """
+    _bind_api_globals()
+    job_id = clean_space(body.get("job_id") or "")
+    if not job_id:
+        return {"ok": False, "result": "error", "error": "missing required field: job_id", "error_name": "MissingField"}
+    job = _INGEST_JOBS.get(job_id)
+    if job is None:
+        return {"ok": False, "result": "JobNotFound", "job_id": job_id, "error": f"no ingest job found for id {job_id}", "error_name": "JobNotFound"}
+    return {"ok": True, "result": job.get("status", "unknown"), "job": job}
+
+def handle_candidate_queue_preview(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    start = time.perf_counter()
+    adjudication: Any = None
+    try:
+        if not isinstance(body, dict):
+            raise ValueError(f"JSON body must be an object, got {type(body).__name__}")
+        adjudication = body.get("adjudication")
+        if not isinstance(adjudication, dict):
+            raise ValueError("missing required object: adjudication")
+        ensure_bin_path()
+        from clm_candidate_queue import VERSION as QUEUE_VERSION, build_queue_items
+
+        items = build_queue_items(adjudication)
+        result = {
+            "ok": True,
+            "result": "candidate_queue_preview",
+            "version": QUEUE_VERSION,
+            "cluster_id": adjudication.get("cluster_id"),
+            "items": items,
+            "count": len(items),
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+        log_event({"kind": "candidate_queue_preview", "agent_id": body.get("agent_id"), "cluster_id": result.get("cluster_id"), "count": len(items)})
+        return result
+    except Exception as exc:
+        agent_id = body.get("agent_id") if isinstance(body, dict) else None
+        log_event(exception_event("candidate_queue_preview_error", exc, agent_id=agent_id, cluster_id=adjudication.get("cluster_id") if isinstance(adjudication, dict) else ""))
+        return {
+            "ok": False,
+            "result": "error",
+            "error": str(exc),
+            "error_name": type(exc).__name__,
+            "candidate_only": True,
+            "apply_status": "candidate_only",
+            "read_only": True,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+
+def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
+    """Read-only memory browse for the [A] dashboard (P1.5). No mutation."""
+    _bind_api_globals()
+    import sqlite3 as _sq
+
+    try:
+        limit = max(1, min(100, int(body.get("limit", 20)))) if isinstance(body, dict) else 20
+    except (TypeError, ValueError):
+        limit = 20
+    zone_filter = (
+        str(body.get("zone", "") or "").strip().upper()
+        if isinstance(body, dict)
+        else ""
+    )
+
+    conn = connect_readonly()
+    try:
+        conn.row_factory = _sq.Row
+
+        def count_live(table: str) -> int:
+            cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if not cols:
+                raise RuntimeError(f"required table missing: {table}")
+            where = " WHERE COALESCE(deleted_at, '') = ''" if "deleted_at" in cols else ""
+            return int(conn.execute(f"SELECT COUNT(*) FROM {table}{where}").fetchone()[0])
+
+        counts = {table: count_live(table) for table in (
+            "raw_turns", "distilled_points", "rag_chunks", "vector_chunks"
+        )}
+        # P5 authority = vector_chunks_semantic; keep the key for contract.
+        # Do NOT COUNT(*) (with or without deleted_at) on this request:
+        # 501k blob rows on D: HDD take 20-86s and trip the UI 30s AbortError.
+        # UI only consumes counts.raw_turns + counts.distilled_points.
+        counts["vector_chunks_semantic"] = None
+        writers = [dict(r) for r in conn.execute(
+            "SELECT writer, COUNT(*) AS n FROM raw_turns "
+            "WHERE COALESCE(deleted_at, '') = '' GROUP BY writer"
+        )]
+
+        raw_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_turns)").fetchall()}
+        raw_zone_expr = (
+            "COALESCE(NULLIF(TRIM(zone), ''), 'Z3')" if "zone" in raw_cols else "'Z3'"
+        )
+        if _zone_index_available(conn):
+            zone_expr = (
+                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id "
+                "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
+                "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1), "
+                + raw_zone_expr + ") AS zone"
+            )
+            subzone_expr = (
+                "(SELECT zi.subzone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id "
+                "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
+                "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1) AS subzone"
+            )
+        else:
+            zone_expr = raw_zone_expr + " AS zone"
+            subzone_expr = "NULL AS subzone"
+
+        # Fix-P 2026-08-21: source_path/source_type/source_line_* la thu duy nhat
+        # cho biet mot lot du lieu den TU DAU. Khong co chung thi bang "Gan day"
+        # chi con tieu de + zone, khong theo doi duoc gi.
+        #
+        # NHUNG phai theo cot THAT, giong cach zone_expr da lam o tren: schema
+        # rag/raw da tien hoa nhieu lan va mot DB cu (hoac DB tong hop trong test)
+        # co the khong co may cot nay. Select thang se lam ca /browse do bang
+        # "no such column: source_path" - do dung la loi ban dau cua Fix-P, bat
+        # duoc khi so voi baseline git HEAD.
+        dist_cols = {str(r[1]) for r in conn.execute(
+            "PRAGMA table_info(distilled_points)").fetchall()}
+        _src_cols = ("source_path", "source_type", "source_line_start",
+                     "source_line_end")
+        _raw_src_expr = "".join(
+            ("%s, " % c) if c in raw_cols else ("NULL AS %s, " % c)
+            for c in _src_cols
+        )
+        _dist_src_expr = "".join(
+            ("rt.%s AS %s, " % (c, c)) if c in raw_cols else ("NULL AS %s, " % c)
+            for c in _src_cols
+        ) + ("dp.created_at, " if "created_at" in dist_cols else "NULL AS created_at, ")
+
+        raw_inner = (
+            "SELECT id, writer, session_id, project, turn_index, "
+            + _raw_src_expr
+            + "substr(user_prompt,1,80) AS up, "
+            "substr(assistant_response,1,80) AS ar, status, created_at, "
+            + zone_expr + ", " + subzone_expr
+            + " FROM raw_turns WHERE COALESCE(deleted_at, '') = ''"
+        )
+        raws = [dict(r) for r in conn.execute(
+            "SELECT * FROM (" + raw_inner + ") "
+            "WHERE (? = '' OR zone = ?) ORDER BY id DESC LIMIT ?",
+            (zone_filter, zone_filter, limit),
+        )]
+
+        if _zone_index_available(conn):
+            dist_zone_expr = (
+                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=dp.raw_turn_id "
+                "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
+                "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1), "
+                "COALESCE(NULLIF(TRIM(rt.zone),''),'Z3')) AS zone"
+            )
+        else:
+            dist_zone_expr = "COALESCE(NULLIF(TRIM(rt.zone),''),'Z3') AS zone"
+        dist_inner = (
+            # Fix-P 2026-08-21: tab "Gan day" khong hien duoc DUONG DAN nguon vi
+            # /browse chua bao gio select source_path - trong khi DB co du
+            # 63871/63871 raw_turns co source_path. Bo sung day du context de UI
+            # render dang human-read: path + type + dong + project + raw_turn_id.
+            "SELECT dp.id, dp.raw_turn_id, dp.subject, substr(dp.point,1,60) AS point, "
+            "dp.confidence, dp.verify_status, dp.rag_indexed, "
+            + _dist_src_expr
+            + "rt.project AS project, rt.writer AS writer, "
+            "rt.session_id AS session_id, " + dist_zone_expr
+            + " FROM distilled_points dp LEFT JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+            "WHERE COALESCE(dp.deleted_at, '') = '' "
+            "AND COALESCE(rt.deleted_at, '') = ''"
+        )
+        dist = [dict(r) for r in conn.execute(
+            "SELECT * FROM (" + dist_inner + ") "
+            "WHERE (? = '' OR zone = ?) ORDER BY id DESC LIMIT ?",
+            (zone_filter, zone_filter, limit),
+        )]
+        return {
+            "ok": True, "result": "browse", "counts": counts, "writers": writers,
+            "recent_raw_turns": raws, "recent_distilled": dist, "read_only": True,
+        }
+    except Exception as exc:
+        log_event(exception_event("browse_error", exc, zone=zone_filter, limit=limit))
+        return {
+            "ok": False, "result": "error", "error_name": type(exc).__name__,
+            "error": str(exc), "read_only": True,
+        }
+    finally:
+        conn.close()
+
+def handle_review_list(body: dict[str, Any]) -> dict[str, Any]:
+    """List review_queue items (default pending). Read-only."""
+    _bind_api_globals()
+    import sqlite3 as _sq
+    status = "pending"
+    zone = ""
+    limit = 50
+    if isinstance(body, dict):
+        status = "applied" if body.get("accepted_only") else str(body.get("status") or "pending")
+        zone = str(body.get("zone") or "").strip().upper()
+        try:
+            limit = max(1, min(200, int(body.get("limit", 50))))
+        except Exception:
+            limit = 50
+    conn = connect_readonly()
+    try:
+        conn.row_factory = _sq.Row
+        # review_queue schema is migrated by startup/write paths; reads never create it.
+        selected = [dict(r) for r in conn.execute(
+            "SELECT queue_id,cluster_id,candidate_type,payload_json,source_refs_json,status,"
+            "ingested_at,decided_at,decided_by,applied_point_id FROM review_queue "
+            "WHERE status=? AND (? = '' OR upper(trim(COALESCE(json_extract(payload_json, '$.zone'), ''))) = ?) "
+            "ORDER BY ingested_at DESC LIMIT ?",
+            (status, zone, zone, limit))]
+        rows = []
+        for item in selected:
+            try:
+                payload = json.loads(item.get("payload_json") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+            item_zone = str(payload.get("zone") or "").strip().upper()
+            item["zone"] = item_zone or None
+            rows.append(item)
+        counts = {r[0]: r[1] for r in conn.execute("SELECT status,COUNT(*) FROM review_queue GROUP BY status")}
+        return {"ok": True, "result": "review_list", "status": status, "zone": zone or None,
+                "accepted_only": status == "applied" and bool(isinstance(body, dict) and body.get("accepted_only")),
+                "counts": counts, "items": rows, "read_only": True}
+    finally:
+        conn.close()
+
+def handle_ops_mode_status(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    try:
+        ensure_bin_path()
+        import mode_manager as _mm
+        service = _mm.llama_status()
+        return {"ok": True, "result": "mode_status", "state": _mm.read_mode(),
+                "llama": service, "llama_state": service.get("state"),
+                "llama_alive": service.get("state") == "ready",
+                "job_running": _mm.job_running_snapshot()}
+    except Exception as exc:
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+
+# Module-level caches for ops_progress extras. Poll cadence is 2.5s from the UI;
+# the gateway probe (10s TTL) and the distill coverage COUNTs (30s TTL) are much
+# cheaper than probing/querying on every poll.
+_QGEN_HB_CACHE: dict = {"ts": 0.0, "data": None, "last_ok_at": None}
+_DISTILL_CACHE: dict = {"ts": 0.0, "data": None, "busy": False}
+_DISTILL_CACHE_LOCK = threading.Lock()
+_STATE_IO_MOD = None
+_STATE_IO_LOCK = threading.Lock()
+
+
+def _load_state_io():
+    """Load qsleep/state_io.py once. Polls reuse the module object."""
+    global _STATE_IO_MOD
+    if _STATE_IO_MOD is not None:
+        return _STATE_IO_MOD
+    with _STATE_IO_LOCK:
+        if _STATE_IO_MOD is not None:
+            return _STATE_IO_MOD
+        import importlib.util as _ilu
+        _sp = _ilu.spec_from_file_location(
+            "_qn_state_io", HOME / "qsleep" / "state_io.py",
+        )
+        _sm = _ilu.module_from_spec(_sp)
+        assert _sp is not None and _sp.loader is not None
+        _sp.loader.exec_module(_sm)
+        _STATE_IO_MOD = _sm
+        return _sm
+def _qgen_heartbeat(led) -> dict:
+    """api/cli generation heartbeat: markers + :8090 gateway health probe."""
+    import time as _t
+    now = _t.time()
+    if _QGEN_HB_CACHE["data"] is not None and now - _QGEN_HB_CACHE["ts"] < 10:
+        return _QGEN_HB_CACHE["data"]
+
+    def rj(name):
+        try:
+            return json.loads((led / name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    gen = rj("qgen_backend.json") or {}
+    night = rj("qnight_backend.json") or {}
+    hb = {
+        "backend": str(gen.get("backend") or "local"),
+        "model": str(gen.get("model") or ""),
+        "qnight_backend": str(night.get("backend") or "local"),
+        "gateway_alive": False,
+        "gateway_mode": "",
+        "gateway_model": "",
+        "last_ok_at": _QGEN_HB_CACHE.get("last_ok_at"),
+    }
+    try:
+        import urllib.request as _ur
+        with _ur.urlopen("http://127.0.0.1:8090/health", timeout=0.6) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        if info.get("ok"):
+            hb["gateway_alive"] = True
+            hb["gateway_mode"] = str(info.get("mode") or "")
+            hb["gateway_model"] = str(info.get("model") or "")
+            hb["last_ok_at"] = _t.strftime("%H:%M:%S", _t.localtime(now))
+            _QGEN_HB_CACHE["last_ok_at"] = hb["last_ok_at"]
+    except Exception:
+        pass
+    _QGEN_HB_CACHE.update(ts=now, data=hb)
+    return hb
+
+
+def _distill_progress() -> dict | None:
+    """Share of live raw_turns already covered by >=1 live distilled_point.
+
+    The COUNT runs in a daemon thread and lands in _DISTILL_CACHE; the handler
+    only ever reads the cache, so ops_progress can never block on the DB even
+    under writer contention (observed 60-80s scans before
+    idx_distilled_points_raw_turn existed)."""
+    import threading
+    import time as _t
+    now = _t.time()
+    start_worker = False
+    with _DISTILL_CACHE_LOCK:
+        stale = now - _DISTILL_CACHE["ts"] >= 300
+        if stale and not _DISTILL_CACHE["busy"]:
+            _DISTILL_CACHE["busy"] = True
+            start_worker = True
+    if start_worker:
+        _connect = connect_readonly
+
+        def _worker():
+            data = None
+            try:
+                conn = _connect()
+                try:
+                    # Two light indexed GROUP BYs instead of a LEFT JOIN + CASE:
+                    # the single-pass form scanned raw x distilled and ran ~9s,
+                    # which hung this worker under live contention (cache stayed
+                    # null, distill tile blank). totals per zone (no join); covered
+                    # per zone (inner join on idx_distilled_points_raw_turn). Each
+                    # is sub-second.
+                    tot_rows = conn.execute(
+                        "SELECT zone, COUNT(*) FROM raw_turns "
+                        "WHERE COALESCE(deleted_at,'')='' GROUP BY zone"
+                    ).fetchall()
+                    done_rows = conn.execute(
+                        "SELECT rt.zone, COUNT(DISTINCT rt.id) FROM raw_turns rt "
+                        "JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
+                        "WHERE COALESCE(rt.deleted_at,'')='' "
+                        "AND COALESCE(dp.deleted_at,'')='' GROUP BY rt.zone"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                done_by = {str(z or "?"): int(n or 0) for z, n in done_rows}
+                by_zone = {}
+                total = done = 0
+                for zone, ztot in tot_rows:
+                    zs = str(zone or "?")
+                    ztot = int(ztot or 0)
+                    zdone = done_by.get(zs, 0)
+                    total += ztot
+                    done += zdone
+                    by_zone[zs] = {
+                        "total": ztot, "distilled": zdone,
+                        "pct": round(100.0 * zdone / ztot, 1) if ztot else 0.0}
+                pct = round(100.0 * done / total, 1) if total else 0.0
+                data = {"total_raw": total, "distilled": done, "pct": pct,
+                        "by_zone": by_zone,
+                        "computed_at": _t.strftime("%H:%M:%S", _t.localtime())}
+            except Exception:
+                data = _DISTILL_CACHE["data"]  # keep last good value
+            with _DISTILL_CACHE_LOCK:
+                _DISTILL_CACHE["data"] = data
+                _DISTILL_CACHE["ts"] = _t.time()
+                _DISTILL_CACHE["busy"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+    return _DISTILL_CACHE["data"]
+
+def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
+    """On-demand: translate recent technical log lines into human-readable Vietnamese
+    (raw -> giai thich) via local Qwen. Cloud is refused (not ask/pre_search/query).
+    Timestamps and system messages are preserved. The caller passes the lines it
+    is currently showing."""
+    _bind_api_globals()
+    import urllib.request as _u
+    from clm_lib.backend_guard import (
+        CloudNotAllowedForPipeline, ERROR_NAME, resolve_backend,
+    )
+    lines = body.get("lines") if isinstance(body, dict) else None
+    if not isinstance(lines, list):
+        lines = []
+    lines = [str(x) for x in lines if str(x).strip()][-60:]
+    if not lines:
+        return {"ok": False, "result": "log_translate", "error": "no log lines"}
+    prompt = (
+        "Bạn là trợ lý vận hành hệ thống Q (bộ nhớ second-brain). Dưới đây là log kỹ thuật. "
+        "Với MỖI dòng log: giữ NGUYÊN dòng gốc (kèm mốc thời gian + thông báo hệ thống), rồi "
+        "thêm ngay bên dưới một dòng giải thích TIẾNG VIỆT ngắn gọn, dễ hiểu cho người không "
+        "rành kỹ thuật (hệ thống đang làm gì, kết quả/ý nghĩa). Định dạng mỗi cặp:\n"
+        "<dòng log gốc>\n  → <giải thích tiếng Việt>\n\n"
+        "Chỉ trả về các cặp theo đúng thứ tự, không thêm mở đầu/kết luận.\n\nLOG:\n"
+        + "\n".join(lines)
+    )
+    try:
+        decision = resolve_backend(
+            "log_translate",
+            target="qnight",
+            url_override=os.environ.get("QSLEEP_MODEL_URL", ""),
+            model_override=os.environ.get("QNIGHT_MODEL", "").strip(),
+        )
+    except CloudNotAllowedForPipeline as exc:
+        return {"ok": False, "result": "log_translate",
+                "error_name": ERROR_NAME, "error": str(exc)[:160],
+                **exc.as_dict()}
+    model = decision["model"] or "qwen-local"
+    payload = {"model": model,
+               "messages": [{"role": "user", "content": prompt}],
+               "temperature": 0.2, "max_tokens": 4096,
+               "chat_template_kwargs": {"enable_thinking": False}}
+    url = decision["url"]
+    _headers = {"Content-Type": "application/json"}
+    _headers.update(decision["headers"])
+    try:
+        req = _u.Request(url, data=json.dumps(payload).encode("utf-8"),
+                         headers=_headers, method="POST")
+        with _u.urlopen(req, timeout=120) as _fh:
+            raw = _fh.read().decode("utf-8", "replace")
+        msg = json.loads(raw)["choices"][0]["message"]
+        translation = (msg.get("content") or "").strip()
+        if not translation:
+            translation = (msg.get("reasoning_content") or "").strip()
+        if not translation:
+            return {"ok": False, "result": "log_translate",
+                    "error_name": "EMPTY_TRANSLATION",
+                    "error": "backend tra loi rong"}
+        return {"ok": True, "result": "log_translate", "translation": translation,
+                "model": model, "n_lines": len(lines)}
+    except Exception as exc:
+        return {"ok": False, "result": "log_translate",
+                "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+
+
+def _p5_ws_mb(pid: int):
+    """WorkingSet MB via tasklist CSV. Fail-closed → None. Never os.kill."""
+    if pid <= 0 or os.name != "nt":
+        return None
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=10,
+        )
+        for line in (result.stdout or "").splitlines():
+            if not line.startswith('"'):
+                continue
+            fields = [field.strip('"') for field in line.split('","')]
+            if len(fields) >= 5 and fields[1] == str(pid):
+                raw = fields[4].replace(",", "").replace(" K", "").replace("K", "").strip()
+                return round(float(raw) / 1024.0, 1)
+    except Exception:
+        return None
+    return None
+
+
+def _p5_wal_probe() -> dict[str, Any]:
+    """librarian.db-wal mtime/size. No COUNT. Unbound HOME/DB_PATH → {}."""
+    from pathlib import Path as _P
+    wal = None
+    try:
+        wal = _P(str(DB_PATH) + "-wal")
+    except Exception:
+        try:
+            wal = HOME / "librarian.db-wal"
+        except Exception:
+            return {}
+    out: dict[str, Any] = {}
+    try:
+        if not wal.exists():
+            out["wal_present"] = False
+            return out
+        st = wal.stat()
+        out["wal_present"] = True
+        out["wal_size"] = int(st.st_size)
+        out["wal_mtime_age"] = round(max(0.0, time.time() - float(st.st_mtime)), 1)
+    except Exception:
+        return {}
+    return out
+
+
+_P5_RSS_FLAT_GAP_S = 2.0
+_P5_RSS_FLAT_MIN_GAP_S = 1.0
+_P5_TAIL_MAX_BYTES = 65536
+_P5_WRITER_MARKERS = ("clm_semantic_embed", "embed.py")
+
+
+def _p5_interactive_hold_active(led) -> bool:
+    """True when ask/query hold is live. Fail-open (False). Observe-only."""
+    try:
+        from clm_lib.interactive_hold import active as _hold_active
+        from pathlib import Path as _P
+        return bool(_hold_active(_P(led) / "interactive_gate.json"))
+    except Exception:
+        return False
+
+
+def _p5_hold_recently_released(led, grace_s: float = 180.0) -> bool:
+    """True when interactive hold just ended. WAL idle is expected then."""
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        from pathlib import Path as _P
+        gate = _P(led) / "interactive_gate.json"
+        if not gate.exists():
+            return False
+        data = json.loads(gate.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        if float(data.get("until") or 0) > time.time():
+            return False
+        ts = data.get("ts")
+        if not ts:
+            return False
+        created = _dt.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=_tz.utc)
+        age = time.time() - created.timestamp()
+        return 0.0 <= age < float(grace_s)
+    except Exception:
+        return False
+def _p5_pid_identity(pid: int) -> dict[str, Any]:
+    """Observe-only image + create_time. Never os.kill. Tests inject cmdline."""
+    out: dict[str, Any] = {}
+    if not isinstance(pid, int) or pid <= 0 or os.name != "nt":
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return out
+        try:
+            ctime = wintypes.FILETIME()
+            etime = wintypes.FILETIME()
+            ktime = wintypes.FILETIME()
+            utime = wintypes.FILETIME()
+            if kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(ctime),
+                ctypes.byref(etime),
+                ctypes.byref(ktime),
+                ctypes.byref(utime),
+            ):
+                stamp = (int(ctime.dwHighDateTime) << 32) | int(ctime.dwLowDateTime)
+                out["create_time"] = stamp / 10_000_000.0 - 11644473600.0
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(32768)
+            qfpn = getattr(kernel32, "QueryFullProcessImageNameW", None)
+            if qfpn is not None:
+                qfpn.restype = wintypes.BOOL
+                qfpn.argtypes = [
+                    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                if qfpn(handle, 0, buf, ctypes.byref(size)):
+                    out["image"] = buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return out
+    return out
+
+
+def _p5_pid_bind_ok(identity: dict[str, Any], flag_meta: dict | None) -> bool | None:
+    """True=writer, False=mismatch, None=not enough evidence. Observe-only."""
+    if not isinstance(identity, dict):
+        return None
+    # Marker check only on a REAL cmdline (test inject / WMI). Image path of
+    # python.exe never contains clm_semantic_embed — treating it as cmdline
+    # labelled every live embed pid_bind=mismatch (H-01).
+    cmd = str(identity.get("cmdline") or identity.get("command_line") or "")
+    image = str(identity.get("image") or "")
+    if cmd:
+        low = cmd.lower()
+        if not (any(m in low for m in _P5_WRITER_MARKERS) or "embed" in low):
+            return False
+    elif image:
+        low_img = image.lower()
+        if not low_img.endswith(("python.exe", "pythonw.exe", "py.exe")):
+            if not (any(m in low_img for m in _P5_WRITER_MARKERS) or "embed" in low_img):
+                return False
+    meta = flag_meta if isinstance(flag_meta, dict) else {}
+    flag_gen = meta.get("generation")
+    live_gen = identity.get("generation")
+    if flag_gen is not None and live_gen is not None and str(flag_gen) != str(live_gen):
+        return False
+    flag_ct = meta.get("create_time", meta.get("pid_create_time"))
+    live_ct = identity.get("create_time")
+    if isinstance(flag_ct, (int, float)) and isinstance(live_ct, (int, float)):
+        if abs(float(live_ct) - float(flag_ct)) > 120.0:
+            return False
+    if cmd and any(m in cmd.lower() for m in _P5_WRITER_MARKERS):
+        return True
+    return None
+
+
+def _p5_rss_second_sample(pid: int):
+    """Second RSS sample after a real gap so rss_flat can fire."""
+    try:
+        time.sleep(_P5_RSS_FLAT_MIN_GAP_S)
+        ws2 = _p5_ws_mb(pid)
+    except Exception:
+        ws2 = None
+    return ws2, float(_P5_RSS_FLAT_MIN_GAP_S)
+
+
+def _tail_file_lines(path, n=12, max_bytes=_P5_TAIL_MAX_BYTES) -> list[str]:
+    """Last n lines via seek-from-end. Never slurp a large file."""
+    try:
+        n = max(1, int(n))
+        max_bytes = max(256, int(max_bytes))
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size <= max_bytes:
+                data = fh.read()
+            else:
+                fh.seek(-max_bytes, os.SEEK_END)
+                data = fh.read(max_bytes)
+        text = data.decode("utf-8", "replace")
+        if size > max_bytes:
+            cut = text.find("\n")
+            if cut >= 0:
+                text = text[cut + 1:]
+        return text.splitlines()[-n:]
+    except Exception:
+        return []
+
+
+def _p5_from_embed_flag(led) -> dict[str, Any]:
+    """ops_progress view of P5. Truth = embed.running + live PID, not qnight_state.json.
+
+    Doctor v1: observe-only. Probe fail => reason=probe_unknown (stall insecure).
+    rss_flat requires two working-set samples with gap >= 1s. Never os.kill.
+    """
+    flag = led / "embed.running"
+    base: dict[str, Any] = {"running": False, "job": "embed", "source": "embed.running"}
+    if not flag.exists():
+        return base
+    raw = None
+    try:
+        raw = json.loads(flag.read_text(encoding="utf-8"))
+    except Exception:
+        raw = None
+    pid = None
+    started = None
+    if isinstance(raw, dict):
+        try:
+            if raw.get("pid") is not None:
+                pid = int(raw["pid"])
+        except (TypeError, ValueError):
+            pid = None
+        started = raw.get("started")
+    if pid is not None:
+        base["pid"] = pid
+    if isinstance(started, (int, float)):
+        base["started"] = started
+        try:
+            base["elapsed_s"] = int(max(0, time.time() - float(started)))
+        except Exception:
+            pass
+    elif isinstance(started, str) and started.strip():
+        base["started"] = started
+        try:
+            from datetime import datetime as _dt_iso
+            _iso = started.strip().replace("Z", "+00:00")
+            _ts = _dt_iso.fromisoformat(_iso).timestamp()
+            base["elapsed_s"] = int(max(0, time.time() - _ts))
+        except Exception:
+            pass
+    # Empty / unreadable / PID-less flag is live (fail-closed), matching embed slot.
+    if pid is None:
+        base["running"] = True
+        if _p5_interactive_hold_active(led):
+            base["reason"] = "interactive_hold"
+            base["stall"] = False
+            base["interactive_hold"] = True
+        else:
+            base["reason"] = "flag_present_no_pid"
+        return base
+    alive = True
+    try:
+        from clm_lib.runlock import _pid_alive as _rl_pid_alive
+        alive = bool(_rl_pid_alive(pid))
+    except Exception:
+        alive = True
+    if not alive:
+        base["running"] = False
+        base["reason"] = "dead_pid"
+        return base
+    ident: dict[str, Any] = {}
+    try:
+        ident = _p5_pid_identity(pid) or {}
+    except Exception:
+        ident = {}
+    if ident.get("create_time") is not None:
+        base["pid_create_time"] = ident.get("create_time")
+    if ident.get("cmdline"):
+        base["pid_cmdline"] = str(ident.get("cmdline"))[:240]
+    bind = _p5_pid_bind_ok(ident, raw if isinstance(raw, dict) else None)
+    if bind is False:
+        base["running"] = True
+        base["reason"] = "probe_unknown"
+        base["stall"] = None
+        base["probe_ok"] = False
+        base["pid_bind"] = "mismatch"
+        return base
+    if bind is True:
+        base["pid_bind"] = "ok"
+    base["running"] = True
+    if _p5_interactive_hold_active(led):
+        base["reason"] = "interactive_hold"
+        base["stall"] = False
+        base["interactive_hold"] = True
+        return base
+    base["reason"] = "live_pid"
+    ws = None
+    wal: dict[str, Any] = {}
+    try:
+        ws = _p5_ws_mb(pid)
+        if ws is not None:
+            base["ws_mb"] = ws
+    except Exception:
+        ws = None
+    try:
+        wal = _p5_wal_probe() or {}
+        if wal:
+            base.update(wal)
+    except Exception:
+        wal = {}
+    wal_ok = isinstance(wal, dict) and "wal_present" in wal
+    ws_ok = isinstance(ws, (int, float))
+    wal_age = wal.get("wal_mtime_age") if wal_ok else None
+    wal_idle = isinstance(wal_age, (int, float)) and wal_age >= 120.0
+    rss_low = ws_ok and ws < 50.0
+    if rss_low and wal_idle:
+        base["reason"] = "select_stall"
+        base["stall"] = True
+    elif wal_idle and not rss_low and ws_ok:
+        if _p5_hold_recently_released(led):
+            base["reason"] = "live_pid"
+            base["stall"] = False
+            base["hold_grace"] = True
+        else:
+            base["reason"] = "wal_idle"
+            base["stall"] = True
+    elif rss_low and wal_ok and wal.get("wal_present") is False:
+        elapsed = base.get("elapsed_s")
+        if isinstance(elapsed, int) and elapsed >= 90:
+            ws2 = None
+            gap_s = 0.0
+            try:
+                ws2, gap_s = _p5_rss_second_sample(pid)
+            except Exception:
+                ws2, gap_s = None, 0.0
+            try:
+                gap_s = float(gap_s or 0.0)
+            except (TypeError, ValueError):
+                gap_s = 0.0
+            base["sample_gap_s"] = round(gap_s, 3)
+            if ws2 is not None:
+                base["ws_mb_2"] = ws2
+                if isinstance(ws, (int, float)) and isinstance(ws2, (int, float)):
+                    base["ws_delta_mb"] = round(float(ws2) - float(ws), 3)
+            if gap_s < _P5_RSS_FLAT_MIN_GAP_S:
+                base["reason"] = "probe_unknown"
+                base["stall"] = None
+                base["probe_ok"] = False
+            elif isinstance(ws2, (int, float)) and ws2 < 50.0:
+                base["reason"] = "rss_flat"
+                base["stall"] = True
+            else:
+                base["reason"] = "probe_unknown"
+                base["stall"] = None
+                base["probe_ok"] = False
+    elif not ws_ok or not wal_ok:
+        base["reason"] = "probe_unknown"
+        base["stall"] = None
+        base["probe_ok"] = False
+    return base
+
+
+def _select_qnight_active(out: dict[str, Any]) -> str | None:
+    """First live P1-P4 progress writer, else p5_embed from embed.running."""
+    for job in ("metadata", "dedup", "rerank", "purge"):
+        prog = out.get(job)
+        if isinstance(prog, dict) and prog.get("running"):
+            return job
+    p5 = out.get("p5")
+    if isinstance(p5, dict) and p5.get("running"):
+        return "p5_embed"
+    return None
+
+
+def _qsleep_from_progress(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """ops_progress view of QSleep. Dead / recycled PID must not look running.
+
+    Mirror _p5_from_embed_flag: probe fail => keep running (fail-closed live).
+    Does not rewrite qsleep_progress.json. PID-less running stays as-is.
+    Recycle-image (Chrome/Adobe) is positive foreign evidence only.
+    """
+    if not isinstance(raw, dict):
+        return raw
+    if not raw.get("running"):
+        return raw
+    pid = None
+    try:
+        if raw.get("pid") is not None:
+            pid = int(raw["pid"])
+    except (TypeError, ValueError):
+        pid = None
+    if pid is None or pid <= 0:
+        return raw
+    alive = True
+    try:
+        from clm_lib.runlock import _pid_alive as _rl_pid_alive
+        alive = bool(_rl_pid_alive(pid))
+    except Exception:
+        alive = True
+    if not alive:
+        out = dict(raw)
+        out["running"] = False
+        out["reason"] = "dead_pid"
+        return out
+    ident: dict[str, Any] = {}
+    try:
+        ident = _p5_pid_identity(pid) or {}
+    except Exception:
+        ident = {}
+    blob = str(ident.get("image") or ident.get("cmdline") or "").lower()
+    if blob:
+        foreign = (
+            "chrome.exe" in blob
+            or "msedge.exe" in blob
+            or "firefox.exe" in blob
+            or "cephtmlengine" in blob
+            or blob.endswith(("photoshop.exe", "illustrator.exe", "afterfx.exe", "acrobat.exe"))
+        )
+        if foreign:
+            out = dict(raw)
+            out["running"] = False
+            out["reason"] = "pid_recycle"
+            return out
+    return raw
+
+
+def _progress_age_seconds(stamp):
+    """Unknown, malformed, and future clocks must not prove abandonment."""
+    import math
+    from datetime import datetime, timezone
+    if isinstance(stamp, bool) or stamp is None:
+        return None
+    try:
+        if isinstance(stamp, str):
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            value = (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+        else:
+            value = float(stamp)
+        age = time.time() - value
+        return age if math.isfinite(age) and age >= 0 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _phase_from_progress(raw, job, led):
+    """Read-only P1-P4 view: a legacy orphan must not mask the active P5."""
+    if not isinstance(raw, dict) or not raw.get("running"):
+        return raw
+    out = dict(raw)
+    out["persisted_running"] = True
+    age = _progress_age_seconds(raw.get("updated_at"))
+    out["progress_age_s"] = round(age, 1) if age is not None else None
+    flag = led / ("%s.running" % job)
+    flag_present = True
+    owner = {}
+    try:
+        flag_raw = json.loads(flag.read_text(encoding="utf-8"))
+        owner = flag_raw if isinstance(flag_raw, dict) else {}
+    except FileNotFoundError:
+        flag_present = False
+    except (OSError, ValueError, UnicodeError):
+        pass
+    # A present flag can belong to a newer writer than the progress snapshot.
+    identity_source = owner if flag_present else raw
+    candidate_pid = identity_source.get("pid")
+    pid = None
+    try:
+        if not isinstance(candidate_pid, bool) and candidate_pid is not None:
+            value = int(candidate_pid)
+            if value > 0 and str(candidate_pid).strip() == str(value):
+                pid = value
+    except (TypeError, ValueError, OverflowError):
+        pass
+    if pid is not None:
+        out["owner_pid"] = pid
+        try:
+            from clm_lib.runlock import _pid_alive
+            alive = bool(_pid_alive(pid))
+        except Exception:
+            out["reason"] = "probe_unknown"
+            return out
+        if not alive:
+            out.update(running=False, reason="dead_pid")
+            return out
+        try:
+            ident = _p5_pid_identity(pid) or {}
+            expected = identity_source.get("pid_create_time", identity_source.get("create_time"))
+            actual = ident.get("create_time")
+            if (isinstance(expected, (int, float)) and not isinstance(expected, bool)
+                    and isinstance(actual, (int, float)) and abs(actual - expected) > 2):
+                out.update(running=False, reason="pid_recycle")
+                return out
+        except Exception:
+            pass
+        out["reason"] = "live_pid"
+        return out
+    # Flag creation precedes the first progress write. A missing flag plus a
+    # long-expired, ownerless snapshot is the only age-based abandonment case.
+    if not flag_present and age is not None and age > 5400:
+        out.update(running=False, reason="orphan_progress", status="stale_abandoned")
+    else:
+        out["reason"] = "probe_unknown" if flag_present or age is None else "awaiting_owner"
+    return out
+
+
+def _qnight_from_state(raw):
+    try:
+        out = _load_state_io().apply_derived(raw)
+    except Exception:
+        out = dict(raw) if isinstance(raw, dict) else {}
+    if not isinstance(out, dict):
+        return out
+    worker = out.get("current_worker")
+    stamp = worker.get("heartbeat_at") if isinstance(worker, dict) else None
+    age = _progress_age_seconds(stamp or out.get("heartbeat_at"))
+    out["heartbeat_age_s"] = round(age, 1) if age is not None else None
+    out["heartbeat_stale"] = (age is None or age > 60) if out.get("running") else False
+    # API observation is not a heartbeat and must never replace the timestamp.
+    out["heartbeat_kind"] = out.get("heartbeat_kind") or "legacy_state_transition"
+    return out
+
+
+def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    led = HOME / "qsleep" / "ledger"
+    def rj(name):
+        try:
+            return json.loads((led / name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    def tail(name, n=12):
+        return _tail_file_lines(led / name, n)
+    out = {"ok": True, "result": "progress", "bm25": rj("bm25_progress.json"),
+           "bm25_log": tail("bm25.log"), "qsleep": _qsleep_from_progress(rj("qsleep_progress.json")), "qsleep_log": tail("qsleep.log")}
+    out["metadata"] = _phase_from_progress(rj("metadata_progress.json"), "metadata", led)
+    out["dedup"] = _phase_from_progress(rj("dedup_progress.json"), "dedup", led)
+    out["rerank"] = _phase_from_progress(rj("rerank_progress.json"), "rerank", led)
+    out["purge"] = _phase_from_progress(rj("purge_progress.json"), "purge", led)
+    out["qnight"] = _qnight_from_state(rj("qnight_state.json"))
+    # Per-phase live logs (P1-P5) so the UI can show each phase in real time.
+    out["p1_log"] = tail("metadata.log")
+    out["p2_log"] = tail("dedup.log")
+    out["p3_log"] = tail("rerank.log")
+    out["p4_log"] = tail("purge.log")
+    out["p5_log"] = tail("embed.log")
+    out["p5"] = _p5_from_embed_flag(led)
+    if out["p5"].get("running") and not out["p5_log"]:
+        _pid = out["p5"].get("pid") if out["p5"].get("pid") is not None else "?"
+        _el = out["p5"].get("elapsed_s")
+        _bucket = (int(_el) // 30) * 30 if isinstance(_el, int) else "?"
+        out["p5_log"] = ["[p5] embed running pid=%s elapsed~%ss" % (_pid, _bucket)]
+    out["paused"] = (led / "qnight_pause.json").exists()
+    _activej = _select_qnight_active(out)
+    out["qnight_active"] = _activej
+    if _activej == "p5_embed":
+        out["qnight_log"] = list(out.get("p5_log") or [])[-14:]
+    elif _activej:
+        out["qnight_log"] = tail("%s.log" % _activej, 14)
+    else:
+        out["qnight_log"] = tail("metadata.log", 4) + tail("dedup.log", 4)
+    try:
+        ensure_bin_path()
+        import mode_manager as _mm
+        _service = _mm.llama_status()
+        out["llama"] = _service
+        out["llama_state"] = _service.get("state")
+        out["llama_alive"] = _service.get("state") == "ready"
+        out["mode"] = _mm.read_mode().get("mode")
+        out["job_running"] = _mm.job_running_snapshot()
+    except Exception:
+        pass
+    out["qgen"] = _qgen_heartbeat(led)
+    out["distill"] = _distill_progress()
+    return out
+
+def handle_qjobs_status(body):
+    _bind_api_globals()
+    led = HOME / "qsleep" / "ledger"
+    def rj(name):
+        try:
+            return json.loads((led / name).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    _qn_view = _qnight_from_state(rj("qnight_state.json"))
+    out = {"ok": True, "result": "qjobs_status",
+           "metadata": _phase_from_progress(rj("metadata_progress.json"), "metadata", led), "dedup": _phase_from_progress(rj("dedup_progress.json"), "dedup", led),
+           "rerank": _phase_from_progress(rj("rerank_progress.json"), "rerank", led), "purge": _phase_from_progress(rj("purge_progress.json"), "purge", led),
+           "qnight": _qn_view, "paused": (led / "qnight_pause.json").exists()}
+    try:
+        ensure_bin_path()
+        import mode_manager as _mm
+        _service = _mm.llama_status()
+        out["llama"] = _service
+        out["llama_state"] = _service.get("state")
+        out["llama_alive"] = _service.get("state") == "ready"
+        out["mode"] = _mm.read_mode().get("mode")
+        out["job_running"] = _mm.job_running_snapshot()
+    except Exception:
+        pass
+    return out
+
+def handle_qjobs_finals(body):
+    _bind_api_globals()
+    import glob as _g, os as _os
+    qd = HOME / "qsleep" / "queue"
+    files = []
+    for fp in sorted(_g.glob(str(qd / "*-final-*.jsonl")), reverse=True)[:40]:
+        try:
+            with open(fp, encoding="utf-8") as _fh:
+                n = sum(1 for _ in _fh)
+        except Exception:
+            n = 0
+        files.append({"name": _os.path.basename(fp), "lines": n})
+    return {"ok": True, "result": "qjobs_finals", "files": files}
+
+def handle_qjobs_finals_view(body):
+    _bind_api_globals()
+    import os as _os
+    name = str(body.get("file") or "") if isinstance(body, dict) else ""
+    fp = HOME / "qsleep" / "queue" / _os.path.basename(name)
+    if not name or not fp.exists():
+        return {"ok": False, "result": "error", "error_name": "NOT_FOUND"}
+    try:
+        with open(fp, encoding="utf-8") as _fh:
+            lines = [l.rstrip("\n") for l in _fh if l.strip()][:200]
+        return {"ok": True, "result": "finals_view", "file": fp.name, "lines": lines}
+    except Exception as exc:
+        return {"ok": False, "result": "error", "error": str(exc)[:160]}
+
+def handle_zone_list(body: dict[str, Any]) -> dict[str, Any]:
+    _bind_api_globals()
+    conn = connect_readonly()
+    try:
+        rows = conn.execute(
+            "SELECT name, description, subzones_json, auto_update, rank, created_at FROM zones ORDER BY rank"
+        ).fetchall()
+        zones = []
+        for name, desc, sz_json, au, rank, ca in rows:
+            try:
+                subs = json.loads(sz_json or "[]")
+            except Exception:
+                subs = []
+            zones.append({"name": name, "description": desc, "subzones": subs,
+                          "auto_update": bool(au), "rank": rank, "created_at": ca})
+        # also count raw_turns per zone
+        counts = {}
+        for row in conn.execute(
+            "SELECT zone, COUNT(*) FROM raw_turns "
+            "WHERE COALESCE(deleted_at,'')='' GROUP BY zone"
+        ).fetchall():
+            counts[row[0]] = row[1]
+        for z in zones:
+            z["raw_turns_alive"] = counts.get(z["name"], 0)
+        return {"ok": True, "zones": zones}
+    finally:
+        conn.close()
+
+def handle_ui_zones() -> dict[str, Any]:
+    """GET /ui/zones — list all zones for the zone management UI."""
+    return handle_zone_list({})
+
+def handle_ui_watched() -> dict[str, Any]:
+    """GET /ui/watched — list watched folders for the zone management UI."""
+    _bind_api_globals()
+    conn = connect_readonly()
+    try:
+        folders = []
+        for row in conn.execute("SELECT path, zone, subzone, recursive, auto_delete_after_hours FROM watched_folders"):
+            folders.append({
+                "path": row[0],
+                "zone": row[1],
+                "subzone": row[2],
+                "recursive": bool(row[3]),
+                "auto_delete_after_hours": row[4],
+            })
+        return {"ok": True, "folders": folders}
+    except Exception as exc:
+        return {"ok": False, "result": "error",
+                "error_name": type(exc).__name__, "error": str(exc)}
+    finally:
+        conn.close()
+
+
+# P1-M2: the public routes own a cancellable read process. Internal helpers
+# remain synchronous; conn.interrupt alone cannot stop HTTP/Python/BLAS.
+def _deadline_worker_init():
+    import clm_librarian_api  # binds config/functions, does not run main()
+    _bind_api_globals()
+    # Feedback belongs to the parent only after it accepts a completed result.
+    globals()["_record_retrieval_feedback"] = lambda *a, **k: None
+    globals()["_schedule_retrieval_feedback"] = lambda *a, **k: None
+
+
+def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace):
+    from clm_lib import retrieval_deadline as wall
+    if wall._CHECKPOINT is None:
+        return
+    # Class filtering occurs later; do not expose pre-policy candidates.
+    # Zone filters can be applied now using the worker's own read connection.
+    if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
+        wall.checkpoint(stage, trace)
+        return
+    try:
+        safe = filter_hits_by_zone(conn, hits, zones, subzones)[:top_k]
+        wall.checkpoint(stage, trace, safe)
+    except Exception:
+        wall.checkpoint(stage, trace)
+
+
+from clm_lib.retrieval_deadline import bounded_route as _bounded_read_route
+handle_query = _bounded_read_route(handle_query, __file__)
+handle_pre_search = _bounded_read_route(handle_pre_search, __file__)
