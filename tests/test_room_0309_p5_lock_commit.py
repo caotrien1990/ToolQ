@@ -1,0 +1,72 @@
+"""ST04d: transient lock on COMMIT must retry, not fail the encoded row.
+
+Invariant: first conn.commit() OperationalError('database is locked')
+is not a row error and must not increment commit_failures.
+"""
+from __future__ import annotations
+
+import sqlite3
+
+import numpy as np
+
+from test_embed_em1_em3 import _load
+from test_semantic_ttl_cache_identity import _seed_live_row
+
+
+def _unit(sem):
+    vec = np.zeros(sem.DIM, dtype=np.float32)
+    vec[0] = 1
+    return vec
+
+
+def test_transient_lock_on_commit_retries(tmp_path, monkeypatch):
+    sem = _load()
+    monkeypatch.setenv("CLM_EMBED_COMMIT_EVERY", "1")
+    monkeypatch.setattr(sem, "_park_if_interactive_hold", lambda *a, **k: False)
+    monkeypatch.setattr(sem, "_yield_if_interactive_hold", lambda: None)
+    monkeypatch.setattr(sem, "embed_text", lambda *a, **k: _unit(sem))
+    monkeypatch.setattr(
+        sem.urllib.request,
+        "urlopen",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("network forbidden")),
+    )
+
+    conn = sqlite3.connect(tmp_path / "lock_commit.db")
+    conn.row_factory = sqlite3.Row
+    sem.ensure_table(conn)
+    _seed_live_row(conn, "canonical")
+    pid = conn.execute(
+        "INSERT INTO distilled_points(raw_turn_id,subject,point,created_at,vector_eligible) "
+        "VALUES(1,'subject','pending-commit','now',1)"
+    ).lastrowid
+    cid = conn.execute(
+        "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,subject,chunk_text,created_at) "
+        "VALUES(?,1,'codex','s','s','pending-commit','now')",
+        (pid,),
+    ).lastrowid
+    conn.commit()
+
+    class LockedCommitOnce:
+        def __init__(self, inner):
+            self._inner = inner
+            self.hits = 0
+
+        def commit(self):
+            self.hits += 1
+            if self.hits == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.commit()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    locked = LockedCommitOnce(conn)
+    stats = sem.index(locked, apply=True)
+    assert locked.hits >= 2, locked.hits
+    assert int(stats.get("commit_failures") or 0) == 0, stats
+    assert int(stats["errors"]) == 0, stats
+    assert int(stats["inserted"]) == 1, stats
+    assert conn.execute(
+        "SELECT count(*) FROM vector_chunks_semantic WHERE chunk_id=?", (cid,)
+    ).fetchone()[0] == 1
+    conn.close()
