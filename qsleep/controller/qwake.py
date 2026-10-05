@@ -362,6 +362,124 @@ def reclaim_expired_leases(ledger_dir: str) -> List[str]:
     return reclaimed
 
 
+_QNIGHT_RUNNING_FLAGS = (
+    "metadata.running", "dedup.running", "rerank.running",
+    "purge.running", "embed.running", "bm25.running",
+)
+
+
+_OWNER_IDENTITY = None
+
+
+def _writer_owner_alive(pid: int, record: Dict[str, Any]) -> bool:
+    """A dead/reused owner is gone; an unprovable birth still blocks drain."""
+    global _OWNER_IDENTITY
+    if pid <= 0:
+        return True
+    if not _pid_alive(pid):
+        return False
+    try:
+        if _OWNER_IDENTITY is None:
+            import importlib.util
+            path = Path(__file__).resolve().parents[2] / "bin" / "clm_lib" / "runlock.py"
+            spec = importlib.util.spec_from_file_location("_qwake_owner_identity", path)
+            if spec is None or spec.loader is None:
+                return True
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _OWNER_IDENTITY = module
+        claimed = record.get("written_at")
+        if claimed is None:
+            claimed = record.get("started")
+        if claimed is None:
+            claimed = record.get("started_at")
+        return _OWNER_IDENTITY._birth_matches(pid, record.get("create_time"), claimed) is not False
+    except Exception:
+        return True
+
+
+def _quiescence_blockers(ledger_dir: str | Path) -> List[str]:
+    """Return live or unverified writers; stale locks with dead PIDs do not block."""
+    ledger = Path(ledger_dir).resolve()
+    blockers: List[str] = []
+
+    def live_or_unknown(path: Path, *, runlock: bool = False) -> bool:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        except (OSError, UnicodeError):
+            return True
+        try:
+            if runlock:
+                parts = raw.split("|", 1)
+                record: Dict[str, Any] = {"pid": parts[0]}
+                if len(parts) > 1:
+                    try:
+                        epoch = int(parts[1])
+                        if epoch > 0:
+                            record["written_at"] = epoch + 1
+                    except ValueError:
+                        pass  # A malformed stamp proves nothing about birth.
+            else:
+                record = json.loads(raw)
+            if not isinstance(record, dict) or isinstance(record.get("pid"), bool):
+                return True
+            pid = int(record["pid"])
+        except (ValueError, TypeError, KeyError):
+            return True
+        return _writer_owner_alive(pid, record)
+
+    runlock = ledger.parents[1] / "locks" / "q_runlock_qnight.lock"
+    if live_or_unknown(runlock, runlock=True):
+        blockers.append("qnight_runlock")
+    for name in _QNIGHT_RUNNING_FLAGS + ("qsleep.lock", "qnight_session_pause.json"):
+        if live_or_unknown(ledger / name):
+            blockers.append(name)
+    state_path = ledger / "qnight_state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    except (OSError, ValueError, TypeError, UnicodeError):
+        blockers.append("qnight_state.json")
+        state = {}
+    if not isinstance(state, dict):
+        blockers.append("qnight_state.json")
+    elif state.get("running"):
+        worker = state.get("current_worker")
+        if not isinstance(worker, dict):
+            worker = {}
+        record = worker if worker.get("pid") else state
+        try:
+            raw_pid = record.get("pid")
+            pid = 0 if isinstance(raw_pid, bool) else int(raw_pid or 0)
+        except (ValueError, TypeError):
+            pid = 0
+        if _writer_owner_alive(pid, record):
+            blockers.append("qnight_state.json")
+    return blockers
+
+
+def _wait_for_quiescence(
+    ledger_dir: str | Path, *, timeout_seconds: float = 180.0,
+    poll_seconds: float = 1.0,
+) -> None:
+    """A signal alone is not proof that the current writer has exited."""
+    ledger = Path(ledger_dir).resolve()
+    pause = ledger / "qnight_pause.json"
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if not pause.is_file():
+            raise RuntimeError("QNight pause disappeared before QWake teardown")
+        blockers = _quiescence_blockers(ledger)
+        if not blockers:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("QNight writer did not quiesce: " + ", ".join(blockers))
+        time.sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+
+
 def qwake(ledger_dir: str, kill_model: bool = True) -> bool:
     """Full QSleep shutdown sequence. Returns True when the model was confirmed
     stopped (meaningful only when *kill_model* is True).

@@ -2062,42 +2062,119 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
                     "error": err_type_and_tail(exc, 160), **exc.as_dict()}
         return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
+def _load_quiescence_gate(home: Path):
+    """Load installed drain code; HOME only selects the ledger passed to it."""
+    return _load_qsleep_module(
+        "qsleep/controller/qwake.py", "_qwake_api",
+    )._wait_for_quiescence
+
+
+def _load_lease_manager():
+    """Use installed lease code and the same cached file loader as the drain."""
+    return _load_qsleep_module(
+        "qsleep/ledger/lease_manager.py", "_qpause_lease_manager",
+    ).LeaseManager
+
 def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
-    """QPause: kill model + rollback in-flight lease -> pending (resume-able). KHONG ghi shutdown state."""
+    """Pause writers, stop the model, then rollback only proven lease owners."""
     _bind_api_globals()
-    import sys as _sys
     try:
         ensure_bin_path()
         import mode_manager as _mm
         ledger = HOME / "qsleep" / "ledger"
+        # A durable pause must exist before the model is stopped. Replacing a
+        # session-owned pause also prevents that session from releasing it.
+        if not _write_qnight_pause("ops_qpause"):
+            return {"ok": False, "result": "qpause", "error_name": "QPAUSE_WRITE_FAILED",
+                    "error": "QNight pause could not be published; model was not stopped",
+                    "pause_applied": False, "qnight_paused": False,
+                    "model_killed": False, "rolled_back": [], "rollback_failed_count": 0}
+        # Resolve the drain gate BEFORE the model stop: a gate that cannot load
+        # would otherwise cost the model and still skip every rollback.
+        try:
+            gate = _load_quiescence_gate(HOME)
+        except Exception as exc:
+            return {"ok": False, "result": "qpause", "error_name": "QUIESCENCE_GATE_UNAVAILABLE",
+                    "error": err_type_and_tail(exc, 200), "pause_applied": True, "qnight_paused": True,
+                    "model_killed": False, "rolled_back": [], "rollback_failed_count": 0}
+        try:
+            LeaseManager = _load_lease_manager()
+        except Exception as exc:
+            return {"ok": False, "result": "qpause", "error_name": "LEASE_MANAGER_UNAVAILABLE",
+                    "error": err_type_and_tail(exc, 200), "pause_applied": True, "qnight_paused": True,
+                    "model_killed": False, "rolled_back": [], "rollback_failed_count": 0}
         kill_result = _mm.kill_llama_checked()
-        killed = bool(kill_result.get("stopped"))
-        rolled = []
-        leases = ledger / "cluster_leases"
-        if leases.is_dir():
-            _ld = str(ledger)
-            if _ld not in _sys.path:
-                _sys.path.insert(0, _ld)
-            try:
-                from lease_manager import LeaseManager
-                mgr = LeaseManager(_ld)
-                for f in leases.iterdir():
-                    if f.suffix == ".lease":
-                        mgr.rollback_pending(f.stem)
-                        rolled.append(f.stem)
-            except Exception:
-                pass
-        paused = _write_qnight_pause("ops_qpause")
-        result = {"ok": bool(kill_result.get("ok")), "result": "qpause",
-                  "model_killed": killed, "kill": kill_result, "rolled_back": rolled,
-                  "qnight_paused": paused, "pause_applied": True,
-                  "note": "QNight resident paused; resume with POST /qjobs/resume or run QSleep/QNight"}
-        if not kill_result.get("ok"):
+        if not isinstance(kill_result, dict):
+            kill_result = {"ok": False, "error_name": "LLAMA_STOP_RESULT_INVALID",
+                           "error": "model stop returned no status"}
+        result = {"ok": False, "result": "qpause",
+                  "model_killed": bool(kill_result.get("stopped")), "kill": kill_result,
+                  "rolled_back": [], "rollback_failed": [], "rollback_failed_count": 0,
+                  "qnight_paused": True, "pause_applied": True}
+        stop_confirmed = (kill_result.get("ok") is True and
+                          (kill_result.get("stopped") is True or
+                           (kill_result.get("result") == "not_running" and kill_result.get("stopped") is False)))
+        if not stop_confirmed:
             result["error_name"] = kill_result.get("error_name") or "LLAMA_STOP_REFUSED"
-            result["warning"] = kill_result.get("error") or "model was not stopped"
+            result["error"] = kill_result.get("error") or "model stop not confirmed"
+            result["rollback_skipped"] = True
+            return result
+        try:
+            if gate(ledger, timeout_seconds=15.0) is not None:
+                raise RuntimeError("writer drain returned an invalid acknowledgement")
+        except Exception as exc:
+            result["error_name"] = "WRITER_NOT_QUIESCENT"
+            result["error"] = err_type_and_tail(exc, 200)
+            result["rollback_skipped"] = True
+            result["retryable"] = True
+            return result
+        leases = ledger / "cluster_leases"
+        if leases.exists() and not leases.is_dir():
+            result["error_name"] = "LEASE_DIR_INVALID"
+            result["error"] = "cluster_leases exists but is not a directory"
+            return result
+        try:
+            entries = sorted((f for f in leases.iterdir() if f.suffix == ".lease"),
+                             key=lambda f: f.name) if leases.is_dir() else []
+        except OSError as exc:
+            result["error_name"] = "LEASE_SCAN_FAILED"
+            result["error"] = err_type_and_tail(exc, 200)
+            return result
+        if entries:
+            ledger_text = str(ledger)
+            try:
+                mgr = LeaseManager(ledger_text)
+            except Exception as exc:
+                result["error_name"] = "LEASE_MANAGER_UNAVAILABLE"
+                result["error"] = err_type_and_tail(exc, 200)
+                return result
+            failures = []
+            for path in entries:
+                cid = path.stem
+                try:
+                    lease = mgr._read_lease_unsafe(cid)
+                    run_id = lease.get("run_id") if isinstance(lease, dict) else None
+                    if not run_id:
+                        failures.append({"cluster_id": cid, "error_name": "LEASE_OWNER_UNKNOWN"})
+                    elif mgr.rollback_pending(cid, run_id=run_id):
+                        result["rolled_back"].append(cid)
+                    else:
+                        failures.append({"cluster_id": cid, "error_name": "ROLLBACK_REFUSED"})
+                except Exception as exc:
+                    failures.append({"cluster_id": cid, "error_name": type(exc).__name__,
+                                     "error": err_type_and_tail(exc, 120)})
+            result["rollback_failed_count"] = len(failures)
+            result["rollback_failed"] = failures[:25]
+            if failures:
+                result["error_name"] = "LEASE_ROLLBACK_FAILED"
+                result["error"] = f"{len(failures)} lease rollback(s) failed or owner changed"
+                return result
+        result["ok"] = True
+        result["note"] = "QNight pause active; writers drained; leases rolled back"
         return result
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__,
+                "error": err_type_and_tail(exc, 160)}
 
 
 def handle_qjobs_run(body):
