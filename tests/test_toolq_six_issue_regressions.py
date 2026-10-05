@@ -153,3 +153,74 @@ def test_local_model_route_persists_exact_fingerprint_and_thinking(monkeypatch, 
     assert json.loads((tmp_path / "qsleep_state.json").read_text())["model_provenance"]["qsleep"]["model"] == model
     kick_safety.clear_running(str(tmp_path), "run-1", "test")
     assert json.loads((tmp_path / "qsleep_state.json").read_text())["model_provenance"]["qnight"]["model"] == model
+
+
+# qsleep_state.json has one durable writer, state_io.atomic_write_json; QWake's
+# closeout is the last one that wrote it in place (FIX_TOOLQ_1809 #114).
+
+def test_qwake_closeout_publishes_what_kick_safety_reads(tmp_path):
+    import qwake
+
+    state = tmp_path / "qsleep_state.json"
+    state.write_text(json.dumps({"status": "running", "run_id": "run-1",
+                                 "model_provenance": {"qsleep": {"model": "m"}}}),
+                     encoding="utf-8")
+    (tmp_path / "qsleep.lock").write_text("{}", encoding="utf-8")
+
+    qwake.closeout_all(str(tmp_path))
+
+    closed = json.loads(state.read_text(encoding="utf-8"))
+    assert closed["status"] == "shutdown"
+    assert closed["model_provenance"] == {"qsleep": {"model": "m"}}
+    assert not (tmp_path / "qsleep.lock").exists()
+    assert [p.name for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []
+    assert kick_safety.should_skip(str(tmp_path)) == (False, "")
+
+
+def test_qwake_closeout_write_that_dies_keeps_the_last_state(tmp_path, monkeypatch):
+    # should_skip reads the file through read_json, which answers None for a torn
+    # file, so a disk-full closeout must leave the previous state whole.
+    import builtins
+    import errno
+    import io
+
+    import qwake
+
+    state = tmp_path / "qsleep_state.json"
+    previous = json.dumps({"status": "running", "run_id": "run-1"})
+    state.write_text(previous, encoding="utf-8")
+    real_open = io.open
+
+    class _DiskFull:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def write(self, text):
+            self._handle.write(text[: max(1, len(text) // 2)])
+            self._handle.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+            return False
+
+    def _open(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        if "w" in mode and "qsleep_state.json" in os.fspath(file):
+            return _DiskFull(handle)
+        return handle
+
+    monkeypatch.setattr(builtins, "open", _open)
+    monkeypatch.setattr(io, "open", _open)
+    with pytest.raises(OSError):
+        qwake.closeout_all(str(tmp_path))
+    monkeypatch.undo()
+
+    assert state.read_text(encoding="utf-8") == previous
+    assert [p.name for p in tmp_path.iterdir() if p.suffix == ".tmp"] == []

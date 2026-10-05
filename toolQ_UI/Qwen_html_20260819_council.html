@@ -428,7 +428,7 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="tglow"></div>
       <div class="lbl lz" style="--z:20px">tổng điểm tri thức</div>
       <div class="val lz" style="--z:36px"><b id="ovPts">0</b><small>PTS</small></div>
-      <div class="foot">+0 hôm nay · chờ chắt lọc: <b id="ovRaw2">—</b></div>
+      <div class="foot">+<b id="ovToday">0</b> hôm nay · chờ chắt lọc: <b id="ovRaw2">—</b> <span id="ovCountsAge"></span></div>
     </div>
     <div class="pnl pad stat tilt rv" style="--i:2">
       <div class="tglow"></div>
@@ -494,7 +494,7 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="cm rv" style="--i:10;margin:14px 0 8px">hoạt động model — trực tiếp</div>
       <div class="pnl pad rv" style="--i:11">
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">
-          <span style="font-size:11px;color:var(--mut)">token/s · BGE-M3 + reranker</span>
+          <span style="font-size:11px;color:var(--mut)">live embed/rerank throughput</span>
           <b id="ovTps" style="color:var(--accB);font-size:18px">—</b>
         </div>
         <canvas id="ovSpark" style="width:100%;height:64px;display:block"></canvas>
@@ -1215,7 +1215,7 @@ function go(id,push=true){
   startFx(id);
 }
 function routeFromHash(){
-  const m=location.hash.match(/^#\/(\w+)$/);
+  const m=location.hash.match(/^#\/?(\w+)$/);
   return m&&ORDER.includes(m[1])?m[1]:'overview';
 }
 addEventListener('hashchange',()=>{const id=routeFromHash();if(id!==cur)go(id,false)});
@@ -1237,7 +1237,7 @@ function drawSparkEmpty(id){
   ctx.beginPath();ctx.moveTo(4,baseY);ctx.lineTo(W-4,baseY);ctx.stroke();ctx.setLineDash([]);
   ctx.font='11px ui-monospace,monospace';ctx.fillStyle='rgba(125,136,169,.85)';
   ctx.textAlign='center';
-  ctx.fillText('chưa có telemetry token/s — sẽ hiện khi bật metrics',W/2,baseY-8);
+  ctx.fillText('live throughput: waiting for first embed sample',W/2,baseY-8);
   ctx.textAlign='left';
   /* R3-fix: flag chỉ set SAU KHI vẽ hoàn tất — nếu bất kỳ thao tác vẽ nào throw
      ở trên, canvas chưa bị đánh dấu nhầm là đã vẽ và lần gọi sau vẫn thử lại. */
@@ -2245,9 +2245,12 @@ function initRecent(){
 /* ═════════════════ TỔNG QUAN — số liệu thật ═════════════════ */
 /* LAST_OPS = response /ops_progress cuối cùng (do startModelPoll lưu mỗi 6s).
    Nguồn số liệu "Chắt lọc kho" — thay cho công thức cũ tính từ /browse. */
-let LAST_OPS=null,LAST_OPS_AT=0;
+let LAST_OPS=null,LAST_OPS_AT=0,LAST_DISTILL=null,LAST_DISTILL_AT=0;
 function renderDistill(){
-  const d=(LAST_OPS&&LAST_OPS.distill)||null;
+  const dNow=(LAST_OPS&&LAST_OPS.distill)||null;
+  const dFresh=(dNow&&typeof dNow.pct==='number'&&isFinite(dNow.pct));
+  if(dFresh){LAST_DISTILL=dNow;LAST_DISTILL_AT=LAST_OPS_AT;}
+  const d=dFresh?dNow:LAST_DISTILL;
   const pct=(d&&typeof d.pct==='number'&&isFinite(d.pct))?Math.round(d.pct):null;
   const bar=$('#ovDistillFill');
   if(bar){
@@ -2259,18 +2262,19 @@ function renderDistill(){
       else if(pct<95)bar.classList.add('amb');
     }
   }
-  const barH=$('#ovDistillH');if(barH)barH.textContent=(pct!=null?pct+'%':'—');
+  const barH=$('#ovDistillH');if(barH){barH.textContent=(pct!=null?pct+'%'+(dFresh?'':'*'):'\u2014');barH.title=dFresh?'live':'last good';}
   const barTxt=$('#ovDistillTxt');
   if(barTxt){
     if(pct!=null){
       const tot=(d.total_raw!=null?nf(d.total_raw):'—');
       const dis=(d.distilled!=null?nf(d.distilled):'—');
       const pend=(d.total_raw!=null&&d.distilled!=null)?nf(Math.max(d.total_raw-d.distilled,0)):'—';
-      const ts=LAST_OPS_AT?new Date(LAST_OPS_AT).toTimeString().slice(0,8):'—';
+      const stamp=dFresh?LAST_OPS_AT:LAST_DISTILL_AT;const ts=stamp?new Date(stamp).toTimeString().slice(0,8):'\u2014';
       barTxt.innerHTML=pct+'% lượt thô đã được chắt lọc<div style="font:10px var(--mono);color:var(--dim);margin-top:3px">'+dis+' / '+tot+' lượt có điểm tri thức · '+pend+' đang chờ · cập nhật '+ts+'</div>';
     }else barTxt.textContent='—';
   }
 }
+function ovAgeStr(s){if(s==null)return '';if(s<90)return Math.round(s)+'s';if(s<5400)return Math.round(s/60)+'m';if(s<172800)return Math.round(s/3600)+'h';return Math.round(s/86400)+'d';}
 function renderOverview(){
   if(TQ.zones.length){anim($('#ovZones'),TQ.zones.length);
     const zt=$('#ovZoneFoot');if(zt)zt.textContent=TQ.zones.map(z=>z.name).join(' · ');
@@ -2284,8 +2288,13 @@ function renderOverview(){
     anim($('#ovPts'),c.distilled_points||0);anim($('#ptsTop'),c.distilled_points||0);
     anim($('#ovRaw'),c.raw_turns||0);
     const ov2=$('#ovRaw2');if(ov2)ov2.textContent=nf(c.raw_turns||0);
+    /* recent_raw_turns is a CAPPED window (<=limit of a 100-row snapshot), so a day
+       count taken from it is a FLOOR, never a total. When every row returned is from
+       today the window is saturated: say 'at least'. */
+    const ovT=$('#ovToday');if(ovT){let n=0,cap=false;try{const dy=new Date().toDateString();const rows=BROWSE.recent_raw_turns||[];n=rows.filter(t=>{const dd=new Date(t.created_at);return !isNaN(dd)&&dd.toDateString()===dy;}).length;cap=rows.length>0&&n===rows.length;}catch(_){}ovT.textContent=nf(n)+(cap?'+':'');ovT.title=cap?'at least '+nf(n)+': /browse returns only a capped recent window':'';}
+    const ageEl=$('#ovCountsAge');if(ageEl){const snap=BROWSE.snapshot||{};const live=!!BROWSE.counts_live;const a=(typeof snap.counts_age_s==='number')?snap.counts_age_s:null;ageEl.textContent=live?'':(a!=null?'(old '+ovAgeStr(a)+')':'(cached)');}
   }else{
-    setTxt('#ovPts',dash);setTxt('#ptsTop',dash);setTxt('#ovRaw',dash);setTxt('#ovRaw2',dash);
+    setTxt('#ovPts',dash);setTxt('#ptsTop',dash);setTxt('#ovRaw',dash);setTxt('#ovRaw2',dash);setTxt('#ovToday',dash);setTxt('#ovCountsAge','');
   }
   const raw=$('#ovRecent');
   /* Fix-P 2026-08-21: "xem nhanh" o Tong quan cung phai chi ra NGUON, khong chi
@@ -2418,7 +2427,7 @@ const LOG_PHASES=[
   {id:'qsleep',label:'QSleep',logKey:'qsleep_log',progKey:'qsleep'},
   {id:'p1',   label:'P1',    logKey:'p1_log',    progKey:'metadata'},
   {id:'p2',   label:'P2',    logKey:'p2_log',    progKey:'dedup'},
-  {id:'p3',   label:'P3',    logKey:'p3_log',    progKey:'rerank'},
+  {id:'p3',   label:'P3 - QNight rerank', logKey:'p3_log', progKey:'rerank'},
   {id:'p4',   label:'P4',    logKey:'p4_log',    progKey:'purge'}];
 /* P5 lazy: tab khi p5_log CO data HOAC p5.running (embed.running + PID song).
    progKey p5 = /ops_progress.p5 — KHONG dung qnight_state.json. */
@@ -2501,6 +2510,25 @@ function appendLogLine(phase,lv,m){
   /* NEWEST-FIRST: dòng mới đã ở trên cùng, KHÔNG auto-scroll xuống đáy.
      Giữ nguyên scroll position của user. */
 }
+function progressComplete(prog){
+  return !!(prog&&!prog.running&&!prog.failed&&!prog.stopped_by_cap&&!prog.paused&&!prog.incomplete&&!prog.stale&&!prog.stale_cleared&&!prog.stale_reason&&!['stale_abandoned','stopped','failed','partial','paused','stale'].includes(prog.status)&&!['orphan_progress','dead_pid','pid_recycle','stopped_by_cap','ledger_frozen_no_live_bm25_pid'].includes(prog.reason)&&prog.finished===true);
+}
+function progressState(prog){
+  if(!prog)return 'unknown';
+  if(prog.running)return 'running';
+  if(prog.reason||prog.stale_reason)return String(prog.reason||prog.stale_reason);
+  if(prog.stale_cleared||prog.status==='stale_abandoned')return 'stale / stopped';
+  if(prog.stopped_by_cap)return 'stopped_by_cap / incomplete';
+  if(prog.failed)return 'failed';
+  if(prog.paused)return 'paused';
+  if(prog.incomplete)return 'incomplete';
+  if(progressComplete(prog))return 'completed / historical';
+  return 'stopped / progress unverified'+(prog.step?' / '+String(prog.step):'');
+}
+function progressMetric(prog,key){
+  const value=prog&&prog[key];
+  return typeof value==='number'&&Number.isFinite(value)&&value>=0?nf(value):'not reported';
+}
 function setLogProgress(phase,prog){
   if(!prog)return;
   const pane=$('#logPanes .logpane[data-pane="'+phase+'"]');if(!pane)return;
@@ -2512,9 +2540,12 @@ function setLogProgress(phase,prog){
   let pct=null;
   if(typeof prog.pct==='number'&&isFinite(prog.pct)&&prog.pct>=0&&prog.pct<=100)pct=Math.round(prog.pct);
   else if(don!=null&&tot!=null)pct=Math.round(don/tot*100);
-  const state=prog.running?'đang chạy':(prog.finished||pct>=100?'hoàn tất':'idle');
+  const state=progressState(prog);
+  const stamp=prog.updated_at;
+  const updated=stamp==null?null:new Date(typeof stamp==='number'?stamp*1000:stamp);
+  const age=updated&&Number.isFinite(updated.getTime())?' | updated '+updated.toISOString():'';
   /* Chỉ render "done/total (pct%)" khi CẢ HAI hợp lệ; nếu không → chỉ state sạch. */
-  const label=state+((don!=null&&tot!=null)?' · '+nf(don)+'/'+nf(tot)+(pct!=null?' ('+pct+'%)':''):'');
+  const label=state+((don!=null&&tot!=null)?' | '+nf(don)+'/'+nf(tot)+(pct!=null?' ('+pct+'%)':''):'')+age;
   if(!bar){
     bar=document.createElement('div');bar.className='logprog';
     bar.innerHTML='<span class="tag blu" style="font-size:9.5px">progress</span><span class="lptxt" style="flex:none"></span><div class="bar"><div class="fill"></div></div>';
@@ -2523,6 +2554,42 @@ function setLogProgress(phase,prog){
   const txt=bar.querySelector('.lptxt');if(txt)txt.textContent=label;
   /* pct=null → width=0 (không NaN). Math.max(2,...) chỉ khi pct hợp lệ. */
   const fill=bar.querySelector('.fill');if(fill)fill.style.width=(pct!=null?Math.max(2,Math.min(100,pct)):0)+'%';
+}
+/* Live model throughput (no fake data): panel-side ring buffer fed by
+   /ops_progress embed section every poll; draws real polyline. */
+let TPS_HIST=[],TPS_LAST=0;
+function tpsPush(v){if(typeof v!=='number'||!isFinite(v))return;TPS_HIST.push(v);if(TPS_HIST.length>40)TPS_HIST.shift();tpsDraw();}
+function tpsDraw(){
+  const cv=$('#ovSpark');if(!cv)return;
+  const ctx=cv.getContext('2d');if(!ctx)return;
+  const r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;
+  const W=r.width,H=r.height;if(!W||!H)return;
+  cv.width=W*d;cv.height=H*d;ctx.setTransform(d,0,0,d,0,0);
+  ctx.clearRect(0,0,W,H);
+  if(!TPS_HIST.length){drawSparkEmpty('#ovSpark');return;}
+  cv._emptyDrawn=true;
+  const mx=Math.max.apply(null,TPS_HIST.concat([1]))*1.2;
+  ctx.beginPath();
+  TPS_HIST.forEach((v,i)=>{const x=4+i*(W-8)/39,y=H-5-(v/mx)*(H-12);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});
+  ctx.strokeStyle='#5b8cff';ctx.lineWidth=1.6;ctx.stroke();
+}
+function fmtRate(v){if(v==null||!isFinite(v))return null;if(v<10)return v.toFixed(1);if(v<100)return v.toFixed(0);return Math.round(v)+'';}
+function updateTps(r){
+  const e=(r&&r.embed)||null;
+  const rr=e&&e.reranker,bg=e&&e.bge,qw=e&&e.qwen;
+  let v=null,lbl='live embed/rerank throughput';
+  if(rr&&typeof rr.pairs_per_s==='number'&&isFinite(rr.pairs_per_s)){v=rr.pairs_per_s;lbl='rerank pairs/s';}
+  else if(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s)){v=qw.tok_per_s;lbl='qwen tok/s';}
+  const el=$('#ovTps');
+  if(el){
+    if(v!=null){el.textContent=fmtRate(v);el.title=lbl;tpsPush(v);TPS_LAST=Date.now();}
+    else{el.title='waiting for first live sample';}
+  }
+  const m=$('#mTps');
+  if(m){
+    if(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s)){m.textContent=fmtRate(qw.tok_per_s);m.title='qwen tok/s (slots delta)';}
+    else{m.title='qwen idle or between tasks';}
+  }
 }
 function startModelPoll(){
   if(modelPoll){if(modelPollRefresh)modelPollRefresh();return;}
@@ -2692,6 +2759,7 @@ function startModelPoll(){
       const r=await TQ.api.post('/ops_progress',{});
       if(!r.ok)return;
       LAST_OPS=r;LAST_OPS_AT=Date.now();
+      try{updateTps(r);}catch(_){}
       dataStatus.textContent='Đã cập nhật '+new Date().toLocaleTimeString();
       renderDistill();
       /* Lazy P5: log co data HOAC p5.running (embed.running + PID song) */
@@ -2820,7 +2888,7 @@ function renderQNight(r,ops,at,readErr){
   }
   const qn=(ops&&ops.qnight)||(r&&r.qnight)||{};
   const paused=!!((r&&r.paused)||qn.status==='paused');
-  const finished=QN_PHASES.filter(p=>{const j=r&&r[p.key];return j&&!['orphan_progress','dead_pid','pid_recycle'].includes(j.reason)&&(j.finished||j.pct>=100)}).length;
+  const finished=QN_PHASES.filter(p=>progressComplete(r&&r[p.key])).length;
   const runningPh=QN_PHASES.find(p=>{const j=r&&r[p.key];return j&&j.running});
   const anyFailed=QN_PHASES.some(p=>{const j=r&&r[p.key];return j&&j.failed});
   /* (a) dòng trạng thái tổng — KHÔNG tự tính overall % hỗn hợp */
@@ -2841,9 +2909,8 @@ function renderQNight(r,ops,at,readErr){
   box.innerHTML=QN_PHASES.map(p=>{
     const j=r&&r[p.key];
     const pct=j?(j.pct!=null?j.pct:(j.done!=null&&j.total?Math.round(j.done/j.total*100):null)):null;
-    const orphan=j&&['orphan_progress','dead_pid','pid_recycle'].includes(j.reason);
-    const fin=j&&!orphan&&(j.finished||j.pct>=100);
-    const stTxt=!j?'chưa có dữ liệu':(j.running?'đang chạy':(orphan?'lượt cũ đã dừng':(j.failed?'lỗi':(fin?'✓ hoàn tất':'chờ'))));
+    const fin=progressComplete(j);
+    const stTxt=progressState(j);
     const cnt=(j&&j.done!=null)?(nf(j.done)+'/'+(j.total!=null?nf(j.total):'?')):'—';
     const pctTxt=(pct!=null?pct+'%':'—');
     let fillCls='fill';
@@ -2905,8 +2972,8 @@ function startNightPoll(force){
       // render trạng thái từng phase job (metadata/dedup/vector/distill/index...)
       const tl=$('#nightTl');if(tl){
         tl.innerHTML=phases.map(([name,j])=>{
-          const st=j.running?'run':(j.failed?'dim':(j.finished||j.pct>=100?'':'dim'));
-          const meta=(j.done!=null?(nf(j.done)+'/'+nf(j.total||0)+' · '+(j.pct||0)+'%'):'—')+(j.error?(' · '+(j.error_type||'lỗi')):'');
+          const st=j.running?'run':(progressComplete(j)?'':'dim');
+          const meta=progressState(j)+" | "+progressMetric(j,"done")+"/"+progressMetric(j,"total")+" | "+(typeof j.pct==="number"&&Number.isFinite(j.pct)&&j.pct>=0?j.pct+"%":"not reported")+(j.error?(" | "+(j.error_type||"error")):"");
           return '<li class="'+st+'"><i class="nd"></i><b>'+esc(name)+'</b><div class="meta">'+esc(meta)+'</div></li>';
         }).join('')||'<li class="dim"><i class="nd"></i><b>chưa có job</b><div class="meta">bấm Chạy QNight ngay để khởi động qnight</div></li>';
       }
@@ -2920,13 +2987,11 @@ function startNightPoll(force){
       const sum=$('#nightSum');
       if(sum){
         const purge=(r.purge&&typeof r.purge==='object')?r.purge:null;
-        /* D4a: semantic purge — "quét <total> cụm → <candidates> ứng viên → đã xóa <deleted>".
-           candidates/deleted CHƯA có trong response → "—" (CẤM đoán; backend thêm field
-           sau này thì điền vào 2 chỗ đánh dấu TODO-purge-field bên dưới). */
-        const pTotal=(purge&&purge.total!=null)?nf(purge.total):'—';
-        const pCand=(purge&&purge.candidates!=null)?nf(purge.candidates):'—'; /* TODO-purge-field: candidates */
-        const pDel=(purge&&purge.deleted!=null)?nf(purge.deleted):'—';        /* TODO-purge-field: deleted */
-        const purgeState=purge?(purge.running?'đang chạy':(purge.failed?'lỗi':(purge.finished||purge.pct>=100?'hoàn tất':'idle'))):'—';
+        /* Counts come only from explicit purge fields; absent metrics stay unknown. */
+        const pTotal=progressMetric(purge,'total');
+        const pCand=progressMetric(purge,'candidates');
+        const pDel=progressMetric(purge,'deleted');
+        const purgeState=progressState(purge);
         /* D4c: giữ 4 hàng skeleton trong markup; JS chỉ chèn/ghi đè phần phễu phía trên
            và fill nsDur/nsPts/nsErr khi có data thật — chưa có giữ "—" honest. */
         let funnel=sum.querySelector('#nsFunnel');
@@ -2941,8 +3006,8 @@ function startNightPoll(force){
         const fmtDur=s=>Math.floor(s/3600)+'g '+Math.floor((s%3600)/60)+'p';
         const durS=purge?(purge.duration_s!=null?purge.duration_s:(purge.elapsed_s!=null?purge.elapsed_s:null)):null;
         if(nsDur)nsDur.textContent=durS!=null?fmtDur(durS):'—';
-        const pts=(purge&&purge.new_points!=null)?purge.new_points:null; /* TODO-purge-field: new_points */
-        if(nsPts)nsPts.textContent=pts!=null?('+'+nf(pts)):'—';
+        const pts=(purge&&typeof purge.new_points==='number'&&Number.isFinite(purge.new_points))?purge.new_points:null;
+        if(nsPts)nsPts.textContent=pts!=null?('+'+nf(pts)):'not reported';
         if(nsErr)nsErr.textContent=phases.length?String(phases.filter(([,j])=>j.failed).length):'—';
       }
     }catch(e){
@@ -3031,15 +3096,21 @@ async function loadZones(){
 }
 function renderZones(){
   const zs=TQ.zones;
+  const nums=zs.map(x=>x.raw_turns_alive).filter(n=>typeof n==='number'&&isFinite(n));
+  const maxN=Math.max(1,...(nums.length?nums:[0]));
   $('#zoneCards').innerHTML=zs.map(z=>{
-    const C=238.7;const alive=z.raw_turns_alive||0;
-    const maxN=Math.max(1,...zs.map(x=>x.raw_turns_alive||0));
-    const pct=Math.round(alive/maxN*100);
+    const C=238.7;
+    const known=typeof z.raw_turns_alive==='number'&&isFinite(z.raw_turns_alive);
+    const alive=known?z.raw_turns_alive:null;
+    const pct=known?Math.round(alive/maxN*100):0;
+    const label=known?nf(alive):'—';
+    const ringOff=known?(C*(1-pct/100)):C;
+    const stroke=known?z.color:'var(--dim)';
     return '<div class="pnl pad tilt" style="border-top:2px solid '+z.color+'"><div class="tglow"></div>'+
     '<div style="display:flex;gap:16px;align-items:center">'+
-    '<div class="ring lz" style="--z:24px"><svg width="92" height="92"><circle class="rc" cx="46" cy="46" r="38"/><circle class="rv2" cx="46" cy="46" r="38" stroke="'+z.color+'" stroke-dasharray="'+C+'" stroke-dashoffset="'+(C*(1-pct/100))+'"></circle></svg><div class="pct" style="font-size:13px">'+nf(alive)+'</div></div>'+
+    '<div class="ring lz" style="--z:24px"><svg width="92" height="92"><circle class="rc" cx="46" cy="46" r="38"/><circle class="rv2" cx="46" cy="46" r="38" stroke="'+stroke+'" stroke-dasharray="'+C+'" stroke-dashoffset="'+ringOff+'"></circle></svg><div class="pct" style="font-size:13px">'+label+'</div></div>'+
     '<div><h3 style="font-size:15px">'+esc(z.name)+'</h3><div class="sub">'+esc(z.description||'')+'</div>'+
-    '<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap"><span class="tag">'+nf(alive)+' lượt thô</span>'
+    '<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap"><span class="tag">'+label+' lượt thô</span>'
     +(z.subzones&&z.subzones.length?'<span class="tag dim">'+z.subzones.map(esc).join(' · ')+'</span>':'')
     +(z.auto_update?'<span class="tag blu">auto-ingest</span>':'')+'</div></div></div></div>'}).join('')||'<div class="sub">chưa có vùng nào</div>';
   $('#zCnt').textContent=zs.length;initTilt();
@@ -3066,9 +3137,14 @@ async function loadWatched(){
   try{
     const r=await TQ.api.get('/ui/watched');
     if(!r.ok)throw r;
-    const rows=r.folders||[];
-    const wc=$('#wCnt');if(wc)wc.textContent=rows.length;
-    $('#wRows').innerHTML=rows.map(w=>'<tr><td>⌗ '+esc(w.path)+'</td><td><span class="tag ice">'+esc(w.zone||'')+(w.subzone?'/'+esc(w.subzone):'')+'</span></td><td>'+(w.recursive?'<span class="tag blu">đệ quy</span>':'phẳng')+'</td><td style="color:var(--dim)">'+(w.auto_delete_after_hours?('TTL '+w.auto_delete_after_hours+'g'):'vĩnh viễn')+'</td><td><button class="btn dgr" data-unwatch="'+esc(w.path)+'" title="Ngừng theo dõi toàn bộ zone '+esc(w.zone||'')+'" style="height:26px;font-size:10px">ngừng theo dõi zone</button></td></tr>').join('')||'<tr><td colspan="5" style="color:var(--dim);padding:16px">chưa có thư mục nào được theo dõi</td></tr>';
+    if(!Array.isArray(r.folders)){
+      const wc=$("#wCnt");if(wc)wc.textContent="?";
+      $("#wRows").innerHTML='<tr><td colspan="5" style="color:var(--dim);padding:16px">Ch\u01b0a x\u00e1c minh danh s\u00e1ch th\u01b0 m\u1ee5c: API tr\u1ea3 files, thi\u1ebfu folders. Kh\u00f4ng th\u1ec3 k\u1ebft lu\u1eadn ch\u01b0a c\u00f3 th\u01b0 m\u1ee5c theo d\u00f5i.</td></tr>';
+      return;
+    }
+    const rows=r.folders;
+    const wc=$('#wCnt');if(wc)wc.textContent=rows.length+(r.folders_truncated?'+ (partial)':'');
+    $('#wRows').innerHTML=rows.map(w=>'<tr><td>⌗ '+esc(w.path)+'</td><td><span class="tag ice">'+esc(w.zone||'')+(w.subzone?'/'+esc(w.subzone):'')+'</span></td><td>'+(w.recursive?'<span class="tag blu">đệ quy</span>':'phẳng')+'</td><td style="color:var(--dim)">'+(w.auto_delete_after_hours!=null?('TTL '+esc(String(w.auto_delete_after_hours))+'g'):'vĩnh viễn')+'</td><td><button class="btn dgr" data-unwatch="'+esc(w.path)+'" title="Ngừng theo dõi toàn bộ zone '+esc(w.zone||'')+'" style="height:26px;font-size:10px">ngừng theo dõi zone</button></td></tr>').join('')||'<tr><td colspan="5" style="color:var(--dim);padding:16px">chưa có thư mục nào được theo dõi</td></tr>';
     $$('#wRows [data-unwatch]').forEach(b=>b.onclick=async()=>{
       const path=b.dataset.unwatch;
       const z=rows.find(x=>x.path===path);
@@ -3338,41 +3414,52 @@ function initBackend(){
 /* ═════════════════ DANGER — filter_* thật (id-selector) ═════════════════ */
 function initDanger(){
   const parseIds=()=>($('#dIds').value||'').split(/[\s,;]+/).map(s=>parseInt(s,10)).filter(n=>Number.isInteger(n)&&n>0);
+  let deleting=false;
+  const armed=ids=>ids.length>0&&$('#dWord').value.trim()==='XOÁ';
   const upd=()=>{const ids=parseIds();$('#dCount').textContent=ids.length?ids.length:'—';
-    $('#dDel').disabled=!ids.length||$('#dWord').value.trim()!=='XOÁ'};
+    $('#dDel').disabled=deleting||!armed(ids)};
   $('#dIds').addEventListener('input',upd);
   $('#dWord').addEventListener('input',upd);
+  // The disabled state is only a hint: the handler checks its own gate and runs once per press.
   $('#dDel').onclick=async()=>{
-    const ids=parseIds();if(!ids)return;
+    const ids=parseIds();if(deleting||!armed(ids))return;
+    deleting=true;upd();
     try{
       const prev=await TQ.api.post('/filter_preview',{raw_turn_ids:ids});
       if(!prev.ok)throw prev;
       const r=await TQ.api.post('/filter_delete',{raw_turn_ids:ids,actor:'ui-v7',reason:'xoá từ UI v7 (đã gõ XOÁ)'});
       if(!r.ok)throw r;
-      TQ.lastEventId=r.event_id||null;
-      showUndo(TQ.lastEventId);
-      toast('Đã soft-delete '+r.affected+' mục · event '+(r.event_id||'?').slice(0,8)+' — hoàn tác được qua /filter_undo','ok',7000);
-      $('#dIds').value='';$('#dWord').value='';upd();loadBrowse();
+      // no_match writes no event, so the undo handle of the last real delete must stay.
+      if(r.event_id){TQ.lastEventId=r.event_id;showUndo(r.event_id);
+        toast('Đã soft-delete '+r.affected+' mục · event '+r.event_id.slice(0,8)+' — hoàn tác được qua /filter_undo','ok',7000)}
+      else toast('Không còn mục nào để xoá (đã xoá trước đó) — hoàn tác cũ vẫn giữ','wr',7000);
+      $('#dIds').value='';$('#dWord').value='';loadBrowse();
     }catch(e){toast('Xoá thất bại: '+TQ.api.err(e),'err',7000)}
+    finally{deleting=false;upd()}
   };
-  const btn=$('#pHold'),arc=$('#pArc'),C=364.4;let t0=null,raf=null;
-  const step=()=>{const p=Math.min(1,(performance.now()-t0)/1500);
+  const btn=$('#pHold'),arc=$('#pArc'),C=364.4;let t0=null,raf=null,purging=false;
+  const step=()=>{if(t0===null)return;const p=Math.min(1,(performance.now()-t0)/1500);
     arc.style.strokeDashoffset=C*(1-p);
     if(p>=1){purge();return}raf=requestAnimationFrame(step)};
-  const down=e=>{e.preventDefault();t0=performance.now();raf=requestAnimationFrame(step)};
+  const down=e=>{e.preventDefault();if(purging||t0!==null)return;t0=performance.now();raf=requestAnimationFrame(step)};
   const up=()=>{cancelAnimationFrame(raf);if(t0===null)return;t0=null;arc.style.strokeDashoffset=C;
     $('#pTxt').textContent='đã huỷ — thả tay để ngừng';setTimeout(()=>$('#pTxt').textContent='thả tay bất cứ lúc nào để huỷ',1200)};
-  btn.addEventListener('mousedown',down);btn.addEventListener('touchstart',down,{passive:true});
-  addEventListener('mouseup',up);addEventListener('touchend',up);
+  btn.addEventListener('mousedown',down);btn.addEventListener('touchstart',down,{passive:false});
+  addEventListener('mouseup',up);addEventListener('touchend',up);addEventListener('touchcancel',up);addEventListener('blur',up);
   async function purge(){cancelAnimationFrame(raf);t0=null;arc.style.strokeDashoffset=C;
-    const f=document.createElement('div');f.className='flashfx';document.body.appendChild(f);setTimeout(()=>f.remove(),700);
+    if(purging)return;purging=true;btn.disabled=true;
     try{
+      if(window.prompt('Purge kho sẽ xoá cứng toàn bộ mục đã soft-delete. Gõ PURGE_ALL để xác nhận.','')!=='PURGE_ALL')return;
+      const f=document.createElement('div');f.className='flashfx';document.body.appendChild(f);setTimeout(()=>f.remove(),700);
       const r=await TQ.api.post('/filter_purge',{confirm:'PURGE_ALL',actor:'ui-v7'},120000);
       if(!r.ok)throw r;
       toast('Đã purge kho (xoá cứng toàn bộ soft-delete) — WAL checkpoint: '+(r.wal_checkpoint||'?'),'err',8000);
-      try{localStorage.removeItem('toolq.prefs')}catch(e){}
-      setTimeout(()=>location.reload(),1200);
+      /* A hard purge invalidates every count on screen, so refresh the DATA.
+         Do NOT location.reload() or drop toolq.prefs: UI preferences are not
+         purged rows, and a reload throws the result toast away. */
+      loadBrowse();
     }catch(e){toast('Purge thất bại: '+TQ.api.err(e),'err',8000)}
+    finally{purging=false;btn.disabled=false}
   }
 }
 
@@ -3388,10 +3475,11 @@ function initDiag(){
       rows.push({name:'Backend :8082 phản hồi /health',fn:async()=>{try{const r=await TQ.api.get('/health');return r.ok===true}catch(e){return false}}});
       rows.push({name:'Độ trễ vòng lặp 20 000 bước',fn:()=>{const t0=performance.now();let x=0;for(let i=0;i<20000;i++)x+=Math.sqrt(i);return (performance.now()-t0).toFixed(2)+' ms'}});
       rows.push({name:'DB bảo trì /maintenance_diagnostics',fn:async()=>{
-        const r=await TQ.api.post('/maintenance_diagnostics',{samples:20},180000);
+        // Explicit probe: the default answer is the publisher snapshot, which runs no check.
+        const r=await TQ.api.post('/maintenance_diagnostics',{samples:20,scan:true,budget_s:60},180000);
         const cov=r.coverage&&r.coverage.rag_to_vector;
         const pct=(cov&&typeof cov.ratio==='number')?(cov.ratio*100).toFixed(1)+'%':'?';
-        return (r.status||'?')+' · rag→vec '+pct;
+        return (r.status||'?')+' · rag→vec '+pct+(r.reason?' · '+r.reason:'');
       }});
       rows.push({name:'P5 /ops_progress',fn:async()=>{
         const r=await TQ.api.post('/ops_progress',{},15000);
@@ -3426,7 +3514,7 @@ function _p4num(v){return (typeof v==='number'&&isFinite(v))?v:null}
 function _p4pct(ratio){const n=_p4num(ratio);return n==null?'—':(n*100).toFixed(1)+'%'}
 function _p4n(v){const n=_p4num(v);return n==null?'—':String(n)}
 function _p4s(v){return (v==null||v==='')?'—':String(v)}
-function _p4degraded(d){const reasons=Array.isArray(d.degraded)?d.degraded:[];return '<div class="sub">degraded: '+(reasons.length?reasons.map(x=>esc(typeof x==='string'?x:JSON.stringify(x))).join(' · '):'—')+'</div>'}
+function _p4degraded(d){const reasons=Array.isArray(d.degraded)?d.degraded:[];const contract=d.measurement_contract==null?"unknown":JSON.stringify(d.measurement_contract);return '<div class="sub">degraded: '+(reasons.length?reasons.map(x=>esc(typeof x==='string'?x:JSON.stringify(x))).join(' · '):'—')+' · stale: '+(typeof d.stale==='boolean'?String(d.stale):'unknown')+' · measurement_contract: '+esc(contract)+'</div>'}
 function _p4CacheKey(page,ctx){ctx=ctx||{};const policy=ctx.retrieval_policy_version??ctx.observation_policy_version;
   if([ctx.zone,policy,ctx.corpus_epoch,ctx.vector_index_epoch].some(v=>v==null||v===''))return null;
   return 'toolq.cache.observe.v2:'+JSON.stringify([String(page).normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase(),ctx.zone,policy,ctx.corpus_epoch,ctx.vector_index_epoch])}
@@ -3507,7 +3595,7 @@ async function loadDistill(){
     if(request!==_distillRequest)return;
     const cov=diag.coverage||{};
     const r=diag.review||{};
-    const ts=diag.ts||diag.generated_at||'';
+    const ts=diag.generated_at||diag.ts||'';
     function row(k,m){m=m||{};return '<tr><td>'+esc(k)+'</td><td>'+_p4n(m.numerator)+' / '+_p4n(m.denominator)+'</td><td>'+_p4pct(m.ratio)+'</td><td>'+esc(m.status||'unknown')+'</td></tr>'}
     box.innerHTML='<div class="sub">'+(cached?'<b style="color:var(--amber,#f5b453)">⚠ cache'+(diag.__ts_local?' '+ago(new Date(diag.__ts_local)):'')+(err?' — fetch thất bại: '+esc(TQ.api.err(err)):' · đang revalidate')+'</b><br>':'')+'status '+esc(_p4s(diag.status))+_p4stale(ts)+' · missing = unknown</div>'+_p4degraded(diag)
       +'<table class="tbl" style="margin-top:10px"><thead><tr><th>funnel</th><th>n/d</th><th>ratio</th><th>status</th></tr></thead><tbody>'

@@ -1,7 +1,6 @@
 """P2A residual: TTL cache keys by DB identity + data/schema version."""
 from __future__ import annotations
 
-import os
 import sqlite3
 import struct
 import sys
@@ -43,8 +42,8 @@ def _seed_live_row(conn: sqlite3.Connection, token: str) -> None:
     conn.commit()
 
 
-def test_two_file_dbs_do_not_share_cache(tmp_path) -> None:
-    os.environ["CLM_SEMANTIC_ROWS_TTL"] = "120"
+def test_two_file_dbs_do_not_share_cache(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CLM_SEMANTIC_ROWS_TTL", "120")
     from clm_semantic_embed import invalidate_live_rows_cache, select_live_semantic_rows
 
     invalidate_live_rows_cache()
@@ -65,8 +64,8 @@ def test_two_file_dbs_do_not_share_cache(tmp_path) -> None:
     cb.close()
 
 
-def test_two_memory_conns_do_not_share_cache() -> None:
-    os.environ["CLM_SEMANTIC_ROWS_TTL"] = "120"
+def test_two_memory_conns_do_not_share_cache(monkeypatch) -> None:
+    monkeypatch.setenv("CLM_SEMANTIC_ROWS_TTL", "120")
     from clm_semantic_embed import invalidate_live_rows_cache, select_live_semantic_rows
 
     invalidate_live_rows_cache()
@@ -83,8 +82,8 @@ def test_two_memory_conns_do_not_share_cache() -> None:
     cb.close()
 
 
-def test_other_conn_commit_misses_cache(tmp_path) -> None:
-    os.environ["CLM_SEMANTIC_ROWS_TTL"] = "120"
+def test_other_conn_commit_misses_cache(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CLM_SEMANTIC_ROWS_TTL", "120")
     from clm_semantic_embed import invalidate_live_rows_cache, select_live_semantic_rows
 
     invalidate_live_rows_cache()

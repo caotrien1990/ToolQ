@@ -14,7 +14,7 @@ function context(post){
     ago:()=> 'age',
     TQ:{api:{post,err:e=>String(e.message||e)}},
     _stabCacheGet:k=>cache.get(k),_stabCacheSet:(k,v)=>cache.set(k,v),
-    document:{createElement:()=>({})}};
+    document:{createElement:()=>({}),getElementById:()=>null}};
   vm.createContext(sandbox);vm.runInContext(html.slice(start,end),sandbox);
   return {s:sandbox,boxes,cache,clicks};
 }

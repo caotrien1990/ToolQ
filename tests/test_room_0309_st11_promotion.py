@@ -1,12 +1,15 @@
 """ST11-25 production entrypoints: bounded HTTP, safe retries and shared wrappers."""
 from __future__ import annotations
+import ast
 import gzip
 import hashlib
 import http.client
 import importlib.util
 import io
+import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -222,3 +225,29 @@ def test_truncated_gzip_is_invalid(modules):
     with pytest.raises(ValueError, match="GZIP_NOT_DECODED"):
         modules["helper"].read_bounded(
             Response(gzip.compress(b"valid")[:-6]), time.monotonic() + 1)
+
+
+def test_controller_alias_runs_the_bin_code():
+    # ONE implementation (FIX_TOOLQ_1809 #44): qsleep/controller/_http_deadline.py
+    # was a byte-copy of the bin helper, transient_transport_kind landed in one copy
+    # only, and which copy `import _http_deadline` found depended on sys.path order.
+    # Each order runs in a fresh interpreter so no earlier test's sys.modules answers.
+    sot = (SOURCE / PATHS["helper"]).resolve()
+    alias = SOURCE / "qsleep/controller/_http_deadline.py"
+    defs = [n.name for n in ast.parse(alias.read_text(encoding="utf-8")).body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    assert defs == ["_load_sot"], defs
+    names = sorted(n.name for n in ast.parse(sot.read_text(encoding="utf-8")).body
+                   if isinstance(n, ast.FunctionDef) and not n.name.startswith("_"))
+    probe = ("import json, sys\n"
+             "sys.path.insert(0, sys.argv[1])\n"
+             "import _http_deadline as h\n"
+             "fns = {n: getattr(h, n, None) for n in sys.argv[2:]}\n"
+             "print(json.dumps({n: f and f.__code__.co_filename for n, f in fns.items()}))\n")
+    for first in ("qsleep/controller", "qsleep/bin"):
+        run = subprocess.run([sys.executable, "-c", probe, str(SOURCE / first), *names],
+                             capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0, (first, run.stderr[-2000:])
+        where = json.loads(run.stdout.strip().splitlines()[-1])
+        got = {n: where.get(n) and Path(where[n]).resolve() for n in names}
+        assert got == dict.fromkeys(names, sot), first
