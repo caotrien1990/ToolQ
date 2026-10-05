@@ -1341,7 +1341,14 @@ def main() -> int:
     args = parse_args()
     if not args.search and not args.dry_run:
         # F022: overlap guard - a slow distill run must not stack a second one.
+        from clm_lib.disk_pressure import writer_admission_decision
         from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
+        admission = writer_admission_decision("distill", args.db)
+        if admission.get("defer"):
+            print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                              "runner": "distill", "reason": admission["reason"],
+                              "admission": admission}, ensure_ascii=False))
+            return 0
         if acquire_singleton_lock("distill") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "distill"}))
             return 0

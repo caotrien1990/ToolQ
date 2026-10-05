@@ -454,6 +454,14 @@ def main():
     ap.add_argument("--model-url", default=DEFAULT_URL)
     ap.add_argument("--release-after", action="store_true")
     args = ap.parse_args()
+    from clm_lib.disk_pressure import writer_admission_decision
+    admission = writer_admission_decision("metadata", args.db)
+    if admission.get("defer"):
+        print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                          "drained": False, "candidates": 0,
+                          "reason": admission["reason"], "admission": admission},
+                         ensure_ascii=False))
+        return
     busy = other_job_running("metadata")
     if busy:
         print(json.dumps({"ok": False, "skipped": "job_running:%s" % busy}))

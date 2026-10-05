@@ -578,7 +578,14 @@ def main(argv: list[str] | None = None) -> int:
     # distill + folder_watcher already guard; vector was the missing runner (see
     # clm_lib/runlock.py F022 note). Acquiring before init_db means a skipped run
     # never blocks on DDL. --search / --self-test stay lock-free (query path).
+    from clm_lib.disk_pressure import writer_admission_decision
     from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
+    admission = writer_admission_decision("vector", args.db)
+    if admission.get("defer"):
+        print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                          "runner": "vector", "reason": admission["reason"],
+                          "admission": admission}, ensure_ascii=False))
+        return 0
 
     if acquire_singleton_lock("vector") is None:
         print(json.dumps({"ok": True, "skipped_overlap": True,

@@ -757,7 +757,14 @@ def main() -> int:
     if not args.dry_run:
         # F022: never run two capture instances concurrently (scheduled task
         # overlap amplified DB lock contention).
+        from clm_lib.disk_pressure import writer_admission_decision
         from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
+        admission = writer_admission_decision("capture", args.db)
+        if admission.get("defer"):
+            print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                              "runner": "capture", "reason": admission["reason"],
+                              "admission": admission}, ensure_ascii=False))
+            return 0
         if acquire_singleton_lock("capture") is None:
             print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "capture"}))
             return 0
