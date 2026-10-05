@@ -7,7 +7,9 @@ $InstallRoot = Split-Path -Parent $PSScriptRoot
 $env:CLAUDE_MEM_HOME = $ClaudeMemHome
 $WatchdogScript = Join-Path $InstallRoot "qsleep\bin\model_sync_watchdog.py"
 
-$Python = (Get-Command python -ErrorAction Stop).Source
+# Same PATH-drift class as the librarian runners. See bin\clm_python.ps1.
+. (Join-Path $PSScriptRoot "clm_python.ps1")
+$Python = Resolve-ClmPython
 $env:PYTHONIOENCODING = "utf-8"
 
 & $Python $WatchdogScript

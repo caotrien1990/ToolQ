@@ -58,12 +58,11 @@ function Test-QwenOwnerCompatible($Identity) {
   return ([string]$Identity.model -ieq $ExpectedQwenModel)
 }
 
-# LOCAL liveness only: process serves HTTP 2xx. Returned as bool for restart gates.
+# LOCAL liveness: HTTP 2xx OR 503 "Loading model". Loading is not DOWN; do not
+# restack the launcher. Returned as bool for the restart gates below.
 function Test-Up([int]$Port) {
-  try {
-    $r = Invoke-WebRequest -Uri ("http://127.0.0.1:{0}/health" -f $Port) -TimeoutSec 4 -UseBasicParsing
-    return ($r.StatusCode -ge 200 -and $r.StatusCode -lt 300)
-  } catch { return $false }
+  $h = Get-GwHealth $Port
+  return ($h.local_up -or $h.loading)
 }
 
 # Capture HTTP status and a bounded body even for non-2xx responses.
@@ -186,12 +185,16 @@ if (-not (Test-Up 8094)) {
 # QAgentWatchdog.ps1, but that watchdog only ever probes and restarts :8090.
 # :8088 therefore had no actual owner and stayed down until a manual launch.
 # Phase -1.1 (2026-08-27): supervisor is the only SOT. It owns :8088 via
-# start_qwen.bat. :8090 is observe-only (pid/model/generation/last_success_ts);
-# local-down is logged, not auto-restarted -- the competing watchdog is retired.
+# start_qwen.bat and, since this change, :8090 via qsleep\bin\QAgentRecovery.ps1:
+# the competing QAgentWatchdog.ps1 is retired, so a local-down :8090 is RESTARTED
+# here, not merely observed as before. QAgentRecovery.ps1 is a script, not an exe,
+# so :8090 dispatches through powershell.exe -File -Recover (see the launch branch
+# below); a bare `cmd /c "<path>.ps1"` would not run it.
 $PortOwners = @{
-  8088 = @{ owner = 'supervisor';      launcher = 'qsleep\bin\start_qwen.bat' }
-  8090 = @{ owner = 'supervisor-observe'; launcher = $null }
+  8088 = @{ owner = 'supervisor'; launcher = 'qsleep\bin\start_qwen.bat' }
+  8090 = @{ owner = 'supervisor'; launcher = 'qsleep\bin\QAgentRecovery.ps1' }
 }
+# q_agent recovery is health-based and owns the coupled :8092/:8090 process.
 # Persistent state is keyed by port but records PID/start/model generation.
 $RestartStateDir = Join-Path $MemHome "logs"
 $RestartBackoffSec = 2400
@@ -570,7 +573,9 @@ foreach ($gwPort in 8088, 8090) {
     }
     try {
       $quote = [char]34
-      if ($expectedIdentity) {
+      if ($gwPort -eq 8090) {
+        $launchCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ' + $quote + $launcher + $quote + ' -Recover'
+      } elseif ($expectedIdentity) {
         $launchCommand = $quote + $launcher + $quote + " --recover-pid " + $expectedIdentity.pid + " --recover-generation " + $quote + $expectedIdentity.generation + $quote + " --expected-model " + $quote + $ExpectedQwenModel + $quote
       } else {
         $launchCommand = $quote + $launcher + $quote

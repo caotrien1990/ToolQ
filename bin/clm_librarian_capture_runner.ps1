@@ -38,7 +38,10 @@ function Invoke-HiddenProcess {
   return $proc.ExitCode
 }
 
-$Python = (Get-Command python -ErrorAction Stop).Source
+# PATH python is NOT the contract: it drifted to a 3.14 shim without psutil and
+# deferred this writer for 7 days under ok:true. See bin\clm_python.ps1.
+. (Join-Path $PSScriptRoot "clm_python.ps1")
+$Python = Resolve-ClmPython
 $Timestamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
 $StdOut = Join-Path $LogDir "librarian-capture.stdout.tmp"
 $StdErr = Join-Path $LogDir "librarian-capture.stderr.tmp"

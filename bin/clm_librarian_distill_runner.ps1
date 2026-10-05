@@ -37,7 +37,10 @@ function Invoke-HiddenProcess {
   return $proc.ExitCode
 }
 
-$Python = (Get-Command python -ErrorAction Stop).Source
+# PATH python is NOT the contract: it drifted to a 3.14 shim without psutil and
+# deferred distill AND vector for 7 days under ok:true. See bin\clm_python.ps1.
+. (Join-Path $PSScriptRoot "clm_python.ps1")
+$Python = Resolve-ClmPython
 $Timestamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
 $env:PYTHONIOENCODING = "utf-8"
 $DistillOut = Join-Path $LogDir "librarian-distill.stdout.tmp"
