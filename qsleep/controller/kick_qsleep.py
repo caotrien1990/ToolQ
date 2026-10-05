@@ -34,6 +34,7 @@ import adjudication_client
 import queue_builder
 import qwake
 from lease_manager import LeaseManager
+from _http_deadline import transient_transport_kind
 
 
 def _lease_ttl_sec() -> int:
@@ -116,17 +117,31 @@ def run_one_cluster(
     queue_path = None
     beat_stop = None
     beat = None
+    beat_started = False
+    outcome = None
+
+    def _finish(value):
+        nonlocal outcome
+        # Every outcome after publication says so, whatever failed later, so the
+        # runner never charges a group whose queue already exists (#44).
+        if published:
+            value.setdefault("published", True)
+            value.setdefault("queue_path", queue_path)
+        outcome = value
+        return value
     lease_lost = threading.Event()
 
     ALLOWED_RISK = {"low", "medium"}
     try:
         # ── (1) Gate first; GC only after admission/owner lock (N31-05) ──
         gate = qsleep_core.gate_all(ledger_dir)
+        # attempted=False: the machine refused the run before any raw was read,
+        # so the runner must stop the pass, not charge the group (#44).
         if gate.get("gate") != "ok":
-            return {"skipped": gate.get("reason", "gate_blocked")}
+            return _finish({"skipped": gate.get("reason", "gate_blocked"), "attempted": False})
         # single-instance guard: chi 1 QSleep chay 1 luc (chong chong cum/contention)
         if not qsleep_core.check_lock(ledger_dir)[0]:
-            return {"skipped": "qsleep_already_running"}
+            return _finish({"skipped": "qsleep_already_running", "attempted": False})
         qsleep_core.write_lock(ledger_dir)
         lock_written = True
         try:
@@ -143,7 +158,7 @@ def run_one_cluster(
         self_log_ids = qsleep_core.self_log_raw_ids_from_report(machine_report)
         reported = [str(x) for x in (machine_report.get("raw_ids") or [])]
         if self_log_ids and reported and set(self_log_ids) >= set(reported):
-            return {"skipped": "self_log_source", "raw_ids": self_log_ids}
+            return _finish({"skipped": "self_log_source", "raw_ids": self_log_ids})
         # Write machine_report.json in run_dir (loop_orchestrator needs it)
         (run_dir / "machine_report.json").write_text(
             json.dumps(machine_report, ensure_ascii=False, indent=2),
@@ -165,7 +180,19 @@ def run_one_cluster(
         if not explicit_raw_retry:
             for entry in _processed_entries(processed_path):
                 if entry.get("cluster_id") == cluster_id:
-                    return {"skipped": "already_processed"}
+                    return _finish({"skipped": "already_processed"})
+
+        assert cluster_id is not None  # set from scope above
+        # A canonical queue WITH its receipt is this cluster's verdict already:
+        # generated_at makes every re-distill's bytes differ, so publishing again
+        # can only collide. Charge that verdict without re-running the model.
+        # No receipt is the ST05d crash repair, which must still run. QNight
+        # lands published queues before it selects groups (FIX_TOOLQ_1809 #44).
+        if queue_builder._canonical_queue_path(queue_dir, cluster_id).exists() and any(
+                entry.get("cluster_id") == cluster_id
+                for entry in _processed_entries(processed_path)):
+            return _finish({"skipped": "queue_already_published", "cluster_id": cluster_id,
+                            "retry_kind": "invalid"})
 
         # ── (4) Acquire lease ───────────────────────────────────────
         mgr = LeaseManager(ledger_dir)
@@ -174,9 +201,9 @@ def run_one_cluster(
         assert cluster_id is not None  # guaranteed by L141
         acquired = mgr.acquire(cluster_id, scope.get("run_id", ""), ttl=lease_ttl)
         if not acquired:
-            return {"skipped": "lease_acquire_failed"}
+            # Another owner holds this cluster; the raw data is not at fault.
+            return _finish({"skipped": "lease_acquire_failed", "retry_kind": "recoverable"})
         lease_acquired = True
-        # DS-07 / R31-03: renew must succeed; lost lease stops publish.
         # DS-07 / R31-03: renew must succeed; lost lease stops publish.
         if not mgr.renew(cluster_id, scope.get("run_id", ""), ttl=lease_ttl):
             try:
@@ -184,7 +211,8 @@ def run_one_cluster(
             except Exception:
                 pass
             lease_acquired = False
-            return {"error": "lease_renew_failed", "ok": False}
+            return _finish({"error": "lease_renew_failed", "ok": False,
+                            "retry_kind": "recoverable"})
 
         # Heartbeat: Qwen qremer+qdre1 already exceeds the old 600s TTL.
         beat_stop = threading.Event()
@@ -203,6 +231,7 @@ def run_one_cluster(
 
         beat = threading.Thread(target=_lease_beat, name="qsleep-lease-beat", daemon=True)
         beat.start()
+        beat_started = True
         # Keep renewing through adjudication, staging, publication and receipt.
         meta = loop_orchestrator.loop_until_clean(
             run_dir, skill_path, should_abort=lease_lost.is_set)
@@ -211,14 +240,19 @@ def run_one_cluster(
         if meta.get("status") != "audit_clean":
             mgr.rollback_pending(cluster_id, run_id=scope["run_id"])
             lease_acquired = False
-            return {"bail": meta.get("stopped_reason", "unknown")}
+            reason = meta.get("stopped_reason", "unknown")
+            # The loop names the phase stops a dead wire caused; say so here
+            # instead of leaving the runner to guess it from the text (#44).
+            if reason in loop_orchestrator._TRANSIENT_PHASE_REASONS:
+                return _finish({"bail": reason, "retry_kind": "recoverable"})
+            return _finish({"bail": reason})
 
         # ── (6) Adjudicate ──────────────────────────────────────────
         final_candidate_path = meta.get("final_candidate")
         if not final_candidate_path:
             mgr.rollback_pending(cluster_id, run_id=scope["run_id"])
             lease_acquired = False
-            return {"bail": "no_final_candidate"}
+            return _finish({"bail": "no_final_candidate"})
 
         candidate = json.loads(
             Path(final_candidate_path).read_text(encoding="utf-8")
@@ -232,10 +266,15 @@ def run_one_cluster(
         if adj.get("ok") is not True or risk not in ALLOWED_RISK:
             mgr.rollback_pending(cluster_id, run_id=scope["run_id"])
             lease_acquired = False
-            return {
+            transport = adj.get("transport_kind")
+            if transport:
+                # The librarian never judged this candidate (#44).
+                return _finish({"rejected": "adjudication_" + transport, "ok": False,
+                                "retry_kind": "recoverable"})
+            return _finish({
                 "rejected": risk if isinstance(risk, str) and risk else "adjudication_failed",
                 "ok": False,
-            }
+            })
 
         if lease_lost.is_set() or not mgr.renew(cluster_id, scope.get("run_id", ""), ttl=lease_ttl):
             try:
@@ -243,7 +282,8 @@ def run_one_cluster(
             except Exception:
                 pass
             lease_acquired = False
-            return {"error": "lease_lost_before_publish", "ok": False}
+            return _finish({"error": "lease_lost_before_publish", "ok": False,
+                            "retry_kind": "recoverable"})
 
         assert cluster_id is not None  # guaranteed by L141
         items = queue_builder.build_queue_items(adj, candidate, cluster_id)
@@ -259,14 +299,18 @@ def run_one_cluster(
                 staging_path, queue_dir, cluster_id
             )
             published = True
-        except Exception:
+        except Exception as exc:
             queue_builder.discard_staged_queue(staging_path)
             try:
                 mgr.rollback_pending(cluster_id, run_id=scope.get("run_id", ""))
             except Exception:
                 pass
             lease_acquired = False
-            return {"error": "queue_publish_failed", "ok": False}
+            # A full disk or a denied handle says nothing about the raw data; an
+            # existing canonical queue is this cluster's verdict already (#44).
+            env_fault = isinstance(exc, OSError) and not isinstance(exc, FileExistsError)
+            return _finish({"error": "queue_publish_failed", "ok": False,
+                            "retry_kind": "recoverable" if env_fault else "invalid"})
 
         idempotency_key = "%s:%s" % (scope["run_id"], cluster_id)
         already_published = False
@@ -298,51 +342,63 @@ def run_one_cluster(
         if not released:
             # Canonical already published; leftover lease is residual, do not unpublish.
             # But a lost lease must not report success — caller must know.
-            return {
+            return _finish({
                 "error": "lease_release_failed",
                 "cluster_id": cluster_id,
                 "ok": False,
-            }
+            })
 
-        try:
-            qsleep_core.remove_lock(ledger_dir)
-        except Exception:
-            pass
-        return {
+        return _finish({
             "ok": True,
             "cluster_id": cluster_id,
             "queue_path": queue_path,
             "approved": len(adj.get("approved_candidates", [])),
             "risk": adj.get("hallucination_risk", "unknown"),
-        }
+        })
 
     except Exception as exc:
-        # DS-06: do not unlink a lock we never acquired.
-        if lock_written:
-            try:
-                qsleep_core.remove_lock(ledger_dir)
-            except Exception:
-                pass
-        # Preserve canonical publication and the lease for receipt repair.
         # Preserve canonical publication and the lease for receipt repair.
         if published:
-            return {"ok": False, "error": "published_receipt_incomplete",
+            return _finish({"ok": False, "error": "published_receipt_incomplete",
                     "detail": str(exc), "published": True, "receipt_pending": True,
                     "queue_path": queue_path, "cluster_id": cluster_id,
-                    "run_id": scope.get("run_id", "")}
+                    "run_id": scope.get("run_id", "")})
         # Rollback only before publication (and only if acquired).
         if lease_acquired and mgr is not None and cluster_id is not None:
             try:
                 mgr.rollback_pending(cluster_id, run_id=scope.get("run_id", ""))
             except Exception:
                 pass
-        return {"ok": False, "error": str(exc)}
+        out = {"ok": False, "error": str(exc)}
+        # A lost lease or a dead wire says nothing about the raw data, so the
+        # runner must retry the group instead of counting it toward quarantine (#44).
+        if lease_lost.is_set() or transient_transport_kind(exc):
+            out["retry_kind"] = "recoverable"
+        return _finish(out)
     finally:
+        shutdown_error = None
         if beat_stop is not None:
             beat_stop.set()
-        if beat is not None:
-            beat.join(timeout=1.0)
-        if lock_written:
+        if beat is not None and beat_started:
+            try:
+                beat.join(timeout=1.0)
+                if beat.is_alive():
+                    shutdown_error = "heartbeat_shutdown_timeout"
+            except Exception as exc:
+                shutdown_error = "heartbeat_shutdown_failed: " + str(exc)
+        if shutdown_error:
+            # Mutate the returned object without masking the original error or
+            # pretending a published queue disappeared because teardown failed.
+            if outcome is not None:
+                outcome["ok"] = False
+                outcome.setdefault("error", shutdown_error)
+                outcome["heartbeat_shutdown_error"] = shutdown_error
+                outcome["lock_retained"] = bool(lock_written)
+                if published:
+                    outcome["published"] = True
+                    outcome["queue_path"] = queue_path
+        elif lock_written:
+            # DS-06: do not unlink a lock we never acquired.
             try:
                 qsleep_core.remove_lock(ledger_dir)
             except Exception:

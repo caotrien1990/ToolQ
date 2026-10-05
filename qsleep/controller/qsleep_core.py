@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import socket
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -130,73 +131,115 @@ def check_model_alive(url: str = MODEL_HEALTH_URL, timeout: float = 5) -> Tuple[
         return (False, f"Model unreachable at {url}: {exc}")
 
 
+# A PID can be reused; a process-local claim token cannot survive a restart.
+# process_identity lives in qsleep/ledger, which has no __init__.py, so the
+# repo root must be importable for the implicit namespace package to resolve.
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from qsleep.ledger.process_identity import (  # noqa: E402  (needs the path)
+    process_create_time,
+)
+
+_LOCK_CLAIMS = {}
+
+
+def _unlink_unchanged(path: Path, raw: bytes) -> bool:
+    """Refuse a replacement observed since the ownership check."""
+    try:
+        if path.read_bytes() != raw:
+            return False
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def check_lock(ledger_dir: str) -> Tuple[bool, str]:
-    """Check that no other QSleep instance holds the lock.
+    """Reclaim only a proven stale owner; incomplete/unknown locks block.
 
-    Lock file: <ledger_dir>/qsleep.lock containing JSON with 'pid'.
-    If lock exists and the PID is still alive, gate blocks.
-    Stale lock (PID dead) is removed silently.
+    NEVER probe with os.kill(pid, 0) here: on Windows it can raise WinError 87
+    for some PIDs and crash this gate, leaving qsleep.lock stuck forever (Anh
+    13-07 root-cause #3). process_create_time is the identity probe; tasklist
+    is only the last resort, and a probe that fails keeps the lock.
     """
+    import math
+    import subprocess
     lock_path = Path(ledger_dir) / "qsleep.lock"
-    if not lock_path.exists():
+    try:
+        raw = lock_path.read_bytes()
+    except FileNotFoundError:
         return (True, "No lock file present")
-
+    except OSError:
+        return (False, "Lock unreadable; ownership unknown")
     try:
-        with open(lock_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        pid = int(data.get("pid", -1))
-    except (json.JSONDecodeError, OSError, ValueError):
-        lock_path.unlink(missing_ok=True)
-        return (True, "Removed corrupt lock file")
+        data = json.loads(raw)
+        pid = data["pid"]
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("invalid PID")
+        expected = data.get("create_time")
+        written = data.get("written_at")
+        stamp = float(expected if expected is not None else written)
+        if not math.isfinite(stamp) or stamp <= 0:
+            raise ValueError("invalid identity timestamp")
+    except (ValueError, TypeError, KeyError):
+        return (False, "Lock incomplete or invalid; ownership unknown")
 
-    # Check if PID is alive (Windows-safe). os.kill(pid, 0) can raise WinError 87
-    # for some PIDs on Windows and crash this gate, leaving qsleep.lock stuck
-    # (Anh 13-07 root-cause #3). Use a tasklist existence check instead.
-    alive = True
-    try:
-        import subprocess
-        out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10)
-        alive = ('"%d"' % pid) in (out.stdout or "")
-    except Exception:
-        alive = True  # tasklist failed -> assume alive, never delete a live lock
-    if alive:
-        return (False, f"Another QSleep instance running (PID {pid})")
-    # PID dead -> clean up stale lock
-    lock_path.unlink(missing_ok=True)
-    return (True, f"Removed stale lock (PID {pid} dead)")
+    current = process_create_time(pid)
+    reused = (current is not None and
+              (abs(current - stamp) > 0.001 if expected is not None
+               else current > stamp + 0.001))
+    if not reused:
+        if current is not None:
+            return (False, f"Another QSleep instance running (PID {pid})")
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=10)
+            # Failed/empty probes are unknown, never evidence of a dead owner.
+            if out.returncode != 0 or not (out.stdout or "").strip():
+                return (False, "PID probe unknown; lock retained")
+            if ('"%d"' % pid) in out.stdout:
+                return (False, f"Another QSleep instance running (PID {pid})")
+        except Exception:
+            return (False, "PID probe unknown; lock retained")
+    if not _unlink_unchanged(lock_path, raw):
+        return (False, "Lock changed or could not be removed")
+    return (True, f"Removed stale lock (PID {pid} dead or reused)")
 
 
 def write_lock(ledger_dir: str) -> None:
-    """Create qsleep.lock exclusively with this PID. Raises if already present."""
-    lock_path = Path(ledger_dir) / "qsleep.lock"
+    """Claim exclusively, recording process identity and a per-claim nonce."""
+    import uuid
+    lock_path = (Path(ledger_dir) / "qsleep.lock").resolve()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"pid": os.getpid(), "written_at": time.time()}).encode("utf-8")
+    token = uuid.uuid4().hex
+    pid = os.getpid()
+    payload = json.dumps({"pid": pid, "create_time": process_create_time(pid),
+                          "owner_token": token, "written_at": time.time()})
     fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(payload)
+    _LOCK_CLAIMS[str(lock_path)] = (pid, token)
 
 
 def remove_lock(ledger_dir: str, owner_pid: int | None = None) -> bool:
-    """Remove qsleep.lock only when it belongs to owner_pid (default: this PID)."""
-    lock_path = Path(ledger_dir) / "qsleep.lock"
-    if not lock_path.exists():
-        return False
-    expected = int(os.getpid() if owner_pid is None else owner_pid)
-    try:
-        data = json.loads(lock_path.read_text(encoding="utf-8"))
-        pid = int(data.get("pid", -1))
-    except (json.JSONDecodeError, OSError, ValueError):
-        return False
-    if pid != expected:
+    """Release only a claim made by this process, not just a matching PID."""
+    lock_path = (Path(ledger_dir) / "qsleep.lock").resolve()
+    claim = _LOCK_CLAIMS.get(str(lock_path))
+    expected = os.getpid() if owner_pid is None else owner_pid
+    if claim is None or claim[0] != os.getpid() or expected != claim[0]:
         return False
     try:
-        lock_path.unlink()
-    except OSError:
+        raw = lock_path.read_bytes()
+        data = json.loads(raw)
+        if data.get("pid") != claim[0] or data.get("owner_token") != claim[1]:
+            return False
+    except (ValueError, OSError, AttributeError):
         return False
+    if not _unlink_unchanged(lock_path, raw):
+        return False
+    _LOCK_CLAIMS.pop(str(lock_path), None)
     return True
 
 

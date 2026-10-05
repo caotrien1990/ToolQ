@@ -19,9 +19,10 @@ from urllib import request
 from urllib.error import HTTPError, URLError
 
 from _http_deadline import (
-    install_begin_deadline,
+    install_begin_deadline,  # pyright: ignore[reportAttributeAccessIssue]  # shim re-export gap
     read_bounded,
-    restore_begin_deadline,
+    restore_begin_deadline,  # pyright: ignore[reportAttributeAccessIssue]  # shim re-export gap
+    transient_transport_kind,
     urlopen_deadline,
 )
 
@@ -77,6 +78,8 @@ def adjudicate(
             "approved_candidates": [],
             "rejected_candidates": [],
             "note": str(exc),
+            # Lets the caller tell a dead wire from a verdict on the data (#44).
+            "transport_kind": transient_transport_kind(exc),
         }
 
     # R31-05: missing/malformed risk fail-closed even when librarian says ok:true.

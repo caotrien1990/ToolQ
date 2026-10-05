@@ -11,18 +11,25 @@ Invariants protected:
   C. _defer_group must bound invalid-output retries (json_corrupt etc.) to
      MAX_INVALID_ATTEMPTS then quarantine, while recoverable errors keep the
      86400 cooldown unbounded. Entry without attempt_count defaults to 1.
+  D. The retry class is the fault TYPE, named where the fault happens: the kick
+     (and the loop/adjudication it calls) says recoverable for a dead wire and
+     the runner obeys it before C's text table. QNight lands published queues
+     before it selects groups, never charges a published outcome or a run the
+     machine refused, and posts nothing after a pause (FIX_TOOLQ_1809 #44).
 
 Style: pytest + tmp sqlite db. Loads resident/runner via importlib so we never
 touch the live librarian.db or the live ledger.
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import sqlite3
 import sys
 import time
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 
@@ -468,3 +475,312 @@ def test_compact_apply_rewrites_and_archives(compact, tmp_path, capsys, monkeypa
     assert len(archives) == 1
     archived = archives[0].read_text(encoding="utf-8")
     assert "malformed" in archived
+
+
+# ---------------------------------------------------------------------------
+# D. retry class = fault TYPE; published work is never charged (FIX_TOOLQ_1809 #44)
+# ---------------------------------------------------------------------------
+# A proxy outage raised TimeoutError('HTTP_REQUEST_DEADLINE'), whose text matched
+# no token in C's table, so live raw groups were charged invalid and quarantined;
+# a pass killed after publish re-distilled its own queues into a canonical
+# collision. The kick names the class from the exception type, the runner obeys.
+
+CTRL = ROOT / "qsleep" / "controller"
+
+
+def _load_ctrl(name, filename):
+    for sub in ("controller", "ledger", "schema"):
+        path = str(ROOT / "qsleep" / sub)
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    return _load(name, CTRL / filename)
+
+
+@pytest.fixture()
+def kick():
+    return _load_ctrl("kick_qsleep_ws2_test", "kick_qsleep.py")
+
+
+@pytest.fixture()
+def adjudication():
+    return _load_ctrl("adjudication_client_ws2_test", "adjudication_client.py")
+
+
+@pytest.fixture()
+def loop():
+    return _load_ctrl("loop_orchestrator_ws2_test", "loop_orchestrator.py")
+
+
+def test_retry_kind_producer_verdict_beats_reason_text(runner):
+    assert runner._retry_kind("HTTP_REQUEST_DEADLINE", "recoverable") == "recoverable"
+    assert runner._retry_kind("kick_timeout", "invalid") == "invalid"
+    # no (or an unknown) verdict: C's text table still decides
+    assert runner._retry_kind("kick_timeout") == "recoverable"
+    assert runner._retry_kind("HTTP_REQUEST_DEADLINE", "bogus") == "invalid"
+
+
+def test_defer_recoverable_kind_never_quarantines(runner, tmp_path):
+    fp = tmp_path / "failed.jsonl"
+    n = runner.MAX_INVALID_ATTEMPTS + 2
+    for _ in range(n):
+        runner._defer_group(fp, [50, 51], "HTTP_REQUEST_DEADLINE", kind="recoverable")
+    last = json.loads(fp.read_text(encoding="utf-8").splitlines()[-1])
+    assert (last["kind"], last.get("quarantined"), last["attempt_count"]) == (
+        "recoverable", None, n)
+    # the stored kind is the record's class: n dead-wire nights are not n invalid ones
+    runner._defer_group(fp, [50, 51], "HTTP_REQUEST_DEADLINE")
+    last = json.loads(fp.read_text(encoding="utf-8").splitlines()[-1])
+    assert (last["kind"], last.get("quarantined"), last["attempt_count"]) == (
+        "invalid", None, 1)
+
+
+def _qsleep_pass(runner, monkeypatch, tmp_path, outcomes, ingest_ok=True, pause=None):
+    """One offline run_qsleep_loop, one raw group per kick outcome. The 8082
+    posts, the selector and the kick subprocess are faked; the ledger is real."""
+    ledger = tmp_path / "qsleep" / "ledger"
+    ledger.mkdir(parents=True)
+    calls, kicks = [], []
+    groups = [{"raw_ids": [100 + 2 * i, 101 + 2 * i], "zone": "Z"}
+              for i in range(len(outcomes))]
+
+    def select(db, processed_raw, deferred_raw, max_groups, group_size):
+        calls.append("select")
+        return {"groups": list(groups), "eligible_groups_total": 0,
+                "deferred_raw_total": 0, "eligible_raw_total": 0,
+                "eligible_by_zone": {}, "selected_by_zone": {},
+                "zone_quota_default": 0, "zone_quotas": {}, "group_size": group_size}
+
+    def post(url, body, timeout):
+        name = url.rsplit("/", 1)[-1]
+        calls.append(name)
+        ok = ingest_ok or name != "review_ingest"
+        return json.dumps({"ok": ok, "error": None if ok else "librarian_down"}).encode()
+
+    def run_kick(cmd, timeout, env=None, cwd=None):
+        calls.append("kick")
+        assert env is not None, "the kick needs its raw-id env"
+        kicks.append(env["QSLEEP_RAW_IDS"])
+        return 0, json.dumps(outcomes[len(kicks) - 1]), "", None
+
+    monkeypatch.setattr(runner, "HOME", tmp_path)
+    monkeypatch.setattr(runner, "LEDGER", ledger)
+    monkeypatch.setattr(runner, "_select_qsleep_groups", select)
+    monkeypatch.setattr(runner, "_ka_post", post)
+    monkeypatch.setattr(runner, "_live_apply_generation", lambda: "g")
+    monkeypatch.setattr(runner, "_run_capture_tree", run_kick)
+    monkeypatch.setattr(runner, "_resolve_distill_env", lambda *a, **k: ({}, "local", "m"))
+    monkeypatch.setattr(runner, "wait_interactive_hold", lambda *a, **k: None)
+    monkeypatch.setattr(runner, "qpause_requested", lambda: bool(pause and pause(kicks)))
+    res = runner.run_qsleep_loop(max(1, len(outcomes)))
+    failed = ledger / "qsleep_failed_groups.jsonl"
+    recs = ([json.loads(x) for x in failed.read_text(encoding="utf-8").splitlines()
+             if x.strip()] if failed.exists() else [])
+    return res, calls, kicks, recs
+
+
+def test_qsleep_pass_drains_published_queues_before_selecting(runner, monkeypatch, tmp_path):
+    res, calls, _, _ = _qsleep_pass(runner, monkeypatch, tmp_path,
+                                    [{"ok": True, "approved": 1, "cluster_id": "c1"}])
+    assert calls == ["review_ingest", "apply_all", "select", "kick",
+                     "review_ingest", "apply_all", "select"]
+    assert res["ok"] is True
+
+
+def test_qsleep_pass_runs_no_group_when_the_drain_fails(runner, monkeypatch, tmp_path):
+    res, calls, kicks, recs = _qsleep_pass(
+        runner, monkeypatch, tmp_path,
+        [{"ok": True, "approved": 1, "cluster_id": "c1"}], ingest_ok=False)
+    assert (kicks, recs) == ([], [])
+    assert (res["ok"], res["error"]) == (False, "qsleep_drain_failed")
+    assert calls.count("review_ingest") == 1  # reported once, not re-posted
+
+
+@pytest.mark.parametrize("pause_from, want_calls, want_kicks", [
+    (0, ["select", "select"], []),
+    (1, ["review_ingest", "apply_all", "select", "kick", "select"], ["100,101"]),
+])
+def test_qsleep_pause_posts_nothing_after_it(runner, monkeypatch, tmp_path,
+                                            pause_from, want_calls, want_kicks):
+    # DS-08 binds the preflight drain too, and a pause after one group skips
+    # the closing drain.
+    outcomes = [{"ok": True, "approved": 1, "cluster_id": "c%d" % i} for i in (1, 2)]
+    res, calls, kicks, _ = _qsleep_pass(runner, monkeypatch, tmp_path, outcomes,
+                                        pause=lambda kicks: len(kicks) >= pause_from)
+    assert (calls, kicks, res["paused"]) == (want_calls, want_kicks, True)
+    assert res["review_ingest"] == {"ok": True, "skipped": "paused"}
+
+
+def test_qsleep_published_outcome_is_landed_work_not_a_failure(runner, monkeypatch, tmp_path):
+    # release/receipt/heartbeat failed AFTER the canonical queue was published
+    res, _, _, recs = _qsleep_pass(runner, monkeypatch, tmp_path, [
+        {"ok": False, "error": "lease_release_failed", "published": True,
+         "cluster_id": "c1"}])
+    assert recs == []
+    assert (res["processed_clusters"], res["published_incomplete"]) == (["c1"], 1)
+    assert (res["ok"], res["error"]) == (False, "qsleep_published_incomplete")
+
+
+def test_qsleep_not_attempted_stops_the_pass_uncharged(runner, monkeypatch, tmp_path):
+    res, _, kicks, recs = _qsleep_pass(runner, monkeypatch, tmp_path, [
+        {"skipped": "ram_low", "attempted": False},
+        {"ok": True, "approved": 1, "cluster_id": "c2"}])
+    assert (kicks, recs) == (["100,101"], [])
+    assert (res["not_attempted"], res["error"]) == ("ram_low", "qsleep_not_attempted")
+
+
+def test_qsleep_defers_with_the_kick_retry_kind(runner, monkeypatch, tmp_path):
+    _, _, _, recs = _qsleep_pass(runner, monkeypatch, tmp_path, [
+        {"ok": False, "error": "HTTP_REQUEST_DEADLINE", "retry_kind": "recoverable"},
+        {"bail": "max_versions"}])
+    # the dead wire is retried; a bail without a verdict stays bounded (C)
+    assert {tuple(r["raw_ids"]): r["kind"] for r in recs} == {
+        (100, 101): "recoverable", (102, 103): "invalid"}
+
+
+class _Lease:
+    def __init__(self, released=True):
+        self.released = released
+
+    def acquire(self, *a, **k):
+        return True
+
+    renew = rollback_pending = acquire
+
+    def release(self, *a, **k):
+        return self.released
+
+
+def _kick_once(kick, monkeypatch, tmp_path, gate="ok", loop=None, adjudicate=None,
+               publish=None, released=True):
+    """run_one_cluster with the model loop, librarian and lease faked; the
+    queue staging/publish is real. Returns (outcome, loop_until_clean calls)."""
+    run = tmp_path / "runs" / "r1"
+    (run / "artifacts").mkdir(parents=True)
+    (tmp_path / "ledger").mkdir(exist_ok=True)
+    (tmp_path / "queue").mkdir(exist_ok=True)
+    final = run / "final.json"
+    final.write_text(json.dumps({"findings": [{"id": 1}]}), encoding="utf-8")
+    loops = []
+
+    def loop_until_clean(*a, **k):
+        loops.append(1)
+        if isinstance(loop, BaseException):
+            raise loop
+        return loop or {"status": "audit_clean", "final_candidate": str(final)}
+
+    def refuse_publish(*a, **k):
+        assert publish is not None  # publish-fault cases only
+        raise publish
+
+    m = monkeypatch.setattr
+    m(kick.qwake, "reclaim_expired_leases", lambda *a, **k: None)
+    m(kick.qwake, "gc_orphan_runs", lambda *a, **k: None)
+    m(kick.qsleep_core, "gate_all", lambda *a, **k: {"gate": gate, "reason": "ram_low"})
+    m(kick.qsleep_core, "check_lock", lambda *a, **k: (True, ""))
+    m(kick.qsleep_core, "write_lock", lambda *a, **k: None)
+    m(kick.qsleep_core, "remove_lock", lambda *a, **k: None)
+    m(kick.cluster_runner, "run_cluster_scope", lambda *a, **k: {
+        "artifacts_dir": str(run / "artifacts"), "cluster_id": "X", "run_id": "A",
+        "machine_report": {}})
+    m(kick, "LeaseManager", lambda *a, **k: _Lease(released))
+    m(kick.loop_orchestrator, "loop_until_clean", loop_until_clean)
+    m(kick.adjudication_client, "adjudicate", lambda *a, **k: adjudicate or {
+        "ok": True, "hallucination_risk": "low", "approved_candidates": [{"id": 1}]})
+    m(kick.queue_builder, "build_queue_items", lambda *a, **k: [{"queue_id": "q1"}])
+    if publish is not None:
+        m(kick.queue_builder, "publish_staged_queue", refuse_publish)
+    out = kick.run_one_cluster("t", str(tmp_path), str(tmp_path), str(tmp_path / "queue"))
+    return out, len(loops)
+
+
+def test_kick_gate_refusal_is_not_an_attempt(kick, monkeypatch, tmp_path):
+    out, loops = _kick_once(kick, monkeypatch, tmp_path, gate="blocked")
+    assert (out, loops) == ({"skipped": "ram_low", "attempted": False}, 0)
+
+
+@pytest.mark.parametrize("exc, kind", [
+    (TimeoutError("HTTP_REQUEST_DEADLINE"), "recoverable"),
+    (ConnectionResetError(10054, "reset by peer"), "recoverable"),
+    (ValueError("Expecting value: line 1"), None),
+])
+def test_kick_retry_kind_comes_from_the_exception_type(kick, monkeypatch, tmp_path, exc, kind):
+    out, _ = _kick_once(kick, monkeypatch, tmp_path, loop=exc)
+    assert (out["ok"], out["error"], out.get("retry_kind")) == (False, str(exc), kind)
+
+
+@pytest.mark.parametrize("reason, want", [
+    ("api_timeout", {"bail": "api_timeout", "retry_kind": "recoverable"}),
+    ("max_versions", {"bail": "max_versions"}),
+])
+def test_kick_bail_carries_the_loop_transport_verdict(kick, monkeypatch, tmp_path, reason, want):
+    out, _ = _kick_once(kick, monkeypatch, tmp_path,
+                        loop={"status": "stopped", "stopped_reason": reason})
+    assert out == want
+
+
+@pytest.mark.parametrize("adj, want", [
+    ({"ok": False, "hallucination_risk": "unknown", "transport_kind": "connection"},
+     {"rejected": "adjudication_connection", "ok": False, "retry_kind": "recoverable"}),
+    ({"ok": True, "hallucination_risk": "high"}, {"rejected": "high", "ok": False}),
+])
+def test_kick_tells_a_dead_librarian_from_a_verdict(kick, monkeypatch, tmp_path, adj, want):
+    out, _ = _kick_once(kick, monkeypatch, tmp_path, adjudicate=adj)
+    assert out == want
+
+
+@pytest.mark.parametrize("exc, kind", [
+    (OSError(errno.ENOSPC, "No space left on device"), "recoverable"),
+    (FileExistsError(errno.EEXIST, "canonical queue exists"), "invalid"),
+])
+def test_kick_publish_fault_kind(kick, monkeypatch, tmp_path, exc, kind):
+    out, _ = _kick_once(kick, monkeypatch, tmp_path, publish=exc)
+    assert out == {"error": "queue_publish_failed", "ok": False, "retry_kind": kind}
+
+
+def test_kick_outcome_after_publish_says_published(kick, monkeypatch, tmp_path):
+    out, _ = _kick_once(kick, monkeypatch, tmp_path, released=False)
+    assert (out["error"], out["published"]) == ("lease_release_failed", True)
+    assert Path(out["queue_path"]).exists()
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_kick_reruns_only_an_unreceipted_canonical_queue(kick, monkeypatch, tmp_path, receipt):
+    # QNight always replays by raw id; no receipt is the ST05d crash repair.
+    monkeypatch.setenv("QSLEEP_RAW_IDS", "100,101")
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "ledger").mkdir()
+    Path(kick.queue_builder._canonical_queue_path(str(tmp_path / "queue"), "X")).write_text(
+        "{}\n", encoding="utf-8")
+    if receipt:
+        (tmp_path / "ledger" / "processed_clusters.jsonl").write_text(
+            json.dumps({"cluster_id": "X"}) + "\n", encoding="utf-8")
+    out, loops = _kick_once(kick, monkeypatch, tmp_path)
+    if receipt:
+        assert (out, loops) == ({"skipped": "queue_already_published", "cluster_id": "X",
+                                 "retry_kind": "invalid"}, 0)
+    else:
+        assert loops == 1
+
+
+@pytest.mark.parametrize("exc, kind", [
+    (URLError(ConnectionRefusedError(10061, "refused")), "connection"),
+    (TimeoutError("HTTP_REQUEST_DEADLINE"), "timeout"),
+    (json.JSONDecodeError("Expecting value", "", 0), None),
+])
+def test_adjudicate_reports_the_transport_kind(adjudication, monkeypatch, exc, kind):
+    def refuse(*a, **k):
+        raise exc
+
+    monkeypatch.setattr(adjudication, "_ka_post_json", refuse)
+    out = adjudication.adjudicate({}, {})
+    assert (out["ok"], out.get("transport_kind")) == (False, kind)
+
+
+@pytest.mark.parametrize("exc, reason", [
+    (TimeoutError("HTTP_REQUEST_DEADLINE"), "api_timeout"),
+    (URLError(ConnectionRefusedError(10061, "refused")), "api_connection"),
+    (ValueError("Expecting value: line 1"), "json_corrupt"),
+])
+def test_phase_error_reason_comes_from_the_exception_type(loop, exc, reason):
+    assert loop._classify_phase_error(exc) == reason
+    assert (reason in loop._TRANSIENT_PHASE_REASONS) == (reason != "json_corrupt")

@@ -42,73 +42,18 @@ _configure_stdout()
 _QBACKEND_BIN = Path(__file__).resolve().parents[2] / "bin"
 if str(_QBACKEND_BIN) not in _sys.path:
     _sys.path.insert(0, str(_QBACKEND_BIN))
-try:
-    from clm_candidate_queue import (
-        normalize_refs as _canon_normalize_refs,
-        stable_id as _canon_stable_id,
-        validate_queue_item as _canon_validate,
-        VERSION as _CANON_VERSION,
-        QUEUE_STATUS as _CANON_STATUS,
-        APPLY_STATUS_CANDIDATE_ONLY as _CANON_APPLY,
-        parse_source_ref as _canon_parse_ref,
-        format_source_ref as _canon_format_ref,
-    )
-except Exception:  # pragma: no cover - fallback neu khong tim thay SOT
-    import hashlib as _hl
-    _CANON_VERSION = "candidate-queue.1"
-    _CANON_STATUS = "pending_review"
-    _CANON_APPLY = "candidate_only"
+# Canonical schema is mandatory: never downgrade validation after import failure.
+from clm_candidate_queue import (
+    normalize_refs as _canon_normalize_refs,
+    stable_id as _canon_stable_id,
+    validate_queue_item as _canon_validate,
+    VERSION as _CANON_VERSION,
+    QUEUE_STATUS as _CANON_STATUS,
+    APPLY_STATUS_CANDIDATE_ONLY as _CANON_APPLY,
+    parse_source_ref as _canon_parse_ref,
+    format_source_ref as _canon_format_ref,
+)
 
-    def _canon_parse_ref(value):
-        if isinstance(value, dict) and value.get("kind") and value.get("id") is not None:
-            return dict(value)
-        if isinstance(value, (str, int)):
-            text = str(value).strip()
-            if text:
-                return {"kind": "", "id": text, "untyped": True}
-        return None
-
-    def _canon_format_ref(parsed):
-        if not parsed:
-            return ""
-        if parsed.get("untyped") or parsed.get("kind") not in {"raw", "point", "chunk", "vector"}:
-            return str(parsed.get("id") or "")
-        out = {"kind": parsed["kind"], "id": parsed["id"]}
-        for key in ("raw_turn_id", "source", "version", "hash"):
-            if parsed.get(key) not in (None, ""):
-                out[key] = parsed[key]
-        return out
-
-    def _canon_normalize_refs(values, fallback):
-        refs = []
-        seen = set()
-        if isinstance(values, (str, int, dict)):
-            values = [values]
-        if isinstance(values, list):
-            for value in values:
-                parsed = _canon_parse_ref(value)
-                if parsed is None:
-                    continue
-                canon = _canon_format_ref(parsed)
-                key = json.dumps(canon, sort_keys=True) if isinstance(canon, dict) else str(canon)
-                if key and key not in seen:
-                    seen.add(key)
-                    refs.append(canon)
-        if not refs and fallback:
-            refs.append(f"cluster:{fallback}")
-        return refs
-
-    def _canon_stable_id(payload):
-        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                         separators=(",", ":"))
-        return "cq-" + _hl.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-    def _canon_validate(item):
-        required = {"queue_id", "cluster_id", "candidate_type", "source_refs",
-                    "status", "candidate_only", "apply_status", "payload"}
-        missing = sorted(k for k in required if k not in item)
-        if missing:
-            raise ValueError(f"missing queue item keys: {missing}")
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()

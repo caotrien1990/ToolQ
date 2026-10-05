@@ -124,15 +124,8 @@ def _default_pid_alive(pid: int) -> bool:
     except Exception:
         pass
     if os.name == "nt":
-        try:
-            import subprocess
-            result = subprocess.run(
-                ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=10,
-            )
-            return '"%d"' % pid in (result.stdout or "")
-        except Exception:
-            return True
+        # Inspection unavailable: fail closed as live, never spawn tasklist.
+        return True
     try:
         os.kill(pid, 0)
         return True
@@ -143,23 +136,18 @@ def _default_pid_alive(pid: int) -> bool:
 
 
 def _default_pid_image(pid: int) -> str:
-    """Lower-cased image name of a PID, or '' when undeterminable."""
-    if pid <= 0:
-        return ""
-    if os.name != "nt":
+    """Lower-cased image name of a PID, or '' when undeterminable.
+
+    Never spawns a console process: the tasklist copy this replaced opened a
+    window and read its own failure as 'no such image'.
+    """
+    if pid <= 0 or os.name != "nt":
         return ""
     try:
-        import subprocess
-        result = subprocess.run(
-            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for row in (result.stdout or "").splitlines():
-            if row.startswith('"'):
-                return row.split('","')[0].strip('"').lower()
+        from clm_lib.runlock import _pid_image
+        return str(_pid_image(pid) or "").lower()
     except Exception:
         return ""
-    return ""
 
 
 def _foreign_image(image: str) -> bool:
