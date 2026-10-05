@@ -302,7 +302,11 @@ def make_process_fn(url, clusters, job):
                 res = enrich_one(url, row["subject"], row["point"],
                                  row["evidence_snippet"], row["tags"], timeout=int(budget))
             except Exception as exc:
-                failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+                try:
+                    from clm_lib.error_format import err_type_and_tail
+                    failure = err_type_and_tail(exc, 80)
+                except ImportError:
+                    failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
                 job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
             # Fix-A 2026-08-20: nhip tim sau MOI diem (khong doi het cluster) de
@@ -384,7 +388,11 @@ def _model_ready(url, timeout=8):
             pass
         return False, "http_%s %s" % (exc.code, detail.strip())
     except Exception as exc:
-        return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        try:
+            from clm_lib.error_format import err_type_and_tail
+            return False, err_type_and_tail(exc, 120)
+        except ImportError:
+            return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
 
 
 def main():

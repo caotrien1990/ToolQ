@@ -1015,7 +1015,11 @@ class QNightJob:
                 _mm.kill_llama()
                 self.log("released model (by-port kill_llama)")
             except Exception as e:
-                self.log("release model err: %s" % str(e)[:80])
+                try:
+                    from clm_lib.error_format import err_type_and_tail
+                    self.log("release model err: %s" % err_type_and_tail(e, 80))
+                except ImportError:
+                    self.log("release model err: %s" % str(e)[:80])
 
 
 if __name__ == "__main__":

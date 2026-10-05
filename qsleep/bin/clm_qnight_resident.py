@@ -373,7 +373,11 @@ def _run_post_dedup():
         with urlopen_deadline(req, deadline) as resp:
             read_bounded(resp, deadline, 8 * 1024 * 1024, "APPLY_ALL_INVALID")
     except Exception as e:
-        _log("post-dedup err: %s" % str(e)[:80])
+        try:
+            from clm_lib.error_format import err_type_and_tail
+            _log("post-dedup err: %s" % err_type_and_tail(e, 80))
+        except ImportError:
+            _log("post-dedup err: %s" % str(e)[:80])
 
 
 P5_COVERAGE_TARGET = 0.95
@@ -519,7 +523,11 @@ def main():
             try:
                 cycle()
             except Exception as e:
-                _log("loop err: %s" % str(e)[:80])
+                try:
+                    from clm_lib.error_format import err_type_and_tail
+                    _log("loop err: %s" % err_type_and_tail(e, 80))
+                except ImportError:
+                    _log("loop err: %s" % str(e)[:80])
             time.sleep(POLL)
     finally:
         # Only unlink lock if it still belongs to us (avoid stealing another resident's lock)

@@ -250,7 +250,13 @@ def test_resident_post_dedup_runs_install_dedup(monkeypatch, isolated, tmp_path)
     resident._run_post_dedup()   # None at HEAD, False with the check=True hunk: pin the failure log instead
     assert [c[0][1] for c in calls] == [str(QBIN / "clm_qtask_dedup.py")], logs
     assert calls[0][1]["cwd"] == str(QBIN)
-    assert logs == ["post-dedup err: %s" % str(subprocess.CalledProcessError(1, calls[0][0]))[:80]]
+    error_format = _exec_module(
+        monkeypatch, "clm_lib.error_format_b13b",
+        ROOT / "bin" / "clm_lib" / "error_format.py",
+    )
+    expected = "post-dedup err: " + error_format.err_type_and_tail(
+        subprocess.CalledProcessError(1, calls[0][0]), 80)
+    assert logs == [expected]
     assert resident.RUNNER == QBIN / "clm_qnight_runner.py"
     assert _home_entries(home) == []
 

@@ -9,6 +9,7 @@ from pathlib import Path
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
+from clm_lib.error_format import err_type_and_tail
 import mode_manager as mm
 from _qbackend_shim import require_local  # noqa: E402
 
@@ -75,7 +76,7 @@ def cycle():
         mm.start_llama_mode(target)
         _log("recovered in %s mode (restart)" % target)
     except Exception as e:
-        _log("recovery err: %s" % str(e)[:80])
+        _log("recovery err: %s" % err_type_and_tail(e, 80))
         return "error"
     return "recovered"
 
@@ -95,7 +96,7 @@ def main():
         try:
             cycle()
         except Exception as e:
-            _log("loop err: %s" % str(e)[:80])
+            _log("loop err: %s" % err_type_and_tail(e, 80))
         time.sleep(POLL)
 
 

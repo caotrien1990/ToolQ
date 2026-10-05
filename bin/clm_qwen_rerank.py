@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from clm_lib.error_format import err_type_and_tail
 
 TOOLQ_BIN = Path(__file__).resolve().parent
 TOOLQ_ROOT = TOOLQ_BIN.parent
@@ -170,7 +171,8 @@ def hybrid_search(query: str, top_k: int = 20, api: str = DEFAULT_API) -> list[d
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data.get("hits", []) if data.get("ok") else []
-    except Exception:
+    except Exception as exc:
+        print("hybrid_search err: %s" % err_type_and_tail(exc, 120))
         return []
 
 

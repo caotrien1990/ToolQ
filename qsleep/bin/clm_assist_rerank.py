@@ -35,6 +35,7 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 # Fix-U 2026-08-21: dung CHUNG guard voi cac phase qnight khac thay vi tu quan
 # flag mot minh. _flag_pid/_proc_alive de cleanup() biet flag co phai cua minh.
 from _qbackend_shim import require_local  # noqa: E402
@@ -256,7 +257,11 @@ def main():
                 sc = score_one(args.model_url, r["subject"], r["point"], r["evidence_snippet"])
             except Exception as e:
                 sc = None
-                _log("err id=%s %s" % (r["id"], str(e)[:60]))
+                try:
+                    from clm_lib.error_format import err_type_and_tail
+                    _log("err id=%s %s" % (r["id"], err_type_and_tail(e, 60)))
+                except ImportError:
+                    _log("err id=%s %s" % (r["id"], str(e)[:60]))
             if sc is None:
                 fail += 1
             else:
@@ -310,7 +315,11 @@ def main():
                 _mm.kill_llama()
                 _log("released model (by-port kill_llama)")
             except Exception as e:
-                _log("release model err: %s" % str(e)[:80])
+                try:
+                    from clm_lib.error_format import err_type_and_tail
+                    _log("release model err: %s" % err_type_and_tail(e, 80))
+                except ImportError:
+                    _log("release model err: %s" % str(e)[:80])
 
 
 if __name__ == "__main__":

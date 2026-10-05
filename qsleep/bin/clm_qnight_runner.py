@@ -140,6 +140,7 @@ from clm_qnight_common import LEDGER, HOME, qpause_requested, wait_interactive_h
 from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc_alive, _flag_owner as _qc_flag_owner, _flag_holder_gone as _qc_flag_holder_gone
 from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS, other_job_running as _qc_other_job_running
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
+from clm_lib.error_format import err_type_and_tail
 from clm_lib.runlock import acquire_singleton_lock
 from state_io import atomic_write_json, new_run_id, read_json, state_envelope, apply_derived
 from _qbackend_shim import resolve_backend  # noqa: E402
@@ -1810,7 +1811,7 @@ def run_qsleep_loop(max_clusters):
                 _cleanup_kick_timeout(qroot, g, run_error.split(":", 1)[0])
             res = {"error": run_error} if run_error else _parse_json(stdout or stderr or "")
         except Exception as e:
-            res = {"error": str(e)[:100]}
+            res = {"error": err_type_and_tail(e, 100), "error_name": type(e).__name__}
             code, stdout, stderr = None, "", ""
         rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown",
                "cluster_id": res.get("cluster_id")}
