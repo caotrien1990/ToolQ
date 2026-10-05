@@ -23,6 +23,8 @@ PAUSE_SIGNAL = LEDGER / "qnight_pause.json"
 INTERACTIVE_GATE = LEDGER / "interactive_gate.json"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ledger"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from qsleep.ledger.process_identity import process_create_time
 try:
     from lease_manager import LeaseManager
 except Exception:
@@ -229,8 +231,10 @@ def _proc_alive(pid):
                              capture_output=True, text=True, timeout=10,
                              creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
                                             if os.name == "nt" else 0))
-        # exact CSV field: `str(pid) in stdout` cung khop SUPERSTRING (123 trong 1234)
-        return ('"%d"' % pid) in (out.stdout or "")
+        if out.returncode != 0 or not (out.stdout or "").strip():
+            return True  # unknown must not authorize reclaim
+        # Match an exact CSV PID field, never a substring.
+        return ('"%d"' % pid) in out.stdout
     except Exception:
         return True
 
@@ -600,6 +604,19 @@ class QNightJob:
             self._max_sec = 0
         if self._max_sec < 0:
             self._max_sec = 0
+        # Fix-MQ 2026-09-23: moc SPAWN ma watchdog cua runner dem hard_deadline
+        # (QNIGHT_PHASE_SPAWNED_AT, epoch giay). Xem run_clusters() cho ly do.
+        # Chi tin khi co _max_sec (cung mot runner truyen ca hai) va moc nam
+        # trong (0, now+5]; so sanh khoang nay da loai ca NaN va +/-inf. Sai bat
+        # ky dieu kien nao = None = hanh vi Fix-AAB cu (dem tu vong lap).
+        self._spawned_at = None
+        if self._max_sec:
+            try:
+                _sp = float(os.environ.get("QNIGHT_PHASE_SPAWNED_AT") or 0)
+            except (TypeError, ValueError, OverflowError):
+                _sp = 0.0
+            if 0 < _sp <= time.time() + 5:
+                self._spawned_at = _sp
         self._cap_started = None
         self._reset_stale_terminal_state()
 
@@ -749,34 +766,73 @@ class QNightJob:
         # Nhuong -> raise QNightYielded. Moi main() da co `finally: job.cleanup()`
         # nen flag duoc don dung duong cu (cleanup chi cham flag CUA MINH), va
         # _yielded chan release_after giet model cua job dang chay (su co 11:43:24).
+        _token = uuid.uuid4().hex
         _payload = json.dumps({"pid": os.getpid(), "job": self.job,
-                               "started": time.time()})
+                               "create_time": process_create_time(os.getpid()),
+                               "owner_token": _token, "started": time.time()})
+
+        def _reentry():
+            """True only when THIS job instance already owns the flag on disk.
+
+            run_clusters() publishes no one-shot constraint, so re-entering it on the
+            same job (an in-process retry pass) is a legitimate call. It used to die
+            with claim_flag_failed "owner live, unknown, or replaced" -- the process
+            blaming itself for a race that did not exist: the staleness probe below
+            reads owner == os.getpid() with a matching create_time and correctly
+            concludes "not stale", i.e. "someone live holds it". The someone was us.
+            Measured 2026-09-23 on
+            test_dedup_deadline_keeps_writer_progress_and_retryable_cluster.
+
+            owner_token is the proof of self-ownership: only the instance that wrote
+            the flag holds it in self._flag_token. A SECOND QNightJob inside this same
+            PID mints a different uuid, so the real metadata-x2 contention this guard
+            exists for still yields. cleanup() leaves _flag_token set, but a flag later
+            written by another process carries another token -- so a stale attribute
+            cannot launder a foreign claim either.
+            """
+            own = getattr(self, "_flag_token", None)
+            if not own:
+                return False
+            try:
+                data = json.loads(self.flag.read_bytes())
+            except (OSError, ValueError, TypeError):
+                return False
+            return data.get("owner_token") == own and data.get("pid") == os.getpid()
 
         def _claim():
             try:
                 fd = os.open(str(self.flag), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
-                return False
+                return _reentry()
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(_payload)
+            self._flag_token = _token
             return True
 
         if not _claim():
-            _owner = _flag_pid(self.flag) if self.flag.exists() else None
-            if (_owner is not None and _owner != os.getpid()
-                    and _proc_alive(_owner)):
-                self._yielded = True
-                self.log("%s yield at claim: flag thuoc pid=%s dang song"
-                         % (self.job, _owner))
-                raise QNightYielded("%s(pid=%s)" % (self.job, _owner))
-            # orphan (pid chet) hoac flag cua chinh minh -> thu hoi roi claim lai
+            # Never steal a partial write or another claim in this same PID.
+            stale = False
             try:
-                self.flag.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if not _claim():
+                raw = self.flag.read_bytes()
+                data = json.loads(raw)
+                owner = data["pid"]
+                if isinstance(owner, bool) or not isinstance(owner, int) or owner <= 0:
+                    raise ValueError("invalid PID")
+                birth = process_create_time(owner)
+                expected = data.get("create_time")
+                if birth is not None and expected is not None:
+                    stale = abs(birth - float(expected)) > 0.001
+                elif birth is not None and data.get("started") is not None:
+                    stale = birth > float(data["started"]) + 0.001
+                else:
+                    stale = owner != os.getpid() and not _proc_alive(owner)
+                if stale and self.flag.read_bytes() == raw:
+                    self.flag.unlink()
+            except (OSError, ValueError, TypeError, KeyError):
+                stale = False
+            if not stale or not _claim():
                 self._yielded = True
-                self.log("%s yield at claim: khong claim duoc flag" % self.job)
+                self.log("%s yield at claim: owner live, unknown, or replaced" % self.job)
                 raise QNightYielded("claim_flag_failed")
         # Fix-Y2 2026-08-21: PHAI truyen ca lock_dir. Truoc day chi truyen `ledger=`
         # nen mot QNightJob dung ledger tam (test, hoac CLAUDE_MEM_HOME khac) van
@@ -793,7 +849,16 @@ class QNightJob:
         # Fix-AAB 2026-08-23: moc thoi gian cua cap. Dat o day (khong phai
         # __init__) vi build_clusters() cua caller co the mat hang chuc giay
         # truoc khi QNightJob duoc tao/chay; cap dem tu luc THAT SU vao vong lap.
-        self._cap_started = started
+        # Fix-MQ 2026-09-23: nhung watchdog cua runner KHONG dem tu vong lap --
+        # hard_deadline dem tu luc SPAWN. Hai dong ho lech nhau dung bang thoi
+        # gian truoc vong lap, va _CAP_GRACE_SEC (300s) chi do duoc "hang chuc
+        # giay": build_clusters cua p1 mat 54-74 phut -> cap cua phase khong
+        # bao gio toi, watchdog SIGKILL moi pass tu 2026-09-06 -> rc=1. Khi runner
+        # truyen moc spawn (_spawned_at), cap dem tu CHINH moc do, nen phase tu
+        # dung SACH truoc watchdog bat ke phan truoc vong lap cham bao lau. Chay
+        # tay (khong co env) giu nguyen hanh vi Fix-AAB.
+        _spawned = getattr(self, "_spawned_at", None)
+        self._cap_started = min(started, _spawned) if _spawned else started
         done = processed_set(self.job, self.processed_path) if track_processed else set()
         conn = sqlite3.connect(self.db, timeout=60)
         conn.row_factory = sqlite3.Row
@@ -949,9 +1014,13 @@ class QNightJob:
                            "final": str(final_path), "candidates": len(self.final_items),
                            "started_at": started, "updated_at": time.time(),
                            "finished": finished})
-        self.log("%s DONE: clusters=%d candidates=%d paused=%d cap=%d lease_busy=%d failed=%d final=%s (%.1fs)"
+        # Fix-MQ charges the cap from SPAWN, so the loop time alone read "cap=1
+        # (4.2s)" and hid the pre-loop minutes the stop was for: log both clocks.
+        _now = time.time()
+        self.log("%s DONE: clusters=%d candidates=%d paused=%d cap=%d lease_busy=%d failed=%d final=%s (%.1fs, cap_clock=%.1fs)"
                  % (self.job, i, len(self.final_items), paused, cap_hit, lease_busy,
-                    len(failed_clusters), final_path.name, time.time() - started))
+                    len(failed_clusters), final_path.name, _now - started,
+                    _now - self._cap_started))
         result = {"ok": lease_busy == 0 and not failed_clusters, "job": self.job,
                   "clusters": i,
                   "completed": completed_count, "skipped_processed": already_done,
@@ -979,38 +1048,23 @@ class QNightJob:
         return result
 
     def cleanup(self, release_after=False):
-        # Fix-I 2026-08-20: CHI don flag / tha model NEU minh la CHU cua flag.
-        # Su co 11:18-11:43 hom nay: job metadata cua resident (pid 112632, 75
-        # cluster) dang chay thi mot lan metadata thu hai duoc goi tay luc 11:25.
-        # other_job_running() bo qua chinh job cua minh nen khong ai chan. Lan thu
-        # hai xong luc 11:43:08 -> cleanup() unlink metadata.running CUA JOB VAN
-        # DANG CHAY, roi release_after goi kill_llama() giet luon con llama ma job
-        # kia dang dung (log: 'released model (by-port kill_llama)' 11:43:24).
-        # Ket qua: he thong khong con *.running nao trong khi metadata van chay =>
-        # dedup/rerank/purge deu thay ranh, vao cung librarian.db => cac dong
-        # 'metadata FAILED cluster=...: database is locked' (09:39:53, 11:09:54,
-        # 18:55:50, 19:08:15). Flag khong phai cua minh thi khong duoc cham.
-        owner = _flag_pid(self.flag) if self.flag.exists() else None
-        if owner is not None and owner != os.getpid() and _proc_alive(owner):
-            self.log("cleanup skip: %s.running thuoc pid=%s dang song"
-                     % (self.job, owner))
+        # PID equality (or a dead foreign PID) does not grant ownership.
+        token = getattr(self, "_flag_token", None)
+        if not token:
             return
         try:
-            self.flag.unlink(missing_ok=True)
-        except Exception:
-            pass
-        # Fix-Y 2026-08-21: neu run_clusters da NHUONG luot (khong claim duoc, hoac
-        # claim-then-verify thay doi thu), thi minh chua he chay - va doi thu DANG
-        # chay tren cung con llama. release_after o day se giet model duoi chan no,
-        # dung khuon su co 11:43:24 trong Fix-I. Nhuong thi khong tha model.
-        if release_after and getattr(self, "_yielded", False):
-            self.log("release skip: da nhuong luot, khong tha model cua job khac")
+            raw = self.flag.read_bytes()
+            data = json.loads(raw)
+            if data.get("pid") != os.getpid() or data.get("owner_token") != token:
+                self.log("cleanup skip: running flag belongs to another claim")
+                return
+            if self.flag.read_bytes() != raw:
+                return
+        except (OSError, ValueError, AttributeError):
             return
-        if release_after:
-            # C3 fix (2026-07-12 stress-test): kill ONLY the Qwen llama-server by
-            # port via mode_manager.kill_llama(), never a broad
-            # `taskkill /IM llama-server.exe` — that also killed the bge-m3
-            # embedding server (same binary name, port 8089).
+        # Keep admission closed while releasing the model; a yielded job never
+        # releases the model being used by the winner.
+        if release_after and not getattr(self, "_yielded", False):
             try:
                 _bin = str(Path(__file__).resolve().parents[2] / "bin")
                 if _bin not in sys.path:
@@ -1024,6 +1078,12 @@ class QNightJob:
                     self.log("release model err: %s" % err_type_and_tail(e, 80))
                 except ImportError:
                     self.log("release model err: %s" % str(e)[:80])
+        try:
+            if self.flag.read_bytes() == raw:
+                self.flag.unlink()
+                self._flag_token = None
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
