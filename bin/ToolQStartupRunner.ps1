@@ -35,4 +35,18 @@ $stamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
 "[$stamp] toolq_startup exit=$($proc.ExitCode)" | Out-File -FilePath $Log -Append -Encoding utf8
 if ($stdout) { $stdout | Out-File -FilePath $Log -Append -Encoding utf8 }
 if ($stderr) { $stderr | Out-File -FilePath $Log -Append -Encoding utf8 }
+# Immediate supervisor tick at logon; code belongs to the installation.
+$Supervisor = Join-Path $InstallRoot "bin\clm_service_supervisor.ps1"
+try {
+    $supervisorArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $Supervisor))
+    Start-Process -FilePath "powershell.exe" -ArgumentList $supervisorArgs -WindowStyle Hidden | Out-Null
+    $supervisorStatus = "supervisor launched hidden"
+} catch {
+    $supervisorStatus = "supervisor launch FAILED: $($_.Exception.Message)"
+}
+try {
+    "[$stamp] $supervisorStatus" | Out-File -FilePath $Log -Append -Encoding utf8
+} catch {
+    Write-Warning "supervisor log FAILED: $($_.Exception.Message)"
+}
 exit $proc.ExitCode

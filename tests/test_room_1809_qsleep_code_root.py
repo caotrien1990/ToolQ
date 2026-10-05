@@ -903,11 +903,6 @@ _W5B = [
     ]
 ]
 
-# This pair belongs to another room's uncommitted logon-supervisor hunk.
-# When it lands, move that CODE line to $InstallRoot and remove this exemption.
-_W5B_PENDING_FOREIGN = {("bin/ToolQStartupRunner.ps1", "clm_service_supervisor.ps1")}
-
-
 def _w5b_lines(rel):
     return [
         line for line in (ROOT / rel).read_text(encoding="utf-8-sig").replace("\r", "").splitlines()
@@ -951,13 +946,8 @@ def test_w5b_startup_runner_fallback_is_the_install():
     lines = _w5b_lines(rel)
     expected = "$MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }"
     assert sum(line == expected for line in lines) == 1
-    assert (rel, "clm_service_supervisor.ps1") in _W5B_PENDING_FOREIGN
-    # The logon supervisor tick is another room's uncommitted hunk: present in the WT,
-    # absent at HEAD. While it is pending its line must still read $MemHome.
-    hits = [line for line in lines if r'"bin\clm_service_supervisor.ps1"' in line and "Join-Path" in line]
-    assert len(hits) <= 1, hits
-    if hits:
-        assert "Join-Path $MemHome" in hits[0] and "$InstallRoot" not in hits[0]
+    _, supervisor = _w5b_select(lines, "$Supervisor =")
+    assert supervisor.strip() == r'$Supervisor = Join-Path $InstallRoot "bin\clm_service_supervisor.ps1"'
 
 
 def test_w5b_api_health_gate_compares_the_install():
@@ -974,8 +964,6 @@ def test_w5b_no_code_line_left_on_home(rel, home, expression, code, data):
     for line in _w5b_lines(rel):
         reads_home = "Join-Path " + home in line or "GetFullPath(" + home + ")" in line
         if not reads_home or not code_pattern.search(line):
-            continue
-        if any(file == rel and fragment in line for file, fragment in _W5B_PENDING_FOREIGN):
             continue
         violations.append(line)
     assert not violations, (rel, violations)
