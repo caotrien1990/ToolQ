@@ -279,7 +279,7 @@ def _run_capture_tree(cmd, timeout, env=None, cwd=None):
     try:
         proc, out_tail, err_tail, threads = _spawn_bounded(cmd, env=env, cwd=cwd)
     except OSError as exc:
-        return "oserror", "", str(exc), "kick_oserror:%s" % str(exc)[:160]
+        return "oserror", "", str(exc), "kick_oserror:%s" % err_type_and_tail(exc, 160)
     try:
         proc.wait(timeout=timeout)
         out, err = _finish_bounded(proc, out_tail, err_tail, threads)
@@ -360,7 +360,7 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
     try:
         proc, out_tail, err_tail, threads = _spawn_bounded(run_cmd, env=_env)
     except OSError as exc:
-        return "err: popen_fail %s" % str(exc)[:160]
+        return "err: popen_fail %s" % err_type_and_tail(exc, 160)
     last_ts = 0
     deadline = time.monotonic() + stale_sec
     hard_deadline = time.monotonic() + hard_cap_sec
@@ -732,8 +732,8 @@ class _RunnerHeartbeat:
                     reported = False
                 except Exception as exc:
                     if not reported:
-                        print("qnight_heartbeat_write_failed: %s: %s" %
-                              (type(exc).__name__, str(exc)[:240]), file=sys.stderr, flush=True)
+                        print("qnight_heartbeat_write_failed: %s" %
+                              err_type_and_tail(exc, 240), file=sys.stderr, flush=True)
                         reported = True
         self.thread = threading.Thread(target=beat, name="qnight-runner-heartbeat", daemon=True)
         self.thread.start()
@@ -790,9 +790,7 @@ def _write_state(d):
         }
         merged.pop("model_routing_error", None)
     except Exception as exc:
-        merged["model_routing_error"] = "%s: %s" % (
-            type(exc).__name__, str(exc)[:240]
-        )
+        merged["model_routing_error"] = err_type_and_tail(exc, 240)
     merged.update(state_envelope(
         _RUN_ID, phase, status,
         started_at=(previous.get("started_at") if previous.get("run_id") == _RUN_ID else None)
@@ -1031,7 +1029,7 @@ def _embed_pending(db, budget_sec=None):
         return {"ok": False, "error": "embed hung past budget %ds+300s" % int(budget),
                 "pending_total": -1}
     except Exception as exc:
-        return {"ok": False, "error": "embed err: %s" % str(exc)[:160], "pending_total": -1}
+        return {"ok": False, "error": "embed err: %s" % err_type_and_tail(exc, 160), "pending_total": -1}
 
 
 def _json_dict(path: Path) -> dict:
@@ -2246,7 +2244,7 @@ def main():
                 _raw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
                 results[name + "_apply"] = _parse_apply_result(_raw)
             except Exception as _e:
-                results[name + "_apply"] = "apply err: %s" % str(_e)[:120]
+                results[name + "_apply"] = "apply err: %s" % err_type_and_tail(_e, 120)
                 _state({"running": False, "failed": True, "failed_at": name + "_apply",
                         "done": done, "results": results,
                         "started": started, "updated": time.time()})
@@ -2286,7 +2284,7 @@ def main():
                 _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
                 results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
             except Exception as _e:
-                results["redistill_self_adjudicate"] = "err: %s" % str(_e)[:120]
+                results["redistill_self_adjudicate"] = "err: %s" % err_type_and_tail(_e, 120)
     if failed_phases:
         failed_at = failed_phases[-1]
         _state({"running": False, "failed": True, "failed_at": failed_at,
@@ -2326,8 +2324,8 @@ if __name__ == "__main__":
                 _previous = read_json(STATE) or {}
                 _failed_at = _previous.get('failed_at') or _previous.get('current') or 'top_level'
                 _state({'running': False, 'failed': True, 'failed_at': _failed_at,
-                        'top_level_exception': '%s: %s' % (type(exc).__name__, str(exc)[:500]),
-                        'error': _previous.get('error') or '%s: %s' % (type(exc).__name__, str(exc)[:500]),
+                        'top_level_exception': err_type_and_tail(exc, 500),
+                        'error': _previous.get('error') or err_type_and_tail(exc, 500),
                         'updated': time.time()})
             finally:
                 raise

@@ -98,6 +98,7 @@ from clm_librarian_distill import (
 from clm_lib.runlock import STALE_AFTER_S, acquire_singleton_lock, foreign_writer_running
 from clm_lib.schema import point_is_indexable
 from clm_lib.utf8_stdout import force_utf8_stdout
+from clm_lib.error_format import err_type_and_tail
 
 
 if __name__ == "__main__":
@@ -440,7 +441,7 @@ def _apply_batch(conn: sqlite3.Connection, summary: ReconcileSummary,
                 # A single corrupt point (e.g. chunk_text integrity / mojibake) must
                 # not abort the batch: its SAVEPOINT already rolled back.
                 errors.append({"dp_id": c.dp_id,
-                               "error": f"{type(exc).__name__}:{str(exc)[:120]}"})
+                               "error": err_type_and_tail(exc, 120).replace(": ", ":", 1)})
                 continue
             if new_id is None:
                 skipped += 1
@@ -686,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size, max_seconds=args.max_seconds,
             start_after_id=args.start_after_id, summary=summary)
     except BaseException as exc:
-        summary.fatal_error = f"{type(exc).__name__}: {exc}"[:500]
+        summary.fatal_error = err_type_and_tail(exc, 500)
         raise
     finally:
         write_manifest(summary, manifest_path)

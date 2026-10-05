@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import (QNightJob, QNightYielded, other_job_running,  # noqa: E402
                                DEFAULT_DB, DEFAULT_URL, LEDGER)
+from clm_lib.error_format import err_type_and_tail
 
 WORD = re.compile(r"\w{3,}", re.UNICODE)
 ZONE_WEIGHTS = {"Z1": 1.0, "Z2": 0.8, "Z3": 0.6}
@@ -127,7 +128,7 @@ def candidates(conn, q, n):
     try:
         return [(int(r[0]), r[1], r[2], r[3]) for r in conn.execute(sql, (m, n)).fetchall()]
     except sqlite3.Error as exc:
-        raise P3Error("FTS_QUERY_FAILED", "FTS candidate query failed: %s" % str(exc)[:240]) from exc
+        raise P3Error("FTS_QUERY_FAILED", "FTS candidate query failed: %s" % err_type_and_tail(exc, 240)) from exc
 
 
 def rank_qwen(url, q, frags, timeout=120):
@@ -166,7 +167,7 @@ def rank_qwen(url, q, frags, timeout=120):
             time.sleep(_delay)
         except (_ue.URLError, TimeoutError, OSError) as exc:
             if _a >= _attempts - 1:
-                raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: %s" % str(exc)[:240]) from exc
+                raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: %s" % err_type_and_tail(exc, 240)) from exc
             time.sleep(min(12.0, 3.0 * (_a + 1)))
     if response is None:
         raise P3Error("GATEWAY_REQUEST_FAILED", "gateway request failed: no response")
@@ -176,7 +177,7 @@ def rank_qwen(url, q, frags, timeout=120):
         if not isinstance(txt, str):
             raise TypeError("message content is not text")
     except Exception as exc:
-        raise P3Error("GATEWAY_RESPONSE_INVALID", "invalid gateway response: %s" % str(exc)[:240]) from exc
+        raise P3Error("GATEWAY_RESPONSE_INVALID", "invalid gateway response: %s" % err_type_and_tail(exc, 240)) from exc
     # deepseek-v4-flash may wrap the answer in reasoning prose; the gateway
     # (gateway.py) forwards only role/content so enable_thinking is dropped.
     # Scan ALL bracket arrays and keep the one covering the most candidate
@@ -300,7 +301,7 @@ def make_process_fn(url, clusters, top_n, job):
                 # still surface so the external gateway issue is not masked.
                 if getattr(exc, "error_name", "") != "GATEWAY_RESPONSE_INVALID":
                     raise
-                job.log("rerank_fallback FTS %s: %s" % (str(cid)[:16], str(exc)[:120]))
+                job.log("rerank_fallback FTS %s: %s" % (str(cid)[:16], err_type_and_tail(exc, 120)))
                 ranked = {int(row[0]): rank for rank, row in enumerate(frags, start=1)}
             zones = {int(ch): zone for ch, _text, zone, _subzone in frags}
             ranked = apply_zone_weights(ranked, zones)
@@ -312,7 +313,7 @@ def make_process_fn(url, clusters, top_n, job):
                              "VALUES(?,?,?,?)", (cid, ch, rk, now))
             conn.commit()
         except Exception as exc:
-            job.log("rerank err %s" % str(exc)[:160])
+            job.log("rerank err %s" % err_type_and_tail(exc, 160))
             raise
         job.log("ranked '%s' -> %d frags" % (q[:40], len(ranked)))
         return [{"query_sha256": cid, "query": q[:80], "ranked": len(ranked)}], {"ranked": len(ranked)}
@@ -365,7 +366,7 @@ def main():
             return 1
         except Exception as exc:
             error_name = getattr(exc, "error_name", "RERANK_FAILED")
-            error_text = str(exc)[:500]
+            error_text = err_type_and_tail(exc, 500)
             job.set_progress({
                 "running": False,
                 "job": "rerank",

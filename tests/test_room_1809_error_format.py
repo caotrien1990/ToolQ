@@ -113,3 +113,89 @@ def test_b13b_one_error_formatter_definition():
     assert definitions["err_type_and_tail"] == ["bin/clm_lib/error_format.py"], definitions
     # B14 removes B11's local copy; only the shared matcher remains.
     assert definitions["_err_type_and_tail"] == [], definitions
+
+_B15_EXPECTED_CALLS = (
+    ("bin/clm_folder_watcher.py", "hard_purge_dead_run_derived", 80, 1),
+    ("bin/clm_folder_watcher.py", "main", 120, 2),
+    ("bin/clm_folder_watcher.py", "main", 160, 1),
+    ("bin/clm_folder_watcher.py", "run_maintenance_purges", 120, 1),
+    ("bin/clm_gemma_cluster_candidate.py", "run_candidate", 800, 1),
+    ("bin/clm_guardrail_pipeline_e2e.py", "read_json", 120, 1),
+    ("bin/clm_lib/ask_planner.py", "run_planned_retrieval", 240, 3),
+    ("bin/clm_lib/input_pipeline.py", "run_job", 1200, 1),
+    ("bin/clm_lib/observability.py", "provenance", 200, 1),
+    ("bin/clm_lib/observability.py", "snapshot", 160, 1),
+    ("bin/clm_lib/rerank.py", "rerank", 200, 1),
+    ("bin/clm_lib/retrieval_deadline_worker.py", "main", 300, 1),
+    ("bin/clm_lib/routes_read.py", "_hybrid_retrieve", 150, 2),
+    ("bin/clm_lib/routes_read.py", "handle_ops_log_translate", 160, 1),
+    ("bin/clm_lib/routes_read.py", "handle_ops_mode_status", 160, 1),
+    ("bin/clm_lib/routes_read.py", "handle_provenance", 160, 1),
+    ("bin/clm_lib/routes_write.py", "_writer_launch_conflict", 160, 2),
+    ("bin/clm_lib/routes_write.py", "handle_filter_purge", 300, 1),
+    ("bin/clm_lib/routes_write.py", "handle_ops_bm25", 160, 2),
+    ("bin/clm_lib/routes_write.py", "handle_ops_set_mode", 160, 1),
+    ("bin/clm_lib/routes_write.py", "handle_qagent_mode", 160, 2),
+    ("bin/clm_lib/routes_write.py", "handle_qjobs_pause", 160, 1),
+    ("bin/clm_lib/routes_write.py", "handle_qjobs_resume", 160, 1),
+    ("bin/clm_lib/routes_write.py", "handle_qjobs_run", 160, 2),
+    ("bin/clm_lib/routes_write.py", "handle_qjobs_run_qnight", 160, 2),
+    ("bin/clm_lib/routes_write.py", "record_error", 200, 1),
+    ("bin/clm_librarian_api.py", "_ask_stream_local", 500, 1),
+    ("bin/clm_librarian_api.py", "_probe_gateway_health", 120, 1),
+    ("bin/clm_librarian_api.py", "_probe_local_service", 120, 2),
+    ("bin/clm_librarian_api.py", "_run_ops_bat", 160, 1),
+    ("bin/clm_librarian_api.py", "_service_health", 120, 1),
+    ("bin/clm_librarian_api.py", "default_rule_paths", 300, 1),
+    ("bin/clm_librarian_api.py", "handle_fts_maintain", 200, 1),
+    ("bin/clm_librarian_api.py", "openrouter_gatekeeper", 500, 1),
+    ("bin/clm_rag_chunks_reconcile.py", "_apply_batch", 120, 1),
+    ("bin/clm_rag_chunks_reconcile.py", "main", 500, 1),
+    ("bin/mode_manager.py", "kill_llama_checked", 160, 1),
+    ("bin/mode_manager.py", "llama_status", 160, 1),
+    ("qsleep/bin/clm_assist_rerank.py", "_model_ready", 120, 1),
+    ("qsleep/bin/clm_qnight_common.py", "run_clusters", 500, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "<module>", 500, 2),
+    ("qsleep/bin/clm_qnight_runner.py", "_embed_pending", 160, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "_run_capture_tree", 160, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "_run_with_watchdog", 160, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "_write_state", 240, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "beat", 240, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "main", 120, 2),
+    ("qsleep/bin/clm_qtask_dedup.py", "process", 200, 1),
+    ("qsleep/bin/clm_qtask_rerank.py", "candidates", 240, 1),
+    ("qsleep/bin/clm_qtask_rerank.py", "main", 500, 1),
+    ("qsleep/bin/clm_qtask_rerank.py", "process", 120, 1),
+    ("qsleep/bin/clm_qtask_rerank.py", "process", 160, 1),
+    ("qsleep/bin/clm_qtask_rerank.py", "rank_qwen", 240, 2),
+    ("qsleep/bin/model_sync_watchdog.py", "_run", 240, 1),
+    ("qsleep/controller/loop_orchestrator.py", "_load_or_recover_hermes_output", 300, 2),
+    ("qsleep/controller/loop_orchestrator.py", "_run_api_model", 160, 1),
+    ("qsleep/controller/loop_orchestrator.py", "_run_hermes", 240, 6),
+    ("qsleep/controller/loop_orchestrator.py", "_write_phase_log", 160, 1),
+    ("qsleep/controller/loop_orchestrator.py", "_write_phase_log", 240, 1),
+)
+
+
+def test_b15_exception_headcuts_use_shared_formatter():
+    """Every converted exception site keeps its budget and shares one formatter."""
+    root = Path(__file__).resolve().parents[1]
+    for rel, function, budget, minimum in _B15_EXPECTED_CALLS:
+        tree = ast.parse((root / rel).read_text(encoding="utf-8-sig"), filename=rel)
+        if function == "<module>":
+            scope = tree
+        else:
+            scopes = [node for node in ast.walk(tree) if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function]
+            assert len(scopes) == 1, (rel, function, len(scopes))
+            scope = scopes[0]
+        actual = sum(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "err_type_and_tail"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == budget
+            for node in ast.walk(scope)
+        )
+        assert actual >= minimum, (rel, function, budget, actual, minimum)

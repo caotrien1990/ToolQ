@@ -28,6 +28,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from clm_lib.error_format import err_type_and_tail
 
 # --- Service coordinates -------------------------------------------------------
 RERANK_HOST = "127.0.0.1"
@@ -189,7 +190,7 @@ def rerank(query, documents, top_n=None, timeout=30.0):
         if type(exc) in (TypeError, ValueError):
             _set_last_error(("bad_input: %s: %s" % (type(exc).__name__, exc))[:200])
             return None
-        _set_last_error(("%s: %s" % (type(exc).__name__, exc))[:200])
+        _set_last_error(err_type_and_tail(exc, 200))
         # RR-04: short leftover budgets time out by design; do not open the
         # circuit for 60s after 3 tight-budget timeouts. HTTP / refused / parse
         # and trusted timeouts (>= _MIN_TRUSTED_TIMEOUT) still count.

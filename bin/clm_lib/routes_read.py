@@ -27,6 +27,7 @@ import time
 from typing import Any
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from clm_lib.error_format import err_type_and_tail
 
 
 def _hint_of(hit: Any) -> dict[str, Any]:
@@ -1027,7 +1028,7 @@ def _hybrid_retrieve(
             trace["reranker"] = {
                 "applied": False,
                 "source": "online_error",
-                "reason": "outer:" + type(_rex).__name__ + ":" + str(_rex)[:150],
+                "reason": "outer:" + err_type_and_tail(_rex, 150).replace(": ", ":", 1),
             }
         try:
             _hid = [int(h["id"]) for h in hits]
@@ -1215,7 +1216,7 @@ def _hybrid_retrieve(
                         "no_anchor": 0,
                         "total": len(hits),
                         "error": (
-                            type(_gs_exc).__name__ + ":" + str(_gs_exc)[:150]
+                            err_type_and_tail(_gs_exc, 150).replace(": ", ":", 1)
                         ),
                     }
         hits = _finalize_hit_ranking(hits, query, top_k)
@@ -1556,7 +1557,7 @@ def handle_provenance(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "provenance", "read_only": True,
                 "partial": True, "generated_at": utc_now(), "items": [],
                 "measured": {"sample": 0, "resolved": 0, "failed": 0},
-                "degraded": ["provenance_unavailable:" + str(exc)[:160]]}
+                "degraded": ["provenance_unavailable:" + err_type_and_tail(exc, 160)]}
     finally:
         if conn is not None:
             conn.close()
@@ -3118,7 +3119,7 @@ def handle_ops_mode_status(body: dict[str, Any]) -> dict[str, Any]:
                 "llama_alive": service.get("state") == "ready",
                 "job_running": _mm.job_running_snapshot()}
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
 # Module-level caches for ops_progress extras. Poll cadence is 2.5s from the UI;
 # the gateway probe (10s TTL) and the distill coverage COUNTs (30s TTL) are much
@@ -3316,7 +3317,7 @@ def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
                 "model": model, "n_lines": len(lines)}
     except Exception as exc:
         return {"ok": False, "result": "log_translate",
-                "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
+                "error": err_type_and_tail(exc, 160)}
 
 
 def _p5_ws_mb(pid: int):

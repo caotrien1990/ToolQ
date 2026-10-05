@@ -321,7 +321,8 @@ def make_process_fn(url, clusters, no_llm, job):
                         # Cluster-local: timeout/transport/poison retryable;
                         # auth/config 4xx not. Never abort remaining clusters.
                         retryable = _llm_failure_retryable(exc)
-                        failure = "DEDUP_LLM_FAILURE: %s: %s" % (type(exc).__name__, str(exc)[:200])
+                        from clm_lib.error_format import err_type_and_tail
+                        failure = "DEDUP_LLM_FAILURE: %s" % err_type_and_tail(exc, 200)
                         if retryable:
                             job.log("cluster %s retryable: %s" % (cid, failure))
                         else:

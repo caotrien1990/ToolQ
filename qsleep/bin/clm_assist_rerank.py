@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # flag mot minh. _flag_pid/_proc_alive de cleanup() biet flag co phai cua minh.
 from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import _flag_pid, _proc_alive, other_job_running, qpause_requested, _flag_owner, _flag_holder_gone  # noqa: E402
+from clm_lib.error_format import err_type_and_tail
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[2])
 DEFAULT_DB = str(HOME / "librarian.db")
@@ -121,7 +122,7 @@ def _model_ready(url, timeout=8):
             pass
         return False, "http_%s %s" % (exc.code, detail.strip())
     except Exception as exc:
-        return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        return False, err_type_and_tail(exc, 120)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=200)

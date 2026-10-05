@@ -7,6 +7,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from clm_lib.error_format import err_type_and_tail
 from typing import Any
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -84,7 +85,7 @@ def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
         result["status"] = "stale" if result["stale"] else "degraded" if result["degraded"] else "snapshot"
     except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:
         result.update(status="unknown", stale=True)
-        result["degraded"] = [type(exc).__name__ + ":" + str(exc)[:160]]
+        result["degraded"] = [err_type_and_tail(exc, 160).replace(": ", ":", 1)]
     return result
 
 
@@ -167,7 +168,7 @@ def provenance(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[str, Any]
         result["next_before_id"] = min((item["id"] for item in result["items"]), default=None)
     except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError) as exc:
         result.update(ok=False, partial=True)
-        result["degraded"].append(type(exc).__name__ + ":" + str(exc)[:200])
+        result["degraded"].append(err_type_and_tail(exc, 200).replace(": ", ":", 1))
     finally:
         result["measured"] = {"sample": len(result["items"]),
             "resolved": sum(bool(item["resolvable"]) for item in result["items"]),

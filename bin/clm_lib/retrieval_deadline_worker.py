@@ -21,6 +21,7 @@ _api_mod = _ilu.module_from_spec(_api_spec)
 sys.modules["clm_librarian_api"] = _api_mod
 _api_spec.loader.exec_module(_api_mod)
 from clm_lib import retrieval_deadline as deadline
+from clm_lib.error_format import err_type_and_tail
 
 
 def main():
@@ -71,7 +72,7 @@ def main():
                     value = getattr(fn, "__wrapped__", fn)(request["body"])
                 except Exception as exc:
                     value = {"ok": False, "result": "error", "error_name": type(exc).__name__,
-                             "error": str(exc)[:300], "hits": []}
+                             "error": err_type_and_tail(exc, 300), "hits": []}
                 finally:
                     deadline._CHECKPOINT = None
                     deadline._WORKER_DEADLINE = None

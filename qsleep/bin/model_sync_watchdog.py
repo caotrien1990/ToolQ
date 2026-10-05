@@ -26,6 +26,10 @@ LOG_FILE = LED / 'model_sync_watchdog.log'
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from q_agent.config import ConfigStore
 from _qbackend_shim import require_local  # noqa: E402
+_toolq_bin = str(Path(__file__).resolve().parents[2] / "bin")
+if _toolq_bin not in sys.path:
+    sys.path.append(_toolq_bin)
+from clm_lib.error_format import err_type_and_tail
 
 QNIGHT_BACKEND = LED / 'qnight_backend.json'
 QSLEEP_BACKEND = LED / 'qsleep_backend.json'
@@ -119,9 +123,8 @@ def _run():
     try:
         return main()
     except Exception as exc:
-        error = str(exc).replace(chr(10), ' ')[:240]
-        line = '%s status=error drift=unknown error=%s:%s' % (
-            _now_iso(), type(exc).__name__, error)
+        error = err_type_and_tail(exc, 240).replace(": ", ":", 1).replace(chr(10), ' ')
+        line = '%s status=error drift=unknown error=%s' % (_now_iso(), error)
         try:
             _append_log(line)
         except Exception as log_exc:

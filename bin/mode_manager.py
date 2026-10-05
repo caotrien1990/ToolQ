@@ -26,6 +26,14 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from importlib.util import module_from_spec, spec_from_file_location
+_error_path = Path(__file__).resolve().parent / "clm_lib" / "error_format.py"
+_error_spec = spec_from_file_location("_toolq_error_format", _error_path)
+if _error_spec is None or _error_spec.loader is None:
+    raise ImportError(f"cannot load shared error formatter: {_error_path}")
+_error_module = module_from_spec(_error_spec)
+_error_spec.loader.exec_module(_error_module)
+err_type_and_tail = _error_module.err_type_and_tail
 
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or Path(__file__).resolve().parents[1])
 STATE = HOME / "qsleep" / "ledger" / "mode_state.json"
@@ -188,7 +196,7 @@ def llama_status(timeout: float = 3.0) -> dict:
                 "reason": "HTTP_503_NON_LOADING" if code == 503 else f"HTTP_{code or 'ERROR'}"}
     except Exception as exc:
         return {**base, "state": "down", "reason": type(exc).__name__,
-                "error": str(exc)[:160]}
+                "error": err_type_and_tail(exc, 160)}
 
 
 def llama_alive() -> bool:
@@ -294,7 +302,7 @@ def kill_llama_checked(timeout: float = 8.0, *, expected_pid: int | None = None,
                                    creationflags=_no_window_flags())
     except Exception as exc:
         return {"ok": False, "error_name": "TASKKILL_FAILED",
-                "error": str(exc)[:160], "service": current}
+                "error": err_type_and_tail(exc, 160), "service": current}
     t0 = time.time()
     while time.time() - t0 < timeout:
         if not _llama_proc_alive(int(pid)):

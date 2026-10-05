@@ -27,6 +27,10 @@ try:
     from lease_manager import LeaseManager
 except Exception:
     LeaseManager = None  # tolerated for import-only contexts
+_bin_error_format = str(Path(__file__).resolve().parents[2] / "bin")
+if _bin_error_format not in sys.path:
+    sys.path.append(_bin_error_format)
+from clm_lib.error_format import err_type_and_tail
 
 
 def now_iso():
@@ -914,7 +918,7 @@ class QNightJob:
             except Exception:
                 pass
             completed_count = already_done + i
-            error_text = str(exc)[:500]
+            error_text = err_type_and_tail(exc, 500)
             self.set_progress({"running": False, "job": self.job,
                                "done": completed_count, "total": total,
                                "pct": round(100.0 * completed_count / total, 1) if total else 100.0,

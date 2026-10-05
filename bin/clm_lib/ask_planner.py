@@ -7,6 +7,7 @@ import json
 import math
 import re
 from typing import Any
+from clm_lib.error_format import err_type_and_tail
 
 ASK_TOP_K_MIN = 1
 ASK_TOP_K_MAX = 32
@@ -438,7 +439,7 @@ def run_planned_retrieval(
             if pre.get("error_name") == "QUERY_RESPONSE_INVALID":
                 query_errors.append({"query": q, "error": pre["error"]})
         except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}"[:240]
+            err = err_type_and_tail(exc, 240)
             query_errors.append({"query": q, "error": err})
             pre = {
                 "ok": False,
@@ -490,7 +491,7 @@ def run_planned_retrieval(
             if not pre_fb.get("ok"):
                 last_pre["fts_fallback_error"] = str(pre_fb.get("error") or pre_fb.get("error_name") or "query failed")[:240]
         except Exception as exc:
-            last_pre["fts_fallback_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            last_pre["fts_fallback_error"] = err_type_and_tail(exc, 240)
             pre_fb = None
         if isinstance(pre_fb, dict) and pre_fb.get("ok"):
             fb_hits = list(pre_fb.get("hits") or [])
@@ -524,7 +525,7 @@ def run_planned_retrieval(
             last_pre["graph_status"] = meta.get("graph_status")
             last_pre["graph_hits"] = graph_hits
         except Exception as exc:
-            last_pre["graph_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            last_pre["graph_error"] = err_type_and_tail(exc, 240)
             last_pre["graph_status"] = "error"
     elif isinstance(last_pre.get("graph_hits"), list):
         graph_hits = list(last_pre.get("graph_hits") or [])

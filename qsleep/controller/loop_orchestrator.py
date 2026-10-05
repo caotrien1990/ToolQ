@@ -45,6 +45,9 @@ HERMES_BASE = ['hermes', 'chat', '-p', 'qsleep', '-Q', '-t', 'file']
 # as a live hold and parked distill forever, and it bypassed conftest's gate remap.
 # bin is APPENDED, so no module that already resolves changes; ImportError fails loud.
 _QBACKEND_BIN = Path(__file__).resolve().parents[2] / "bin"
+if str(_QBACKEND_BIN) not in sys.path:
+    sys.path.append(str(_QBACKEND_BIN))
+from clm_lib.error_format import err_type_and_tail
 
 
 def _interactive_hold():
@@ -208,8 +211,8 @@ def _write_phase_log(run_dir: Path, phase: str, timeout: int,
         path.write_text(_truncate_middle('\n'.join(body)), encoding='utf-8')
         return str(path)
     except Exception as exc:
-        _log_event(run_dir, 'phase_log_write_failed', phase=phase, error=str(exc)[:240])
-        return '<phase_log_write_failed:%s>' % str(exc)[:160]
+        _log_event(run_dir, 'phase_log_write_failed', phase=phase, error=err_type_and_tail(exc, 240))
+        return '<phase_log_write_failed:%s>' % err_type_and_tail(exc, 160)
 
 
 def _classify_phase_error(exc: BaseException) -> str:
@@ -377,7 +380,7 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
                 reply = json.loads(raw.decode('utf-8'))['choices'][0]['message']['content']
             break
         except Exception as _api_exc:
-            _log_event(run_dir, 'api_retry', phase=phase, attempt=_att + 1, error=str(_api_exc)[:160])
+            _log_event(run_dir, 'api_retry', phase=phase, attempt=_att + 1, error=err_type_and_tail(_api_exc, 160))
             if _att >= _attempts - 1:
                 raise
             sleep_for = min(12.0, 3.0 * (_att + 1), max(0.0, deadline - _time.monotonic()))
@@ -422,7 +425,7 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
             except Exception as cli_exc:
                 if os.environ.get('QSLEEP_DISTILL_NO_FALLBACK', '').strip() == '1':
                     raise
-                _log_event(run_dir, 'cli_fallback', phase=phase, error=str(cli_exc)[:240])
+                _log_event(run_dir, 'cli_fallback', phase=phase, error=err_type_and_tail(cli_exc, 240))
         # C-B ULTRA: env-flag opt-in -> council worker; loi -> fallback Qwen/Hermes
         if _ultra_enabled(phase):
             try:
@@ -431,7 +434,7 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
                 if os.environ.get('QSLEEP_ULTRA_NO_FALLBACK', '').strip() == '1':
                     raise
                 _log_event(run_dir, 'ultra_fallback', phase=phase,
-                           error=str(ultra_exc)[:240])
+                           error=err_type_and_tail(ultra_exc, 240))
     cmd = HERMES_BASE + ['-q', prompt]
     _log_event(run_dir, 'hermes_start', phase=phase, timeout=timeout,
                prompt_chars=len(prompt))
@@ -452,7 +455,7 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
                                capture_output=True, text=True, timeout=15)
             except Exception as kill_exc:
                 _log_event(run_dir, 'hermes_kill_tree_failed', phase=phase,
-                           pid=proc.pid, error=str(kill_exc)[:240])
+                           pid=proc.pid, error=err_type_and_tail(kill_exc, 240))
             try:
                 stdout, stderr = proc.communicate(timeout=5)
             except Exception:
@@ -470,11 +473,11 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
                                capture_output=True, text=True, timeout=15)
             except Exception as kill_exc:
                 _log_event(run_dir, 'hermes_kill_tree_failed', phase=phase,
-                           pid=proc.pid, error=str(kill_exc)[:240])
+                           pid=proc.pid, error=err_type_and_tail(kill_exc, 240))
         log_path = _write_phase_log(run_dir, phase, timeout, 'oserror', '', str(exc))
         _log_event(run_dir, 'hermes_oserror', phase=phase, log=log_path,
-                   error=str(exc)[:240])
-        raise RuntimeError('hermes_oserror: %s log=%s' % (str(exc)[:240], log_path))
+                   error=err_type_and_tail(exc, 240))
+        raise RuntimeError('hermes_oserror: %s log=%s' % (err_type_and_tail(exc, 240), log_path))
     returncode = proc.returncode if proc is not None else 'unknown'
     log_path = _write_phase_log(run_dir, phase, timeout, returncode,
                                 stdout or '', stderr or '')
@@ -564,7 +567,7 @@ def _load_or_recover_hermes_output(proc, output_path: Path, phase: str, validato
             data = _read_json(output_path)
             return _require_valid_artifact(data, validator, phase)
         except Exception as exc:
-            file_error = str(exc)[:300]
+            file_error = err_type_and_tail(exc, 300)
             _log_event(
                 output_path.parent,
                 'hermes_file_output_invalid',
@@ -582,7 +585,7 @@ def _load_or_recover_hermes_output(proc, output_path: Path, phase: str, validato
     except Exception as exc:
         raise RuntimeError(
             'json_corrupt: phase=%s output=%s file_error=%s stdout_error=%s'
-            % (phase, output_path.name, file_error, str(exc)[:300])
+            % (phase, output_path.name, file_error, err_type_and_tail(exc, 300))
         ) from exc
 
     _write_json_atomic(output_path, data)

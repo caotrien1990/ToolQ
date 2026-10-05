@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from clm_lib.utf8_stdout import force_utf8_stdout
+from clm_lib.error_format import err_type_and_tail
 force_utf8_stdout()
 
 
@@ -482,7 +483,7 @@ def run_candidate(args: argparse.Namespace) -> dict[str, Any]:
                 "round_index": idx,
                 "status": "error",
                 "error_name": type(exc).__name__,
-                "error": str(exc)[:800],
+                "error": err_type_and_tail(exc, 800),
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
                 "findings": [],
                 "candidate_only": True,

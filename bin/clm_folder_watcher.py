@@ -31,6 +31,7 @@ if str(_HERE) not in sys.path:
 
 from clm_lib.schema import ensure_schema, soft_delete_subtree
 from clm_lib.code_classifier import classify_record, is_code_dump
+from clm_lib.error_format import err_type_and_tail
 
 MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
 ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
@@ -1381,7 +1382,7 @@ def hard_purge_dead_run_derived(conn: sqlite3.Connection) -> dict:
                 conn.execute("RELEASE SAVEPOINT folder_watcher_purge_deadrun")
             except sqlite3.OperationalError:
                 pass
-            stopped_early = str(_lock)[:80]
+            stopped_early = err_type_and_tail(_lock, 80)
             break
         except Exception:
             conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_deadrun")
@@ -1920,7 +1921,7 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
             stats[key] = fn(conn).get("total", 0)
         except Exception as exc:
             stats[key] = 0
-            stats["errors"].append(label + ": " + str(exc)[:120])
+            stats["errors"].append(label + ": " + err_type_and_tail(exc, 120))
     return stats
 def _process_contract_file(conn: sqlite3.Connection, db_path: Path, path: str,
                            zone: str, subzone, project: str) -> dict:
@@ -2331,7 +2332,7 @@ def main() -> int:
                 purge_stats = run_maintenance_purges(purge_conn)
                 purge_conn.commit()
             except Exception as _pm:
-                purge_stats = {"errors": ["maintenance_purges: " + str(_pm)[:160]]}
+                purge_stats = {"errors": ["maintenance_purges: " + err_type_and_tail(_pm, 160)]}
             finally:
                 purge_conn.close()
                 # Nha ngay. atexit van con dang ky nhung unlink lan hai la no-op
@@ -2471,7 +2472,7 @@ def main() -> int:
             conn.rollback()
         except sqlite3.OperationalError:
             pass
-        print(json.dumps({"ensure_schema": "skip", "error": str(_es)[:120]}))
+        print(json.dumps({"ensure_schema": "skip", "error": err_type_and_tail(_es, 120)}))
 
     # 2026-08-18 (Anh): regenerate ToolA's canonical tool-surface doc BEFORE the
     # scan so the watcher picks up the current runtime tool count in the same
@@ -2482,7 +2483,7 @@ def main() -> int:
         if not args.dry_run:
             _refresh_tool_surface_doc()
     except Exception as _tsd_exc:
-        print(json.dumps({"tool_surface_doc": "skip", "error": str(_tsd_exc)[:120]}))
+        print(json.dumps({"tool_surface_doc": "skip", "error": err_type_and_tail(_tsd_exc, 120)}))
 
     rows = conn.execute(
         "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders"

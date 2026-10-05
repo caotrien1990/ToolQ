@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from clm_lib.utf8_stdout import force_utf8_stdout
+from clm_lib.error_format import err_type_and_tail
 force_utf8_stdout()
 
 ORCHESTRATOR_VERSION = "6A.1"
@@ -108,7 +109,7 @@ def read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        raise PipelineError(f"meta_malformed:{path}:{str(exc)[:120]}")
+        raise PipelineError(f"meta_malformed:{path}:{err_type_and_tail(exc, 120)}")
     if not isinstance(data, dict):
         raise PipelineError(f"meta_not_object:{path}")
     return data

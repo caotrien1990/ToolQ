@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 from .input_contract import detect_encoding_and_language, resolve_capability
+from .error_format import err_type_and_tail
 
 # Design: input_requests has no partial UNIQUE active-identity index.
 # BEGIN IMMEDIATE serializes producers; stream_key selects the latest revision.
@@ -193,8 +194,11 @@ def run_job(conn: sqlite3.Connection, job_id: str,
         conn.commit()
     except Exception as exc:
         conn.rollback()
+        error_text = str(exc)
+        if not (type(exc) in (ValueError, RuntimeError) and error_text.startswith("INPUT_")):
+            error_text = err_type_and_tail(exc, 1200)
         conn.execute("UPDATE input_requests SET state='failed',error=?,updated_at=? WHERE job_id=? AND state='running' AND owner=?",
-                     (str(exc)[:1200],time.time(),job_id,owner))
+                     (error_text[:1200],time.time(),job_id,owner))
         conn.commit()
     return status(conn,job_id)
 

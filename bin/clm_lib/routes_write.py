@@ -27,6 +27,7 @@ if str(_BIN) not in sys.path:
     sys.path.insert(0, str(_BIN))
 from clm_librarian_capture import redact as _redact_secrets
 from clm_lib.schema import soft_delete_subtree
+from clm_lib.error_format import err_type_and_tail
 
 
 BUILTIN_ZONES = frozenset({"Z1", "Z2", "Z3", "Z4"})
@@ -525,7 +526,7 @@ def handle_filter_purge(body: dict[str, Any]) -> dict[str, Any]:
                     wal_checkpoint = "busy"
             except Exception as cp_exc:
                 wal_checkpoint = f"skipped: {type(cp_exc).__name__}"
-                log_event({"kind": "filter_purge_checkpoint_error", "error": str(cp_exc)[:300]})
+                log_event({"kind": "filter_purge_checkpoint_error", "error": err_type_and_tail(cp_exc, 300)})
         log_event({"kind": "filter_purge", "actor": actor, "event_id": event_id, "purged": purged})
         return {
             "ok": True,
@@ -1350,7 +1351,7 @@ def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
         nonlocal error_count
         error_count += 1
         if len(errors) < 20:
-            errors.append({"file": path, "error_name": type(exc).__name__, "error": str(exc)[:200]})
+            errors.append({"file": path, "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 200)})
 
     def reject_constant(value):
         raise ValueError("nonfinite JSON number")
@@ -1886,7 +1887,7 @@ def handle_ops_set_mode(body: dict[str, Any]) -> dict[str, Any]:
                     "error": "ToolQ only permits low mode; mid/full are disabled"}
         return _mm.set_mode(mode, source="manual", wait_health=25)
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
 def _local_model_required_error(mm) -> dict | None:
     """Return a structured readiness error; Loading is never collapsed into down."""
@@ -1972,7 +1973,8 @@ def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
                               f"QNight pass dang chay ({current or 'p-job'}) — {wait}",
                               current=current)
     except Exception as exc:
-        return refuse("QNIGHT_STATE_UNAVAILABLE", f"{type(exc).__name__}: {exc}"[:160])
+        from clm_lib.error_format import err_type_and_tail
+        return refuse("QNIGHT_STATE_UNAVAILABLE", err_type_and_tail(exc, 160))
 
     try:
         common = _load_qsleep_module("qsleep/bin/clm_qnight_common.py", "_qn_common_api")
@@ -1980,7 +1982,8 @@ def _writer_launch_conflict(mm: Any, job: str) -> dict[str, Any] | None:
         if busy:
             return refuse("JOB_RUNNING", f"writer '{busy}' dang chay — {wait}", busy_job=busy)
     except Exception as exc:
-        return refuse("WRITER_STATE_UNAVAILABLE", f"{type(exc).__name__}: {exc}"[:160])
+        from clm_lib.error_format import err_type_and_tail
+        return refuse("WRITER_STATE_UNAVAILABLE", err_type_and_tail(exc, 160))
     return None
 
 
@@ -2020,8 +2023,8 @@ def handle_ops_bm25(body: dict[str, Any]) -> dict[str, Any]:
         from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
         if isinstance(exc, CloudNotAllowedForPipeline):
             return {"ok": False, "result": "error", "error_name": ERROR_NAME,
-                    "error": str(exc)[:160], **exc.as_dict()}
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+                    "error": err_type_and_tail(exc, 160), **exc.as_dict()}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
 def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
     """QPause: kill model + rollback in-flight lease -> pending (resume-able). KHONG ghi shutdown state."""
@@ -2102,8 +2105,8 @@ def handle_qjobs_run(body):
         from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
         if isinstance(exc, CloudNotAllowedForPipeline):
             return {"ok": False, "result": "error", "error_name": ERROR_NAME,
-                    "error": str(exc)[:160], **exc.as_dict()}
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+                    "error": err_type_and_tail(exc, 160), **exc.as_dict()}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
 def handle_qjobs_run_qnight(body):
     _bind_api_globals()
@@ -2123,8 +2126,8 @@ def handle_qjobs_run_qnight(body):
         from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
         if isinstance(exc, CloudNotAllowedForPipeline):
             return {"ok": False, "result": "error", "error_name": ERROR_NAME,
-                    "error": str(exc)[:160], **exc.as_dict()}
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+                    "error": err_type_and_tail(exc, 160), **exc.as_dict()}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
 def handle_qjobs_pause(body):
     """Require allowlisted source. Empty/default qjobs_pause used to latch
@@ -2159,7 +2162,7 @@ def handle_qjobs_pause(body):
                                  "source": src}), encoding="utf-8")
         return {"ok": True, "result": "qpause_signal", "paused": True, "source": src}
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
 
 def handle_qjobs_resume(body):
     """Combo-3: nhan optional 'only_source' â€” chi xoa pause neu source khop (de [A]
@@ -2183,7 +2186,7 @@ def handle_qjobs_resume(body):
             p.unlink()
         return {"ok": True, "result": "qwake_signal", "resumed": existed}
     except Exception as exc:
-        return {"ok": False, "result": "error", "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error": err_type_and_tail(exc, 160)}
 
 def _qnight_pause_path():
     home = globals().get("HOME") or os.environ.get("CLAUDE_MEM_HOME")
@@ -2825,7 +2828,7 @@ def handle_qagent_mode(body):
             stopped = _mm.kill_llama_checked()
         except Exception as exc:
             return {"ok": False, "result": "error", "error_name": type(exc).__name__,
-                    "error": str(exc)[:160]}
+                    "error": err_type_and_tail(exc, 160)}
         if not stopped.get("ok"):
             return {"ok": False, "result": "error",
                     "error_name": stopped.get("error_name") or "LLAMA_STOP_REFUSED",
@@ -2845,7 +2848,7 @@ def handle_qagent_mode(body):
         try:
             _cloud_only = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
         except Exception as exc:
-            return {"ok": False, "error_name": "MODE_GUARD_UNAVAILABLE", "error": str(exc)[:160]}
+            return {"ok": False, "error_name": "MODE_GUARD_UNAVAILABLE", "error": err_type_and_tail(exc, 160)}
         if _cloud_only:
             return {
                 "ok": False,

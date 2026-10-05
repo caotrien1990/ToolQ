@@ -63,6 +63,7 @@ except (OSError, ValueError):
 
 
 from clm_text_integrity import utf8_roundtrip_ok
+from clm_lib.error_format import err_type_and_tail
 from clm_lib.config import (
     ACTOR_MAX_CHARS,
     ANGRY_LEXICAL_BONUS,
@@ -536,7 +537,8 @@ def openrouter_gatekeeper(gate_text: str, memory_query: str) -> dict[str, Any]:
         else:
             _gatekeeper_circuit_fail(generation, threshold, open_sec)
         settled = True
-        log_event({"kind": "gatekeeper_error", "mode": "openrouter", "model": model, "circuit_state": circuit_state, "error": str(exc)[:500]})
+        from clm_lib.error_format import err_type_and_tail
+        log_event({"kind": "gatekeeper_error", "mode": "openrouter", "model": model, "circuit_state": circuit_state, "error": err_type_and_tail(exc, 500)})
         return {"available": False, "mode": "fallback", "decision": "", "reason": f"gatekeeper_error: {type(exc).__name__}"}
     finally:
         # Cancellation/BaseException must never strand a half-open probe.
@@ -923,7 +925,7 @@ def handle_fts_maintain(body: dict[str, Any]) -> dict[str, Any]:
             conn.rollback()
         except Exception:
             pass
-        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": str(exc)[:200]}
+        return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 200)}
     finally:
         conn.close()
 
@@ -946,7 +948,7 @@ def default_rule_paths() -> list[tuple[Path, str]]:
             if paths:
                 return paths
         except Exception as exc:
-            log_event({"kind": "rule_paths_override_error", "error": str(exc)[:300]})
+            log_event({"kind": "rule_paths_override_error", "error": err_type_and_tail(exc, 300)})
     project_a = _rule_project_root()
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     return [
@@ -2340,7 +2342,7 @@ def _run_ops_bat(name: str) -> dict[str, Any]:
         return {"ok": True, "result": "ops", "launched": name,
                 "log": str(log), "note": "output ghi vao ledger/ops_bat.log"}
     except Exception as exc:
-        return {"ok": False, "result": "error", "error_name": "LAUNCH_FAILED", "error": str(exc)[:160]}
+        return {"ok": False, "result": "error", "error_name": "LAUNCH_FAILED", "error": err_type_and_tail(exc, 160)}
 
 
 
@@ -2526,7 +2528,7 @@ class Handler(BaseHTTPRequestHandler):
                 "loading": False,
                 "reason": "CONNECTION_ERROR",
                 "body_preview": "",
-                "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+                "error": err_type_and_tail(exc, 120),
             }
         except Exception as exc:
             return {
@@ -2538,7 +2540,7 @@ class Handler(BaseHTTPRequestHandler):
                 "loading": False,
                 "reason": "PROBE_ERROR",
                 "body_preview": "",
-                "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+                "error": err_type_and_tail(exc, 120),
             }
 
         payload: dict[str, Any] = {}
@@ -2606,7 +2608,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {}
         except Exception as exc:
             return {"local_ok": False, "url": url,
-                    "error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+                    "error": err_type_and_tail(exc, 120)}
         local_ok = 200 <= status < 300
         # upstream_ok from the q_agent background probe: True / False / None.
         # None = unknown-at-startup; do not fail the tile on it (probe may still
@@ -2652,7 +2654,7 @@ class Handler(BaseHTTPRequestHandler):
 
             qwen_owner = inspect_llama()
         except Exception as exc:
-            qwen_tile["owner_probe_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            qwen_tile["owner_probe_error"] = err_type_and_tail(exc, 120)
         owner_state = str(qwen_owner.get("state") or "")
         local_state = str(qwen_local.get("state") or "")
         if local_state == "loading":
@@ -2984,7 +2986,8 @@ class Handler(BaseHTTPRequestHandler):
                 error_name = "ASK_LOCAL_BUDGET_EXCEEDED"
             elif isinstance(exc, _sock.timeout):
                 error_name = "ASK_LOCAL_BUDGET_EXCEEDED" if deadline_expired.is_set() or str(exc) == "ASK_LOCAL_BUDGET_EXCEEDED" else "ASK_LOCAL_IDLE_TIMEOUT"
-            _emit("error", {"error_name": error_name, "error": str(exc)[:500]})
+            from clm_lib.error_format import err_type_and_tail
+            _emit("error", {"error_name": error_name, "error": err_type_and_tail(exc, 500)})
             _emit("done", {"ok": False, "result": "error", "error_name": error_name})
         finally:
             if deadline_timer is not None:
