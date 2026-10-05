@@ -4,3 +4,14 @@
 .githooks/setup text eol=lf
 .githooks/pre-commit text eol=lf
 .githooks/setup.cmd text eol=crlf
+
+# FIX_TOOLQ_1809 B30: files whose contract test (tests/test_b28b_*_contracts.py) pins LF bytes.
+# With core.autocrlf=true a Windows checkout turned them into CRLF and the contracts failed in the WT.
+Q_S.bat text eol=lf
+toolq_startup.bat text eol=lf
+qsleep/QWake.bat text eol=lf
+qsleep/bin/start_bge_m3_sparse.bat text eol=lf
+qsleep/bin/start_qagent.bat text eol=lf
+qsleep/bin/idle_watcher.py text eol=lf
+pyproject.toml text eol=lf
+tests/test_room_0309_observability_ui.js text eol=lf
