@@ -39,6 +39,7 @@ def test_snapshot_never_reclaims_stale_markers(
 ) -> None:
     module = _load_mode_manager()
     monkeypatch.setattr(module, "LEDGER", tmp_path)
+    monkeypatch.setattr(module, "_owner_alive", lambda _pid, *_record: False)
     monkeypatch.setattr(module, "_proc_name", lambda _pid: "")
     marker = tmp_path / name
     if isinstance(payload, dict):
@@ -62,11 +63,8 @@ def test_active_pid_marker_is_preserved(
 ) -> None:
     module = _load_mode_manager()
     monkeypatch.setattr(module, "LEDGER", tmp_path)
-    monkeypatch.setattr(
-        module,
-        "_proc_name",
-        lambda pid: "python.exe" if pid == 12345 else "",
-    )
+    monkeypatch.setattr(module, "_owner_alive", lambda pid, *_record: pid == 12345)
+    monkeypatch.setattr(module, "_proc_name", lambda pid: "python.exe" if pid == 12345 else "")
     marker = tmp_path / name
     marker.write_text(json.dumps({"pid": 12345}), encoding="utf-8")
 

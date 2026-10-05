@@ -87,6 +87,38 @@ def _proc_name(pid: int | None) -> str:
         return ""
 
 
+_RUNLOCK = None
+
+
+def _owner_alive(pid: int, record=None) -> bool:
+    """Only proven death or a birth mismatch releases an owner.
+
+    Unknown probes keep the writer guard closed. Claim timestamps bound the
+    owner's birth; they are not a TTL. Import lazily to keep this module usable
+    by file-path loaders without bin/ on sys.path.
+    """
+    global _RUNLOCK
+    if _RUNLOCK is None:
+        try:
+            from clm_lib import runlock
+        except ImportError:
+            import importlib.util
+            path = Path(__file__).resolve().parent / "clm_lib" / "runlock.py"
+            spec = importlib.util.spec_from_file_location("_mode_manager_runlock", path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load owner identity matcher: {path}")
+            runlock = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(runlock)
+        _RUNLOCK = runlock
+    rec = record if isinstance(record, dict) else {}
+    claimed = rec.get("written_at")
+    if claimed is None:
+        claimed = rec.get("started")
+    if claimed is None:
+        claimed = rec.get("started_at")
+    return _RUNLOCK.owner_state(pid, rec.get("create_time"), claimed) is not False
+
+
 def _process_identity(pid: int) -> dict | None:
     """Return a stable owner snapshot or None when PID generation cannot be proved."""
     owner = _proc_name(pid)
@@ -369,14 +401,16 @@ def _job_running(*, cleanup_stale: bool) -> bool:
     # a4-followup; bm25.running bi bo sot. Ap cung mot khuon: pid con song thi chan,
     # pid chet thi thu hoi (unlink) de pipeline tu hoi phuc.
     # KHONG dung mtime/TTL: mot lan quet bm25 that co the chay rat lau, nen tuoi file
-    # khong noi len dieu gi - chi PID moi la chu so huu dang tin cay.
+    # Birth stamps distinguish the owner from a process that reused its PID.
     bm25 = LEDGER / "bm25.running"
     if bm25.exists():
         try:
-            _bpid = int(json.loads(bm25.read_text(encoding="utf-8")).get("pid") or 0)
-        except (OSError, ValueError, json.JSONDecodeError, UnicodeError):
-            _bpid = 0
-        if _bpid > 0 and _proc_name(_bpid):
+            _record = json.loads(bm25.read_text(encoding="utf-8"))
+            _record = _record if isinstance(_record, dict) else {}
+            _bpid = int(_record.get("pid") or 0)
+        except (OSError, ValueError, TypeError, UnicodeError):
+            _record, _bpid = {}, 0
+        if _bpid > 0 and _owner_alive(_bpid, _record):
             return True
         if cleanup_stale:
             try:
