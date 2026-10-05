@@ -33,8 +33,9 @@ HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or _INSTALL_ROOT)
 sys.path.insert(0, str(_INSTALL_ROOT / "bin"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _qbackend_shim import require_local  # noqa: E402
-from clm_qnight_common import (QNightJob, QNightYielded, other_job_running,  # noqa: E402
-                                qpause_requested, DEFAULT_DB, DEFAULT_URL)
+from clm_qnight_common import (DEFAULT_DB, DEFAULT_URL, QNightJob, QNightYielded,  # noqa: E402
+                               other_job_running, qpause_requested)
+from _qnight_budget import call_budget, stopped_by_cap  # noqa: E402
 
 BUCKET = 100
 SUBJECTS = ("general-session-memory", "clau-mem/librarian", "assistant-response-capture",
@@ -167,7 +168,7 @@ def _fetch_with_transient_retry(url, content, timeout, attempts, deadline=None):
     raise TimeoutError("metadata enrichment retries exhausted")
 
 
-def enrich_one(url, subject, point, ev, tags, timeout=120, _depth=0, _deadline=None):
+def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _depth=0, _deadline=None):
     """Enrich one point with bounded transport and parse retries."""
     try:
         timeout = float(timeout)
@@ -196,7 +197,7 @@ def enrich_one(url, subject, point, ev, tags, timeout=120, _depth=0, _deadline=N
             if remaining <= 0:
                 raise TimeoutError("metadata enrichment deadline exceeded")
             time.sleep(min(1.5 * (_depth + 1), remaining))
-            return enrich_one(url, subject, point, ev, tags, timeout=int(timeout),
+            return enrich_one(url, subject, point, ev, tags, timeout=timeout,
                               _depth=_depth + 1, _deadline=deadline)
         return None
     obj = parsed["_obj"]
@@ -225,14 +226,27 @@ def enrich_one(url, subject, point, ev, tags, timeout=120, _depth=0, _deadline=N
             "confidence": max(0.5, min(0.95, conf))}
 
 
+# Fix-MQ 2026-09-23: NOT IN over a list built ONCE, not a correlated NOT EXISTS.
+# The correlated form re-scanned review_queue for every dp row (plan: SCAN dp ->
+# CORRELATED SCALAR SUBQUERY -> SCAN rq; json_extract cannot use an index):
+# 38.4s for a 301-row window = 0.128 s/row on the live DB. build_clusters
+# (--limit 5000) therefore spent 54-74 min BEFORE run_clusters started its cap
+# clock, the watchdog SIGKILLed p1_metadata on every pass since 2026-09-06 (last
+# "metadata DONE" 12:43) and the pass ended rc=1 on hardcap_budget_exhausted.
+# This form evaluates the subquery once (plan: LIST SUBQUERY + BLOOM FILTER):
+# 0.2s for the same window, identical ids 171/171.
+# `WHERE t IS NOT NULL` is load-bearing: a single NULL in a NOT IN list makes the
+# predicate NULL for EVERY row and hides the whole backlog (payload '{}'); the
+# json_valid guard keeps a malformed payload from raising. IN compares like `=`,
+# so dp.id's INTEGER affinity still matches a text target_id "123" to id 123.
 _METADATA_PENDING = (
     "COALESCE(dp.deleted_at,'')='' "
     "AND (dp.confidence < 0.9 OR COALESCE(dp.tags,'[]')='[]' "
     "OR dp.subject IS NULL OR dp.subject='general') "
-    "AND NOT EXISTS (SELECT 1 FROM review_queue rq "
-    "WHERE rq.candidate_type='metadata_enrich' AND rq.status IN ('pending','applying','applied') "
-    "AND CASE WHEN json_valid(rq.payload_json) "
-    "THEN json_extract(rq.payload_json,'$.target_id') END = dp.id)"
+    "AND dp.id NOT IN (SELECT t FROM (SELECT CASE WHEN json_valid(rq.payload_json) "
+    "THEN json_extract(rq.payload_json,'$.target_id') END AS t FROM review_queue rq "
+    "WHERE rq.candidate_type='metadata_enrich' AND rq.status IN ('pending','applying','applied')) "
+    "WHERE t IS NOT NULL)"
 )
 
 
@@ -255,8 +269,26 @@ def count_metadata_remaining(db):
             "SELECT COUNT(*) FROM distilled_points dp WHERE " + _METADATA_PENDING
         ).fetchone()
         return int(row[0] or 0)
+
+
+# Fix-P5f 2026-09-27: a backend that answers nothing must end the phase, not the cluster.
+# Measured: llama-server slot 0 wedged ~31 h; every request waited its full 120 s and
+# failed, each failure heartbeat kept the 1800 s stale watchdog alive, and the live-pid
+# metadata.running flag kept distill/vector at skipped_overlap the whole time.
+# Any model answer (valid or not) proves the backend is alive and resets the streak;
+# a cap-derived stop is the phase budget, not the backend, and is not counted.
+MODEL_CONSECUTIVE_FAILURE_LIMIT = 3
+
+
+class ModelBackendDown(RuntimeError):
+    """Consecutive model-call failures across clusters: stop the whole phase."""
+
+
 def make_process_fn(url, clusters, job):
+    consecutive_failures = 0
+
     def process(conn, cid):
+        nonlocal consecutive_failures
         cands = []
         attempted = 0
         skipped_dead = 0
@@ -291,20 +323,29 @@ def make_process_fn(url, clusters, job):
             if not row:
                 skipped_dead += 1
                 continue
+            # Fix-MQ2 2026-09-23: budget + timeout classification come from
+            # _qnight_budget, the same functions dedup uses. The private copy that
+            # stood here passed int(budget): a 0.4s remainder became 0, enrich_one
+            # read 0 as "no timeout" and ran a full 120s past the cap; and a timeout
+            # against that cap-derived deadline was filed as a model error, so a pass
+            # that just ran out of time reported MODEL_REQUEST_FAILURES.
+            budget, from_cap = call_budget(job, 120.0)
+            if budget is None:
+                cap_stop = True
+                job.log("time cap -> stop metadata inside cluster %s after %d records"
+                        % (cid, attempted))
+                break
             attempted += 1
             failure = None
             try:
-                budget = 120.0
-                max_sec = getattr(job, "_max_sec", 0)
-                started = getattr(job, "_cap_started", None)
-                if max_sec and started is not None:
-                    budget = min(budget, max_sec - (time.time() - started))
-                    if budget <= 0:
-                        cap_stop = True
-                        break
                 res = enrich_one(url, row["subject"], row["point"],
-                                 row["evidence_snippet"], row["tags"], timeout=int(budget))
+                                 row["evidence_snippet"], row["tags"], timeout=budget)
             except Exception as exc:
+                if stopped_by_cap(job, exc, from_cap):
+                    cap_stop = True
+                    job.log("time cap -> stop metadata inside cluster %s at id=%s (%s)"
+                            % (cid, pid, type(exc).__name__))
+                    break
                 try:
                     from clm_lib.error_format import err_type_and_tail
                     failure = err_type_and_tail(exc, 80)
@@ -312,6 +353,14 @@ def make_process_fn(url, clusters, job):
                     failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
                 job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
+                consecutive_failures += 1
+                if consecutive_failures >= MODEL_CONSECUTIVE_FAILURE_LIMIT:
+                    job.log("MODEL_BACKEND_DOWN consecutive=%d at cluster %s id=%s last=%s -> stop phase"
+                            % (consecutive_failures, cid, pid, failure))
+                    raise ModelBackendDown("MODEL_BACKEND_DOWN consecutive=%d last=%s"
+                                           % (consecutive_failures, failure)) from exc
+            else:
+                consecutive_failures = 0
             # Fix-A 2026-08-20: nhip tim sau MOI diem (khong doi het cluster) de
             # watchdog stale_kill_1800s khong giet job dang chay tot.
             try:
@@ -438,6 +487,9 @@ def main():
         # in dung khuon skip cua guard #1 de runner coi la "chay lai lan sau".
         res = {"ok": False, "skipped": "job_running:%s" % y.racer,
                "race_lost_after_claim": True, "incomplete": True}
+    except ModelBackendDown as exc:
+        res = {"ok": False, "error": "MODEL_BACKEND_DOWN", "error_name": "MODEL_BACKEND_DOWN",
+               "message": str(exc), "drained": False, "incomplete": True}
     finally:
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))
