@@ -43,6 +43,8 @@ BIN = _HERE
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
+from clm_lib.error_format import err_type_and_tail
+
 DEFAULT_DTO = HOME / "dto" / "toola_orchestrator_cbm_graph_current.json"
 _FROZEN_DTO = (
     HOME / ".codex" / "missions" / "toolq_child_native_20260811" / "P1_FROZEN"
@@ -99,7 +101,7 @@ def regenerate_dto(dto_out: str) -> dict:
             return {"error": "invalid regeneration report"}
         return report
     except Exception as exc:
-        return {"error": _err_type_and_tail(exc, 300)}
+        return {"error": err_type_and_tail(exc, 300)}
 
 
 def reindex_graph() -> dict:
@@ -127,7 +129,7 @@ def reindex_graph() -> dict:
         return {"reindexed": r.get("reindexed"), "deleted": r.get("deleted"),
                 "status": r.get("status")}
     except Exception as exc:
-        return {"skipped": "orchestrator_unreachable", "error": _err_type_and_tail(exc, 120)}
+        return {"skipped": "orchestrator_unreachable", "error": err_type_and_tail(exc, 120)}
 
 
 def reclassify_legacy(db: str) -> int:
@@ -216,23 +218,6 @@ def reanchor_missing(db: str, dto: str) -> dict:
     }
 
 
-def _err_type_and_tail(exc: BaseException, budget: int = 200) -> str:
-    """Format an exception as ``TypeName: ...<message tail>`` within ``budget``.
-
-    A plain head-cut of ``str(exc)`` keeps the argv HEAD of a subprocess /
-    urllib error and drops the message TAIL — which is where the cause lives
-    (``... timed out after 1800 seconds``, ``[Errno 111] Connection refused``).
-    This keeps the exception TYPE prefix (always) and fills the remaining budget
-    from the message TAIL so the cause survives the truncation.
-    """
-    name = type(exc).__name__
-    msg = str(exc)
-    room = budget - len(name) - 2  # 2 for ': '
-    if room < 0:
-        return name[:budget]
-    if len(msg) <= room:
-        return f"{name}: {msg}"
-    return f"{name}: ...{msg[-(room - 4):]}"
 
 
 def main() -> int:
@@ -251,7 +236,7 @@ def main() -> int:
     try:
         res["reclassified"] = reclassify_legacy(args.db)
     except Exception as exc:
-        res["reclassify_error"] = _err_type_and_tail(exc, 200)
+        res["reclassify_error"] = err_type_and_tail(exc, 200)
     if args.skip_anchor:
         res["reanchor"] = {"skipped": "--skip-anchor"}
     else:
@@ -261,18 +246,18 @@ def main() -> int:
             try:
                 res["reindex_graph"] = reindex_graph()
             except Exception as exc:
-                res["reindex_graph"] = {"error": _err_type_and_tail(exc, 160)}
+                res["reindex_graph"] = {"error": err_type_and_tail(exc, 160)}
             try:
                 res["regen_dto"] = regenerate_dto(args.dto)
             except Exception as exc:
-                res["regen_dto"] = {"error": _err_type_and_tail(exc, 160)}
+                res["regen_dto"] = {"error": err_type_and_tail(exc, 160)}
         dto = args.dto
         if not os.path.exists(dto) and os.path.exists(str(_FROZEN_DTO)):
             dto = str(_FROZEN_DTO)  # fall back to the frozen snapshot
         try:
             res["reanchor"] = reanchor_missing(args.db, dto)
         except Exception as exc:
-            res["reanchor_error"] = _err_type_and_tail(exc, 200)
+            res["reanchor_error"] = err_type_and_tail(exc, 200)
 
     line = json.dumps(res, ensure_ascii=True)
     print(line)

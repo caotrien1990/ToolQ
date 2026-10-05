@@ -111,3 +111,5 @@ def test_b13b_one_error_formatter_definition():
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in definitions:
                 definitions[node.name].append(rel)
     assert definitions["err_type_and_tail"] == ["bin/clm_lib/error_format.py"], definitions
+    # B14 removes B11's local copy; only the shared matcher remains.
+    assert definitions["_err_type_and_tail"] == [], definitions

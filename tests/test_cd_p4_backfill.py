@@ -575,8 +575,8 @@ def test_err_type_and_tail_applied_to_all_headcut_sites():
     on an f-string carrying the type name); L123 (str(d) of a parsed dict) is
     NOT an exception and is intentionally left as-is."""
     cdm = _load_cdm()
-    assert hasattr(cdm, "_err_type_and_tail"), (
-        "clm_cd_maintenance must define _err_type_and_tail")
+    assert hasattr(cdm, "err_type_and_tail"), "CDM must import the shared helper"
+    assert not hasattr(cdm, "_err_type_and_tail"), "local duplicate must be removed"
     src = (BIN / CDM_SCRIPT).read_text(encoding="utf-8")
     tree = _ast.parse(src)
 
@@ -615,7 +615,7 @@ def test_err_type_and_tail_semantics():
     """Unit-pin the formatter: type prefix always survives; the message TAIL
     (the cause) is kept; short messages are kept whole."""
     cdm = _load_cdm()
-    f = cdm._err_type_and_tail
+    f = cdm.err_type_and_tail
     # short message kept whole
     assert f(ValueError("boom"), 200) == "ValueError: boom"
     # long message: type prefix survives + tail (cause) kept, head dropped

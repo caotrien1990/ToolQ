@@ -837,8 +837,9 @@ _W5B = [
         "$home2",
         "Split-Path -Parent $PSScriptRoot",
         [
-            "'qsleep\\bin\\QnightResidentDaemon.bat'",
-            "-WorkingDirectory (Join-Path"
+            "'bin\\clm_run_hidden.vbs'",
+            "'qsleep\\bin\\QnightResidentRunner.ps1'",
+            "$workingDirectory = Join-Path $InstallRoot"
         ],
         []
     ],
@@ -1089,3 +1090,35 @@ def test_b12_folder_watcher_runner_exits_child_code():
     assert sum("$code = $LASTEXITCODE" in line for line in lines) == 1
     assert sum(line.strip() == "$code = 1" for line in lines) == 1
     assert lines[-1].strip() == "exit $code"
+
+def test_b14_resident_installer_printonly_hidden_action():
+    """The installer must preserve the hidden, fire-and-forget resident action."""
+    installer = ROOT / "bin" / "Q_Resident_install_task.ps1"
+    source = installer.read_text(encoding="utf-8-sig")
+    # Fail before launching the script unless -PrintOnly exits before every
+    # scheduler write. This test may itself run from an elevated process.
+    print_at = source.index("if ($PrintOnly)")
+    exit_at = source.index("exit 0", print_at)
+    live_calls = [
+        source.index("$existing = Get-ScheduledTask"),
+        source.index("Unregister-ScheduledTask -TaskName"),
+        source.index("Register-ScheduledTask -TaskName"),
+    ]
+    assert exit_at < min(live_calls)
+    env = dict(os.environ)
+    env.pop("CLAUDE_MEM_HOME", None)
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+         "-File", str(installer), "-PrintOnly", "-NoPause"],
+        cwd=ROOT, env=env, text=True, capture_output=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    info = json.loads(proc.stdout)
+    assert info["task_name"] == "ToolQ_QnightResident"
+    assert info["execute"].lower() == "wscript.exe"
+    assert info["arguments"] == (
+        f'"{ROOT / "bin" / "clm_run_hidden.vbs"}" '
+        f'"{QBIN / "QnightResidentRunner.ps1"}"'
+    )
+    assert "/wait" not in info["arguments"].lower()
+    assert Path(info["working_directory"]) == QBIN
