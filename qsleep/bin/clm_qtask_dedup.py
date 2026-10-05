@@ -40,6 +40,7 @@ from clm_qnight_common import (  # noqa: E402
     plan_warehouse_scan,
     qpause_requested,
 )
+from _qnight_budget import call_budget, stopped_by_cap  # noqa: E402
 
 SIM_AUTO = 0.85
 SIM_LLM = 0.6
@@ -249,7 +250,108 @@ def build_clusters(db, limit, ledger=LEDGER):
         conn.close()
 
 
+# Fix-DL 2026-09-23 (dedup livelock): the scan window stuck at before_id=1210412
+# since 2026-08-31 held ONE cluster (frontend_design / runlock_audit_log) with 1273
+# members = 320,906 model-band pairs; every other cluster in it had <= 12. Each
+# capped pass redid clusters 0..37 and then spent the rest of its cap inside that
+# cluster ("stop sach sau 38 cluster" 11 passes in a row), and the one uncapped pass
+# (2026-09-20 19:37) died there on DEDUP_REQUEST_DEADLINE -> CLUSTER_FAILURES -> no
+# cursor commit, so the window never moved. Two independent bounds close it:
+#   * a cluster whose model band exceeds DEDUP_LLM_PAIRS_MAX is merged auto-only
+#     (jaccard >= SIM_AUTO), so its cost is bounded by arithmetic, not by the model;
+#   * a cluster that completed cleanly is recorded by content digest, so the next
+#     pass over the same window resumes after it instead of redoing it.
+# 64 is above 5x the largest ordinary cluster measured in that window (12 pairs).
+_LLM_PAIRS_MAX_DEFAULT = 64
+_PROGRESS_SCHEMA = 1
+_PROGRESS_FILE = "dedup_cluster_progress.json"
+
+
+def _llm_pairs_max():
+    try:
+        value = int(os.environ.get("DEDUP_LLM_PAIRS_MAX", "").strip())
+    except (TypeError, ValueError):
+        return _LLM_PAIRS_MAX_DEFAULT
+    return value if value >= 0 else _LLM_PAIRS_MAX_DEFAULT
+
+
+def _llm_band_pairs(members, tokens, ceiling):
+    """Pairs the greedy pass could send to the model; stops counting past `ceiling`.
+
+    An upper bound on model calls: the greedy loop skips members already merged.
+    """
+    ids = [row["id"] for row in members]
+    count = 0
+    for index, first in enumerate(ids):
+        for second in ids[index + 1:]:
+            if SIM_LLM <= jaccard(tokens[first], tokens[second]) < SIM_AUTO:
+                count += 1
+                if count > ceiling:
+                    return count
+    return count
+
+
+def _cluster_digest(members, no_llm, ceiling):
+    """Everything the greedy pass reads: same digest -> same proposals."""
+    identity = {
+        "schema": _PROGRESS_SCHEMA, "no_llm": bool(no_llm), "llm_pairs_max": int(ceiling),
+        "model": os.environ.get("QNIGHT_MODEL", "").strip() or "q",
+        "sim": [SIM_AUTO, SIM_LLM],
+        "members": sorted((dict(row) for row in members), key=lambda row: int(row["id"])),
+    }
+    raw = json.dumps(identity, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _progress_path(job):
+    ledger = getattr(job, "ledger", None)
+    return Path(ledger) / _PROGRESS_FILE if ledger else None
+
+
+def _load_progress(path):
+    """{cid: digest}. Anything unreadable reads as empty: re-run, never skip."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("schema_version") != _PROGRESS_SCHEMA:
+        return {}
+    done = data.get("done")
+    if not isinstance(done, dict):
+        return {}
+    return {str(cid): digest for cid, digest in done.items() if isinstance(digest, str)}
+
+
+def _save_progress(path, done, job):
+    tmp = path.with_name(path.name + ".tmp")
+    body = {"schema_version": _PROGRESS_SCHEMA, "done": done,
+            "updated_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        tmp.write_text(json.dumps(body, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        job.log("dedup progress not saved (%s: %s) -> clusters re-run next pass"
+                % (type(exc).__name__, exc))
+
+
 def make_process_fn(url, clusters, no_llm, job):
+    ceiling = _llm_pairs_max()
+    progress_path = _progress_path(job)
+    done = _load_progress(progress_path)
+
+    def record(cid, digest):
+        # Only a CLEAN completion is recorded: never a stop, a pause, a failure or a
+        # stale group, so every one of those re-runs the whole cluster next pass.
+        if progress_path is None:
+            return
+        done[str(cid)] = digest
+        for key in [key for key in done if key not in clusters]:
+            del done[key]
+        _save_progress(progress_path, done, job)
+
     def process(conn, cid):
         if conn.in_transaction:
             raise RuntimeError("DEDUP_OPEN_TRANSACTION_BEFORE_MODEL")
@@ -262,10 +364,24 @@ def make_process_fn(url, clusters, no_llm, job):
             ).fetchone()
             if row:
                 members.append(row)
+        digest = _cluster_digest(members, no_llm, ceiling)
+        if done.get(str(cid)) == digest:
+            job.log("cluster %s unchanged since its last complete pass -> skip" % cid)
+            return [], {"merges": 0, "unchanged_since_last_pass": True}
         members.sort(key=lambda row: (int(row["oc"]), float(row["cf"]),
                                       int(row["id"])), reverse=True)
         tokens = {row["id"]: set(WORD.findall((row["point"] or "").lower()))
                   for row in members}
+        use_llm = not no_llm
+        auto_only = {}
+        if use_llm:
+            band = _llm_band_pairs(members, tokens, ceiling)
+            if band > ceiling:
+                use_llm = False
+                auto_only = {"auto_only": True, "llm_pairs_over": ceiling}
+                job.log("cluster %s: %d members, >%d model-band pairs "
+                        "(DEDUP_LLM_PAIRS_MAX) -> auto-only merge, jaccard>=%.2f"
+                        % (cid, len(members), ceiling, SIM_AUTO))
         used = set()
         candidates = []
         staged = []
@@ -274,7 +390,15 @@ def make_process_fn(url, clusters, no_llm, job):
         def stop_reason():
             cap = getattr(job, "cap_reached", None)
             if callable(cap) and cap():
-                return {"merges": 0, "stopped_on_budget": True}
+                # Key is stopped_by_cap, NOT stopped_on_budget: the consumer is
+                # clm_qnight_common.run_clusters (clm_qnight_common.py:858), which
+                # reads stopped_by_cap -- the same name clm_qtask_metadata.py:354
+                # emits. Under the old name the branch never fired, so a mid-cluster
+                # cap stop left cluster_paused False: the loop counted that
+                # zero-work cluster as completed (i += 1) and, when the cap landed on
+                # the LAST cluster, the phase reported finished=True with cap_hit=0 --
+                # a clean finish over a cluster that did nothing.
+                return {"merges": 0, "stopped_by_cap": True}
             pause = getattr(job, "pause_signal", None)
             if pause is not None and qpause_requested(pause):
                 return {"merges": 0, "paused": True}
@@ -296,18 +420,15 @@ def make_process_fn(url, clusters, no_llm, job):
                 similarity = jaccard(tokens[base["id"]], tokens[candidate["id"]])
                 if similarity >= SIM_AUTO:
                     duplicate_cluster.append(candidate)
-                elif similarity >= SIM_LLM and not no_llm:
-                    max_sec = getattr(job, "_max_sec", 0)
-                    started = getattr(job, "_cap_started", None)
+                elif similarity >= SIM_LLM and use_llm:
+                    # Budget + timeout classification come from _qnight_budget, the
+                    # same functions metadata uses: a TimeoutError against a deadline
+                    # that came from the PASS cap is a cap stop by construction, and
+                    # one against the 120s per-call budget blames the cluster.
+                    budget, from_cap = call_budget(job, 120.0)
+                    if budget is None:
+                        return [], {"merges": 0, "stopped_by_cap": True}
                     try:
-                        budget = 120.0
-                        if max_sec and started is not None:
-                            remaining = max_sec - (time.time() - started)
-                            if not math.isfinite(remaining) or remaining <= 0:
-                                return [], {"merges": 0, "stopped_on_budget": True}
-                            budget = min(budget, remaining)
-                        if not math.isfinite(budget) or budget <= 0:
-                            budget = 120.0
                         same = llm_same(url, base["point"], candidate["point"], timeout=budget)
                         heartbeat = getattr(job, "heartbeat", None)
                         if callable(heartbeat):
@@ -315,9 +436,8 @@ def make_process_fn(url, clusters, no_llm, job):
                         if same:
                             duplicate_cluster.append(candidate)
                     except Exception as exc:
-                        if (isinstance(exc, TimeoutError) and max_sec and started is not None
-                                and time.time() - started >= max_sec):
-                            return [], {"merges": 0, "stopped_on_budget": True}
+                        if stopped_by_cap(job, exc, from_cap):
+                            return [], {"merges": 0, "stopped_by_cap": True}
                         # Cluster-local: timeout/transport/poison retryable;
                         # auth/config 4xx not. Never abort remaining clusters.
                         retryable = _llm_failure_retryable(exc)
@@ -362,7 +482,8 @@ def make_process_fn(url, clusters, no_llm, job):
         if stop:
             return [], stop
         if not staged:
-            return [], {"merges": 0, "stale_groups": 0}
+            record(cid, digest)
+            return [], dict({"merges": 0, "stale_groups": 0}, **auto_only)
         # No SQLite write lock was held while the model ran. Re-check the exact
         # evidence under the writer lock before publishing any merge proposal.
         conn.execute("BEGIN IMMEDIATE")
@@ -400,7 +521,10 @@ def make_process_fn(url, clusters, no_llm, job):
         for candidate in candidates:
             job.log("merge survivor=%s + dups=%s" %
                     (candidate["survivor_id"], candidate["duplicate_ids"]))
-        return candidates, {"merges": len(candidates), "stale_groups": stale_groups}
+        if stale_groups == 0:
+            record(cid, digest)
+        return candidates, dict({"merges": len(candidates), "stale_groups": stale_groups},
+                                **auto_only)
     return process
 
 

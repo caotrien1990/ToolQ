@@ -51,7 +51,7 @@ def test_expired_cap_never_calls_model(modules, pair, monkeypatch, elapsed):
     monkeypatch.setattr(d, "llm_same", lambda *a, **kw: pytest.fail("cap bypass"))
     job = SimpleNamespace(_max_sec=10, _cap_started=100, cap_reached=lambda: False, log=lambda s: None)
     candidates, stats = d.make_process_fn("unused", {"c":[1,2]}, False, job)(pair,"c")
-    assert not candidates and stats["stopped_on_budget"]
+    assert not candidates and stats["stopped_by_cap"]
     assert "cluster_failed" not in stats
     assert pair.execute("SELECT queue_id FROM review_queue").fetchall() == []
 
@@ -75,7 +75,39 @@ def test_timeout_at_cap_is_a_budget_stop(modules, pair, monkeypatch):
     monkeypatch.setattr(d, "llm_same", expire)
     job = SimpleNamespace(_max_sec=10, _cap_started=100, log=lambda s: None)
     _, stats = d.make_process_fn("unused", {"c":[1,2]}, False, job)(pair,"c")
-    assert stats["stopped_on_budget"] and "cluster_failed" not in stats
+    # stopped_by_cap is the key clm_qnight_common.run_clusters (:858) reads; the old
+    # stopped_on_budget was a dedup-only spelling no consumer ever looked at, so a
+    # mid-cluster cap stop counted as a completed cluster instead of breaking.
+    assert stats["stopped_by_cap"] and "cluster_failed" not in stats
+
+def test_deadline_firing_early_is_still_a_budget_stop(modules, pair, monkeypatch):
+    # The deadline handed to llm_same came from the pass cap (remaining < 120s), so a
+    # TimeoutError against it is a cap stop even though the wall clock has NOT reached
+    # max_sec yet. Before the fix this fell through and blamed the cluster
+    # (DEDUP_LLM_FAILURE + retryable) for the pass running out of time.
+    d = modules.dedup
+    monkeypatch.setattr(d.time, "time", lambda: 109.0)
+    def expire(*a, **kw):
+        raise TimeoutError("DEDUP_REQUEST_DEADLINE")
+    monkeypatch.setattr(d, "llm_same", expire)
+    job = SimpleNamespace(_max_sec=10, _cap_started=100, log=lambda s: None)
+    _, stats = d.make_process_fn("unused", {"c":[1,2]}, False, job)(pair,"c")
+    assert stats["stopped_by_cap"] is True and "cluster_failed" not in stats
+
+def test_per_call_timeout_below_cap_still_blames_the_cluster(modules, pair, monkeypatch):
+    # Mirror image, and the reason the fix above is narrow: the 120s per-call budget
+    # expired while the pass cap still had hours left, so the model IS the cause.
+    # Without this the fix could quietly turn every model timeout into a budget stop.
+    d = modules.dedup
+    monkeypatch.setattr(d.time, "time", lambda: 100.0)
+    def expire(*a, **kw):
+        raise TimeoutError("DEDUP_REQUEST_DEADLINE")
+    monkeypatch.setattr(d, "llm_same", expire)
+    job = SimpleNamespace(_max_sec=100000, _cap_started=100, log=lambda s: None)
+    _, stats = d.make_process_fn("unused", {"c":[1,2]}, False, job)(pair,"c")
+    assert "stopped_by_cap" not in stats
+    assert stats["cluster_failed"].startswith("DEDUP_LLM_FAILURE")
+    assert stats["retryable"]
 
 @pytest.mark.parametrize("raw,expected", [(None,20),("",20),("  ",20),("bad",20),("2000",2),("999999",120),("5000",5)])
 def test_output_inner_and_outer_budget_agree(modules, monkeypatch, raw, expected):
