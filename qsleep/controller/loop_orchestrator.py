@@ -218,6 +218,12 @@ def _write_phase_log(run_dir: Path, phase: str, timeout: int,
 def _classify_phase_error(exc: BaseException) -> str:
     if isinstance(exc, subprocess.TimeoutExpired):
         return 'hermes_timeout'
+    # The API path raises TimeoutError('HTTP_REQUEST_DEADLINE') / URLError, whose
+    # text names no fault; the TYPE does (FIX_TOOLQ_1809 #44).
+    from _http_deadline import transient_transport_kind
+    kind = transient_transport_kind(exc)
+    if kind:
+        return 'api_' + kind
     msg = str(exc)
     if 'hermes_timeout' in msg:
         return 'hermes_timeout'
@@ -228,6 +234,31 @@ def _classify_phase_error(exc: BaseException) -> str:
     if 'hermes_exit_' in msg:
         return 'hermes_exit'
     return 'json_corrupt'
+
+
+# A transport fault says nothing about the raw group, so check_stop's DATA
+# thresholds must not relabel it: at loop_count == max_versions a proxy timeout
+# was recorded as 'max_versions' and later quarantined as a bad group.
+_TRANSIENT_PHASE_REASONS = frozenset(
+    ('hermes_timeout', 'api_timeout', 'api_connection', 'api_unavailable'))
+
+
+def _stop_on_phase_error(run_dir: Path, state: dict, exc: BaseException) -> dict:
+    """The ONE place a phase exception becomes a stop and picks its reason."""
+    state['json_error_count'] += 1
+    reason = _classify_phase_error(exc)
+    _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
+    if reason not in _TRANSIENT_PHASE_REASONS:
+        s = check_stop(state)
+        if s['should_stop']:
+            _update_meta(run_dir, status='stopped',
+                         stopped_reason=s['reason'],
+                         bail_out=s['bail_out'])
+            return _load_meta(run_dir)
+    # bail graceful thay vi crash: ghi dung reason + dung
+    _update_meta(run_dir, status='stopped',
+                 stopped_reason=reason, bail_out=True)
+    return _load_meta(run_dir)
 
 
 def _next_version(stem: str) -> str:
@@ -1208,19 +1239,7 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
                 candidate_path = step_qremer(
                     run_dir, raw_packet_path, skill_dir, cluster_id)
             except Exception as exc:
-                state['json_error_count'] += 1
-                reason = _classify_phase_error(exc)
-                _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
-                s = check_stop(state)
-                if s['should_stop']:
-                    _update_meta(run_dir, status='stopped',
-                                 stopped_reason=s['reason'],
-                                 bail_out=s['bail_out'])
-                    return _load_meta(run_dir)
-                # bail graceful thay vi crash: ghi dung reason + dung
-                _update_meta(run_dir, status='stopped',
-                             stopped_reason=reason, bail_out=True)
-                return _load_meta(run_dir)
+                return _stop_on_phase_error(run_dir, state, exc)
 
         if cancelled():
             return _load_meta(run_dir)
@@ -1233,18 +1252,7 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
                 audit_path = step_qdreamer1(
                     run_dir, candidate_path, raw_packet_path, skill_dir)
         except Exception as exc:
-            state['json_error_count'] += 1
-            reason = _classify_phase_error(exc)
-            _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
-            s = check_stop(state)
-            if s['should_stop']:
-                _update_meta(run_dir, status='stopped',
-                             stopped_reason=s['reason'],
-                             bail_out=s['bail_out'])
-                return _load_meta(run_dir)
-            _update_meta(run_dir, status='stopped',
-                         stopped_reason=reason, bail_out=True)
-            return _load_meta(run_dir)
+            return _stop_on_phase_error(run_dir, state, exc)
 
         if cancelled():
             return _load_meta(run_dir)
@@ -1254,18 +1262,7 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
                 run_dir, candidate_path, audit_path,
                 raw_packet_path, skill_dir)
         except Exception as exc:
-            state['json_error_count'] += 1
-            reason = _classify_phase_error(exc)
-            _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
-            s = check_stop(state)
-            if s['should_stop']:
-                _update_meta(run_dir, status='stopped',
-                             stopped_reason=s['reason'],
-                             bail_out=s['bail_out'])
-                return _load_meta(run_dir)
-            _update_meta(run_dir, status='stopped',
-                         stopped_reason=reason, bail_out=True)
-            return _load_meta(run_dir)
+            return _stop_on_phase_error(run_dir, state, exc)
 
         if cancelled():
             return _load_meta(run_dir)
