@@ -17,7 +17,8 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -25,16 +26,35 @@ ROOT = Path(__file__).resolve().parents[1]
 METADATA_PATH = ROOT / "qsleep" / "bin" / "clm_qtask_metadata.py"
 
 
-def _load_metadata():
-    spec = importlib.util.spec_from_file_location("test_p1_metadata_drain_module", METADATA_PATH)
+_METADATA_MODULE_NAME = "test_p1_metadata_drain_module"
+_MISSING = object()
+
+
+@pytest.fixture
+def metadata(monkeypatch, tmp_path):
+    """Isolate admission/data state while retaining the real local-only guard."""
+    previous = sys.modules.get(_METADATA_MODULE_NAME, _MISSING)
+    path_before = list(sys.path)
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    # main imports admission per call. Drain/retry tests control this dependency,
+    # so a clean clone needs neither the untracked provider nor real disk writes.
+    admission = ModuleType("clm_lib.disk_pressure")
+    setattr(admission, "writer_admission_decision",
+            lambda *a, **k: {"defer": False, "reason": "DISK_PRESSURE_CLEAR"})
+    monkeypatch.setitem(sys.modules, "clm_lib.disk_pressure", admission)
+    spec = importlib.util.spec_from_file_location(_METADATA_MODULE_NAME, METADATA_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-metadata = _load_metadata()
+    sys.modules[_METADATA_MODULE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        sys.path[:] = path_before
+        if previous is _MISSING:
+            sys.modules.pop(_METADATA_MODULE_NAME, None)
+        else:
+            sys.modules[_METADATA_MODULE_NAME] = cast(ModuleType, previous)
 
 
 def _create_count_db(path: Path) -> None:
@@ -70,7 +90,7 @@ def _create_count_db(path: Path) -> None:
     conn.close()
 
 
-def test_count_metadata_remaining_excludes_active_and_applied_but_retries_rejected(tmp_path):
+def test_count_metadata_remaining_excludes_active_and_applied_but_retries_rejected(tmp_path, metadata):
     """Rejected is not success: it and an unqueued point remain in the drain count."""
     db_path = tmp_path / "metadata-count.sqlite"
     _create_count_db(db_path)
@@ -89,7 +109,7 @@ def _main_args(db_path: str) -> SimpleNamespace:
     )
 
 
-def test_main_reports_no_work_as_drained(monkeypatch, capsys, tmp_path):
+def test_main_reports_no_work_as_drained(monkeypatch, capsys, tmp_path, metadata):
     """An empty selection is the only zero-work path that may claim immediate drain."""
     monkeypatch.setattr(metadata.argparse.ArgumentParser, "parse_args", lambda self: _main_args(str(tmp_path / "none.sqlite")))
     monkeypatch.setattr(metadata, "other_job_running", lambda name: None)
@@ -114,7 +134,7 @@ def test_main_reports_no_work_as_drained(monkeypatch, capsys, tmp_path):
     assert payload["note"] == "no work"
 
 
-def test_main_reports_backlog_as_incomplete(monkeypatch, capsys, tmp_path):
+def test_main_reports_backlog_as_incomplete(monkeypatch, capsys, tmp_path, metadata):
     """A successful bounded batch remains partial while qualifying points still exist."""
     cleanup_calls = []
 
@@ -221,7 +241,7 @@ def _enriched():
     }
 
 
-def test_make_process_fn_honors_pause_between_records(monkeypatch):
+def test_make_process_fn_honors_pause_between_records(monkeypatch, metadata):
     """A pause raised inside a large cluster must stop before the next model request."""
     conn = _process_db()
     job = _Job()
@@ -251,7 +271,7 @@ def test_make_process_fn_honors_pause_between_records(monkeypatch):
     assert any("QPause" in line for line in job.logs)
 
 
-def test_make_process_fn_model_errors_fail_loud(monkeypatch):
+def test_make_process_fn_model_errors_fail_loud(monkeypatch, metadata):
     """A failed model call must make the cluster retryable, not a successful empty batch."""
     conn = _process_db()
     job = _Job()
@@ -319,7 +339,7 @@ def _make_success_response():
 
 
 @pytest.mark.parametrize("status", [401, 429, 500, 503])
-def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status):
+def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status, metadata):
     """Transient 401/429/5xx should retry and succeed when later attempt works."""
     calls = []
 
@@ -327,7 +347,7 @@ def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status):
         calls.append(1)
         if len(calls) < 3:
             raise urllib.error.HTTPError(
-                url="http://test",
+                url="http://127.0.0.1:8088",
                 code=status,
                 msg="transient",
                 hdrs=_hdrs(),
@@ -339,7 +359,7 @@ def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status):
     monkeypatch.setattr(time, "sleep", lambda x: None)
 
     result = metadata.enrich_one(
-        url="http://test",
+        url="http://127.0.0.1:8088",
         subject="test-subject",
         point="test-point",
         ev="test-evidence",
@@ -352,14 +372,14 @@ def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status):
 
 
 @pytest.mark.parametrize("status", [400, 403])
-def test_enrich_one_does_not_retry_client_errors(monkeypatch, status):
+def test_enrich_one_does_not_retry_client_errors(monkeypatch, status, metadata):
     """4xx client errors (except 401/429) should fail immediately without retry."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
         calls.append(1)
         raise urllib.error.HTTPError(
-            url="http://test",
+            url="http://127.0.0.1:8088",
             code=status,
             msg="client error",
             hdrs=_hdrs(),
@@ -370,7 +390,7 @@ def test_enrich_one_does_not_retry_client_errors(monkeypatch, status):
 
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         metadata.enrich_one(
-            url="http://test",
+            url="http://127.0.0.1:8088",
             subject="test-subject",
             point="test-point",
             ev="test-evidence",
@@ -381,14 +401,14 @@ def test_enrich_one_does_not_retry_client_errors(monkeypatch, status):
     assert len(calls) == 1
 
 
-def test_enrich_one_persistent_401_eventually_raises(monkeypatch):
+def test_enrich_one_persistent_401_eventually_raises(monkeypatch, metadata):
     """Persistent 401 should retry up to 5 times then raise."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
         calls.append(1)
         raise urllib.error.HTTPError(
-            url="http://test",
+            url="http://127.0.0.1:8088",
             code=401,
             msg="unauthorized",
             hdrs=_hdrs(),
@@ -400,7 +420,7 @@ def test_enrich_one_persistent_401_eventually_raises(monkeypatch):
 
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         metadata.enrich_one(
-            url="http://test",
+            url="http://127.0.0.1:8088",
             subject="test-subject",
             point="test-point",
             ev="test-evidence",
@@ -411,7 +431,7 @@ def test_enrich_one_persistent_401_eventually_raises(monkeypatch):
     assert len(calls) == 5
 
 
-def test_enrich_one_respects_retry_after_header(monkeypatch):
+def test_enrich_one_respects_retry_after_header(monkeypatch, metadata):
     """Retry-After header should be respected (clamped to 0-60 seconds)."""
     calls = []
     sleeps = []
@@ -420,7 +440,7 @@ def test_enrich_one_respects_retry_after_header(monkeypatch):
         calls.append(1)
         if len(calls) < 2:
             raise urllib.error.HTTPError(
-                url="http://test",
+                url="http://127.0.0.1:8088",
                 code=429,
                 msg="rate limited",
                 hdrs=_hdrs({"Retry-After": "7"}),
@@ -435,7 +455,7 @@ def test_enrich_one_respects_retry_after_header(monkeypatch):
     monkeypatch.setattr(time, "sleep", mock_sleep)
 
     result = metadata.enrich_one(
-        url="http://test",
+        url="http://127.0.0.1:8088",
         subject="test-subject",
         point="test-point",
         ev="test-evidence",
@@ -446,3 +466,35 @@ def test_enrich_one_respects_retry_after_header(monkeypatch):
     assert len(calls) == 2
     assert len(sleeps) == 1
     assert sleeps[0] == 7.0
+
+@pytest.mark.parametrize("url", ["http://test", "http://127.0.0.1:8090"])
+def test_b20_metadata_guard_rejects_cloud_before_http(monkeypatch, metadata, url):
+    """A retry fixture must not turn off pipeline local-only admission."""
+    calls = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: calls.append(a))
+    with pytest.raises(RuntimeError, match="CLOUD_NOT_ALLOWED_FOR_PIPELINE"):
+        metadata.enrich_one(url=url, subject="s", point="p", ev="e", tags=[])
+    assert calls == []
+
+
+@pytest.mark.parametrize("fail_body", [False, True])
+def test_b20_metadata_fixture_restores_import_state(monkeypatch, tmp_path, fail_body):
+    """Module identities and import search paths survive normal/error teardown."""
+    sentinel = ModuleType(_METADATA_MODULE_NAME)
+    pressure = ModuleType("clm_lib.disk_pressure")
+    monkeypatch.setitem(sys.modules, _METADATA_MODULE_NAME, sentinel)
+    monkeypatch.setitem(sys.modules, "clm_lib.disk_pressure", pressure)
+    before = list(sys.path)
+    with monkeypatch.context() as scoped:
+        generator = cast(Any, metadata).__wrapped__(scoped, tmp_path)
+        loaded = next(generator)
+        assert sys.modules[_METADATA_MODULE_NAME] is loaded
+        assert loaded is not sentinel
+        if fail_body:
+            with pytest.raises(RuntimeError, match="fixture consumer failed"):
+                generator.throw(RuntimeError("fixture consumer failed"))
+        else:
+            generator.close()
+    assert sys.modules[_METADATA_MODULE_NAME] is sentinel
+    assert sys.modules["clm_lib.disk_pressure"] is pressure
+    assert sys.path == before

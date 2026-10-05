@@ -172,10 +172,13 @@ class QNightModelRoutingTests(unittest.TestCase):
             qnight._parse_apply_result(json.dumps({'ok': False, 'failed': 1}))
         with self.assertRaises(RuntimeError):
             qnight._parse_apply_result('not-json')
-    def test_rerank_forwards_selected_backend_and_model(self) -> None:
+    def test_rerank_refuses_the_cloud_route_before_dispatch(self) -> None:
         """Pipeline rerank rejects the cloud route before HTTP dispatch."""
         import importlib.util
-        spec = importlib.util.spec_from_file_location('clm_qtask_metadata_test', module_path)  # type: ignore[reportArgumentType]
+        # rank_qwen lives in clm_qtask_rerank; this body was copied from the metadata
+        # test above without its module_path, so it died on NameError and never ran.
+        module_path = QNIGHT_BIN / 'clm_qtask_rerank.py'
+        spec = importlib.util.spec_from_file_location('clm_qtask_rerank_test', module_path)  # type: ignore[reportArgumentType]
         assert spec is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)  # type: ignore[reportOptionalMemberAccess]
