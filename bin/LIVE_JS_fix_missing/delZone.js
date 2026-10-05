@@ -1,1 +1,0 @@
-async function delZone(name){const purge=confirm('Delete zone '+name+'? OK=purge (delete data) / Cancel=zone only (keep data).');const d=await post('/zone/delete',{name:name,purge_data:purge});showZoneResult('zoneResult',d);if(d.ok){loadZones();loadBrowse();}}

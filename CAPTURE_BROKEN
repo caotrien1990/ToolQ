@@ -1,9 +1,0 @@
-[bun-runner] empty stdin payload received — issue #2188
-  script: C:\Users\ADMIN\.codex\plugins\cache\personal\claude-mem\13.6.2\scripts\worker-service.cjs
-  payload byte length: 0
-  payload type: null (no data event or stream error)
-  platform: win32
-  shell: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe
-  stdin TTY: undefined
-  timestamp: 2026-06-18T08:49:01.105Z
-  CLAUDE_PLUGIN_ROOT: C:\Users\ADMIN\.codex\plugins\cache\personal\claude-mem\13.6.2

@@ -144,3 +144,30 @@ real_query_benchmark_v1.pre-*.bak.json
 *.egg-info/
 # Local batch-script backups (start_llama.bat.bak2-YYYYMMDD etc.)
 *.bak2-*
+
+# -- FIX_TOOLQ_1809 B26 (2026-10-05): runtime state + retired scratch, deleted/untracked with Anh's approval --
+# claude-mem worker sentinels and live-service state written at the repo root (supervisor.json is a PID
+# file; telemetry.json carries the machine installId) -- never source
+/.worker-start-attempted
+/.cleanup-v12.4.3-applied
+/.cwd-remap-applied-v1
+/CAPTURE_BROKEN
+/backfill.json
+/chroma-sync-state.json
+/supervisor.json
+/telemetry.json
+# retired one-off benchmark/verify scripts and their outputs (no consumer at B26 census)
+/bench_scan.py
+/bench_step*.py
+/check_plan.py
+/verify_plans.py
+/c6_cycles_run*.json
+/real_query_benchmark_v2*.json
+/benchmark/*_baseline.json
+# dated one-off reports and Codo verify notes
+/FABLE_TOOLQ_UI_0509.html
+/audit_report_20260903.html
+/metrics/CODO_*_VERIFY_202609*.md
+/metrics/UI_GRAPH_3000_VERIFY_20260909_CODO.md
+# subagent transcript exhaust
+/.pi-subagents/artifacts/

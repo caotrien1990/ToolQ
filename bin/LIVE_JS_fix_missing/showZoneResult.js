@@ -1,1 +1,0 @@
-function showZoneResult(id,d){const el=document.getElementById(id);el.textContent=d.ok?('ok: '+JSON.stringify(d)):('FAIL: '+(d.error||JSON.stringify(d)));el.className=d.ok?'muted':'qw';}
