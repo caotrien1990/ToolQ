@@ -118,7 +118,9 @@ def test_real_http_handlers_on_clone_only(tmp_path,monkeypatch):
         c.execute("INSERT INTO raw_turns(id,writer,session_id,source_path,content_hash,created_at) VALUES(1,'A','test','file.py','h','now')")
         c.execute("INSERT INTO distilled_points(id,raw_turn_id,point,created_at) VALUES(1,1,'known','now')")
     monkeypatch.setattr(api,"HOME",tmp_path)
-    monkeypatch.setattr(api,"log_event",lambda *a,**k:None)
+    # log_event() returns True only after a durable write; a None stub reads as an audit
+    # failure, so every POST answered 503 AUDIT_UNAVAILABLE before its handler ran (POINT14).
+    monkeypatch.setattr(api,"log_event",lambda *a,**k:True)
     monkeypatch.setattr(routes_read,"_active_api_module",lambda:api)
     def readonly():
         c = sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)

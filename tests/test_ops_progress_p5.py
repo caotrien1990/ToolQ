@@ -212,7 +212,7 @@ def test_maintenance_empty_db_is_not_healthy(tmp_path) -> None:
     conn.close()  # type: ignore[reportAttributeAccessIssue]
     rr._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
     rr.connect_readonly = lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)  # type: ignore[reportAttributeAccessIssue]
-    got = rr.handle_maintenance_diagnostics({})
+    got = rr.handle_maintenance_diagnostics({"scan": True})
     assert got["status"] == "empty"
     assert got["integrity_check"] == ["skipped"]
 
@@ -239,8 +239,131 @@ def test_maintenance_integrity_opt_in(tmp_path) -> None:
     conn.close()  # type: ignore[reportAttributeAccessIssue]
     rr._bind_api_globals = lambda: None  # type: ignore[attr-defined, assignment]
     rr.connect_readonly = lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)  # type: ignore[reportAttributeAccessIssue]
-    skipped = rr.handle_maintenance_diagnostics({})
+    skipped = rr.handle_maintenance_diagnostics({"scan": True})
     assert skipped["integrity_check"] == ["skipped"]
-    ran = rr.handle_maintenance_diagnostics({"integrity_check": True})
+    ran = rr.handle_maintenance_diagnostics({"scan": True, "integrity_check": True})
     assert ran["integrity_check"] == ["ok"]
     assert ran["status"] == "healthy"
+
+
+def _maintenance_db(tmp_path, raw_rows=1):
+    import sqlite3
+
+    db = tmp_path / "maint.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, writer TEXT, zone TEXT, deleted_at TEXT);
+        CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, raw_turn_id INTEGER, vector_eligible INTEGER, deleted_at TEXT);
+        CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, point_id INTEGER, deleted_at TEXT);
+        CREATE TABLE vector_chunks(id INTEGER PRIMARY KEY, chunk_id INTEGER);
+        """
+    )
+    conn.executemany("INSERT INTO raw_turns VALUES(?,'g','z1',NULL)", [(i,) for i in range(1, raw_rows + 1)])
+    conn.commit()
+    conn.close()  # type: ignore[reportAttributeAccessIssue]
+    return lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)
+
+
+def test_maintenance_default_serves_the_snapshot_never_the_db(monkeypatch) -> None:
+    # Dashboard polls read the publisher snapshot: a request-time scan of the HDD DB
+    # held the request past 110 s under nightly I/O (STAB-275b). Only JSON true scans.
+    rr = _load_routes()
+    import clm_lib.dashboard_publisher as pub
+
+    reads = []
+
+    class _Snapshot:
+        def read(self, kind, body):
+            reads.append(kind)
+            return {"status": "snapshot"}
+
+    def _no_db():
+        raise AssertionError("maintenance read opened the DB")
+
+    monkeypatch.setattr(pub, "get_publisher", lambda home, database: _Snapshot())
+    rr._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    rr.HOME, rr.DB_PATH = Path("home"), Path("db")  # type: ignore[reportAttributeAccessIssue]
+    rr.connect_readonly = _no_db  # type: ignore[reportAttributeAccessIssue]
+    for body in ({}, None, {"scan": "true"}, {"scan": 1}, {"integrity_check": True}):
+        assert rr.handle_maintenance_diagnostics(body) == {"status": "snapshot"}, body
+    assert reads == ["maintenance_diagnostics"] * 5
+    # Positive control: the same stubs DO catch a scan, and the failed probe frees the slot.
+    try:
+        rr.handle_maintenance_diagnostics({"scan": True})
+    except AssertionError as exc:
+        assert "opened the DB" in str(exc)
+    else:
+        raise AssertionError("scan:true never reached the DB")
+    assert rr._REQUEST_SCAN.acquire(blocking=False)
+    rr._REQUEST_SCAN.release()
+
+
+def test_maintenance_scan_budget_exhausted_is_degraded_not_failed(tmp_path) -> None:
+    # An interrupted probe proves neither health nor a data fault.
+    rr = _load_routes()
+    rr._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    rr.connect_readonly = _maintenance_db(tmp_path, raw_rows=5000)  # type: ignore[reportAttributeAccessIssue]
+    budget = rr._scan_budget
+    assert [budget(b) for b in ({}, {"budget_s": 0}, {"budget_s": 999}, {"budget_s": "nan"},
+                                {"budget_s": "inf"}, {"budget_s": None}, {"budget_s": "x"})] == [
+        30.0, 1.0, 120.0, 30.0, 30.0, 30.0, 30.0]
+    full = rr.handle_maintenance_diagnostics({"scan": True})
+    assert "reason" not in full
+    assert full["ok"] is True and full["counts"]["raw_turns"] == 5000
+    rr._scan_budget = lambda body: 0.0  # type: ignore[reportAttributeAccessIssue]
+    got = rr.handle_maintenance_diagnostics({"scan": True})
+    assert got == {"ok": False, "result": "maintenance_diagnostics", "status": "degraded",
+                   "read_only": True, "reason": "request_scan_budget_exhausted", "budget_s": 0.0}
+
+
+def test_maintenance_scan_is_single_flight(tmp_path) -> None:
+    rr = _load_routes()
+    rr._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    connect = _maintenance_db(tmp_path)
+    opened = []
+
+    def _open():
+        opened.append(1)
+        return connect()
+
+    rr.connect_readonly = _open  # type: ignore[reportAttributeAccessIssue]
+    assert rr._REQUEST_SCAN.acquire(blocking=False)
+    try:
+        busy = rr.handle_maintenance_diagnostics({"scan": True})
+    finally:
+        rr._REQUEST_SCAN.release()
+    assert busy["status"] == "degraded"
+    assert busy["reason"] == "request_scan_in_progress"
+    assert opened == []
+    done = rr.handle_maintenance_diagnostics({"scan": True})
+    assert done["counts"]["raw_turns"] == 1 and opened == [1]
+    assert rr._REQUEST_SCAN.acquire(blocking=False)
+    rr._REQUEST_SCAN.release()
+
+
+def test_p5_wal_idle_after_a_released_hold_is_grace_not_stall(tmp_path, monkeypatch) -> None:
+    # WAL goes idle while the embed yields to a reader. Within 180 s of the last
+    # release that is the hold, not a stall. The reader used to parse a `ts` key
+    # that no gate writer produces, so this branch was dead code.
+    rr = _load_routes()
+    from clm_lib.interactive_hold import hold, release
+    me = os.getpid()
+    (tmp_path / "embed.running").write_text(
+        json.dumps({"pid": me, "job": "embed", "started": 1_700_000_000.0}), encoding="utf-8"
+    )
+    _mock_embed_identity(monkeypatch, rr, me)
+    monkeypatch.setattr(rr, "_p5_ws_mb", lambda pid: 1600.0)
+    monkeypatch.setattr(rr, "_p5_wal_probe", lambda: {"wal_present": True, "wal_size": 1, "wal_mtime_age": 400.0})
+    gate = tmp_path / "interactive_gate.json"
+    release(hold("ask", gate), gate)
+    got = rr._p5_from_embed_flag(tmp_path)
+    assert got["reason"] == "live_pid"
+    assert got["stall"] is False
+    assert got["hold_grace"] is True
+    data = json.loads(gate.read_text(encoding="utf-8"))
+    data["released_at"] = float(data["released_at"]) - 181.0
+    gate.write_text(json.dumps(data), encoding="utf-8")
+    got = rr._p5_from_embed_flag(tmp_path)
+    assert got["reason"] == "wal_idle"
+    assert got["stall"] is True

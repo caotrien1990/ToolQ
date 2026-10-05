@@ -1,4 +1,4 @@
-# pyright: reportUndefinedVariable=false, reportArgumentType=false, reportGeneralTypeIssues=false
+# pyright: reportUndefinedVariable=false, reportArgumentType=false, reportGeneralTypeIssues=false, reportAttributeAccessIssue=false, reportReturnType=false
 # Justification: this module intentionally late-binds globals from the active
 # clm_librarian_api module via _bind_api_globals() at runtime, so symbols such
 # as clamp_int / DEFAULT_TOP_K / log_event / connect_readonly / HOME / connect /
@@ -478,6 +478,15 @@ def _hybrid_retrieve(
         local_left = _query_budget_s - (time.perf_counter() - _query_start)
         return min(local_left, _WORKER_DEADLINE - time.monotonic()) if _WORKER_DEADLINE else local_left
 
+    from clm_lib.retrieval_post_budget import exhausted, partial_hits
+
+    def _post_exhausted(stage):
+        return exhausted(_query_start, trace, stage)
+
+    def _partial(lists):
+        return partial_hits(lists, top_k, zones=zones, subzones=subzones,
+                            class_filter=_env_flag("CODE_MEMORY_FILTER_ENABLED", False))
+
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
         leftover = _budget_left()
@@ -569,6 +578,8 @@ def _hybrid_retrieve(
             hit_lists.append(channel_hits)
             weights.append(branch_weight * channel_weights[channel_name])
             labels.append(stage_key)
+            if _post_exhausted(stage_key + ".post"):
+                return _partial(hit_lists)
             if ch_deadline:
                 break
 
@@ -611,6 +622,8 @@ def _hybrid_retrieve(
         hit_lists.append(semantic_hits)
         weights.append(branch_weight * channel_weights["semantic"])
         labels.append(stage_key)
+        if _post_exhausted(stage_key + ".post"):
+            return _partial(hit_lists)
 
         if _env_flag("CLM_SPARSE", True):
             stage_start = time.perf_counter()
@@ -653,7 +666,11 @@ def _hybrid_retrieve(
             hit_lists.append(sparse_hits)
             weights.append(branch_weight * channel_weights["sparse"])
             labels.append(stage_key)
+            if _post_exhausted(stage_key + ".post"):
+                return _partial(hit_lists)
 
+    if _post_exhausted("rrf"):
+        return _partial(hit_lists)
     try:
         from clm_lib.embed import rrf_fuse as _rrf_fuse
         fuse_start = time.perf_counter()
@@ -672,6 +689,8 @@ def _hybrid_retrieve(
             f"{type(fuse_exc).__name__}: {fuse_exc}"
         )
         hits = merge_hits(*hit_lists, top_k=candidate_k)
+    if _post_exhausted("post_fuse"):
+        return _partial([hits])
     if trace["bench"] is not None:
         trace["bench"]["rrf_fused"] = [
             _bid for h in hits if (_bid := _bench_hit_id(h)) is not None
@@ -1030,6 +1049,8 @@ def _hybrid_retrieve(
                 "source": "online_error",
                 "reason": "outer:" + err_type_and_tail(_rex, 150).replace(": ", ":", 1),
             }
+        if _post_exhausted("assist_enrich"):
+            return _partial([hits])
         try:
             _hid = [int(h["id"]) for h in hits]
             _asc: dict[int, Any] = {}
@@ -1219,6 +1240,8 @@ def _hybrid_retrieve(
                             err_type_and_tail(_gs_exc, 150).replace(": ", ":", 1)
                         ),
                     }
+        if _post_exhausted("finalize"):
+            return hits[:top_k]
         hits = _finalize_hit_ranking(hits, query, top_k)
         if "sparse_admission" in trace:
             trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
@@ -1563,20 +1586,75 @@ def handle_provenance(body: dict[str, Any]) -> dict[str, Any]:
             conn.close()
 
 
-def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
-    """Read-only integrity, zone, coverage, and review diagnostics."""
-    _bind_api_globals()
+# One explicit request-time scan of the DB at a time, across every route that offers
+# one: a second heavy scan of the HDD under nightly I/O only queues behind the first.
+_REQUEST_SCAN = threading.Lock()
+
+
+def _scan_budget(body: dict[str, Any]) -> float:
+    try:
+        value = float(body.get("budget_s", 30.0))
+    except (TypeError, ValueError):
+        return 30.0
+    return max(1.0, min(120.0, value)) if value == value and abs(value) != float("inf") else 30.0
+
+
+def _request_scan(kind: str, body: dict[str, Any], scan: Any) -> dict[str, Any]:
+    """Run an explicit `scan: true` read single-flight inside its budget (1-120 s, default 30)."""
+    if not _REQUEST_SCAN.acquire(blocking=False):
+        return {"ok": False, "result": kind, "status": "degraded",
+                "read_only": True, "reason": "request_scan_in_progress"}
+    try:
+        return scan(body, _scan_budget(body))
+    finally:
+        _REQUEST_SCAN.release()
+
+
+def _scan_connect(budget_s: float) -> Any:
+    """Read-only connection that SQLite interrupts once `budget_s` has elapsed."""
+    deadline = time.monotonic() + budget_s
+    conn = connect_readonly()
+    conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    return conn
+
+
+def _scan_budget_exhausted(kind: str, exc: BaseException, budget_s: float) -> dict[str, Any] | None:
+    # An exhausted budget is not a data fault: the scan did not finish, so it proves
+    # neither health nor failure.
     import sqlite3 as _sq
 
-    sample_limit = 20
-    want_integrity = False
-    if isinstance(body, dict):
-        try:
-            sample_limit = max(0, min(100, int(body.get("samples", 20))))
-        except (TypeError, ValueError):
-            sample_limit = 20
-        want_integrity = bool(body.get("integrity_check"))
-    conn = connect_readonly()
+    if isinstance(exc, _sq.OperationalError) and "interrupt" in str(exc).lower():
+        return {"ok": False, "result": kind, "status": "degraded", "read_only": True,
+                "reason": "request_scan_budget_exhausted", "budget_s": budget_s}
+    return None
+
+
+def handle_maintenance_diagnostics(body):
+    """Dashboard polls get the publisher's memory-only snapshot: no poll scans the DB.
+
+    `scan: true` (JSON true only) is the explicit maintenance probe: FK, orphan,
+    coverage, contamination and opt-in integrity checks. It runs inside the
+    request-scan budget, so the HDD DB under nightly I/O answers degraded instead of
+    holding the request past 110 s (STAB-275b).
+    """
+    _bind_api_globals()
+    body = body if isinstance(body, dict) else {}
+    if body.get("scan") is not True:
+        from clm_lib.dashboard_publisher import get_publisher
+        return get_publisher(HOME, DB_PATH).read("maintenance_diagnostics", body)
+    return _request_scan("maintenance_diagnostics", body, _maintenance_scan)
+
+
+def _maintenance_scan(body: dict[str, Any], budget_s: float) -> dict[str, Any]:
+    """Read-only integrity, zone, coverage, and review diagnostics."""
+    import sqlite3 as _sq
+
+    try:
+        sample_limit = max(0, min(100, int(body.get("samples", 20))))
+    except (TypeError, ValueError):
+        sample_limit = 20
+    want_integrity = bool(body.get("integrity_check"))
+    conn = _scan_connect(budget_s)
     try:
         conn.row_factory = _sq.Row
         conn.execute("PRAGMA query_only=ON")
@@ -1665,7 +1743,7 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
             }
 
         thresholds = {"raw_to_distilled": 0.90, "distilled_to_rag": 0.90, "rag_to_vector": 0.90}
-        if isinstance(body, dict) and isinstance(body.get("thresholds"), dict):
+        if isinstance(body.get("thresholds"), dict):
             for key in thresholds:
                 try:
                     thresholds[key] = max(0.0, min(1.0, float(body["thresholds"].get(key, thresholds[key]))))
@@ -1749,6 +1827,9 @@ def handle_maintenance_diagnostics(body: dict[str, Any]) -> dict[str, Any]:
             "schema_issues": schema_issues,
         }
     except Exception as exc:
+        exhausted = _scan_budget_exhausted("maintenance_diagnostics", exc, budget_s)
+        if exhausted:
+            return exhausted
         return {
             "ok": False, "result": "maintenance_diagnostics", "status": "failed",
             "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160), "read_only": True,
@@ -1803,7 +1884,7 @@ def handle_health() -> dict[str, Any]:
         "service": "clm-librarian-api",
         "port": DEFAULT_PORT,
         "db": str(DB_PATH),
-        "source_path": str(Path(__file__).resolve()),
+        "source_path": str(Path(_active_api_module().__file__).resolve()),
         "source_sha256": source_sha256(),
         "runtime_source_sha256": RUNTIME_SOURCE_SHA256,
         "features": {"schema_hint_fast_path": True, "zone_diagnostics": True},
@@ -2047,14 +2128,17 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
                 hits = _hybrid_retrieve(
                     conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
                 )
-            # Q-4 (2026-07-12): pre_search hits carry the same enrichment
-            # contract as /query (snippet_clean, source_friendly, zone, ts).
-            try:
-                hits = enrich_query_hits(conn, query, hits)
-            except Exception:
-                pass
-        _schedule_retrieval_feedback(hits, query)
-        graph_meta = graph_presearch(raw_query or query, top_k)
+            from clm_lib.retrieval_post_budget import exhausted, skipped_graph
+            if not exhausted(start, retrieval_trace, "enrich"):
+                try:
+                    hits = enrich_query_hits(conn, query, hits)
+                except Exception:
+                    pass
+        if exhausted(start, retrieval_trace, "graph_presearch"):
+            graph_meta = skipped_graph()
+        else:
+            _schedule_retrieval_feedback(hits, query)
+            graph_meta = graph_presearch(raw_query or query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(raw_query or query, hits)
         accepted = hit_gate["accepted"] and not neg_gate["flagged"]
@@ -2146,13 +2230,18 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                 hits = _hybrid_retrieve(
                     conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
                 )
+            from clm_lib.retrieval_post_budget import exhausted, skipped_graph
             _t_enrich = time.perf_counter()
-            hits = enrich_query_hits(conn, query, hits)
+            if not exhausted(start, retrieval_trace, "enrich"):
+                hits = enrich_query_hits(conn, query, hits)
             retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
                 (time.perf_counter() - _t_enrich) * 1000, 3)
         _t_post = time.perf_counter()
-        _schedule_retrieval_feedback(hits, query)
-        graph_meta = graph_presearch(query, top_k)
+        if exhausted(start, retrieval_trace, "graph_presearch"):
+            graph_meta = skipped_graph()
+        else:
+            _schedule_retrieval_feedback(hits, query)
+            graph_meta = graph_presearch(query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(query, hits)
         retrieval_trace.setdefault("stage_ms", {})["post_search"] = round(
@@ -2932,22 +3021,34 @@ def handle_candidate_queue_preview(body: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
 
-def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
-    """Read-only memory browse for the [A] dashboard (P1.5). No mutation."""
+def handle_browse(body):
+    """Dashboard polls get the publisher's memory-only snapshot: no poll scans the DB.
+
+    `scan: true` (JSON true only) is the full read the snapshot cannot give: the zone
+    from zone_index, a zone filter over every live row (the snapshot filters its
+    last-100 window and lists no point for a zone), tombstones on both sides of the
+    lineage, and a loud failure on a missing table. It runs inside the request-scan
+    budget, like the maintenance probe.
+    """
     _bind_api_globals()
+    body = body if isinstance(body, dict) else {}
+    if body.get("scan") is not True:
+        from clm_lib.dashboard_publisher import get_publisher
+        return get_publisher(HOME, DB_PATH).read("browse", body)
+    return _request_scan("browse", body, _browse_scan)
+
+
+def _browse_scan(body: dict[str, Any], budget_s: float) -> dict[str, Any]:
+    """Read-only memory browse for the [A] dashboard (P1.5). No mutation."""
     import sqlite3 as _sq
 
     try:
-        limit = max(1, min(100, int(body.get("limit", 20)))) if isinstance(body, dict) else 20
+        limit = max(1, min(100, int(body.get("limit", 20))))
     except (TypeError, ValueError):
         limit = 20
-    zone_filter = (
-        str(body.get("zone", "") or "").strip().upper()
-        if isinstance(body, dict)
-        else ""
-    )
+    zone_filter = str(body.get("zone", "") or "").strip().upper()
 
-    conn = connect_readonly()
+    conn = _scan_connect(budget_s)
     try:
         conn.row_factory = _sq.Row
 
@@ -3060,6 +3161,9 @@ def handle_browse(body: dict[str, Any]) -> dict[str, Any]:
             "recent_raw_turns": raws, "recent_distilled": dist, "read_only": True,
         }
     except Exception as exc:
+        exhausted = _scan_budget_exhausted("browse", exc, budget_s)
+        if exhausted:
+            return exhausted
         log_event(exception_event("browse_error", exc, zone=zone_filter, limit=limit))
         return {
             "ok": False, "result": "error", "error_name": type(exc).__name__,
@@ -3189,72 +3293,119 @@ def _qgen_heartbeat(led) -> dict:
 
 
 def _distill_progress() -> dict | None:
-    """Share of live raw_turns already covered by >=1 live distilled_point.
+    """Coverage requires distinct live raw lineage; point totals cannot prove it."""
+    try:
+        from clm_lib.dashboard_publisher import get_publisher
+        snapshot = get_publisher(HOME, DB_PATH)._snapshot
+    except Exception:
+        snapshot = None
+    source = snapshot.get("counts_source", "unknown") if isinstance(snapshot, dict) else "dashboard_snapshot_unavailable"
+    observed = snapshot.get("counts_observed_at") if isinstance(snapshot, dict) else None
+    cov = snapshot.get("distill_coverage") if isinstance(snapshot, dict) else None
+    if not isinstance(cov, dict):
+        return {"total_raw": None, "distilled": None, "pct": None, "by_zone": {},
+                "source": source, "computed_at": observed, "status": "unknown",
+                "reason": "covered_raw_count_unavailable", "exact_live": False}
+    pct = cov.get("pct")
+    if type(pct) not in (int, float) or pct != pct:
+        return {"total_raw": None, "distilled": None, "pct": None, "by_zone": {},
+                "source": source, "computed_at": cov.get("computed_at") or observed,
+                "status": str(cov.get("status") or "unknown"),
+                "reason": str(cov.get("reason") or "covered_raw_count_unavailable"),
+                "exact_live": False}
+    by_zone = cov.get("by_zone") if isinstance(cov.get("by_zone"), dict) else {}
+    total_raw = cov.get("total_raw")
+    distilled = cov.get("distilled")
+    return {"total_raw": total_raw if type(total_raw) is int else None,
+            "distilled": distilled if type(distilled) is int else None,
+            "pct": float(pct), "by_zone": by_zone, "source": source,
+            "computed_at": cov.get("computed_at") or observed,
+            "status": str(cov.get("status") or "ok"),
+            "reason": str(cov.get("reason") or "distinct_live_raw_lineage"),
+            "exact_live": False}
 
-    The COUNT runs in a daemon thread and lands in _DISTILL_CACHE; the handler
-    only ever reads the cache, so ops_progress can never block on the DB even
-    under writer contention (observed 60-80s scans before
-    idx_distilled_points_raw_turn existed)."""
-    import threading
+_EMBED_TP_CACHE: dict = {"ts": 0.0, "data": None, "last_rerank": None, "last_qwen": None}
+_EMBED_TP_LOCK = threading.Lock()
+
+
+def _embed_throughput() -> dict[str, Any]:
+    """Embed/rerank/qwen throughput for the model tabs. 10s TTL, fail-open.
+
+    - bge: caller-side accumulator in clm_semantic_embed (same process).
+    - reranker: GET :8093/v1/stats, pairs/s from deltas.
+    - qwen: GET :8088/slots, tok/s from same-task deltas only (slot
+      counters reset per task, so a task change yields null, never a spike).
+    """
     import time as _t
     now = _t.time()
-    start_worker = False
-    with _DISTILL_CACHE_LOCK:
-        stale = now - _DISTILL_CACHE["ts"] >= 300
-        if stale and not _DISTILL_CACHE["busy"]:
-            _DISTILL_CACHE["busy"] = True
-            start_worker = True
-    if start_worker:
-        _connect = connect_readonly
-
-        def _worker():
-            data = None
-            try:
-                conn = _connect()
-                try:
-                    # Two light indexed GROUP BYs instead of a LEFT JOIN + CASE:
-                    # the single-pass form scanned raw x distilled and ran ~9s,
-                    # which hung this worker under live contention (cache stayed
-                    # null, distill tile blank). totals per zone (no join); covered
-                    # per zone (inner join on idx_distilled_points_raw_turn). Each
-                    # is sub-second.
-                    tot_rows = conn.execute(
-                        "SELECT zone, COUNT(*) FROM raw_turns "
-                        "WHERE COALESCE(deleted_at,'')='' GROUP BY zone"
-                    ).fetchall()
-                    done_rows = conn.execute(
-                        "SELECT rt.zone, COUNT(DISTINCT rt.id) FROM raw_turns rt "
-                        "JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
-                        "WHERE COALESCE(rt.deleted_at,'')='' "
-                        "AND COALESCE(dp.deleted_at,'')='' GROUP BY rt.zone"
-                    ).fetchall()
-                finally:
-                    conn.close()
-                done_by = {str(z or "?"): int(n or 0) for z, n in done_rows}
-                by_zone = {}
-                total = done = 0
-                for zone, ztot in tot_rows:
-                    zs = str(zone or "?")
-                    ztot = int(ztot or 0)
-                    zdone = done_by.get(zs, 0)
-                    total += ztot
-                    done += zdone
-                    by_zone[zs] = {
-                        "total": ztot, "distilled": zdone,
-                        "pct": round(100.0 * zdone / ztot, 1) if ztot else 0.0}
-                pct = round(100.0 * done / total, 1) if total else 0.0
-                data = {"total_raw": total, "distilled": done, "pct": pct,
-                        "by_zone": by_zone,
-                        "computed_at": _t.strftime("%H:%M:%S", _t.localtime())}
-            except Exception:
-                data = _DISTILL_CACHE["data"]  # keep last good value
-            with _DISTILL_CACHE_LOCK:
-                _DISTILL_CACHE["data"] = data
-                _DISTILL_CACHE["ts"] = _t.time()
-                _DISTILL_CACHE["busy"] = False
-
-        threading.Thread(target=_worker, daemon=True).start()
-    return _DISTILL_CACHE["data"]
+    with _EMBED_TP_LOCK:
+        if _EMBED_TP_CACHE["data"] is not None and now - _EMBED_TP_CACHE["ts"] < 10:
+            return _EMBED_TP_CACHE["data"]
+    bge: dict[str, Any] = {"requests": None, "segments": None, "avg_latency_ms": None,
+                           "uptime_s": None, "source": "unavailable"}
+    try:
+        from clm_semantic_embed import embed_stats_snapshot as _emb_snap
+        snap = _emb_snap()
+        bge = {"requests": snap.get("requests"), "segments": snap.get("segments"),
+               "avg_latency_ms": snap.get("avg_latency_ms"), "uptime_s": snap.get("uptime_s"),
+               "last_at": snap.get("last_at"), "source": "caller_accumulator"}
+    except Exception:
+        pass
+    rr: dict[str, Any] = {"requests": None, "pairs": None, "pairs_per_s": None,
+                          "avg_latency_ms": None, "source": "unavailable"}
+    try:
+        import urllib.request as _ur
+        with _ur.urlopen("http://127.0.0.1:8093/v1/stats", timeout=0.6) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        cur = {"pairs": info.get("pairs"), "t": now}
+        rate = None
+        prev = _EMBED_TP_CACHE.get("last_rerank")
+        if (isinstance(prev, dict) and isinstance(prev.get("pairs"), int)
+                and isinstance(cur.get("pairs"), int)):
+            dt = max(1e-3, now - float(prev.get("t", now)))
+            rate = max(0.0, (cur["pairs"] - prev["pairs"]) / dt)
+        rr = {"requests": info.get("requests"), "pairs": info.get("pairs"),
+              "pairs_per_s": rate, "avg_latency_ms": info.get("avg_latency_ms"),
+              "uptime_s": info.get("uptime_s"), "source": "reranker_stats"}
+        _EMBED_TP_CACHE["last_rerank"] = cur
+    except Exception:
+        pass
+    qw: dict[str, Any] = {"tok_per_s": None, "busy": None, "source": "unavailable"}
+    try:
+        import urllib.request as _ur2
+        with _ur2.urlopen("http://127.0.0.1:8088/slots", timeout=0.6) as resp:
+            slots = json.loads(resp.read().decode("utf-8"))
+        tot = 0
+        busy = False
+        task = None
+        if isinstance(slots, list):
+            for s in slots:
+                if not isinstance(s, dict):
+                    continue
+                if s.get("is_processing"):
+                    busy = True
+                    task = s.get("id_task")
+                    tot += int(s.get("n_prompt_tokens_processed") or 0)
+                    nx = s.get("next_token")
+                    if isinstance(nx, list):
+                        for t in nx:
+                            if isinstance(t, dict):
+                                tot += int(t.get("n_decoded") or 0)
+        rate = None
+        prev = _EMBED_TP_CACHE.get("last_qwen")
+        if (busy and isinstance(prev, dict) and prev.get("task") == task
+                and isinstance(prev.get("tot"), int)):
+            dt = max(1e-3, now - float(prev.get("t", now)))
+            rate = max(0.0, (tot - prev["tot"]) / dt)
+        qw = {"tok_per_s": rate, "busy": busy, "task": task,
+              "source": "qwen_slots_delta"}
+        _EMBED_TP_CACHE["last_qwen"] = {"task": task, "tot": tot, "t": now}
+    except Exception:
+        pass
+    out = {"bge": bge, "reranker": rr, "qwen": qw}
+    with _EMBED_TP_LOCK:
+        _EMBED_TP_CACHE.update(ts=now, data=out)
+    return out
 
 def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
     """On-demand: translate recent technical log lines into human-readable Vietnamese
@@ -3321,25 +3472,47 @@ def handle_ops_log_translate(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def _p5_ws_mb(pid: int):
-    """WorkingSet MB via tasklist CSV. Fail-closed → None. Never os.kill."""
+    """Working-set MB via Win32 API; request polling must never spawn conhost."""
     if pid <= 0 or os.name != "nt":
         return None
     try:
-        import subprocess
-        result = subprocess.run(
-            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for line in (result.stdout or "").splitlines():
-            if not line.startswith('"'):
-                continue
-            fields = [field.strip('"') for field in line.split('","')]
-            if len(fields) >= 5 and fields[1] == str(pid):
-                raw = fields[4].replace(",", "").replace(" K", "").replace("K", "").strip()
-                return round(float(raw) / 1024.0, 1)
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000 | 0x0400, False, int(pid))
+        if not handle:
+            return None
+        try:
+            counters = _PMC()
+            counters.cb = ctypes.sizeof(counters)
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return None
+            return round(float(counters.WorkingSetSize) / (1024.0 * 1024.0), 1)
+        finally:
+            kernel32.CloseHandle(handle)
     except Exception:
         return None
-    return None
 
 
 def _p5_wal_probe() -> dict[str, Any]:
@@ -3384,28 +3557,20 @@ def _p5_interactive_hold_active(led) -> bool:
 
 
 def _p5_hold_recently_released(led, grace_s: float = 180.0) -> bool:
-    """True when interactive hold just ended. WAL idle is expected then."""
+    """True within grace_s after the interactive hold cleared. WAL idle is expected then.
+
+    One gate reader: interactive_hold stamps `released_at` on the last release and
+    counts a lease lapse. The old body parsed `ts`, a key no gate writer produces,
+    so the grace never fired and P5 reported a false wal_idle stall.
+    """
     try:
-        from datetime import datetime as _dt, timezone as _tz
         from pathlib import Path as _P
-        gate = _P(led) / "interactive_gate.json"
-        if not gate.exists():
-            return False
-        data = json.loads(gate.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return False
-        if float(data.get("until") or 0) > time.time():
-            return False
-        ts = data.get("ts")
-        if not ts:
-            return False
-        created = _dt.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=_tz.utc)
-        age = time.time() - created.timestamp()
-        return 0.0 <= age < float(grace_s)
+        from clm_lib.interactive_hold import recently_released
+        return bool(recently_released(_P(led) / "interactive_gate.json", grace_s))
     except Exception:
         return False
+
+
 def _p5_pid_identity(pid: int) -> dict[str, Any]:
     """Observe-only image + create_time. Never os.kill. Tests inject cmdline."""
     out: dict[str, Any] = {}
@@ -3466,9 +3631,8 @@ def _p5_pid_bind_ok(identity: dict[str, Any], flag_meta: dict | None) -> bool | 
     """True=writer, False=mismatch, None=not enough evidence. Observe-only."""
     if not isinstance(identity, dict):
         return None
-    # Marker check only on a REAL cmdline (test inject / WMI). Image path of
-    # python.exe never contains clm_semantic_embed — treating it as cmdline
-    # labelled every live embed pid_bind=mismatch (H-01).
+    # Marker check only on a real cmdline. A Python image without cmdline is
+    # compatible but not sufficient proof; Windows Store uses python3.12.exe.
     cmd = str(identity.get("cmdline") or identity.get("command_line") or "")
     image = str(identity.get("image") or "")
     if cmd:
@@ -3476,10 +3640,13 @@ def _p5_pid_bind_ok(identity: dict[str, Any], flag_meta: dict | None) -> bool | 
         if not (any(m in low for m in _P5_WRITER_MARKERS) or "embed" in low):
             return False
     elif image:
-        low_img = image.lower()
-        if not low_img.endswith(("python.exe", "pythonw.exe", "py.exe")):
-            if not (any(m in low_img for m in _P5_WRITER_MARKERS) or "embed" in low_img):
-                return False
+        from pathlib import Path as _P5Path
+        image_name = _P5Path(image).name.lower()
+        python_image = image_name in ("py.exe", "python.exe", "pythonw.exe") or (
+            image_name.startswith(("python", "pythonw")) and image_name.endswith(".exe"))
+        if not python_image and not (
+                any(m in image_name for m in _P5_WRITER_MARKERS) or "embed" in image_name):
+            return False
     meta = flag_meta if isinstance(flag_meta, dict) else {}
     flag_gen = meta.get("generation")
     live_gen = identity.get("generation")
@@ -3693,55 +3860,51 @@ def _select_qnight_active(out: dict[str, Any]) -> str | None:
 
 
 def _qsleep_from_progress(raw: dict[str, Any] | None) -> dict[str, Any] | None:
-    """ops_progress view of QSleep. Dead / recycled PID must not look running.
-
-    Mirror _p5_from_embed_flag: probe fail => keep running (fail-closed live).
-    Does not rewrite qsleep_progress.json. PID-less running stays as-is.
-    Recycle-image (Chrome/Adobe) is positive foreign evidence only.
-    """
+    """Observe owner liveness even for persisted terminal snapshots; never write ledger."""
     if not isinstance(raw, dict):
         return raw
-    if not raw.get("running"):
-        return raw
-    pid = None
-    try:
-        if raw.get("pid") is not None:
-            pid = int(raw["pid"])
-    except (TypeError, ValueError):
-        pid = None
-    if pid is None or pid <= 0:
-        return raw
-    alive = True
-    try:
-        from clm_lib.runlock import _pid_alive as _rl_pid_alive
-        alive = bool(_rl_pid_alive(pid))
-    except Exception:
-        alive = True
-    if not alive:
-        out = dict(raw)
-        out["running"] = False
-        out["reason"] = "dead_pid"
+    out = dict(raw)
+    out["persisted_running"] = bool(raw.get("running"))
+    def stopped(reason):
+        out.update(running=False, reason=reason, owner_status="historical",
+                   stale_cleared=True, heartbeat_live=False)
+        out["last_step"] = raw.get("step")
+        out["last_updated_at"] = raw.get("updated_at")
         return out
-    ident: dict[str, Any] = {}
+    try:
+        pid = int(raw.get("pid") or 0)
+        if isinstance(raw.get("pid"), bool) or pid <= 0:
+            return stopped("owner_unverified")
+    except (TypeError, ValueError, OverflowError):
+        return stopped("owner_unverified")
+    try:
+        from clm_lib.runlock import _pid_alive
+        out["pid_alive"] = bool(_pid_alive(pid))
+    except Exception:
+        return stopped("probe_unknown")
+    if not out["pid_alive"]:
+        return stopped("dead_pid")
     try:
         ident = _p5_pid_identity(pid) or {}
     except Exception:
         ident = {}
     blob = str(ident.get("image") or ident.get("cmdline") or "").lower()
-    if blob:
-        foreign = (
-            "chrome.exe" in blob
-            or "msedge.exe" in blob
-            or "firefox.exe" in blob
-            or "cephtmlengine" in blob
-            or blob.endswith(("photoshop.exe", "illustrator.exe", "afterfx.exe", "acrobat.exe"))
-        )
-        if foreign:
-            out = dict(raw)
-            out["running"] = False
-            out["reason"] = "pid_recycle"
-            return out
-    return raw
+    foreign = any(name in blob for name in (
+        "chrome.exe", "msedge.exe", "firefox.exe", "cephtmlengine",
+        "photoshop.exe", "illustrator.exe", "afterfx.exe", "acrobat.exe"))
+    expected = raw.get("pid_create_time", raw.get("create_time"))
+    actual = ident.get("create_time")
+    recycled = (isinstance(expected, (int, float)) and isinstance(actual, (int, float))
+                and abs(actual - expected) > 2)
+    if foreign or recycled:
+        return stopped("pid_recycle")
+    age = _progress_age_seconds(raw.get("heartbeat_at") or raw.get("updated_at"))
+    out["heartbeat_age_s"] = age
+    if age is None or age > 300:
+        return stopped("stale_abandoned")
+    out["heartbeat_live"] = True
+    out["owner_status"] = "live" if out["persisted_running"] else "historical"
+    return out
 
 
 def _progress_age_seconds(stamp):
@@ -3891,6 +4054,43 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
         pass
     out["qgen"] = _qgen_heartbeat(led)
     out["distill"] = _distill_progress()
+    out["embed"] = _embed_throughput()
+    # Generic overlay covers ordinary jobs only. P5 owns stronger PID/stall logic.
+    from clm_lib.runlock import _pid_alive
+    for key in ("bm25", "metadata", "dedup", "rerank", "purge", "qnight"):
+        item = out.get(key)
+        if not isinstance(item, dict):
+            continue
+        item = dict(item)
+        out[key] = item
+        persisted = bool(item.get("running"))
+        pid = item.get("owner_pid") or item.get("pid")
+        worker = item.get("current_worker")
+        if not pid and isinstance(worker, dict):
+            pid = worker.get("pid")
+        stamp = item.get("heartbeat_at") or item.get("updated_at") or item.get("updated")
+        if isinstance(worker, dict):
+            stamp = worker.get("heartbeat_at") or stamp
+        # started is admission evidence only, never a recurring heartbeat.
+        if stamp is None and key not in ("embed", "p5"):
+            stamp = item.get("started")
+        age = _progress_age_seconds(stamp)
+        alive = None
+        try:
+            if not isinstance(pid, bool) and int(pid or 0) > 0:
+                alive = bool(_pid_alive(int(pid)))
+        except Exception:
+            pass
+        item["persisted_running"] = persisted
+        item["pid_alive"] = alive
+        item["heartbeat_live"] = age is not None and age <= 300
+        item["running"] = persisted and alive is True and item["heartbeat_live"]
+        if persisted and not item["running"]:
+            item.update(stale_cleared=True, owner_status="historical")
+            item["reason"] = "dead_pid" if alive is False else (
+                "stale_abandoned" if age is not None and age > 300 else "owner_unverified")
+            item.setdefault("stale_reason", item["reason"])
+    out["qnight_active"] = _select_qnight_active(out)
     return out
 
 def handle_ops_diagnose(body: dict[str, Any]) -> dict[str, Any]:
@@ -4130,40 +4330,11 @@ def handle_qjobs_finals_view(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "result": "qjobs_finals_view", "name": _os.path.basename(path), "lines": lines}
 
 
-def handle_zone_list(body: dict[str, Any]) -> dict[str, Any]:
+def handle_zone_list(body):
+    """Memory-only dashboard read; bounded publisher owns refresh."""
     _bind_api_globals()
-    from contextlib import closing
-    zones: list[dict[str, Any]] = []
-    try:
-        with closing(connect_readonly()) as conn:
-            rows = conn.execute(
-                "SELECT zone, COUNT(*) as total, "
-                "SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END) as alive "
-                "FROM raw_turns GROUP BY zone ORDER BY zone"
-            ).fetchall()
-            subzones_map: dict[str, list[str]] = {}
-            try:
-                sz_rows = conn.execute(
-                    "SELECT zone, subzone FROM zone_index "
-                    "WHERE COALESCE(subzone,'')!='' GROUP BY zone, subzone"
-                ).fetchall()
-                for z, sz in sz_rows:
-                    subzones_map.setdefault(str(z), []).append(str(sz))
-            except Exception:
-                pass
-            for zone_name, total, alive in rows:
-                zn = str(zone_name or "unknown")
-                zones.append({
-                    "name": zn,
-                    "raw_turns_alive": int(alive or 0),
-                    "raw_turns_total": int(total or 0),
-                    "description": "",
-                    "subzones": subzones_map.get(zn, []),
-                    "auto_update": False,
-                })
-    except Exception:
-        pass
-    return {"ok": True, "result": "zone_list", "zones": zones}
+    from clm_lib.dashboard_publisher import get_publisher
+    return get_publisher(HOME, DB_PATH).read("zone_list", body)
 
 
 def handle_ui_zones(body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -4171,15 +4342,33 @@ def handle_ui_zones(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def handle_ui_watched(body: dict[str, Any] | None = None) -> dict[str, Any]:
-    body = body or {}
     _bind_api_globals()
+    from contextlib import closing
     led = HOME / "qsleep" / "ledger"
-    watched_path = led / "watched_files.json"
     try:
-        data = json.loads(watched_path.read_text(encoding="utf-8"))
+        data = json.loads((led / "watched_files.json").read_text(encoding="utf-8"))
     except Exception:
         data = []
-    return {"ok": True, "result": "ui_watched", "files": data}
+    result = {"ok": True, "result": "ui_watched", "files": data}
+    try:
+        with closing(connect_readonly()) as conn:
+            rows = conn.execute(
+                "SELECT path, db_path, zone, subzone, recursive, "
+                "auto_delete_after_hours, added_at, last_scanned_at "
+                "FROM watched_folders ORDER BY path LIMIT 1001"
+            ).fetchall()
+        keys = ("path", "db_path", "zone", "subzone", "recursive",
+                "auto_delete_after_hours", "added_at", "last_scanned_at")
+        folders = [dict(zip(keys, row)) for row in rows[:1000]]
+        for folder in folders:
+            folder["recursive"] = bool(folder["recursive"])
+        result.update(folders=folders, folders_source="watched_folders",
+                      folders_truncated=len(rows) > 1000)
+    except Exception as exc:
+        # Missing/failed registry is unknown, never a fabricated empty list.
+        result.update(folders_error="watched_folders_unavailable",
+                      folders_error_type=type(exc).__name__)
+    return result
 
 
 def _deadline_worker_init():

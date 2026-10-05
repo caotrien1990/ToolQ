@@ -565,7 +565,7 @@ _W8_HOME_ASSIGNMENTS = [
     ("qsleep/bin/compact_failed_groups.py", "HOME"),
     ("bin/clm_distill_rag_coverage.py", "DEFAULT_DB"),
     ("bin/clm_gemma_audit.py", "HOME"),
-    ("bin/clm_gemma_cluster_candidate.py", "HOME"),
+    ("bin/clm_cluster_candidate.py", "HOME"),
     ("bin/clm_gemma_influence_score.py", "HOME"),
     ("bin/clm_gemma_quality_digest.py", "HOME"),
     ("bin/clm_gemma_score_import.py", "HOME"),

@@ -274,7 +274,11 @@ def test_apply_all_terminal_rejects_stale_targets_and_fails_retryable_errors(tmp
     assert retryable['ok'] is False
     assert retryable['failed'] == 2
     assert retryable['error_name'] == 'APPLY_ALL_FAILED'
-def test_model_sync_watchdog_converges_atomically_and_fails_loud(tmp_path):
+def test_model_sync_watchdog_converges_atomically_and_fails_loud(tmp_path, monkeypatch):
+    # Run as a script, the watchdog's own directory is sys.path[0], which is where
+    # `_qbackend_shim` lives. load_module adds no path, so the test used to pass only
+    # after another module had inserted qsleep/bin at import time (collection order).
+    monkeypatch.syspath_prepend(str(ROOT / "qsleep" / "bin"))
     mod = load_module('model_sync_watchdog_test', '../qsleep/bin/model_sync_watchdog.py')
     home = tmp_path / 'toolq'
     ledger = home / 'qsleep' / 'ledger'
@@ -562,7 +566,7 @@ def test_browse_filters_zone_and_deleted_rows_then_fails_loud(tmp_path: Path):
     mod.log_event = lambda event: None  # type: ignore[reportAttributeAccessIssue]
     mod.exception_event = lambda kind, exc, **fields: {"kind": kind, **fields}
 
-    result = mod.handle_browse({"zone": "Z1", "limit": 20})
+    result = mod.handle_browse({"zone": "Z1", "limit": 20, "scan": True})
     assert result["ok"] is True
     assert [row["id"] for row in result["recent_raw_turns"]] == [1]
     assert [row["id"] for row in result["recent_distilled"]] == [1]
@@ -571,9 +575,59 @@ def test_browse_filters_zone_and_deleted_rows_then_fails_loud(tmp_path: Path):
     conn.execute("DROP TABLE vector_chunks")
     conn.commit()
     conn.close()
-    failed = mod.handle_browse({"zone": "Z1"})
+    failed = mod.handle_browse({"zone": "Z1", "scan": True})
     assert failed["ok"] is False
     assert failed["error_name"] == "RuntimeError"
+
+
+def test_browse_default_serves_the_snapshot_and_shares_the_scan_slot(tmp_path: Path, monkeypatch):
+    # Dashboard polls read the publisher snapshot (Point 2); only JSON true scans. A
+    # browse scan takes the one request-scan slot the maintenance probe takes too,
+    # and answers degraded when its budget runs out.
+    mod = load_module("routes_read_browse_default_test", "clm_lib/routes_read.py")
+    import clm_lib.dashboard_publisher as pub
+
+    reads = []
+
+    class _Snapshot:
+        def read(self, kind, body):
+            reads.append(kind)
+            return {"status": "snapshot"}
+
+    def _no_db():
+        raise AssertionError("browse read opened the DB")
+
+    monkeypatch.setattr(pub, "get_publisher", lambda home, database: _Snapshot())
+    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
+    mod.HOME, mod.DB_PATH = tmp_path, tmp_path / "db"  # type: ignore[reportAttributeAccessIssue]
+    mod.connect_readonly = _no_db  # type: ignore[reportAttributeAccessIssue]
+    for body in ({}, None, {"scan": "true"}, {"scan": 1}, {"zone": "Z1", "limit": 20}):
+        assert mod.handle_browse(body) == {"status": "snapshot"}, body
+    assert reads == ["browse"] * 5
+    assert mod._REQUEST_SCAN.acquire(blocking=False)
+    try:
+        busy = mod.handle_browse({"scan": True})
+    finally:
+        mod._REQUEST_SCAN.release()
+    assert busy == {"ok": False, "result": "browse", "status": "degraded",
+                    "read_only": True, "reason": "request_scan_in_progress"}
+    db = tmp_path / "browse.db"
+    create_browse_db(db)
+    mod.connect_readonly = lambda: sqlite3.connect(db)  # type: ignore[reportAttributeAccessIssue]
+    mod._zone_index_available = lambda conn: False  # type: ignore[reportAttributeAccessIssue]
+    done = mod.handle_browse({"scan": True})
+    assert [row["id"] for row in done["recent_raw_turns"]] == [3, 1]
+    assert [row["id"] for row in done["recent_distilled"]] == [3, 1]
+    conn = sqlite3.connect(db)
+    conn.executemany("INSERT INTO raw_turns(id, zone) VALUES(?, 'Z1')", [(i,) for i in range(10, 5010)])
+    conn.commit()
+    conn.close()
+    mod._scan_budget = lambda body: 0.0  # type: ignore[reportAttributeAccessIssue]
+    assert mod.handle_browse({"scan": True}) == {
+        "ok": False, "result": "browse", "status": "degraded", "read_only": True,
+        "reason": "request_scan_budget_exhausted", "budget_s": 0.0}
+    assert mod._REQUEST_SCAN.acquire(blocking=False)
+    mod._REQUEST_SCAN.release()
 
 
 def test_maintenance_diagnostics_and_accepted_review_are_read_only(tmp_path: Path):
@@ -601,7 +655,7 @@ def test_maintenance_diagnostics_and_accepted_review_are_read_only(tmp_path: Pat
     mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
     mod.connect_readonly = lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)
 
-    result = mod.handle_maintenance_diagnostics({})
+    result = mod.handle_maintenance_diagnostics({"scan": True})
     assert result["status"] == "degraded"
     assert result["query_only"] is True
     assert result["coverage"]["distilled_to_rag"]["ratio"] == 1.0
@@ -640,7 +694,7 @@ def test_maintenance_diagnostics_counts_all_foreign_keys_and_deleted_parents(tmp
     mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
     mod.connect_readonly = lambda: sqlite3.connect("file:%s?mode=ro" % db.as_posix(), uri=True)
 
-    result = mod.handle_maintenance_diagnostics({"samples": 1})
+    result = mod.handle_maintenance_diagnostics({"scan": True, "samples": 1})
     assert result["status"] == "failed"
     assert result["foreign_key_violations"]["count"] == 3
     assert len(result["foreign_key_violations"]["sample"]) == 1
@@ -704,33 +758,38 @@ def test_filter_purge_removes_all_vector_namespaces(tmp_path: Path):
     conn.close()
 
 
-def test_zone_delete_refuses_non_purge_when_references_exist(tmp_path: Path):
+def test_zone_delete_refuses_non_purge_when_references_exist(tmp_path: Path, monkeypatch):
+    # Built from the real schema: #106 snapshots zones.description/subzones_json before the
+    # guard, so the hand-rolled tables failed with NameError/OperationalError and left
+    # ZoneInUse with no live gate (FIX_TOOLQ_1809).
+    monkeypatch.syspath_prepend(str(BIN))
+    from clm_lib.schema import ensure_schema
+
     mod = load_module("routes_write_zone_guard_test", "clm_lib/routes_write.py")
     db = tmp_path / "zone.db"
     conn = sqlite3.connect(db)
-    conn.executescript(
-        """
-        CREATE TABLE zones(name TEXT PRIMARY KEY);
-        CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, zone TEXT, deleted_at TEXT);
-        CREATE TABLE zone_index(
-            raw_turn_id INTEGER, zone TEXT, subzone TEXT, ingested_at TEXT
-        );
-        CREATE TABLE watched_folders(path TEXT, zone TEXT);
-        """
+    ensure_schema(conn)
+    conn.execute("INSERT INTO zones(name,created_at) VALUES('CUSTOM','now')")
+    conn.execute(
+        "INSERT INTO raw_turns(writer,session_id,project,source_path,source_line_start,"
+        "source_line_end,turn_index,user_prompt,assistant_response,prompt_sha256,"
+        "response_sha256,content_hash,created_at,zone) "
+        "VALUES('codex','s','p','f',1,2,1,'q','a','p','r','h','now','CUSTOM')"
     )
-    conn.execute("INSERT INTO zones VALUES('CUSTOM')")
-    conn.execute("INSERT INTO raw_turns VALUES(1,'CUSTOM',NULL)")
     conn.commit()
     conn.close()
-  # type: ignore[reportAttributeAccessIssue]
-    mod._bind_api_globals = lambda: None  # type: ignore[reportAttributeAccessIssue]
-    mod.clean_space = lambda value: str(value or "").strip()  # type: ignore[reportAttributeAccessIssue]
+    mod._bind_api_globals = lambda: None
+    mod.clean_space = lambda value: str(value or "").strip()
     mod.connect = lambda: sqlite3.connect(db)
+    # Same body as clm_librarian_api.ensure_filter_schema, including its pre-BEGIN commit.
+    mod.ensure_filter_schema = lambda connection: (ensure_schema(connection), connection.commit())
     result = mod.handle_zone_delete({"name": "CUSTOM", "purge_data": False})
-    assert result["ok"] is False
+    assert result["ok"] is False, result
     assert result["error_name"] == "ZoneInUse"
+    assert result["references"]["active_raw_turns"] == 1
     conn = sqlite3.connect(db)
-    assert conn.execute("SELECT COUNT(*) FROM zones").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM zones WHERE name='CUSTOM'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NULL").fetchone()[0] == 1
     conn.close()
 
 

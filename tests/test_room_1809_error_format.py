@@ -119,7 +119,7 @@ _B15_EXPECTED_CALLS = (
     ("bin/clm_folder_watcher.py", "main", 120, 2),
     ("bin/clm_folder_watcher.py", "main", 160, 1),
     ("bin/clm_folder_watcher.py", "run_maintenance_purges", 120, 1),
-    ("bin/clm_gemma_cluster_candidate.py", "run_candidate", 800, 1),
+    ("bin/clm_cluster_candidate.py", "run_candidate", 800, 1),
     ("bin/clm_guardrail_pipeline_e2e.py", "read_json", 120, 1),
     ("bin/clm_lib/ask_planner.py", "run_planned_retrieval", 240, 3),
     ("bin/clm_lib/input_pipeline.py", "run_job", 1200, 1),
