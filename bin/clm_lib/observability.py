@@ -21,6 +21,19 @@ def number(value: Any) -> float | int | None:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
+def stamp_age_seconds(stamp: Any, now: datetime | None = None) -> float | None:
+    """Seconds since a tz-aware ISO stamp. A naive stamp has no knowable zone, so no age."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return ((now or datetime.now(timezone.utc)) - parsed).total_seconds()
+
+
 def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
     """Only the scheduled snapshot is read; opening a UI tab never scans SQL."""
     result: dict[str, Any] = {"ok": True, "result": "observability", "read_only": True,
@@ -36,14 +49,7 @@ def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
         if not isinstance(data, dict) or not isinstance(data.get("db"), dict):
             raise ValueError("METRICS_ARTIFACT_SCHEMA")
         stamp = data.get("ts_utc")
-        age = None
-        if isinstance(stamp, str):
-            try:
-                parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if parsed.tzinfo is not None:
-                    age = ((now or datetime.now(timezone.utc)) - parsed).total_seconds()
-            except ValueError:
-                pass
+        age = stamp_age_seconds(stamp, now)
         result.update(generated_at=stamp, age_seconds=age, stale=age is None or age < 0 or age > 300,
                       run_id=data.get("run_id"), measurement_contract=data.get("measurement_contract"))
         result["counts"] = {name: number((data["db"].get(name) or {}).get("rowcount"))
