@@ -73,7 +73,7 @@ def extract_points_obj(content: str) -> dict | None:
     """Pull {"points":...} out of reasoning/CoT-heavy model output.
 
     deepseek-v4-pro often emits long Vietnamese chain-of-thought before/around
-    the JSON; greedy r'\{.*\}' either fails json.loads or grabs the wrong block.
+    the JSON; greedy r'\\{.*\\}' either fails json.loads or grabs the wrong block.
     Prefer the LAST object that has a top-level "points" key. Handle pretty-printed
     JSON where the key is `{\\n  "points"` (NOT compacted `{"points"`).
     """

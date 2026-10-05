@@ -1,17 +1,21 @@
 """AC14 endpoint harness for clm-librarian-api (Q). Stdlib unittest only.
-SAFE-READONLY endpoints -> minimal valid request; assert status+JSON+shape; record latency.
-MUTATING endpoints -> intentionally-invalid payload; assert structured rejection (4xx / ok:false), NO mutation.
-UNKNOWN state-toggle endpoints -> skipped to protect the live restarted Q process.
-Writes baseline JSON to RESULTS_OUT. Runnable: python clm_endpoint_harness_test.py
+
+Live requests require both ``--live`` and ``--target HOST:PORT``. Potentially
+mutating rejection probes additionally require ``--include-mutating``. Results
+use a unique output path and exclusive creation so an existing baseline is never
+overwritten.
 """
+from __future__ import annotations
+
+import argparse
 import http.client
 import json
+import tempfile
 import time
 import unittest
+import uuid
+from pathlib import Path
 
-BASE_HOST = "127.0.0.1"
-BASE_PORT = 8082
-RESULTS_OUT = r"C:\Users\ADMIN\AppData\Local\Temp\opencode\harness_results.json"
 TIMEOUT = 15.0
 
 # (method, path, body, expected_status, expected_top_key or None, expect_json)
@@ -73,8 +77,59 @@ UNKNOWN_SKIP = [
 ]
 
 
-def _request(method, path, body):
-    conn = http.client.HTTPConnection(BASE_HOST, BASE_PORT, timeout=TIMEOUT)
+def _parse_target(value: str) -> tuple[str, int]:
+    host, separator, raw_port = value.rpartition(":")
+    if (
+        not separator
+        or not host
+        or not raw_port.isdigit()
+        or ":" in host
+        or any(char.isspace() or char in "/?#@\\" for char in host)
+    ):
+        raise ValueError("target must be HOST:PORT")
+    port = int(raw_port)
+    if not 1 <= port <= 65535:
+        raise ValueError("target port must be between 1 and 65535")
+    return host, port
+
+
+def _parse_config(argv=None):
+    parser = argparse.ArgumentParser(description="Run the AC14 endpoint harness")
+    parser.add_argument("--live", action="store_true", help="allow HTTP requests to the explicit target")
+    parser.add_argument("--target", metavar="HOST:PORT", help="explicit HTTP target; required with --live")
+    parser.add_argument(
+        "--include-mutating",
+        action="store_true",
+        help="also run invalid-payload probes against potentially mutating endpoints",
+    )
+    parser.add_argument("--output", type=Path, help="new baseline file; existing files are refused")
+    args = parser.parse_args(argv)
+
+    if args.live != bool(args.target):
+        parser.error("--live and --target HOST:PORT must be provided together")
+    if args.include_mutating and not args.live:
+        parser.error("--include-mutating requires --live and --target HOST:PORT")
+    if args.output is not None and not args.live:
+        parser.error("--output requires --live and --target HOST:PORT")
+    if not args.live:
+        return None
+
+    try:
+        host, port = _parse_target(args.target)
+    except ValueError as error:
+        parser.error(str(error))
+    output = args.output or (
+        Path(tempfile.gettempdir()) / "toolq-harness" / f"harness_results_{uuid.uuid4().hex}.json"
+    )
+    if output.exists():
+        parser.error(f"refusing to overwrite existing output: {output}")
+    if output.parent.exists() and not output.parent.is_dir():
+        parser.error(f"output parent is not a directory: {output.parent}")
+    return {"host": host, "port": port, "include_mutating": args.include_mutating, "output": output}
+
+
+def _request(config, method, path, body):
+    conn = http.client.HTTPConnection(config["host"], config["port"], timeout=TIMEOUT)
     data = None
     headers = {"Accept": "application/json"}
     if body is not None:
@@ -86,12 +141,12 @@ def _request(method, path, body):
         resp = conn.getresponse()
         status = resp.status
         raw = resp.read()
-    except Exception as e:
+    except Exception as error:
         latency = (time.perf_counter() - t0) * 1000.0
+        return -1, b"", None, latency, str(error)
+    finally:
         conn.close()
-        return -1, b"", None, latency, str(e)
     latency = (time.perf_counter() - t0) * 1000.0
-    conn.close()
     parsed = None
     if raw:
         try:
@@ -105,85 +160,184 @@ def _ok_of(parsed):
     return parsed.get("ok") if isinstance(parsed, dict) else None
 
 
+def _write_baseline(handle, baseline: dict) -> None:
+    json.dump(baseline, handle, indent=2)
+    handle.write("\n")
+
+
 class QEndpointHarness(unittest.TestCase):
+    # Annotated: an unannotated `= None` makes pyright infer type None, so
+    # every subscript below and main()'s assignment are static errors.
+    run_config: dict | None = None
     results = []
 
     @classmethod
     def setUpClass(cls):
         cls.results = []
+        if cls.run_config is None:
+            raise unittest.SkipTest("live harness requires --live --target HOST:PORT")
 
     def test_safe_readonly(self):
-        for method, path, body, es, ek, isj in SAFE_READONLY:
+        for method, path, body, expected_status, expected_key, expect_json in SAFE_READONLY:
             with self.subTest(path=path):
-                status, raw, parsed, lat, err = _request(method, path, body)
+                status, raw, parsed, latency, error = _request(self.run_config, method, path, body)
                 ok = _ok_of(parsed)
-                status_ok = (status == es)
+                status_ok = status == expected_status
                 shape_ok = True
-                if isj:
-                    shape_ok = isinstance(parsed, dict) and (ek is None or ek in parsed)
-                passed = status_ok and shape_ok and err is None
-                self.results.append({
-                    "path": path, "method": method, "klass": "SAFE-READONLY",
-                    "status": status, "ok": ok, "latency_ms": round(lat, 2),
-                    "status_ok": status_ok, "shape_ok": shape_ok,
-                    "error": err, "passed": passed,
-                })
-                self.assertTrue(passed, "SAFE-READONLY %s %s status=%s(want %s) ok=%s shape_ok=%s err=%s" % (method, path, status, es, ok, shape_ok, err))
+                if expect_json:
+                    shape_ok = isinstance(parsed, dict) and (expected_key is None or expected_key in parsed)
+                passed = status_ok and shape_ok and error is None
+                self.results.append(
+                    {
+                        "path": path,
+                        "method": method,
+                        "klass": "SAFE-READONLY",
+                        "status": status,
+                        "ok": ok,
+                        "latency_ms": round(latency, 2),
+                        "status_ok": status_ok,
+                        "shape_ok": shape_ok,
+                        "error": error,
+                        "passed": passed,
+                    }
+                )
+                self.assertTrue(
+                    passed,
+                    "SAFE-READONLY %s %s status=%s(want %s) ok=%s shape_ok=%s err=%s"
+                    % (method, path, status, expected_status, ok, shape_ok, error),
+                )
 
     def test_mutating_reject(self):
+        config = self.run_config
+        # Narrowed, and a missing config skips for the same reason setUpClass
+        # does: without --live there is no target to probe.
+        if config is None or not config["include_mutating"]:
+            self.skipTest("mutating probes require --include-mutating")
         for method, path, body in MUTATING_PROBE:
             with self.subTest(path=path):
-                status, raw, parsed, lat, err = _request(method, path, body)
+                status, raw, parsed, latency, error = _request(self.run_config, method, path, body)
                 ok = _ok_of(parsed)
                 is_json = isinstance(parsed, dict)
                 rejected = (400 <= status < 500) or (status == 200 and ok is False)
-                passed = rejected and is_json and err is None
-                self.results.append({
-                    "path": path, "method": method, "klass": "MUTATING",
-                    "status": status, "ok": ok, "latency_ms": round(lat, 2),
-                    "rejected": rejected, "shape_ok": is_json,
-                    "error": err, "passed": passed,
-                })
-                self.assertTrue(passed, "MUTATING %s %s NOT rejected: status=%s ok=%s err=%s" % (method, path, status, ok, err))
+                passed = rejected and is_json and error is None
+                self.results.append(
+                    {
+                        "path": path,
+                        "method": method,
+                        "klass": "MUTATING",
+                        "status": status,
+                        "ok": ok,
+                        "latency_ms": round(latency, 2),
+                        "rejected": rejected,
+                        "shape_ok": is_json,
+                        "error": error,
+                        "passed": passed,
+                    }
+                )
+                self.assertTrue(
+                    passed,
+                    "MUTATING %s %s NOT rejected: status=%s ok=%s err=%s" % (method, path, status, ok, error),
+                )
 
     @classmethod
     def tearDownClass(cls):
+        config = cls.run_config
+        if config is None:
+            return
         probed = len(cls.results)
-        passed = sum(1 for r in cls.results if r["passed"])
+        passed = sum(1 for record in cls.results if record["passed"])
+        if not config["include_mutating"]:
+            for method, path, _body in MUTATING_PROBE:
+                cls.results.append(
+                    {
+                        "path": path,
+                        "method": method,
+                        "klass": "MUTATING",
+                        "status": None,
+                        "ok": None,
+                        "latency_ms": None,
+                        "skipped": True,
+                        "reason": "requires --include-mutating",
+                        "passed": None,
+                    }
+                )
         for method, path, reason in UNKNOWN_SKIP:
-            cls.results.append({
-                "path": path, "method": method, "klass": "UNKNOWN",
-                "status": None, "ok": None, "latency_ms": None,
-                "skipped": True, "reason": reason, "passed": None,
-            })
-        skipped = len(UNKNOWN_SKIP)
-        lats = sorted(r["latency_ms"] for r in cls.results if r["latency_ms"] is not None)
+            cls.results.append(
+                {
+                    "path": path,
+                    "method": method,
+                    "klass": "UNKNOWN",
+                    "status": None,
+                    "ok": None,
+                    "latency_ms": None,
+                    "skipped": True,
+                    "reason": reason,
+                    "passed": None,
+                }
+            )
+        skipped = sum(1 for record in cls.results if record.get("skipped"))
+        latencies = sorted(record["latency_ms"] for record in cls.results if record["latency_ms"] is not None)
 
-        def pct(p):
-            if not lats:
+        def percentile(percent):
+            if not latencies:
                 return 0.0
-            k = max(0, min(len(lats) - 1, int(round((p / 100.0) * (len(lats) - 1)))))
-            return lats[k]
+            index = max(0, min(len(latencies) - 1, int(round((percent / 100.0) * (len(latencies) - 1)))))
+            return latencies[index]
 
         baseline = {
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "q_process": "post-slices-1-3",
             "endpoints": cls.results,
             "totals": {"probed": probed, "passed": passed, "skipped": skipped},
-            "latency": {"p50_ms": round(pct(50), 2), "p95_ms": round(pct(95), 2)},
+            "latency": {"p50_ms": round(percentile(50), 2), "p95_ms": round(percentile(95), 2)},
         }
-        with open(RESULTS_OUT, "w", encoding="utf-8") as f:
-            json.dump(baseline, f, indent=2)
-        fails = [r for r in cls.results if r["passed"] is False]
+        _write_baseline(config["output_handle"], baseline)
+        failures = [record for record in cls.results if record["passed"] is False]
         print("\n==== HARNESS BASELINE ====")
-        print(json.dumps({"probed": probed, "passed": passed, "skipped": skipped,
-                          "p50_ms": baseline["latency"]["p50_ms"],
-                          "p95_ms": baseline["latency"]["p95_ms"],
-                          "failed": [{"path": r["path"], "method": r["method"], "status": r["status"],
-                                      "ok": r["ok"], "error": r.get("error")}
-                                     for r in fails]}, indent=2))
-        print("RESULTS_OUT=" + RESULTS_OUT)
+        print(
+            json.dumps(
+                {
+                    "probed": probed,
+                    "passed": passed,
+                    "skipped": skipped,
+                    "p50_ms": baseline["latency"]["p50_ms"],
+                    "p95_ms": baseline["latency"]["p95_ms"],
+                    "failed": [
+                        {
+                            "path": record["path"],
+                            "method": record["method"],
+                            "status": record["status"],
+                            "ok": record["ok"],
+                            "error": record.get("error"),
+                        }
+                        for record in failures
+                    ],
+                },
+                indent=2,
+            )
+        )
+        print("RESULTS_OUT=" + str(config["output"]))
+
+
+def main(argv=None) -> int:
+    config = _parse_config(argv)
+    previous_config = QEndpointHarness.run_config
+    output_handle = None
+    try:
+        if config is not None:
+            output = config["output"]
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output_handle = output.open("x", encoding="utf-8")
+            config = dict(config, output_handle=output_handle)
+        QEndpointHarness.run_config = config
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(QEndpointHarness)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if result.wasSuccessful() else 1
+    finally:
+        QEndpointHarness.run_config = previous_config
+        if output_handle is not None:
+            output_handle.close()
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    raise SystemExit(main())

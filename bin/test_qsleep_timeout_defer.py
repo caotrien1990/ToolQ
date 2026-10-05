@@ -43,6 +43,9 @@ def test_defer_roundtrip_and_expiry() -> None:
 
 
 def test_cleanup_kick_timeout_scope() -> None:
+    # A timed-out child does not own the lock or any lease it may have seen: the
+    # old prefix glob removed raw-10 while handling raw-1. Cleanup must defer to
+    # owner-checked admission and leave every ownership file and progress alone.
     with tempfile.TemporaryDirectory(prefix="toolq_qsleep_cleanup_") as td:
         qroot = Path(td)
         ledger = qroot / "ledger"
@@ -50,18 +53,17 @@ def test_cleanup_kick_timeout_scope() -> None:
         leases.mkdir(parents=True)
         (ledger / "qsleep.lock").write_text("locked", encoding="utf-8")
         target = leases / "raw-30-31-abc.lease"
-        other = leases / "raw-99-100-def.lease"
+        prefix_twin = leases / "raw-30-310-def.lease"
         target.write_text("{}", encoding="utf-8")
-        other.write_text("{}", encoding="utf-8")
+        prefix_twin.write_text("{}", encoding="utf-8")
 
-        runner._cleanup_kick_timeout(qroot, [30, 31], "kick_timeout")
+        out = runner._cleanup_kick_timeout(qroot, [30, 31], "kick_timeout")
 
-        assert not (ledger / "qsleep.lock").exists()
-        assert not target.exists()
-        assert other.exists()
-        progress = json.loads((ledger / "qsleep_progress.json").read_text(encoding="utf-8"))
-        assert progress["running"] is False
-        assert progress["step"] == "kick_timeout"
+        assert out["cleanup_deferred"] is True, out
+        assert out["raw_ids"] == [30, 31], out
+        assert (ledger / "qsleep.lock").read_text(encoding="utf-8") == "locked"
+        assert target.exists() and prefix_twin.exists()
+        assert not (ledger / "qsleep_progress.json").exists()
 
 
 def test_watchdog_nonzero_exit_is_failure() -> None:
