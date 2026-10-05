@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,24 +35,53 @@ def connect(path: Path) -> sqlite3.Connection:
     return con
 
 
-def init_db(con: sqlite3.Connection) -> None:
-    con.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS query_feedback (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            distilled_point_id INTEGER NOT NULL,
-            feedback_type TEXT NOT NULL,
-            rating INTEGER,
-            agent_session_id TEXT NOT NULL,
-            query TEXT,
-            note TEXT,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(distilled_point_id) REFERENCES distilled_points(id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_query_feedback_point ON query_feedback(distilled_point_id);
-        CREATE INDEX IF NOT EXISTS idx_query_feedback_type_time ON query_feedback(feedback_type, created_at);
-        """
+FEEDBACK_SCHEMA_SQL = (
+    """
+    CREATE TABLE IF NOT EXISTS query_feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        distilled_point_id INTEGER NOT NULL,
+        feedback_type TEXT NOT NULL,
+        rating INTEGER,
+        agent_session_id TEXT NOT NULL,
+        query TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY(distilled_point_id) REFERENCES distilled_points(id)
     )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_query_feedback_point ON query_feedback(distilled_point_id)",
+    "CREATE INDEX IF NOT EXISTS idx_query_feedback_type_time ON query_feedback(feedback_type, created_at)",
+)
+
+
+def init_db(con: sqlite3.Connection) -> None:
+    # One execute() per statement: executescript() COMMITs whatever the caller
+    # has pending, which published half of a feedback unit (FIX_TOOLQ_1809 F4).
+    for statement in FEEDBACK_SCHEMA_SQL:
+        con.execute(statement)
+
+
+def _ensure_vector_schema(con: sqlite3.Connection) -> None:
+    # V.init_db() is ensure_schema() + commit(), so it may only run outside a transaction.
+    if V.table_exists(con, V.QWEN_VECTOR_TABLE):
+        return
+    if con.in_transaction:
+        raise RuntimeError("initialize vector schema before recording feedback inside a transaction")
+    V.init_db(con)
+
+
+@contextmanager
+def _feedback_savepoint(con: sqlite3.Connection) -> Iterator[None]:
+    # Releasing the outermost savepoint commits; nested in a caller's
+    # transaction it commits nothing, and a failure rolls back only this unit.
+    con.execute("SAVEPOINT qwen_feedback")
+    try:
+        yield
+    except BaseException:
+        con.execute("ROLLBACK TO SAVEPOINT qwen_feedback")
+        con.execute("RELEASE SAVEPOINT qwen_feedback")
+        raise
+    con.execute("RELEASE SAVEPOINT qwen_feedback")
 
 
 def zone_for_point(con: sqlite3.Connection, point_id: int) -> str:
@@ -98,10 +129,13 @@ def reindex_after_feedback(
     """Re-index vector_chunks_v2 after feedback state transitions.
 
     quarantined_ids: DELETE vector rows so they disappear from retrieval.
-    promoted_ids:    INSERT vector rows so the next CA query can find them.
+    promoted_ids:    INSERT vector rows so the next CA query can find them --
+                     only chunks index_target() would index, so a full reindex
+                     never has to undo a vector that feedback published.
     Idempotent: uses INSERT OR IGNORE and skips already-indexed chunk_ids.
+    Writes inside the caller's transaction and never commits it.
     """
-    V.init_db(con)
+    _ensure_vector_schema(con)
     result: dict[str, Any] = {"promoted_reindexed": 0, "quarantined_removed": 0}
 
     if quarantined_ids:
@@ -114,6 +148,7 @@ def reindex_after_feedback(
 
     if promoted_ids:
         placeholders = ",".join("?" for _ in promoted_ids)
+        _target_table, _target_model, eligibility_clause = V.index_target(con)
         rows = con.execute(
             f"""
             SELECT r.id AS chunk_id, r.point_id, r.raw_turn_id, r.chunk_text,
@@ -124,7 +159,7 @@ def reindex_after_feedback(
             JOIN distilled_points p ON p.id = r.point_id
             JOIN raw_turns rt ON rt.id = r.raw_turn_id
             LEFT JOIN vector_chunks_v2 v ON v.chunk_id = r.id AND v.model = ?
-            WHERE r.point_id IN ({placeholders}) AND v.id IS NULL
+            WHERE r.point_id IN ({placeholders}) AND v.id IS NULL AND {eligibility_clause}
             ORDER BY r.id ASC
             """,
             [V.MODEL_V2, *promoted_ids],
@@ -150,7 +185,6 @@ def reindex_after_feedback(
             indexed += 1
         result["promoted_reindexed"] = indexed
 
-    con.commit()
     return result
 
 
@@ -164,7 +198,13 @@ def record_feedback(
     note: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
+    """Record one feedback row and its state transition + re-index as ONE unit.
+
+    A failure anywhere (transition, embed, vector write) leaves nothing of the
+    unit behind, and a caller's open transaction is never committed by it.
+    """
     init_db(con)
+    _ensure_vector_schema(con)
     if not agent_session_id:
         raise ValueError("agent_session_id_required")
     ts = now or utc_now()
@@ -179,15 +219,15 @@ def record_feedback(
         feedback_type = f"rating_{rating}"
     if feedback_type not in NEGATIVE_TYPES and feedback_type not in POSITIVE_TYPES and not feedback_type.startswith("rating_"):
         raise ValueError(f"unsupported_feedback_type:{feedback_type}")
-    con.execute(
-        """
-        INSERT INTO query_feedback(distilled_point_id, feedback_type, rating, agent_session_id, query, note, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        (point_id, feedback_type, rating, agent_session_id, query, note, ts),
-    )
-    effect = apply_feedback_effects(con, point_id, now=ts)
-    con.commit()
+    with _feedback_savepoint(con):
+        con.execute(
+            """
+            INSERT INTO query_feedback(distilled_point_id, feedback_type, rating, agent_session_id, query, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (point_id, feedback_type, rating, agent_session_id, query, note, ts),
+        )
+        effect = apply_feedback_effects(con, point_id, now=ts)
     return {"ok": True, "point_id": point_id, "feedback_type": feedback_type, "effect": effect}
 
 
@@ -250,18 +290,21 @@ def apply_human_override(con: sqlite3.Connection, point_id: int, allow_zone1_deb
     zone = zone_for_point(con, point_id)
     if zone == "Z1" and not allow_zone1_debug:
         raise PermissionError("human_override_blocked_for_zone1")
-    con.execute(
-        """
-        UPDATE distilled_points
-        SET qwen_verify_status='semantic_verified',
-            vector_eligible=1,
-            verify_source='human_override',
-            qwen_scored_at=?
-        WHERE id=?
-        """,
-        (utc_now(), point_id),
-    )
-    con.commit()
+    _ensure_vector_schema(con)
+    with _feedback_savepoint(con):
+        con.execute(
+            """
+            UPDATE distilled_points
+            SET qwen_verify_status='semantic_verified',
+                vector_eligible=1,
+                verify_source='human_override',
+                qwen_scored_at=?
+            WHERE id=?
+            """,
+            (utc_now(), point_id),
+        )
+        # An override is a promote: the next CA query must see it, as for agent feedback.
+        reindex_after_feedback(con, promoted_ids=[point_id])
     return {"ok": True, "point_id": point_id, "zone": zone, "verify_source": "human_override"}
 
 
