@@ -13,14 +13,16 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# Path bootstrap: [Q:P] layout controller/ + ../ledger/ -> them ledger vao sys.path
+# Path bootstrap: [Q:P] layout controller/ + ../ledger/ -> them ledger vao sys.path;
+# qsleep/ itself carries state_io, the one durable writer for ledger state.
 import sys as _sys
 _BD = Path(__file__).parent.resolve()
-for _d in (_BD, _BD.parent / "ledger", _BD.parent / "schema"):
+for _d in (_BD, _BD.parent, _BD.parent / "ledger", _BD.parent / "schema"):
     if str(_d) not in _sys.path:
         _sys.path.insert(0, str(_d))
 
 from lease_manager import LeaseManager
+from state_io import atomic_write_json
 
 
 # ── helpers ────────────────────────────────────────────────────────────
@@ -56,6 +58,8 @@ def _image_name(pid: int) -> str:
     try:
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                              capture_output=True, text=True, timeout=10)
+        if out.returncode != 0:
+            return ""
         for row in (out.stdout or "").splitlines():
             if row.startswith('"'):
                 return row.split('","')[0].strip('"').lower()
@@ -70,9 +74,11 @@ def _pid_alive(pid: int) -> bool:
     try:
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                              capture_output=True, text=True, timeout=10)
+        if out.returncode != 0 or not (out.stdout or "").strip():
+            return True  # Inspection failure is not evidence of process exit.
         return f'"{pid}"' in (out.stdout or "")
     except Exception:
-        return False
+        return True  # Same conservative unknown policy as the runlock guard.
 
 
 def teardown_model_server(ledger_dir: str) -> bool:
@@ -104,8 +110,9 @@ def teardown_model_server(ledger_dir: str) -> bool:
             pid = found
     if pid is None:
         return False  # nothing llama-ish on :8088
-    if _image_name(pid) and "llama-server" not in _image_name(pid):
-        return False  # cloud gateway owns :8088 - hands off
+    image = _image_name(pid)
+    if image not in {"llama-server", "llama-server.exe"}:
+        return False  # Unknown/foreign image never authorizes termination.
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                        capture_output=True, text=True, timeout=10)
@@ -158,7 +165,6 @@ def closeout_all(ledger_dir: str) -> None:
 
     # Preserve model provenance across teardown so shutdown remains auditable.
     state_path = ledger_root / "qsleep_state.json"
-    state_path.parent.mkdir(parents=True, exist_ok=True)
     previous = {}
     try:
         previous = json.loads(state_path.read_text(encoding="utf-8"))
@@ -173,10 +179,9 @@ def closeout_all(ledger_dir: str) -> None:
     for key in ("model_provenance", "model_routing"):
         if isinstance(previous.get(key), dict):
             shutdown_state[key] = previous[key]
-    state_path.write_text(
-        json.dumps(shutdown_state, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    # kick_safety.should_skip reads this file through read_json, which answers
+    # None for a torn file, so a crash mid-write here would open its gate (#114).
+    atomic_write_json(state_path, shutdown_state)
 
     # Clean lock
     lock_path = ledger_root / "qsleep.lock"
@@ -368,6 +373,32 @@ _QNIGHT_RUNNING_FLAGS = (
 )
 
 
+def _ensure_qnight_pause(ledger_dir: str) -> None:
+    """Publish a complete pause file without replacing an existing user pause."""
+    import tempfile
+
+    path = Path(ledger_dir).resolve() / "qnight_pause.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+            prefix=".qnight_pause.", suffix=".tmp", delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump({"paused_at": time.time(), "source": "qwake_cli"}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temp_path, path)
+        except FileExistsError:
+            if not path.is_file():
+                raise OSError("QNight pause path is not a file")
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
 _OWNER_IDENTITY = None
 
 
@@ -481,15 +512,13 @@ def _wait_for_quiescence(
 
 
 def qwake(ledger_dir: str, kill_model: bool = True) -> bool:
-    """Full QSleep shutdown sequence. Returns True when the model was confirmed
-    stopped (meaningful only when *kill_model* is True).
+    """Pause and drain QNight/QSleep writers before lease and model teardown.
 
-    ``closeout_all()`` always runs.  ``teardown_model_server()`` runs
-    only when *kill_model* is ``True`` (default).  Pass
-    ``kill_model=False`` when HermC should retain the model.
+    Raises when the pause cannot be published or a writer remains active.
     """
+    _ensure_qnight_pause(ledger_dir)
+    _wait_for_quiescence(ledger_dir)
     closeout_all(ledger_dir)
-    # GC run dir dang do (runs/ la sibling cua ledger/)
     runs_dir = str(Path(ledger_dir).resolve().parent / "runs")
     gc_orphan_runs(runs_dir)
     if kill_model:
@@ -498,23 +527,26 @@ def qwake(ledger_dir: str, kill_model: bool = True) -> bool:
 
 
 def main() -> None:
-    """CLI entrypoint cho QWake.bat.
-
-    Usage: python qwake.py [ledger_dir] [--keep-model]
-      ledger_dir   default = <controller>/../ledger
-      --keep-model giu llama-server (chi closeout lease + shutdown state)
-    """
+    """CLI entrypoint for QWake.bat; report a failed fence with nonzero exit."""
     import sys
     default_ledger = str(Path(__file__).parent.resolve().parent / "ledger")
     raw = sys.argv[1:]
     keep = "--keep-model" in raw
     positional = [a for a in raw if not a.startswith("--")]
     ledger_dir = positional[0] if positional else default_ledger
-    killed = qwake(ledger_dir, kill_model=not keep)
+    try:
+        killed = qwake(ledger_dir, kill_model=not keep)
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        print(json.dumps({
+            "ok": False, "qwake": "blocked", "ledger_dir": ledger_dir,
+            "error_name": "QWAKE_QUIESCENCE_FAILED", "error": str(exc),
+            "teardown_complete": False,
+        }, ensure_ascii=False))
+        raise SystemExit(75) from exc
     print(json.dumps({
         "ok": True, "qwake": "done",
         "ledger_dir": ledger_dir, "model_killed": killed,
-        "kill_requested": not keep,
+        "kill_requested": not keep, "teardown_complete": True,
     }, ensure_ascii=False))
 
 
