@@ -357,6 +357,11 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
     # truong hop phase treo trong C-code (llama call) va khong kiem cap duoc.
     _env = dict(os.environ)
     _env["QNIGHT_PHASE_MAX_SEC"] = str(max(60, int(hard_cap_sec) - _CAP_GRACE_SEC))
+    # Fix-MQ 2026-09-23: truyen luon MOC ma hard_deadline ben duoi dem tu do.
+    # Khong co moc nay, phase dem cap tu luc vao vong lap (Fix-AAB) con
+    # watchdog dem tu spawn: phan truoc vong lap dai hon _CAP_GRACE_SEC (p1
+    # build_clusters 54-74 phut) la SIGKILL chac chan, final/cleanup mat het.
+    _env["QNIGHT_PHASE_SPAWNED_AT"] = repr(time.time())
     try:
         proc, out_tail, err_tail, threads = _spawn_bounded(run_cmd, env=_env)
     except OSError as exc:
@@ -603,7 +608,18 @@ def _classify_reason(reason):
     return "invalid"
 
 
-def _prior_attempts(path, raw_ids, reason):
+_RETRY_KINDS = ("recoverable", "invalid")
+
+
+def _retry_kind(reason, kind=None):
+    """The ONE answer to 'retry or charge toward quarantine?'.
+    A producer that knows the fault type (kick_qsleep.retry_kind, a stored
+    ledger kind) wins; the reason text is only guessed when it said nothing.
+    Guessing first quarantined raw groups for a dead wire (FIX_TOOLQ_1809 #44)."""
+    return kind if kind in _RETRY_KINDS else _classify_reason(reason)
+
+
+def _prior_attempts(path, raw_ids, reason, kind=None):
     """Dem so lan nhom raw_ids nay da fail voi CUNG loai reason (xuyen run).
     Dung de cap nhat attempt_count/last_failed_at thay vi append ban ghi moi moi 24h.
 
@@ -616,7 +632,7 @@ def _prior_attempts(path, raw_ids, reason):
     max(attempt_count) cua cac record match thay vi chi dem so line, vi 1
     record co the da gom nhieu attempts tu cac run truoc."""
     want = frozenset(int(x) for x in raw_ids)
-    kind = _classify_reason(reason)
+    kind = _retry_kind(reason, kind)
     count = 0
     first_failed = None
     try:
@@ -635,8 +651,9 @@ def _prior_attempts(path, raw_ids, reason):
                 continue
             if ids != want:
                 continue
-            # Compare by normalized kind, not by the full dynamic reason text.
-            if _classify_reason(d.get("reason")) != kind:
+            # Compare by normalized kind, not by the full dynamic reason text;
+            # a record that stored its kind keeps that verdict (#44).
+            if _retry_kind(d.get("reason"), d.get("kind")) != kind:
                 continue
             # DEFECT 2: respect the stored attempt_count; legacy records
             # missing the field default to 1 attempt.
@@ -657,16 +674,18 @@ def _prior_attempts(path, raw_ids, reason):
     return count, first_failed
 
 
-def _defer_group(path, raw_ids, reason, cooldown_sec=86400):
+def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None):
     """WS2 2026-08-06: bounded retry / quarantine.
     - recoverable: append nhu cu, cooldown 86400, khong cap so lan.
     - invalid (json_corrupt v.v.): dem attempt xuyen run; sau MAX_INVALID_ATTEMPTS
       -> quarantine (next_retry_at = +inf tuong duong: dung next_retry_at rat xa +
       co quarantined=1 de resident/runner khong bao gio chon lai), khong append vo han.
-    Entry cu thieu attempt_count mac dinh attempt=1."""
+    Entry cu thieu attempt_count mac dinh attempt=1.
+    ``kind`` is the producer's type-based verdict; the reason text only decides
+    when the producer gave none (FIX_TOOLQ_1809 #44)."""
     try:
-        kind = _classify_reason(reason)
-        prior, first_failed = _prior_attempts(path, raw_ids, reason)
+        kind = _retry_kind(reason, kind)
+        prior, first_failed = _prior_attempts(path, raw_ids, reason, kind=kind)
         attempt = prior + 1
         now = time.time()
         rec = {
@@ -744,7 +763,6 @@ class _RunnerHeartbeat:
             self.thread.join(timeout=5)
             if self.thread.is_alive():
                 print("qnight_heartbeat_stop_timeout", file=sys.stderr, flush=True)
-            print("qnight_heartbeat_stop_timeout", file=sys.stderr, flush=True)
 
 
 def _state(d):
@@ -810,10 +828,24 @@ def _write_state(d):
         merged["running"] = True
     else:
         _cw = merged.get("current_worker") if isinstance(merged.get("current_worker"), dict) else {}
+        # last_result must describe THIS pass. _carry_results() tags every phase result
+        # inherited from an earlier pass, so split on that tag instead of republishing
+        # the whole accumulator -- otherwise a phase that did not run here is reported
+        # as this pass's outcome (measured: a 2026-09-21 p2_dedup failure reappeared in
+        # every later pass report). carried_phases keeps the inherited names visible so
+        # the split is auditable rather than a silent drop.
+        _all_results = merged.get("results")
+        if isinstance(_all_results, dict):
+            _ran_results = {key: value for key, value in _all_results.items()
+                            if not (isinstance(value, dict) and value.get("carried_from_pass"))}
+            _carried_names = sorted(key for key in _all_results if key not in _ran_results)
+        else:
+            _ran_results, _carried_names = _all_results, []
         merged["last_result"] = {
             "run_id": _RUN_ID,
             "phase": phase,
-            "results": merged.get("results"),
+            "results": _ran_results,
+            "carried_phases": _carried_names,
             "finished_at": merged.get("finished_at") or merged.get("updated_at"),
             "status": status,
             "pid": (_cw or {}).get("pid") or merged.get("pid"),
@@ -822,6 +854,39 @@ def _write_state(d):
         merged["running"] = False
     atomic_write_json(STATE, merged)
 
+
+def _carry_results(previous):
+    """Copy prior-pass phase results forward, TAGGED with the pass that produced them.
+
+    A resume reuses the prior run_id on purpose, so run_id can never separate "this
+    phase ran in this pass" from "this phase ran two passes ago and was inherited".
+    Measured 2026-09-23: p2_dedup last executed 2026-09-21 21:47:50, yet its result
+    block was republished in the report of every pass after it, so a two-day-old
+    cluster failure read as a fresh per-pass failure and sent the diagnosis to the
+    wrong phase. The marker therefore has to live on each ENTRY, not on the run.
+
+    A phase that really runs this pass overwrites its entry through _state(), which
+    drops the tag -- so the absence of carried_from_pass is the honest "ran here"
+    signal, and setdefault keeps the FIRST (true) pass when an entry is carried more
+    than once.
+    """
+    prior = previous.get("results") or {}
+    if not isinstance(prior, dict):
+        return {}
+    stamp = (previous.get("updated_at") or previous.get("updated")
+             or previous.get("started_at") or previous.get("started"))
+    carried = {}
+    for phase, value in prior.items():
+        if isinstance(value, dict):
+            entry = dict(value)
+            entry.setdefault("carried_from_pass", stamp or "unknown")
+            carried[phase] = entry
+        else:
+            # Legacy non-dict result: tagging it would change its type, so keep it
+            # verbatim. carried_phases in last_result cannot name it -- that gap is
+            # deliberate and visible, not silent.
+            carried[phase] = value
+    return carried
 
 def _parse_json(txt):
     try:
@@ -1793,6 +1858,19 @@ def run_qsleep_loop(max_clusters):
         group_size = int(os.environ.get("QSLEEP_RAW_GROUP_SIZE", "15"))
     except Exception:
         group_size = 15
+    # A pass can die between publish and its closing ingest (the resident's 6h
+    # kill, a crash, a pause). Selection reads live points, so land that work
+    # FIRST; otherwise the next pass re-distills the same raws into a canonical
+    # collision (FIX_TOOLQ_1809: 15 Qwen runs wasted, then charged invalid).
+    paused = False
+    drain_error = None
+    preflight = {}
+    if qpause_requested():
+        paused = True  # DS-08: pause must not POST mutate endpoints.
+    else:
+        pre_ingest, pre_apply, paused, drain_error = _drain_published_queues(qroot)
+        preflight = {"review_ingest": pre_ingest, "redistill_apply": pre_apply,
+                     "error": drain_error}
     selection = _select_qsleep_groups(
         db,
         processed_raw=processed_raw,
@@ -1800,7 +1878,8 @@ def run_qsleep_loop(max_clusters):
         max_groups=max_clusters,
         group_size=group_size,
     )
-    groups = selection["groups"]
+    # Queues the librarian cannot take yet must not grow by another pass.
+    groups = [] if (paused or drain_error) else selection["groups"]
     env, distill_backend, distill_model = _resolve_distill_env()
     env["QSLEEP_FORCE"] = "1"
     try:
@@ -1820,9 +1899,10 @@ def run_qsleep_loop(max_clusters):
     detail = []
     processed = []
     skipped = 0
-    errors = 0
+    errors = 1 if drain_error else 0
     tried = 0
-    paused = False
+    published_incomplete = 0
+    not_attempted = None
     for group in groups:
         g = group["raw_ids"]
         if len(processed) >= max_clusters or tried >= max_clusters:
@@ -1847,6 +1927,9 @@ def run_qsleep_loop(max_clusters):
             code, stdout, stderr = None, "", ""
         rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown",
                "cluster_id": res.get("cluster_id")}
+        # kick names the retry class from the fault TYPE; the reason text is
+        # only the fallback for outcomes that carry none (#44).
+        retry_kind = res.get("retry_kind")
         if res.get("ok") and int(res.get("approved") or 0) > 0:
             processed.append(res.get("cluster_id"))
             rec["result"] = "ok"
@@ -1855,27 +1938,47 @@ def run_qsleep_loop(max_clusters):
             rec["result"] = "skipped"
             rec["reason"] = "no_approved_candidates"
             _defer_group(failed_path, g, rec["reason"])
+        elif res.get("published"):
+            # The queue exists and review_ingest completes it from the DB, so
+            # charging the group would retry or quarantine landed work.
+            processed.append(res.get("cluster_id"))
+            published_incomplete += 1
+            rec["result"] = "published_incomplete"
+            rec["error"] = res.get("error")
+        elif res.get("attempted") is False:
+            # Gate/lock refused before any raw was read; every later group
+            # meets the same machine and none of them is at fault.
+            skipped += 1
+            not_attempted = res.get("skipped") or "not_attempted"
+            rec["result"] = "not_attempted"
+            rec["reason"] = not_attempted
         elif res.get("error"):
             errors += 1
             rec["result"] = "error"
             rec["error"] = res.get("error")
-            _defer_group(failed_path, g, res.get("error"))
+            _defer_group(failed_path, g, res.get("error"), kind=retry_kind)
         else:
             skipped += 1
             rec["result"] = "skipped"
             rec["reason"] = res.get("skipped") or res.get("bail") or res.get("rejected") or res.get("raw")
-            _defer_group(failed_path, g, rec["reason"])
+            _defer_group(failed_path, g, rec["reason"], kind=retry_kind)
         if code is not None:
             rec["exit_code"] = code
             rec["stdout_tail"] = (stdout or "")[-240:]
             rec["stderr_tail"] = (stderr or "")[-240:]
         detail.append(rec)
+        if rec["result"] == "not_attempted":
+            break
     review_ingest = {}
     redistill_apply = {}
     if paused:
         # DS-08: pause must not POST mutate endpoints.
         review_ingest = {"ok": True, "skipped": "paused"}
         redistill_apply = {"ok": True, "skipped": "paused"}
+    elif preflight and not tried:
+        # Nothing was published since the preflight drain (or that drain failed).
+        review_ingest = preflight["review_ingest"]
+        redistill_apply = preflight["redistill_apply"]
     else:
         review_ingest, redistill_apply, paused, drain_fault = _drain_published_queues(qroot)
         if drain_fault:
@@ -1899,17 +2002,29 @@ def run_qsleep_loop(max_clusters):
               "remaining": remaining, "drained": drained, "incomplete": not drained,
               "paused": paused, "unprocessed_groups_total": pending_total,
               "deferred_raw_total": deferred_count,
+              "published_incomplete": published_incomplete,
+              "not_attempted": not_attempted,
               "backend": distill_backend, "model": distill_model,
+              "preflight": preflight,
               "review_ingest": review_ingest, "redistill_apply": redistill_apply,
               "model_provenance": model_provenance, "detail": detail,
               "scheduler": {k: selection[k] for k in (
                   "eligible_raw_total", "eligible_by_zone", "selected_by_zone",
                   "zone_quota_default", "zone_quotas", "group_size")}}
-    if errors:
+    if drain_error:
+        # No group ran on top of published queues the librarian could not take.
+        result["ok"] = False
+        result["error"] = "qsleep_drain_failed"
+    elif errors:
         result["ok"] = False
     elif tried and not processed and skipped == tried:
         result["ok"] = False
-        result["error"] = "qsleep_all_groups_failed"
+        result["error"] = ("qsleep_not_attempted" if not_attempted
+                           else "qsleep_all_groups_failed")
+    elif published_incomplete:
+        # The data landed; the run still leaked a lease/receipt/heartbeat fault.
+        result["ok"] = False
+        result["error"] = "qsleep_published_incomplete"
     else:
         result["ok"] = True
     return result
@@ -2069,7 +2184,7 @@ def main():
     resumable = bool(prior_run) and previous.get("status") in ("running", "paused", "failed", "partial")
     _RUN_ID = prior_run if resumable else new_run_id("qnight")
     done = [str(item) for item in previous.get("done", [])] if resumable else []
-    results = dict(previous.get("results") or {}) if resumable else {}
+    results = _carry_results(previous) if resumable else {}
     failed_phases: list[str] = []
     deferred_phases: list[dict] = []
     # Fix-AAC 2026-08-23: phase con backlog (permanent slice) khong con lam dung
@@ -2213,9 +2328,20 @@ def main():
             print(json.dumps({"ok": True, "paused": True, "done": done,
                               "stopped_before": name}, ensure_ascii=False))
             return
-        if phase_result.get("deferred") and phase_result.get("error_name") == "WRITER_BUSY":
+        # Any structured writer/phase DEFERRAL keeps the phase pending: it must not
+        # land in `done`, must not trigger apply_all, and the pass must exit 75
+        # (incomplete). WRITER_BUSY is the folder_watcher/lease contention case;
+        # DISK_PRESSURE_DEFERRED / BOOT_WRITER_STAGGER_DEFERRED come from the HDD
+        # admission guard (bin/clm_lib/disk_pressure.py). A writer emits ok:True on a
+        # disk defer so its process succeeds, but a deferred phase did no work, so the
+        # nightly runner must classify it as deferred here, not as a completed phase.
+        _defer_reason = str(phase_result.get("reason") or "")
+        _is_admission_defer = (phase_result.get("error_name") == "WRITER_BUSY"
+                               or _defer_reason.startswith("DISK_PRESSURE")
+                               or _defer_reason.startswith("BOOT_WRITER_STAGGER"))
+        if phase_result.get("deferred") and _is_admission_defer:
             deferred_phases.append({"phase": name, "blocked_by": phase_result.get("blocked_by"),
-                                    "reason": phase_result.get("reason")})
+                                    "reason": _defer_reason or None})
             _state({"running": True, "current": name + ":deferred", "done": done,
                     "deferred_phases": deferred_phases, "results": results,
                     "started": started, "updated": time.time()})
