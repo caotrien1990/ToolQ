@@ -181,7 +181,7 @@ def test_file_revert_is_new_job_and_old_queued_version_cannot_overwrite(conn,tmp
 
 
 def test_atomic_receipt_with_real_ingest(monkeypatch,tmp_path):
-    from test_p2in02_file_replacement import load
+    from tests.helpers.ingest_load import load
     api=load("input_atomic_api","clm_librarian_api.py")
     route=load("input_atomic_route","clm_lib/routes_write.py")
     db=tmp_path/"atomic.db"
@@ -213,7 +213,7 @@ def test_atomic_receipt_with_real_ingest(monkeypatch,tmp_path):
         assert c.execute("SELECT user_prompt FROM raw_turns WHERE user_prompt='new'").fetchall()==[]
 
 def test_watcher_queue_drains_into_same_clone(monkeypatch,tmp_path):
-    from test_p2in02_file_replacement import load
+    from tests.helpers.ingest_load import load
     from clm_lib import routes_write
     api=load("input_watcher_api","clm_librarian_api.py")
     watcher=load("input_watcher","clm_folder_watcher.py")

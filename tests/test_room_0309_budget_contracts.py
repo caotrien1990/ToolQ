@@ -80,7 +80,7 @@ def test_timeout_at_cap_is_a_budget_stop(modules, pair, monkeypatch):
 @pytest.mark.parametrize("raw,expected", [(None,20),("",20),("  ",20),("bad",20),("2000",2),("999999",120),("5000",5)])
 def test_output_inner_and_outer_budget_agree(modules, monkeypatch, raw, expected):
     import clm_lib
-    from test_p1m2_route_deadline import SETUP
+    from tests.helpers.route_deadline_setup import SETUP
     monkeypatch.setenv("CLM_STAGE_BUDGET", "0")
     if raw is None: monkeypatch.delenv("CLM_QUERY_DEADLINE_MS", raising=False)
     else: monkeypatch.setenv("CLM_QUERY_DEADLINE_MS", raw)
