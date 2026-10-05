@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from clm_lib.sql_identifiers import quote_ident
+
 DEFAULT_HOME = Path.home() / ".claude-mem"
 TEMP_TABLE = "__raw_turns_writer_a_mig"
 FaultInjector = Callable[[str, sqlite3.Connection], None]
@@ -56,14 +58,10 @@ def _checked_schema(schema: str, table_name: str) -> tuple[str, bool]:
         raise RuntimeError("unsupported_raw_turns_create_sql")
     updated = (
         updated[: table_match.start("name")]
-        + '"' + table_name.replace('"', '""') + '"'
+        + quote_ident(table_name)
         + updated[table_match.end("name") :]
     )
     return updated, True
-
-
-def _quote_identifier(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
 
 
 def _integrity_errors(conn: sqlite3.Connection) -> list[str]:
@@ -169,7 +167,7 @@ def migrate(
             ]
             if not columns:
                 raise RuntimeError("raw_turns_has_no_copyable_columns")
-            quoted_columns = ", ".join(_quote_identifier(column) for column in columns)
+            quoted_columns = ", ".join(quote_ident(column) for column in columns)
             before_count = int(conn.execute("SELECT COUNT(*) FROM raw_turns").fetchone()[0])
             sequence_row = conn.execute(
                 "SELECT seq FROM sqlite_sequence WHERE name='raw_turns'"
@@ -178,14 +176,14 @@ def migrate(
 
             conn.execute(create_sql)
             conn.execute(
-                f"INSERT INTO {_quote_identifier(TEMP_TABLE)} ({quoted_columns}) "
+                f"INSERT INTO {quote_ident(TEMP_TABLE)} ({quoted_columns}) "
                 f"SELECT {quoted_columns} FROM raw_turns"
             )
             if fault_injector:
                 fault_injector("after_copy", conn)
             conn.execute("DROP TABLE raw_turns")
             conn.execute(
-                f"ALTER TABLE {_quote_identifier(TEMP_TABLE)} RENAME TO raw_turns"
+                f"ALTER TABLE {quote_ident(TEMP_TABLE)} RENAME TO raw_turns"
             )
             for statement in schema_objects:
                 conn.execute(statement)

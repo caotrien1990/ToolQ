@@ -96,6 +96,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from clm_lib.schema import indexable_point_sql
+from clm_lib.sql_identifiers import quote_ident
 from clm_lib.utf8_stdout import force_utf8_stdout
 
 # Vietnamese text in tags/subject must stay readable on a cp1252 console.
@@ -173,7 +174,7 @@ def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
         return set()
     # Row factory agnostic: PRAGMA table_info returns (cid, name, type, ...) tuples
     # when row_factory is unset, or Row objects when set. Use index 1 (name).
-    return {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({quote_ident(table)})")}
 
 
 # ---------------------------------------------------------------------------

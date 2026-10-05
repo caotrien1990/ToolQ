@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from clm_lib.sql_identifiers import quote_ident
+
 SCHEMA_VERSION = "toolq-zone-migration.v1"
 AUDIT_VERSION = "toolq-zone-migration-audit.v1"
 DEFAULT_DB = Path(__file__).resolve().parents[1] / "librarian.db"
@@ -143,7 +145,7 @@ def connect_database(path: Path, readonly: bool) -> sqlite3.Connection:
 
 
 def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
-    return {str(row[1]) for row in con.execute(f'PRAGMA table_info("{table}")')}
+    return {str(row[1]) for row in con.execute(f"PRAGMA table_info({quote_ident(table)})")}
 
 
 def validate_database(con: sqlite3.Connection) -> None:

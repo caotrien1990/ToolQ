@@ -48,10 +48,11 @@ def symbol_chunk_enabled() -> bool:
 
 
 def apply_columns(conn: sqlite3.Connection) -> None:
+    from clm_lib.sql_identifiers import quote_ident
     existing = {str(row[1]) for row in conn.execute('PRAGMA table_info("rag_chunks")')}
     for column, definition in RAG_CHUNK_SYMBOL_COLUMNS.items():
         if column not in existing:
-            conn.execute(f'ALTER TABLE "rag_chunks" ADD COLUMN "{column}" {definition}')
+            conn.execute(f'ALTER TABLE "rag_chunks" ADD COLUMN {quote_ident(column)} {definition}')
 
 
 def _lines_of(src: str, start: int, end: int) -> str:

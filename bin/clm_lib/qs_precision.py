@@ -109,7 +109,8 @@ def provision_queue(con: sqlite3.Connection) -> None:
 
 
 def columns(con: sqlite3.Connection, table: str) -> set[str]:
-    return {str(r[1]) for r in con.execute('PRAGMA table_info("' + table.replace('"', '""') + '")')}
+    from clm_lib.sql_identifiers import quote_ident
+    return {str(r[1]) for r in con.execute(f"PRAGMA table_info({quote_ident(table)})")}
 
 
 def scan_page(source: sqlite3.Connection, *, after_id: int, limit: int) -> list[dict[str, Any]]:

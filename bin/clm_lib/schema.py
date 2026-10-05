@@ -161,11 +161,12 @@ COLUMNS = {
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(TABLE_SQL)
+    from clm_lib.sql_identifiers import quote_ident
     for table, definitions in COLUMNS.items():
-        existing = {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
+        existing = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({quote_ident(table)})")}
         for column, definition in definitions.items():
             if column not in existing:
-                conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {definition}')
+                conn.execute(f"ALTER TABLE {quote_ident(table)} ADD COLUMN {quote_ident(column)} {definition}")
     conn.executescript(INDEX_SQL)
     try:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(chunk_text, subject, subtopic, tags, tokenize='unicode61 remove_diacritics 2')")
