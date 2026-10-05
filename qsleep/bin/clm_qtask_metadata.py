@@ -28,6 +28,9 @@ def _configure_stdout() -> None:
 
 
 _configure_stdout()
+_INSTALL_ROOT = Path(__file__).resolve().parents[2]
+HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or _INSTALL_ROOT)
+sys.path.insert(0, str(_INSTALL_ROOT / "bin"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _qbackend_shim import require_local  # noqa: E402
 from clm_qnight_common import (QNightJob, QNightYielded, other_job_running,  # noqa: E402
