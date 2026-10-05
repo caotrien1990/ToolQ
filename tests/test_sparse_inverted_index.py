@@ -26,9 +26,9 @@ def make_index(path: Path, rows):
 
 def live_conn(states):
     db=sqlite3.connect(":memory:"); db.row_factory=sqlite3.Row
-    db.executescript("CREATE TABLE raw_turns(id INTEGER PRIMARY KEY,deleted_at TEXT); CREATE TABLE distilled_points(id INTEGER PRIMARY KEY,deleted_at TEXT); CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY,point_id INTEGER,raw_turn_id INTEGER,writer TEXT,project TEXT,subject TEXT,subtopic TEXT,chunk_text TEXT,source_path TEXT,source_line_start INTEGER,deleted_at TEXT); CREATE TABLE vector_chunks(chunk_id INTEGER,mood TEXT,priority INTEGER,deleted_at TEXT);")
+    db.executescript("CREATE TABLE raw_turns(id INTEGER PRIMARY KEY,deleted_at TEXT); CREATE TABLE distilled_points(id INTEGER PRIMARY KEY,deleted_at TEXT,verify_status TEXT,qwen_verify_status TEXT); CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY,point_id INTEGER,raw_turn_id INTEGER,writer TEXT,project TEXT,subject TEXT,subtopic TEXT,chunk_text TEXT,source_path TEXT,source_line_start INTEGER,deleted_at TEXT); CREATE TABLE vector_chunks(chunk_id INTEGER,mood TEXT,priority INTEGER,deleted_at TEXT);")
     for cid,rd,pd,cd in states:
-        db.execute("INSERT INTO raw_turns VALUES(?,?)",(cid,rd)); db.execute("INSERT INTO distilled_points VALUES(?,?)",(cid,pd))
+        db.execute("INSERT INTO raw_turns VALUES(?,?)",(cid,rd)); db.execute("INSERT INTO distilled_points(id,deleted_at) VALUES(?,?)",(cid,pd))
         db.execute("INSERT INTO rag_chunks VALUES(?,?,?,?,?,?,?,?,?,?,?)",(cid,cid,cid,"w","p","s","t",f"body {cid}","src",1,cd))
     db.commit(); return db
 
@@ -144,3 +144,14 @@ def test_cooldown_starts_at_failure_time(monkeypatch):
     monkeypatch.setattr(sparse.request,"urlopen",delayed)
     assert sparse._encode("q")[1] == "encoder_error:OSError"
     assert sparse.CB_UNTIL == pytest.approx(21.0)
+
+@pytest.mark.parametrize("column",["verify_status","qwen_verify_status"])
+@pytest.mark.parametrize("status",["rejected","quarantine"])
+def test_non_servable_point_dropped_and_continuation_refills(monkeypatch,tmp_path,column,status):
+    # F4: _rows is a serving producer. A rejected/quarantine verdict on EITHER column hides the chunk.
+    make_index(tmp_path/"sparse.db",[(i,json.dumps({"a":10-i}),"bge-m3",str(i)) for i in range(1,5)]); encoder(monkeypatch,{"a":1})
+    conn=live_conn([(i,None,None,None) for i in range(1,5)])
+    assert [h["id"] for h in sparse.sparse_query(conn,"q",2)[0]]==[1,2]
+    conn.execute(f"UPDATE distilled_points SET {column}=? WHERE id=1",(status,)); conn.commit()
+    hits,err=sparse.sparse_query(conn,"q",2)
+    assert err is None and [h["id"] for h in hits]==[2,3]

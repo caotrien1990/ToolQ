@@ -60,11 +60,17 @@ _CODE_HTTP = {
     INTERNAL: (500, False),
 }
 
+_CREDENTIAL_VALUE = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s,;'"}\]]+)"""
 _REDACT_PATTERNS = [
-    re.compile(r"(?i)(authorization\s*[:=]\s*)([^\s,;]+)"),
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"),
-    re.compile(r"(?i)(api[_-]?key['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9._\-]{8,}"),
-    re.compile(r"\bsk-[A-Za-z0-9._\-]{10,}"),
+    # Consume the scheme before an unquoted credential; quoted values may
+    # contain spaces or be cut short by an upstream error-body size limit.
+    re.compile(
+        r"""(?i)(\bauthorization['"]?\s*[:=]\s*(?:(?:bearer|basic)\s+)?)("""
+        + _CREDENTIAL_VALUE + ")"
+    ),
+    re.compile(r"(?i)(\bbearer\s+)(" + _CREDENTIAL_VALUE + ")"),
+    re.compile(r"""(?i)(\bapi[_-]?key['"]?\s*[:=]\s*)(""" + _CREDENTIAL_VALUE + ")"),
+    re.compile(r"\bsk-[A-Za-z0-9._\-]+"),
 ]
 
 
@@ -72,9 +78,19 @@ def redact(text: str, limit: int = 400) -> str:
     """Strip credential-shaped substrings and bound the length."""
     if not text:
         return ""
+
+    def mask(match):
+        if not match.lastindex:
+            return "***"
+        value = match.group(2)
+        if value[0] in ("'", '"'):
+            closing = value[0] if len(value) > 1 and value[-1] == value[0] else ""
+            return match.group(1) + value[0] + "***" + closing
+        return match.group(1) + "***"
+
     out = str(text)
     for pat in _REDACT_PATTERNS:
-        out = pat.sub(lambda m: (m.group(1) if m.lastindex else "") + "***", out)
+        out = pat.sub(mask, out)
     return out[:limit]
 
 

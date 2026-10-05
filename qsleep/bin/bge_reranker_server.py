@@ -28,6 +28,31 @@ _state_lock = threading.Lock()
 _service_state = "loading"
 _service_reason: str | None = None
 
+_stats_lock = threading.Lock()
+_stats = {"requests": 0, "pairs": 0, "errors": 0, "latency_ms_total": 0.0,
+          "started_at": time.time(), "last_at": None}
+
+
+def _record_rerank_stats(pairs: int, latency_ms: float, is_error: bool) -> None:
+    with _stats_lock:
+        _stats["requests"] += 1
+        if is_error:
+            _stats["errors"] += 1
+        else:
+            _stats["pairs"] += max(0, int(pairs))
+            _stats["latency_ms_total"] += max(0.0, float(latency_ms))
+        _stats["last_at"] = time.time()
+
+
+def _stats_snapshot() -> dict[str, Any]:
+    with _stats_lock:
+        snap = dict(_stats)
+    ok = snap["requests"] - snap["errors"]
+    snap["avg_latency_ms"] = (snap["latency_ms_total"] / ok) if ok > 0 else None
+    snap["uptime_s"] = time.time() - snap["started_at"]
+    snap["model"] = MODEL_ID
+    return snap
+
 
 def _set_service_state(state: str, reason: str | None = None) -> None:
     global _service_state, _service_reason
@@ -184,6 +209,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.rstrip("/")
         if path in ("/v1/models", "/health", "/healthz") and self._send_if_unavailable():
             return
+        if path == "/v1/stats":
+            self._send(200, _stats_snapshot())
+            return
         if path == "/v1/models":
             self._send(
                 200,
@@ -216,7 +244,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"results": []})
                 return
             started = time.time()
-            results = rerank(query, documents, top_n=top_n)
+            try:
+                results = rerank(query, documents, top_n=top_n)
+            except Exception:
+                _record_rerank_stats(len(documents), 0.0, True)
+                raise
+            _record_rerank_stats(len(documents), (time.time() - started) * 1000.0, False)
             self._send(
                 200,
                 {

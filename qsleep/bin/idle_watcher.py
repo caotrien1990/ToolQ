@@ -20,6 +20,12 @@ for d in (Path(__file__).resolve().parent, _INSTALL / "bin", _INSTALL / "qsleep"
 import mode_manager as mm
 from qsleep_core import get_idle_seconds
 from _qbackend_shim import require_local  # noqa: E402
+# clm_lib (pid_state) is code, not data: resolve it from THIS install when
+# CLAUDE_MEM_HOME names a home without bin/. Appended, so a real HOME/bin wins.
+_INSTALL_BIN = str(Path(__file__).resolve().parents[2] / "bin")
+if _INSTALL_BIN not in sys.path:
+    sys.path.append(_INSTALL_BIN)
+from clm_lib.runlock import pid_state  # noqa: E402
 
 LOCK = HOME / "qsleep" / "ledger" / "idle_watcher.lock"
 POLL = 30
@@ -41,17 +47,16 @@ def _no_window_flags() -> int:
 
 
 def _pid_alive(pid: int) -> bool:
-    """Liveness via tasklist with exact CSV field match. NEVER use
-    os.kill(pid, 0) here: on Windows any sig other than the CTRL events
-    TERMINATES the target process — the old code murdered the live lock
-    owner instead of checking it (fixed 2026-07-11)."""
-    try:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=_no_window_flags())
-        return f'"{pid}"' in (out.stdout or "")
-    except Exception:
-        return True  # can't confirm -> assume alive (don't steal a live lock)
+    """Whether the lock owner may still be alive; only a PROVEN exit answers False.
+
+    NEVER use os.kill(pid, 0) here: on Windows any sig other than the CTRL events
+    TERMINATES the target process -- the old code murdered the live lock owner
+    instead of checking it (fixed 2026-07-11). The tasklist copy that replaced it
+    read a nonzero exit or empty output as "dead", so singleton() stole a LIVE
+    watcher's lock whenever tasklist itself failed. runlock.pid_state is the one
+    tri-state probe (OpenProcess on Windows, no console); unknown keeps the lock.
+    """
+    return pid_state(pid) is not False
 
 
 def _lock_text():
