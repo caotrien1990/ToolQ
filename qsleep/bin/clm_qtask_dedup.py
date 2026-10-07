@@ -337,10 +337,73 @@ def _save_progress(path, done, job):
                 % (type(exc).__name__, exc))
 
 
+def _load_cluster_failures(path):
+    """Durable poison receipts; corrupt state must not silently reset retry bounds."""
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise ValueError("DEDUP_FAILURE_LEDGER_INVALID")
+    records = data.get("clusters")
+    if not isinstance(records, dict):
+        raise ValueError("DEDUP_FAILURE_LEDGER_INVALID")
+    for entry in records.values():
+        if (not isinstance(entry, dict) or not isinstance(entry.get("digest"), str)
+                or type(entry.get("attempts")) is not int or not 1 <= entry["attempts"] <= 3
+                or type(entry.get("retry_at")) not in (int, float)
+                or not math.isfinite(entry["retry_at"]) or entry["retry_at"] < 0):
+            raise ValueError("DEDUP_FAILURE_LEDGER_INVALID")
+    return records
+
+
+def _save_cluster_failures(path, records):
+    # Unlike the done-cache, this receipt is required before skipping any work.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"schema_version": 1, "clusters": records},
+                              ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def make_process_fn(url, clusters, no_llm, job):
     ceiling = _llm_pairs_max()
     progress_path = _progress_path(job)
     done = _load_progress(progress_path)
+    failure_path = (progress_path.with_name("dedup_cluster_failures.json")
+                    if progress_path is not None else None)
+    failures = _load_cluster_failures(failure_path)
+    parked = {}
+    job.parked_clusters = parked
+
+    def parked_status(cid, digest):
+        receipt = failures.get(str(cid), {})
+        if receipt.get("digest") == digest and receipt.get("retry_at", 0) > time.time():
+            parked[str(cid)] = dict(receipt)
+            return {"merges": 0, "parked": True, "retry_at": receipt["retry_at"],
+                    "reason": "DEDUP_RESPONSE_INVALID"}
+        return None
+
+    def poison_failure(cid, digest, members, exc):
+        if failure_path is None:
+            return None
+        previous = failures.get(str(cid), {})
+        # A changed payload or an expired quarantine gets a fresh bounded attempt set.
+        same = previous.get("digest") == digest and not previous.get("retry_at")
+        attempts = min(3, int(previous.get("attempts", 0)) + 1) if same else 1
+        failures[str(cid)] = {
+            "digest": digest, "attempts": attempts,
+            "retry_at": time.time() + 21600 if attempts >= 3 else 0,
+            "member_ids": sorted(int(row["id"]) for row in members),
+            "error": str(exc)[:400],
+        }
+        _save_cluster_failures(failure_path, failures)
+        status = parked_status(cid, digest)
+        if status:
+            job.log("cluster %s parked after 3 invalid responses; retry_at=%s"
+                    % (cid, status["retry_at"]))
+        return status
 
     def record(cid, digest):
         # Only a CLEAN completion is recorded: never a stop, a pause, a failure or a
@@ -365,6 +428,9 @@ def make_process_fn(url, clusters, no_llm, job):
             if row:
                 members.append(row)
         digest = _cluster_digest(members, no_llm, ceiling)
+        status = parked_status(cid, digest)
+        if status:
+            return [], status
         if done.get(str(cid)) == digest:
             job.log("cluster %s unchanged since its last complete pass -> skip" % cid)
             return [], {"merges": 0, "unchanged_since_last_pass": True}
@@ -440,6 +506,10 @@ def make_process_fn(url, clusters, no_llm, job):
                             return [], {"merges": 0, "stopped_by_cap": True}
                         # Cluster-local: timeout/transport/poison retryable;
                         # auth/config 4xx not. Never abort remaining clusters.
+                        if isinstance(exc, ValueError) and "DEDUP_RESPONSE_INVALID" in str(exc):
+                            status = poison_failure(cid, digest, members, exc)
+                            if status:
+                                return [], status
                         retryable = _llm_failure_retryable(exc)
                         from clm_lib.error_format import err_type_and_tail
                         failure = "DEDUP_LLM_FAILURE: %s" % err_type_and_tail(exc, 200)
@@ -586,6 +656,8 @@ def main():
     committed = False if yielded_to else commit_warehouse_scan(scan, result)
     if not yielded_to:
         result["merges"] = int(result.get("candidates", 0))
+        result["parked_clusters"] = getattr(job, "parked_clusters", {})
+        result["parked_count"] = len(result["parked_clusters"])
     print(json.dumps(_finish_scan_result(result, scan, committed), ensure_ascii=False))
 
 

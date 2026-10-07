@@ -41,8 +41,10 @@ def test_ownerless_legacy_claim_requires_and_retains_sqlite_fence(files, legacy)
             assert result["proof_scope"] == "sqlite_reservation_for_legacy_claim"
             with pytest.raises(sqlite3.OperationalError, match="locked"):
                 competitor.execute("BEGIN IMMEDIATE")
-            # No unsupported deletion of the live registry is needed to recover.
-            assert json.loads(gate.read_text())["writers"] == {"legacy_unknown": {"state": "busy"}}
+            # Retirement is allowed only while the retained fence blocks writers.
+            state = json.loads(gate.read_text())
+            assert state["writers"] == {}
+            assert state["writing"] is False
         competitor.execute("BEGIN IMMEDIATE")
         competitor.rollback()
     finally:

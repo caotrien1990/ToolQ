@@ -1162,23 +1162,32 @@ TQ.api={
         if(j.error&&typeof j.error==='object')j.error=j.error.message||j.error.type||preview||('HTTP '+r.status);
         if(!j.error)j.error=preview||('HTTP '+r.status);
       }
-      if(parseError||!r.ok||j.ok===false)throw j;
+      if(parseError||!r.ok||j.ok===false){
+        if(typeof j.error_name!=='string'||!j.error_name)j.error_name='REQUEST_FAILED';
+        j.error=TQ.api.errorText(j);
+        throw j;
+      }
       return j;
     }catch(e){
       if(e&&e.name==='AbortError'){ if(extSignal&&extSignal.aborted)throw{error:'đã dừng',error_name:'ABORTED'}; throw{error:'hết thời gian chờ ('+(timeoutMs/1000)+'s)',error_name:'TIMEOUT'}; }
-      throw e&&e.error?e:{error:String(e&&e.message||e),error_name:'NETWORK'};
+      if(e&&typeof e==='object'&&(e.ok===false||e.error_name||e.http_status)){
+        e.error=TQ.api.errorText(e);throw e;
+      }
+      throw{error:TQ.api.errorText(e),error_name:'NETWORK'};
     }finally{clearTimeout(to)}
   },
   post(path,body,timeoutMs,extSignal){return TQ.api.req('POST',path,body,timeoutMs,extSignal)},
   get(path,timeoutMs){return TQ.api.req('GET',path,undefined,timeoutMs)},
+  errorText(e){
+    if(typeof e==='string'&&e)return e;
+    if(!e)return 'REQUEST_FAILED';
+    return [e.error&&e.error.message,e.error&&e.error.type,e.error,e.reason,e.message,e.body_preview,e.error_name]
+      .find(v=>typeof v==='string'&&v.trim())||'REQUEST_FAILED';
+  },
   err(e){
-    if(!e)return 'lỗi không xác định';
-    if(typeof e==='string')return e;
-    if(e.error&&typeof e.error==='object'&&e.error.message)return (e.error_name?e.error_name+': ':'')+e.error.message;
-    if(typeof e.error==='string'&&e.error)return (e.error_name?e.error_name+': ':'')+e.error;
-    if(typeof e.body_preview==='string'&&e.body_preview)return (e.error_name?e.error_name+': ':'')+e.body_preview;
-    if(typeof e.message==='string'&&e.message)return e.message;
-    try{return String(e)}catch(_){return 'lỗi không xác định'}
+    const detail=TQ.api.errorText(e);
+    const code=e&&typeof e.error_name==='string'?e.error_name:'';
+    return code&&code!==detail?code+': '+detail:detail;
   }
 };
 TQ.fx={reduced(){return matchMedia('(prefers-reduced-motion: reduce)').matches||document.documentElement.classList.contains('rm')},

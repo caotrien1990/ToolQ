@@ -590,9 +590,56 @@ def _release_lock():
         pass
 
 
+def _cycle_with_backoff():
+    """Pace failed passes before DB scans/spawns; the bound survives resident restarts."""
+    import math
+    path = LED / "resident_retry.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {"failures": 0, "next_retry_at": 0}
+    if (not isinstance(state, dict) or type(state.get("failures")) is not int
+            or not 0 <= state["failures"] <= 32
+            or type(state.get("next_retry_at")) not in (int, float)
+            or not math.isfinite(state["next_retry_at"]) or state["next_retry_at"] < 0):
+        raise ValueError("RESIDENT_RETRY_STATE_INVALID")
+
+    def save(failures, next_retry):
+        LED.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"failures": failures, "next_retry_at": next_retry}),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+
+    now = time.time()
+    if state["next_retry_at"] > now:
+        # Wall-clock rollback must not turn a bounded delay into a permanent pause.
+        if state["next_retry_at"] > now + 3600:
+            save(state["failures"], now + 3600)
+        return "deferred(backoff)"
+
+    def failed():
+        count = min(32, state["failures"] + 1)
+        delay = min(3600, POLL * 2 ** min(count, 6))
+        save(count, time.time() + delay)
+        _log("failed pass #%d; retry after %ss" % (count, delay))
+
+    try:
+        result = cycle()
+    except Exception:
+        failed()
+        raise
+    if result == "failed":
+        failed()
+    elif result in ("ran", "ran_p5", "idle") and state["failures"]:
+        save(0, 0)
+    # Admission deferral/pause is not success; retain the failure history.
+    return result
+
+
 def main():
     if "--once" in sys.argv:
-        cycle_result = cycle()
+        cycle_result = _cycle_with_backoff()
         print(json.dumps({"cycle": cycle_result, "qsleep_active": qsleep_active(),
                           "has_work": has_work(), "distill_pending": distill_pending(),
                           "p5_coverage_pending": p5_coverage_pending()}))
@@ -604,7 +651,7 @@ def main():
     try:
         while True:
             try:
-                cycle()
+                _cycle_with_backoff()
             except Exception as e:
                 try:
                     from clm_lib.error_format import err_type_and_tail

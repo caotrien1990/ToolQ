@@ -418,6 +418,17 @@ class InteractiveHold:
                             reservations[key] = [self._reservation, 1]
                         self._reservation_key = key
                         if legacy_fence:
+                            # Retire only the ownerless migration sentinel while BOTH
+                            # the hold and the SQLite write reservation are still ours.
+                            with _locked(self.path):
+                                current = _read(self.path)
+                                writers = _writers(current)
+                                if self.holder_id not in _live_holder_expiries(current, time.time()):
+                                    raise RuntimeError("interactive_hold_lost")
+                                if not needs_legacy_fence(writers):
+                                    raise RuntimeError("writer_claim_changed")
+                                _save(current, {k: v for k, v in writers.items()
+                                                if k != "legacy_unknown"}, self.path)
                             result.update(status="fenced", safe=True, reason="legacy_writer_claim_fenced",
                                           proof_scope="sqlite_reservation_for_legacy_claim")
                         else:

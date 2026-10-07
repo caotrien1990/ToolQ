@@ -483,9 +483,13 @@ def _hybrid_retrieve(
     def _post_exhausted(stage):
         return exhausted(_query_start, trace, stage)
 
+    safe_partial_hits = []
+
     def _partial(lists):
-        return partial_hits(lists, top_k, zones=zones, subzones=subzones,
-                            class_filter=_env_flag("CODE_MEMORY_FILTER_ENABLED", False))
+        return safe_partial_hits or partial_hits(
+            lists, top_k, zones=zones, subzones=subzones,
+            class_filter=_env_flag("CODE_MEMORY_FILTER_ENABLED", False),
+        )
 
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
@@ -568,7 +572,11 @@ def _hybrid_retrieve(
             )
             trace["channels"][stage_key] = len(channel_hits)
             if channel_name == "fts" and channel_hits:
-                _checkpoint_fts(conn, channel_hits, zones, subzones, top_k, stage_key, trace)
+                verified = _checkpoint_fts(
+                    conn, channel_hits, zones, subzones, top_k, stage_key, trace, query=query,
+                )
+                if verified:
+                    safe_partial_hits = verified
             if trace["bench"] is not None:
                 trace["bench"]["channel_candidates"][stage_key] = [
                     {"id": _bid, "score": h.get("score")}
@@ -1105,58 +1113,10 @@ def _hybrid_retrieve(
             # Import inside the enabled branch only. An ImportError here is a
             # real misconfiguration (filter enabled but helper missing) and
             # MUST propagate — silently degrading to "off" would mask it.
-            from clm_lib.code_classifier import (
-                legacy_compat_enabled as _rc_legacy_compat,
-            )
             _rc_start = time.perf_counter()
-            _rc_intent = _detect_query_intent(query)
-            _rc_legacy_on = _rc_legacy_compat()
-            _rc_dropped = 0
-            _rc_kept_legacy = 0
-            if _rc_intent != "mixed" and hits:
-                _rc_ids = [int(h["id"]) for h in hits]
-                _rc_class_by_chunk: dict[int, str] = {}
-                for _rc_off in range(0, len(_rc_ids), 500):
-                    _rc_batch = _rc_ids[_rc_off:_rc_off + 500]
-                    _rc_ph = ",".join("?" * len(_rc_batch))
-                    try:
-                        for _rc_row in conn.execute(
-                            "SELECT r.id, COALESCE(d.retrieval_class, 'legacy') "
-                            "FROM rag_chunks r "
-                            "LEFT JOIN distilled_points d ON d.id = r.point_id "
-                            "WHERE r.id IN (" + _rc_ph + ")",
-                            _rc_batch,
-                        ).fetchall():
-                            _rc_class_by_chunk[int(_rc_row[0])] = (
-                                str(_rc_row[1] or "legacy")
-                            )
-                    except Exception:
-                        # Column missing on a pre-migration DB: treat every row
-                        # as legacy so flags stay byte-identical. This is the
-                        # additive-schema guarantee.
-                        _rc_class_by_chunk = {}
-                        break
-                _rc_allowed = _retrieval_class_allowlist(_rc_intent)
-                _rc_filtered: list[dict[str, Any]] = []
-                for _h in hits:
-                    _rc_cid = int(_h["id"])
-                    _rc_cls = _rc_class_by_chunk.get(_rc_cid, "legacy")
-                    if _rc_cls == "legacy" and _rc_legacy_on:
-                        _rc_filtered.append(_h)
-                        _rc_kept_legacy += 1
-                        continue
-                    if _rc_cls in _rc_allowed:
-                        _rc_filtered.append(_h)
-                    else:
-                        _rc_dropped += 1
-                hits = _rc_filtered
-            trace["retrieval_class_filter"] = {
-                "applied": True,
-                "intent": _rc_intent,
-                "dropped": _rc_dropped,
-                "kept_legacy": _rc_kept_legacy,
-                "legacy_compat": _rc_legacy_on,
-            }
+            hits, _rc_policy = _filter_retrieval_classes(conn, hits, query)
+            _rc_intent = _rc_policy["intent"]
+            trace["retrieval_class_filter"] = _rc_policy
             trace["stage_ms"]["retrieval_class_filter"] = round(
                 (time.perf_counter() - _rc_start) * 1000, 3
             )
@@ -2705,15 +2665,17 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error_name": "ASK_BACKEND_INVALID",
                 "error": "backend must be auto, local, api, or cli",
                 "model_target": model_target}
-    if os.environ.get("CLM_P3_BACKGROUND", "0") == "1":
+    # P3 is a local execution strategy, not a backend-selection policy.
+    # Auto/api/cli must reach the normal slot/preference/fallback router.
+    if (os.environ.get("CLM_P3_BACKGROUND", "0") == "1"
+            and backend == "local" and model_target == "qnight"
+            and not (body.get("images") or body.get("image_urls"))):
         from clm_lib.p3_ask_adapter import AskAdapter, run as run_p3_ask
         from clm_lib.admission import AdmissionRejected, get_pool
         adapter = getattr(_active_api_module(), "P3_ASK_ADAPTER", None)
         if not isinstance(adapter, AskAdapter):
             return {"ok": True, "result": "p3_background", "status": "DEFERRED",
                     "executed": False, "reason": "trusted_async_adapter_unavailable"}
-        if backend not in ("auto", "local"):
-            return {"ok": False, "error_name": "P3_BACKGROUND_LOCAL_ONLY"}
         try:
             return run_p3_ask(adapter, body, get_pool())
         except AdmissionRejected as exc:
@@ -4375,20 +4337,61 @@ def _deadline_worker_init():
     pass
 
 
-def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace):
+def _filter_retrieval_classes(conn, hits, query, *, strict=False):
+    """One taxonomy policy for final ranking and deadline-safe lexical evidence."""
+    from clm_lib.code_classifier import legacy_compat_enabled
+    intent = _detect_query_intent(query)
+    legacy_on = legacy_compat_enabled()
+    dropped = kept_legacy = 0
+    if intent != "mixed" and hits:
+        ids = [int(hit["id"]) for hit in hits]
+        classes = {}
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            marks = ",".join("?" * len(batch))
+            try:
+                for row in conn.execute(
+                    "SELECT r.id, COALESCE(d.retrieval_class, 'legacy') "
+                    "FROM rag_chunks r LEFT JOIN distilled_points d ON d.id=r.point_id "
+                    "WHERE r.id IN (" + marks + ")", batch,
+                ).fetchall():
+                    classes[int(row[0])] = str(row[1] or "legacy")
+            except Exception:
+                if strict:
+                    raise
+                # Preserve additive-schema compatibility on the normal path.
+                classes = {}
+                break
+        allowed = _retrieval_class_allowlist(intent)
+        filtered = []
+        for hit in hits:
+            cls = classes.get(int(hit["id"]), "legacy")
+            if cls == "legacy" and legacy_on:
+                filtered.append(hit)
+                kept_legacy += 1
+            elif cls in allowed:
+                filtered.append(hit)
+            else:
+                dropped += 1
+        hits = filtered
+    return hits, {"applied": True, "intent": intent, "dropped": dropped,
+                  "kept_legacy": kept_legacy, "legacy_compat": legacy_on}
+
+
+def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace, *, query=""):
     from clm_lib import retrieval_deadline as wall
-    if wall._CHECKPOINT is None:
-        return
-    # Class filtering occurs later; do not expose pre-policy candidates.
-    # Zone filters can be applied now using the worker's own read connection.
-    if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
-        wall.checkpoint(stage, trace)
-        return
     try:
-        safe = filter_hits_by_zone(conn, hits, zones, subzones)[:top_k]
-        wall.checkpoint(stage, trace, safe)
+        safe = filter_hits_by_zone(conn, hits, zones, subzones)
+        if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
+            safe, policy = _filter_retrieval_classes(conn, safe, query, strict=True)
+            trace["checkpoint_class_filter"] = policy
+        safe = safe[:top_k]
+        wall.checkpoint(stage, trace, safe or None)
+        return safe
     except Exception:
+        # Keep an earlier verified checkpoint; never send unfiltered candidates.
         wall.checkpoint(stage, trace)
+        return []
 
 
 from clm_lib.retrieval_deadline import bounded_route as _bounded_read_route
