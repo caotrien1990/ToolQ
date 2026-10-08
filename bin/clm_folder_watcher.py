@@ -61,19 +61,14 @@ MAX_IMAGE_MB = 20.0
 VISION_INGEST_ENABLED = os.environ.get("CLM_VISION_INGEST", "1").strip().lower() in ("1", "true", "on", "yes")
 VISION_URL = os.environ.get("CLM_VISION_URL", "http://127.0.0.1:8088/v1/chat/completions")
 VISION_PDF_DPI = 150
-# Fix-AAD 2026-08-23 (Bug #12): TRAN THOI GIAN cho MOT run watcher.
-# Watcher giu q_runlock_folder_watcher.lock ca run, va qnight coi lock con song la
-# busy vinh vien (Fix-W, co ly), nen mot run dai = qtask p1..p4 khong chay. Vision
-# lam mot run dai vo han: ~165 s/anh x 351 anh trong Z6 = 16 gio. Tran nay bien
-# "watcher chay den khi xong" thanh "watcher chay 30 phut roi nha lock", con lai
-# de cycle sau (task ClaudeMemLibrarianFolderWatch chay moi 10 phut).
-# 1800s: du cho ~11 anh/run va nho hon 2h yield-max cua Fix-O mot bac ro rang.
+# A slice must leave a gap in the ten-minute schedule for downstream writers.
+# Explicit backfills can override it; non-finite configuration cannot disable it.
 try:
-    RUN_MAX_SEC = float(os.environ.get("CLM_WATCHER_RUN_MAX_SEC") or 1800)
+    RUN_MAX_SEC = float(os.environ.get("CLM_WATCHER_RUN_MAX_SEC") or 300)
     if not (-float("inf") < RUN_MAX_SEC < float("inf")):
-        RUN_MAX_SEC = 1800.0
+        RUN_MAX_SEC = 300.0
 except (TypeError, ValueError, OverflowError):
-    RUN_MAX_SEC = 1800.0
+    RUN_MAX_SEC = 300.0
 _RUN_T0 = time.time()
 _VISION_FAILURES = 0
 
@@ -348,7 +343,11 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
     _skip_qsleep_runtime = _skip_qsleep_runtime_enabled()
     _skip_self_logs = _skip_self_logs_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+    from clm_lib.ingest_paths import walk_contained
+    for dirpath, dirnames, filenames in walk_contained(root, recursive=recursive, onerror=_on_walk_error):
+        if _budget_exhausted():
+            errors.append("inventory budget exhausted; scan incomplete")
+            return
         # Fix-4: prune in place so os.walk never descends into a dead-run tree at
         # all - that is what keeps the 13239-file archive\\...\\_failed_runs dump off
         # an HDD instead of merely discarding it after the stat.
@@ -382,6 +381,9 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
                     _filtered(Path(dirpath) / fn)
             continue
         for fn in filenames:
+            if _budget_exhausted():
+                errors.append("inventory budget exhausted; scan incomplete")
+                return
             ext = os.path.splitext(fn)[1].lower()
             if ext not in TEXT_EXT_ALLOWLIST:
                 continue
@@ -484,7 +486,10 @@ def _read_pdf_text(path: str) -> str | None:
     try:
         import importlib
         _pypdf = importlib.import_module("pypdf")
-        reader = _pypdf.PdfReader(path)
+        from io import BytesIO
+        from clm_lib.ingest_paths import read_contained
+        pdf_bytes = read_contained(path, int(MAX_PDF_MB * 1024 * 1024))
+        reader = _pypdf.PdfReader(BytesIO(pdf_bytes))
     except Exception:
         return None
     parts: list[str] = []
@@ -497,7 +502,7 @@ def _read_pdf_text(path: str) -> str | None:
             if _doc is None:
                 import importlib
                 _fitz = importlib.import_module("pymupdf")
-                _doc = _fitz.open(path)
+                _doc = _fitz.open(stream=pdf_bytes, filetype="pdf")
             return _doc[page_index].get_pixmap(dpi=VISION_PDF_DPI).tobytes("png")
         except Exception:
             return None
@@ -582,8 +587,8 @@ def _read_image_file(path: str) -> str | None:
     if not VISION_INGEST_ENABLED:
         return None
     try:
-        with open(path, "rb") as f:
-            data = f.read()
+        from clm_lib.ingest_paths import read_contained
+        data = read_contained(path, int(MAX_IMAGE_MB * 1024 * 1024))
     except Exception:
         return None
     ext = os.path.splitext(path)[1].lower().lstrip(".")
@@ -599,17 +604,160 @@ def _read_image_file(path: str) -> str | None:
     return "[ảnh] %s\n%s" % (os.path.basename(path), desc)
 
 
-def _read_file(path: str) -> str | None:
+def _read_file(path: str, on_skip=None) -> str | None:
+    """Read a file for ingest. Returns None when the file must be skipped.
+
+    on_skip, when given, is called with a short reason string for skips that
+    are NOT read errors (currently: "undecodable"), so callers can count
+    them separately from I/O failures.
+    """
     ext = os.path.splitext(path)[1].lower()
     if ext in PDF_EXT:
         return _read_pdf_text(path)
     if ext in IMAGE_EXT:
         return _read_image_file(path)
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        from clm_lib.ingest_paths import read_contained
+        raw = read_contained(path, int(MAX_FILE_MB * 1024 * 1024))
     except Exception:
         return None
+    text = _decode_text_bytes(raw)
+    if text is None and on_skip is not None:
+        on_skip("undecodable")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Read guards: a file must be non-empty, settled on disk, unchanged while
+# being read, and decodable before its content may enter the DB. A skipped
+# file keeps its existing rows and is re-evaluated on the next cycle, so a
+# skip is never data loss.
+# ---------------------------------------------------------------------------
+
+def _watcher_fresh_mtime_sec() -> float:
+    """Max file age (seconds) that still counts as being written."""
+    try:
+        return max(0.0, float(os.environ.get("CLM_WATCHER_FRESH_MTIME_SEC", "60")))
+    except (TypeError, ValueError):
+        return 60.0
+
+
+_TEXT_DECODE_CANDIDATES = ("utf-8-sig", "cp1252")
+
+
+def _decode_text_bytes(raw: bytes) -> str | None:
+    """Decode text bytes with an explicit short codec list. None = undecodable.
+
+    Strict decoding only: errors="replace" silently ingests mojibake (the old
+    behavior that produced garbage points). Anything outside utf-8-sig/cp1252
+    is skipped for this cycle so an operator can convert the file, instead of
+    landing as garbage in distilled_points.
+
+    Newlines are normalized to \n, replicating the universal-newline mode of
+    the old text-mode read: without this, Windows files (\r\n on disk)
+    would get a different chunk text and content_hash than before, breaking
+    dedup against rows ingested by the old code.
+    """
+    for enc in _TEXT_DECODE_CANDIDATES:
+        try:
+            text = raw.decode(enc)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    return None
+
+def _guard_skip_reason(fp: str, fp_mtime: float, fp_size: int) -> tuple[str, str] | None:
+    """(stats_counter, detail) when the file must be skipped this cycle."""
+    if int(fp_size) == 0:
+        return ("guard_skipped_empty", "size 0")
+    try:
+        age = time.time() - float(fp_mtime)
+    except (TypeError, ValueError):
+        return ("guard_skipped_fresh_mtime", "unparseable mtime")
+    if age < _watcher_fresh_mtime_sec():
+        return ("guard_skipped_fresh_mtime", "mtime %.1fs ago" % max(age, 0.0))
+    return None
+
+
+def _file_changed_during_read(path: str, mtime: float, size: int) -> bool:
+    """True when the file changed (or vanished) between scan and read end."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    try:
+        same_size = st.st_size == int(size)
+        same_mtime = abs(st.st_mtime - float(mtime)) <= _MTIME_TOL
+    except (TypeError, ValueError):
+        return True
+    return not (same_size and same_mtime)
+
+
+def _verify_own_singleton_lock(path: str) -> bool:
+    """True when the lockfile exists and names this process.
+
+    acquire_singleton_lock() fail-opens on OSError: it returns a path WITHOUT
+    creating the lockfile or registering atexit release. Two processes that
+    both fail open would run the watcher concurrently (incident 2026-08-21:
+    two clm_folder_watcher.py, two :8088 connections). Verify ownership here
+    so fail-open can never become concurrent execution.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            claimed_pid = int(fh.read().split("|", 1)[0])
+    except (OSError, ValueError):
+        return False
+    return claimed_pid == os.getpid()
+
+
+def _yield_expiry_state(lock_dir: str) -> tuple[bool, dict]:
+    """Bounded-yield decision for a busy foreign writer.
+
+    Returns (keep_yielding, log_fields). keep_yielding stays True while the
+    continuous yield streak is under CLM_WATCHER_YIELD_MAX_SEC (default 7200s);
+    once expired it returns False and the caller falls through to run anyway.
+    A stamp file records when the current streak started; _clear_yield_stamp()
+    resets it when no writer is busy.
+
+    Note: CLM_WATCHER_YIELD_MAX_SEC=0 means "expire immediately" (never yield),
+    not infinite yield - "0" is truthy as a string so `or 7200` keeps it.
+    Same semantics as the original Fix-O.
+    """
+    try:
+        _ymax = float(os.environ.get("CLM_WATCHER_YIELD_MAX_SEC") or 7200)
+    except (TypeError, ValueError):
+        _ymax = 7200.0
+    _stamp = os.path.join(lock_dir, "folder_watcher_yield_since")
+    _since = None
+    try:
+        with open(_stamp, encoding="utf-8") as _fh:
+            _since = float(_fh.read().strip())
+    except (OSError, ValueError):
+        _since = None
+    _now = time.time()
+    if _since is None or _now - _since > 24 * 3600:
+        _since = _now
+        try:
+            with open(_stamp, "w", encoding="utf-8") as _fh:
+                _fh.write("%d" % int(_since))
+        except OSError:
+            pass
+    _yielded_for = _now - _since
+    _fields = {"yielded_for_sec": int(_yielded_for),
+               "yield_max_sec": int(_ymax)}
+    if _yielded_for < _ymax:
+        _fields["yielded"] = True
+        return True, _fields
+    _fields["yield_expired"] = True
+    return False, _fields
+
+
+def _clear_yield_stamp(lock_dir: str) -> None:
+    """Drop the yield-streak stamp; the next busy period starts fresh."""
+    try:
+        os.unlink(os.path.join(lock_dir, "folder_watcher_yield_since"))
+    except OSError:
+        pass
 
 
 def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None) -> dict[str, str]:
@@ -1953,10 +2101,19 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
              # Fix-AAK 2026-08-23 (Bug 4): so file anh/PDF duoc bo qua nho chu ky
              # nguon khop, va so file lan dau duoc gan chu ky (adopt).
              "vision_skipped_unchanged": 0, "vision_adopted": 0,
+             # Read guards: a skip keeps existing rows and is re-evaluated
+             # next cycle, so it is never data loss.
+             "guard_skipped_empty": 0, "guard_skipped_fresh_mtime": 0,
+             "guard_skipped_changed_during_read": 0,
+             "guard_skipped_undecodable": 0,
              "errors": []}
 
-    if not os.path.isdir(path):
-        stats["errors"].append(f"watched folder missing; skipped: {path}")
+    from clm_lib.ingest_paths import IngestPathError, open_directory_contained
+    try:
+        with open_directory_contained(path):
+            pass
+    except (OSError, IngestPathError) as exc:
+        stats["errors"].append(f"watched folder rejected; kept existing rows: {path}: {exc}")
         return stats
 
     db_path = Path(db_path_str)
@@ -2020,7 +2177,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         stats["filtered_kept"] = 0
         stats["filtered_seen"] = len(filtered_files)
         stats["errors"].extend(scan_errors)
-
+        if any("inventory budget exhausted" in error for error in scan_errors):
+            stats["budget_exhausted"] = True
+            return stats  # finally closes the connection; partial inventory proves no absence.
         # F021 fix (2026-07-11): commit in small batches. One implicit write
         # transaction across a full folder scan held the DB write lock for
         # MINUTES on large folders, starving every other writer (capture,
@@ -2079,10 +2238,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             # Ben giu lock qua lau moi la ben phai nha. Watcher chay lai sau 10
             # phut nen no la ben nhuong - dung nguyen ly Fix-O.
             #
-            # Tran mac dinh 1800s < chu ky 10 phut x 3, du de an het mot lo anh
-            # nho ma khong the giu lock qua nua gio. Dung GIUA cac file: lo 8
-            # da commit nen khong mat gi, va lan sau db_state se bo qua file da
-            # ingest -> tien do khong bao gio lui.
+            # The default slice is shorter than the 10-minute schedule, leaving
+            # a writer window for distill/vector. Resume skips committed inputs.
             if _budget_exhausted():
                 stats["errors"].append(
                     "run budget %ds het sau %ds - con %d file, tiep o cycle sau"
@@ -2129,9 +2286,25 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             # Release the writer lock before the (possibly minute-long) vision
             # decode inside _read_file, so no other writer is starved meanwhile.
             _flush()
-            content = _read_file(fp)
+            # Read guards: never ingest an empty file, a file that is still
+            # being written, a file that changed mid-read, or undecodable
+            # bytes. A skipped file keeps its existing rows and is
+            # re-evaluated next cycle, so a skip is never data loss.
+            _skip = _guard_skip_reason(fp, fp_mtime, fp_size)
+            if _skip is not None:
+                _counter, _detail = _skip
+                stats[_counter] += 1
+                continue
+            _undecodable: list = []
+            content = _read_file(fp, on_skip=_undecodable.append)
+            if _undecodable:
+                stats["guard_skipped_undecodable"] += 1
+                continue
             if content is None:
                 stats["errors"].append(f"read error; kept existing rows: {fp}")
+                continue
+            if _file_changed_during_read(fp, fp_mtime, fp_size):
+                stats["guard_skipped_changed_during_read"] += 1
                 continue
             # D1 ingress: count code-dump rejects even when dry_run (visibility).
             reject_reason = _code_dump_filter_reason("A", fp, content)
@@ -2295,8 +2468,8 @@ def main() -> int:
     # da xong tu lau. Voi mot ingest dai (Z6: ~93h) thi purge lai bi chan 93h -
     # dung lai chinh cai bug Fix-7 sinh ra de diet, chi khac ten lock. Tach lock
     # ma khong tach thoi diem nha thi khong tach duoc gi.
-    from clm_lib.runlock import (_lock_path, acquire_singleton_lock,
-                                 foreign_writer_running)
+    from clm_lib.runlock import _lock_path, acquire_singleton_lock, foreign_writer_running
+    _yield_lock_dir = os.path.dirname(_lock_path("folder_watcher"))
 
     if not args.dry_run:
         # I1: nhuong Ask/query/pre_search. Watcher cycle 10 phut -- thoat sach
@@ -2321,9 +2494,13 @@ def main() -> int:
             # Singleton cleanup releases this process's lock on CLI exit.
             _purge_busy = foreign_writer_running("folder_watcher_purge")
             if _purge_busy is not None:
-                print(json.dumps({"ok": True, "yielded": True, "runner": "folder_watcher",
-                                  "blocked_by": _purge_busy, "stage": "maintenance_purges"}))
-                return 0
+                _keep_yielding, _yfields = _yield_expiry_state(_yield_lock_dir)
+                print(json.dumps({"ok": True, "runner": "folder_watcher",
+                                  "blocked_by": _purge_busy,
+                                  "stage": "maintenance_purges", **_yfields}))
+                if _keep_yielding:
+                    return 0
+                # yield_expired: fall through and purge anyway.
             purge_conn = sqlite3.connect(args.db, timeout=60)
             purge_conn.row_factory = sqlite3.Row
             purge_conn.execute("PRAGMA busy_timeout=60000")
@@ -2347,69 +2524,42 @@ def main() -> int:
 
     if not args.dry_run:
         # F022: overlap guard - one folder-watch run at a time.
-        if acquire_singleton_lock("folder_watcher") is None:
-            print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher"}))
-            return 0
-        # Fix-O 2026-08-21: NHUONG cho qnight phase. Watcher la scheduled task
-        # RIENG (ClaudeMemLibrarianFolderWatch, moi 10 phut), khong phai mot phase
-        # trong seq p1..p5, nen truoc day no chen ngang bat ky phase nao: hai he
-        # khoa (JOB_FLAGS cua qnight vs runlock cua watcher) khong thay nhau. Do
-        # duoc o pass 20260821T00:34: p5_embed errors=15 'database is locked'.
-        # Anh: "chi can chay tuan tu" -> watcher la ben nhuong, vi no chay lai sau
-        # 10 phut la cung, con mot pass qnight dai toi 6 gio va neu bi hong thi
-        # mat ca luot. Nhuong bang cach THOAT SACH (ok:true) chu khong doi: giu
-        # lock roi ngoi cho se lam chinh cai viec no dang tranh.
-        #
-        # NHUNG nhuong phai co TRAN. Do duoc cung ngay: p1_metadata chay 1170s cho
-        # 1/51 cluster (~16h) va giu metadata.running suot. Nhuong vo dieu kien =
-        # ingest dung 16 gio, tuc la bo doi chu khong phai tuan tu. Sau
-        # CLM_WATCHER_YIELD_MAX_SEC (default 2h) thi watcher chay bat chap:
-        # busy_timeout=60000 + savepoint tung file lo phan an toan, va mot lo
-        # ingest tre con hon mot ngay khong ingest.
+        _singleton_lock = acquire_singleton_lock("folder_watcher")
+        if _singleton_lock is None:
+            print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher",
+                              "error_name": "WATCHER_OVERLAP_DEFERRED",
+                              "info": "another live watcher holds the singleton lock; "
+                                      "retry next cycle"},
+                             ensure_ascii=False))
+            return 75
+        if not _verify_own_singleton_lock(_singleton_lock):
+            # acquire_singleton_lock() fail-opens on OSError: it returns a path
+            # WITHOUT creating the lockfile or registering atexit release. Two
+            # processes that both fail open run the watcher concurrently
+            # (incident 2026-08-21: two clm_folder_watcher.py, two :8088
+            # connections). Refuse instead of repeating it.
+            print(json.dumps({"ok": False, "error_name": "WATCHER_LOCK_UNVERIFIED",
+                              "runner": "folder_watcher",
+                              "error": "singleton lock not verifiably held by this "
+                                       "process; refusing to run concurrently"},
+                             ensure_ascii=False))
+            return 1
+        # Bounded yield (Fix-O): defer to a live foreign writer, but not
+        # forever. After CLM_WATCHER_YIELD_MAX_SEC (default 2h) of continuous
+        # yielding, log yield_expired and run anyway - a late ingest beats a
+        # silently stalled one. Bounded watcher passes leave room for later
+        # cycles; the expiry bounds the silence, not the politeness.
         _busy = foreign_writer_running("folder_watcher")
         if _busy is not None:
-            _ymax = float(os.environ.get("CLM_WATCHER_YIELD_MAX_SEC") or 7200)
-            _ystamp = os.path.join(os.path.dirname(_lock_path("folder_watcher")),
-                                   "folder_watcher_yield_since")
-            _since = None
-            try:
-                with open(_ystamp, encoding="utf-8") as _fh:
-                    _since = float(_fh.read().strip())
-            except (OSError, ValueError):
-                _since = None
-            _now = time.time()
-            if _since is None or _now - _since > 24 * 3600:
-                _since = _now
-                try:
-                    with open(_ystamp, "w", encoding="utf-8") as _fh:
-                        _fh.write("%d" % int(_since))
-                except OSError:
-                    pass
-            _yielded_for = _now - _since
-            if _yielded_for < _ymax:
-                print(json.dumps({"ok": True, "yielded": True, "blocked_by": _busy,
-                                  "runner": "folder_watcher",
-                                  "yielded_for_sec": int(_yielded_for),
-                                  "yield_max_sec": int(_ymax),
-                                  "info": "phase khac dang ghi librarian.db - nhuong "
-                                          "luot theo thiet ke tuan tu, chay lai o "
-                                          "cycle sau"},
-                                 ensure_ascii=False))
-                return 0
-            print(json.dumps({"ok": True, "yield_expired": True, "blocked_by": _busy,
-                              "runner": "folder_watcher",
-                              "yielded_for_sec": int(_yielded_for),
-                              "yield_max_sec": int(_ymax),
-                              "info": "da nhuong qua tran - chay bat chap de ingest "
-                                      "khong bi bo doi (busy_timeout lo an toan)"},
+            _keep_yielding, _yfields = _yield_expiry_state(_yield_lock_dir)
+            print(json.dumps({"ok": True, "runner": "folder_watcher",
+                              "blocked_by": _busy, **_yfields},
                              ensure_ascii=False))
+            if _keep_yielding:
+                return 0
+            # yield_expired: fall through and run despite the busy writer.
         else:
-            # Het ke chan -> xoa moc nhuong, lan sau tinh lai tu dau.
-            try:
-                os.unlink(os.path.join(os.path.dirname(_lock_path("folder_watcher")),
-                                       "folder_watcher_yield_since"))
-            except OSError:
-                pass
+            _clear_yield_stamp(_yield_lock_dir)
 
     mode = "ro" if args.dry_run else "rw"
     try:
