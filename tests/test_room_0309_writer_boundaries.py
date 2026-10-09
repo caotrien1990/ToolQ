@@ -2,7 +2,9 @@
 """Prove background work releases SQLite before slow I/O and preserves live sources."""
 import io
 import json
+import os
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -172,7 +174,7 @@ def test_watcher_vision_signature_without_live_rows_does_not_skip_decode(watcher
     monkeypatch.setattr(watcher, "get_source_signatures", lambda *a, **kw: {image: (12, 100.0)})
     monkeypatch.setattr(watcher, "_source_unchanged", lambda *a: True)
     reads = []
-    monkeypatch.setattr(watcher, "_read_file", lambda p: reads.append(p) or "image description")
+    monkeypatch.setattr(watcher, "_read_file", lambda p, **kw: reads.append(p) or "image description")
     monkeypatch.setattr(watcher, "ingest_file", lambda *a, **kw: 1)
     monkeypatch.setattr(watcher, "record_source_signature", lambda *a: None)
     result = watcher.watch_folder(conn, row, False, main_db_path=db)
@@ -188,6 +190,9 @@ def test_non_recursive_watch_keeps_nested_sources(watcher_case, monkeypatch):
     nested.mkdir()
     source = nested / "keep.txt"
     source.write_text("still present nested source", encoding="utf-8")
+    # Settle mtime to avoid fresh-mtime guard deferral
+    _old = time.time() - 3600
+    os.utime(source, (_old, _old))
     first = watcher.watch_folder(conn, row, False, main_db_path=db)
     assert first["inserted"] == 1
     conn.execute("UPDATE raw_turns SET created_at='2020-01-01'")

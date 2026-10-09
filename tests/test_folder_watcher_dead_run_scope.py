@@ -83,6 +83,10 @@ def scope_env(watcher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def _write(path: Path, text: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    # Settle mtime to 1h ago so fresh-mtime guard does not defer the file.
+    # Tests for dead-run policy need immediate ingestion, not deferral.
+    old = time.time() - 3600
+    os.utime(path, (old, old))
     return str(path)
 
 
