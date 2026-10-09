@@ -173,6 +173,14 @@ def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, e
             done.set()
         worker.join(timeout=0.05)
     if timed_out.is_set():
+        # Sprint 5: preserve partial hits if fn completed before watchdog fired.
+        # Race: fn returns valid hits at t=3.9s, watchdog fires at t=4.0s before done.set().
+        # Old behavior discarded valid hits; new behavior returns them with partial flag.
+        if value:
+            events.append({"stage": stage_key, "action": "interrupted_partial",
+                           "event": "budget_partial_channel", "budget_left_ms": 0.0,
+                           "partial": True, "hit_count": len(value) if hasattr(value, "__len__") else 0})
+            return value, "deadline_interrupted_partial"
         events.append({"stage": stage_key, "action": "interrupted",
                        "event": "budget_skipped_channel", "budget_left_ms": 0.0})
         return [], "deadline_interrupted"
@@ -574,7 +582,8 @@ def _hybrid_retrieve(
             channel_hits, ch_deadline = _run_channel_bounded(
                 stage_key, search_fn, conn, branch_query, candidate_k,
             )
-            if ch_deadline:
+            # Sprint 5: only discard on full interrupt; keep partial hits.
+            if ch_deadline == "deadline_interrupted":
                 channel_hits = []
             trace["stage_ms"][stage_key] = round(
                 (time.perf_counter() - stage_start) * 1000, 3
@@ -616,7 +625,8 @@ def _hybrid_retrieve(
             sem_out, sem_deadline = _run_channel_bounded(
                 stage_key, _semantic_hits, conn, branch_query, candidate_k,
             )
-            if sem_deadline:
+            # Sprint 5: only discard on full interrupt; keep partial hits.
+            if sem_deadline == "deadline_interrupted":
                 semantic_hits, semantic_error = [], sem_deadline
             else:
                 semantic_hits, semantic_error = sem_out
@@ -660,7 +670,8 @@ def _hybrid_retrieve(
                 sp_out, sp_deadline = _run_channel_bounded(
                     stage_key, sparse_query, conn, branch_query, candidate_k, trace,
                 )
-            if sp_deadline:
+            # Sprint 5: only discard on full interrupt; keep partial hits.
+            if sp_deadline == "deadline_interrupted":
                 sparse_hits, sparse_error = [], sp_deadline
             else:
                 sparse_hits, sparse_error = sp_out
