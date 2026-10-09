@@ -23,7 +23,7 @@ from typing import Iterable
 
 from clm_text_integrity import validate_text_integrity
 from clm_lib.schema import NON_SERVABLE_POINT_STATUSES, ensure_schema, point_is_indexable
-from clm_lib.code_classifier import classify_record, is_code_dump
+from clm_lib.code_classifier import classify_record, is_code_dump, is_machine_structured
 
 
 def _force_utf8_stdout() -> None:
@@ -148,19 +148,27 @@ def _code_dump_distill_filter_enabled() -> bool:
 
 
 def _turn_is_code_dump(turn: "RawTurn") -> tuple[bool, str]:
-    """True iff the raw turn looks like a raw code-dump (file-watch route ONLY).
+    """True iff the raw turn looks like a raw code-dump or machine-generated junk.
 
-    D1-fix B-D1-01: the gate is scoped to raw turns whose ``source_type`` is
-    exactly ``'file'``. Session / capture / manual / unknown / missing
-    source_type turns are NEVER code-dump-rejected here — earlier code hardcoded
-    ``source_type='file'`` when calling the classifier, which made any
-    code-rich session or capture turn look like a file-route code dump and get
-    silently skipped. The gate fails open: classifier failure / unknown
-    source_type => treat as NOT a dump.
+    Two layers:
+    1. Machine-structured check (ALL routes, Sprint 2): ``is_machine_structured``
+       detects KV-dense machine output structurally. Unlike the old ``code_score``
+       (which misfired on code-rich session turns — D1-fix B-D1-01), KV-density
+       does not misfire on human code/prose, so this layer is safe across routes.
+    2. File-only classifier gate (D1-fix B-D1-01): unchanged, file route only.
+
+    The gate fails open: classifier failure / unknown source_type => NOT a dump.
     """
     if not _code_dump_distill_filter_enabled():
         return (False, "")
-    # File-only gate. Do NOT default missing/unknown/None to 'file'.
+    text = turn.assistant_response or turn.user_prompt or ""
+    # Layer 1: machine-generated structured content, any route (Sprint 2).
+    try:
+        if is_machine_structured(text):
+            return (True, "machine-structured content (kv-dense)")
+    except Exception:
+        pass
+    # Layer 2: file-only classifier gate. Do NOT default missing/unknown/None to file.
     st = (getattr(turn, "source_type", "") or "").strip().lower()
     if st != "file":
         return (False, "")
@@ -169,7 +177,7 @@ def _turn_is_code_dump(turn: "RawTurn") -> tuple[bool, str]:
             writer=turn.writer or "",
             source_type="file",
             source_path=turn.source_path or "",
-            text=turn.assistant_response or turn.user_prompt or "",
+            text=text,
         )
     except Exception:
         return (False, "")
@@ -388,7 +396,9 @@ def load_raw_turns(conn: sqlite3.Connection, limit: int, include_distilled: bool
     # emit '' — the gate treats that as NOT file and never falls back to file.
     has_source_type = "source_type" in table_columns(conn, "raw_turns")
     source_type_col = "COALESCE(rt.source_type, '')" if has_source_type else "''"
-    where = f"rt.writer IN ({placeholders})"
+    from clm_lib.cross_file_dedup import candidate_guard
+    dedup_cte, dedup_guard = candidate_guard(conn)
+    where = f"rt.writer IN ({placeholders})" + dedup_guard
     # FixQ-2607 C2: exclude soft-deleted raw turns from EVERY load path.
     # The clause below already filtered dp.deleted_at on the distilled_points side, but
     # never tested rt.deleted_at, so a soft-deleted raw turn was still selected and
@@ -470,7 +480,7 @@ def load_raw_turns(conn: sqlite3.Connection, limit: int, include_distilled: bool
             ORDER BY rt.id ASC
             LIMIT ?
         """
-    rows = conn.execute(sql, (*writers, limit)).fetchall()
+    rows = conn.execute(dedup_cte + sql, (*writers, limit)).fetchall()
     return [RawTurn(*row) for row in rows]
 
 
@@ -552,8 +562,11 @@ _NOISE_CODE_KEYWORDS = frozenset({
 })
 # fence markdown / duong ke bang / duong ngang
 _NOISE_FENCE_RE = re.compile(r"^(`{3,}[^`]*|~{3,}[^~]*|\|[\s\-:|]*\||[-=_*]{3,})$")
-# cap khoa-gia tri JSON tro: '"turn_index": 101,'  '"writer": "claude",'
+# cap khoa-gia tri JSON ngan: '"turn_index": 101,'  '"writer": "claude",'
 _NOISE_JSON_KV_RE = re.compile(r'^"[\w.\-]+"\s*:\s*.{0,40}?,?$')
+# Sprint 2 Tier-2: KV dong may sinh DAI BAO NHIEU cung loai (chi dung khi
+# response da duoc xac dinh la machine-shaped o candidate_lines).
+_MACHINE_KV_ANY_RE = re.compile(r'^\s*"[^"]+"\s*:')
 # gan gia tri rong: 'detail = ""'  'items = []'  'count = 0'
 _NOISE_EMPTY_ASSIGN_RE = re.compile(
     r"^[\w.\[\]'\"]+\s*=\s*(\"\"|''|\[\]|\{\}|0|None|null)\s*$", re.IGNORECASE)
@@ -596,6 +609,10 @@ def candidate_lines(response: str) -> list[str]:
     # nguoc lai: manh <MIN_POINT_CHARS o day gan nhu chac chan la manh vun do
     # splitter bam sai, nen ap ca hai dieu kien.
     response = _strip_frontmatter(response)
+    # Sprint 2 Tier-2: machine-shaped responses get strict KV filtering.
+    # (Fallback for when the dump gate is disabled; normally _turn_is_code_dump
+    # already skipped these turns.)
+    machine_shaped = is_machine_structured(response)
     lines: list[str] = []
     for raw_line in response.splitlines():
         if raw_line.strip() == "---":
@@ -604,6 +621,8 @@ def candidate_lines(response: str) -> list[str]:
         line = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|\[\d+\]\s+)", "", raw_line).strip()
         line = clean_space(line)
         if 1 <= len(line) <= MAX_POINT_CHARS and not is_structural_noise(line):
+            if machine_shaped and _MACHINE_KV_ANY_RE.match(line):
+                continue  # Tier-2: KV fragment from machine content, any length
             lines.append(line)
     if lines:
         return lines
@@ -637,6 +656,115 @@ def score_line(line: str) -> int:
     if len(line) > 180:
         score += 1
     return score
+
+
+# ---------------------------------------------------------------------------
+# Sprint 3: multi-signal confidence (replaces binary 0.72/0.58).
+# ---------------------------------------------------------------------------
+_CONF_STOPWORDS = frozenset({
+    "là",
+    "của",
+    "và",
+    "với",
+    "trong",
+    "cho",
+    "để",
+    "từ",
+    "đến",
+    "về",
+    "một",
+    "các",
+    "những",
+    "này",
+    "kia",
+    "đó",
+    "thì",
+    "mà",
+    "như",
+    "đã",
+    "sẽ",
+    "đang",
+    "có",
+    "không",
+    "chưa",
+    "rất",
+    "quá",
+    "the",
+    "a",
+    "an",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "of",
+    "and",
+    "or",
+    "in",
+    "on",
+    "at",
+    "to",
+    "for",
+    "with",
+    "this",
+    "that",
+    "it",
+    "as",
+    "by",
+})
+
+
+def _lexical_density(text: str) -> float:
+    """Ratio of content words to total words. Higher = more informative."""
+    words = re.findall(r"[^\W\d_]{2,}", text, re.UNICODE)
+    if not words:
+        return 0.0
+    content = sum(1 for w in words if w.lower() not in _CONF_STOPWORDS)
+    return content / len(words)
+
+
+def _self_containment(text: str) -> float:
+    """Does the point stand alone as a proposition? (0-1)"""
+    t = text.strip()
+    if not t:
+        return 0.0
+    score = 0.5
+    if t[-1] in ".!?":
+        score += 0.2
+    if re.search(r"\b(đã|sẽ|đang|cần|nên|phải|là|có|is|are|has|have|will|should|must|can)\b", t.lower()):
+        score += 0.2
+    if not t.endswith(("...", "…")):
+        score += 0.1
+    return min(score, 1.0)
+
+
+def _length_score(text: str) -> float:
+    """Optimal point length: too short = fragment, too long = truncated."""
+    n = len(text.strip())
+    if n < 10:
+        return 0.2
+    if n < 30:
+        return 0.5 + 0.5 * (n - 10) / 20
+    if n <= 250:
+        return 1.0
+    return max(0.5, 1.0 - (n - 250) / 500)
+
+
+def compute_confidence(line: str, qwen_score: float | None = None) -> float:
+    """Multi-signal continuous confidence (Sprint 3).
+
+    Weighted combination of deterministic signals. Blends with Qwen score
+    when available (Qwen is the higher-quality signal).
+    """
+    s_keyword = min(score_line(line) / 7.0, 1.0)
+    s_contain = _self_containment(line)
+    s_density = _lexical_density(line)
+    s_length = _length_score(line)
+    conf = 0.35 * s_keyword + 0.25 * s_contain + 0.20 * s_density + 0.20 * s_length
+    if qwen_score is not None and 0 <= qwen_score <= 1:
+        conf = 0.5 * conf + 0.5 * qwen_score
+    return round(min(max(conf, 0.0), 1.0), 3)
 
 
 def distill_candidate_preview(turn: RawTurn, judge):
@@ -681,7 +809,7 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
         if key in seen:
             continue
         seen.add(key)
-        confidence = 0.72 if score_line(line) >= 3 else 0.58
+        confidence = compute_confidence(line)
         evidence = compact(line, 260)
         points.append(
             Point(
@@ -1264,6 +1392,8 @@ def close_orphan_runs(conn: sqlite3.Connection) -> int:
     """Close every distill_runs row still open. Only main() calls this, while it holds
     the 'distill' singleton lock, so no other run is live; if that lock ever fails open,
     the live run's clean finish rewrites error = NULL."""
+    if conn.execute("SELECT 1 FROM distill_runs WHERE finished_at IS NULL LIMIT 1").fetchone() is None:
+        return 0
     cur = conn.execute(
         "UPDATE distill_runs SET finished_at = ?, error = ? WHERE finished_at IS NULL",
         (utc_now(), ORPHAN_RUN_ERROR),
@@ -1371,10 +1501,20 @@ def main() -> int:
             conn.execute("PRAGMA busy_timeout=60000")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
-            init_db(conn)
-            # P7a: dang giu khoa singleton 'distill' => khong run nao khac con song,
-            # moi hang distill_runs con mo tu truoc la mo coi.
-            orphans_closed = close_orphan_runs(conn)
+            try:
+                init_db(conn)
+                # The distill singleton proves no previous distill run is alive.
+                orphans_closed = close_orphan_runs(conn)
+            except sqlite3.OperationalError as exc:
+                code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                conn.rollback()
+                print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                                  "skipped_overlap": True, "runner": "distill",
+                                  "busy": "sqlite_writer", "error_name": "WRITER_BUSY",
+                                  "reason": "SQLITE_BUSY"}, ensure_ascii=False))
+                return 0
         if args.search:
             result = {"db": str(args.db), "query": args.search, "results": search(conn, args.search, args.search_limit)}
         else:

@@ -52,6 +52,7 @@ Allowlist is layered (most specific first):
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import posixpath
@@ -187,6 +188,50 @@ def prose_score(text: str | None) -> int:
     if not text:
         return 0
     return sum(1 for pat in _PROSE_SIG if pat.search(text))
+
+
+_KV_LINE_RE = re.compile(r'^\s*"[^"]+"\s*:')
+
+#: kv_ratio at/above this → machine-generated structured content.
+#: Calibrated 2026-10-09 on labeled DB samples: machine JSON 0.60-0.81,
+#: human .md 0.00 (Sprint 1 spike).
+MACHINE_KV_RATIO = 0.5
+
+
+def is_machine_structured(text: str | None) -> bool:
+    """Recognize generated state independently of JSON whitespace.
+
+    Full documents use scalar structure, not prose keywords inside status strings.
+    Keep prose documents and prose containing examples; KV density is only a
+    fallback for truncated structured chunks, never for a prose-prefixed example.
+    """
+    if not text:
+        return False
+    stripped = text.strip()
+    try:
+        value = json.loads(stripped)
+    except (ValueError, RecursionError):
+        lines = [line for line in stripped.splitlines() if line.strip()]
+        if len(lines) < 10 or not (
+            stripped.startswith(("{", "[")) or _KV_LINE_RE.match(lines[0])
+        ):
+            return False
+        return sum(bool(_KV_LINE_RE.match(line)) for line in lines) / len(lines) >= MACHINE_KV_RATIO
+    if not isinstance(value, (dict, list)):
+        return False
+    pending = [value]
+    state_leaves = prose_leaves = 0
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and len(item.split()) >= 12 and re.search(r"[.!?。]", item):
+            prose_leaves += 1
+        else:
+            state_leaves += 1
+    return state_leaves > 0 and state_leaves >= max(1, 2 * prose_leaves)
 
 
 def classify_route(
@@ -463,6 +508,14 @@ def classify_record(
         # Low code signal despite code ext — fall through to default scoring.
 
     if ext in STRUCTURED_EXT:
+        # Machine-generated structured files (metrics, registries, dumps) —
+        # structural detection, not distinct-pattern counting (B2 fix 2026-10-09).
+        if is_machine_structured(text):
+            return Classification(
+                cls="code_dump",
+                reason=f"file structured ext={ext} machine-shaped kv",
+                route=route, ext=ext, code_score=cs, prose_score=ps, frontmatter=fm,
+            )
         # Structured ext (json/jsonl/yaml/toml/sql) — never force code_dump.
         # Require stronger code signal than prose before classifying as dump.
         if cs >= 3 and cs > ps + 1:
