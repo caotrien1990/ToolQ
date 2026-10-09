@@ -2163,7 +2163,10 @@ def _walk_allowed_files(
     if not root.is_dir():
         skipped.append({"path": str(root), "error": "not a directory", "error_name": "NotADirectory"})
         return accepted, skipped
-    walker = os.walk(root) if recursive else [(str(root), [], os.listdir(str(root)))]
+    from clm_lib.ingest_paths import walk_contained
+    def on_walk_error(exc):
+        skipped.append({"path": str(root), "error": str(exc), "error_name": "INGEST_PATH_REJECTED"})
+    walker = walk_contained(root, recursive=recursive, onerror=on_walk_error)
     for dirpath, dirnames, filenames in walker:
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
         for fname in filenames:
@@ -2275,14 +2278,21 @@ def validate_ingest_file(file_path: Path, max_bytes: int, *, max_file_mb: float 
             "file exceeds max_file_mb", "FileTooLarge",
             path=str(file_path), size_bytes=size, max_file_mb=mb,
         )
-    data = file_path.read_bytes()
+    from clm_lib.ingest_paths import IngestPathError, capture_contained
+    try:
+        data, source_path = capture_contained(file_path, max_bytes)
+    except (OSError, IngestPathError) as exc:
+        return _structured_ingest_error(str(exc), "INGEST_PATH_REJECTED", path=str(file_path))
+    if not file_extension_allowed(Path(source_path).suffix):
+        return _structured_ingest_error("file extension is not allowlisted", "FileTypeNotAllowed",
+                                        path=source_path, suffix=Path(source_path).suffix)
     if b"\x00" in data:
         return _structured_ingest_error("binary/null-byte file rejected", "BinaryFileRejected", path=str(file_path))
     try:
         content = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         return _structured_ingest_error("file is not valid utf-8 text", "DecodeError", path=str(file_path))
-    return {"ok": True, "content": content, "size": size, "source_path": str(file_path)}
+    return {"ok": True, "content": content, "size": len(data), "source_path": source_path}
 
 
 
@@ -3017,6 +3027,25 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, {"ok": False, "error": "forbidden host (loopback only)",
                              "error_name": "HOST_NOT_ALLOWED"})
             return
+        # Ingest flood guard (defense-in-depth; the API is loopback-only):
+        # check the token bucket BEFORE reading the request body, so a
+        # flooding client cannot make the server parse large payloads.
+        from clm_lib import rate_limit as _rate_limit
+        if _rate_limit.canonical_route(path) is not None:
+            # client_address always exists on a real BaseHTTPRequestHandler;
+            # the getattr fallback keeps synthetic/test handlers working and
+            # still rate-limits them under one shared key (fail-closed).
+            _rl_client = getattr(self, "client_address", None)
+            _rl_ip = _rl_client[0] if _rl_client else "unknown"
+            _rl_allowed, _rl_retry_after = _rate_limit.check_ingest_limit(
+                _rl_ip, path)
+            if not _rl_allowed:
+                self.close_connection = True
+                self._send(429, {"ok": False, "error_name": "RATE_LIMITED",
+                                 "reason": "ingest rate limit exceeded for this client and route",
+                                 "route": path,
+                                 "retry_after_ms": int(_rl_retry_after * 1000)})
+                return
         try:
             # /ask and /ask_stream can carry base64 images -> larger body cap.
             _max_body = MAX_ASK_BODY_BYTES if path in ("/ask", "/api/ask", "/ask_stream", "/api/ask_stream") else MAX_BODY_BYTES
@@ -3146,13 +3175,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_qagent_models(body))
                 return
             if path in ("/qagent_save", "/api/qagent_save"):
-                self._send(200, handle_qagent_save(body))
+                self._send(200, handle_qagent_save(body, control_token=self.headers.get("X-ToolQ-Control-Token", "")))
                 return
             if path in ("/qagent_probe", "/api/qagent_probe"):
-                self._send(200, handle_qagent_probe(body))
+                self._send(200, handle_qagent_probe(body, control_token=self.headers.get("X-ToolQ-Control-Token", "")))
                 return
             if path in ("/qagent_mode", "/api/qagent_mode"):
-                self._send(200, handle_qagent_mode(body))
+                self._send(200, handle_qagent_mode(body, control_token=self.headers.get("X-ToolQ-Control-Token", "")))
                 return
             if path in ("/qnight_backend", "/api/qnight_backend"):
                 self._send(200, handle_qnight_backend(body))
