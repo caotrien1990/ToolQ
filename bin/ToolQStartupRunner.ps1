@@ -27,9 +27,15 @@ $psi.RedirectStandardError  = $true
 $proc = [System.Diagnostics.Process]::new()
 $proc.StartInfo = $psi
 [void]$proc.Start()
-$stdout = $proc.StandardOutput.ReadToEnd()
-$stderr = $proc.StandardError.ReadToEnd()
-$proc.WaitForExit()
+# Fix 2026-10-09: was ReadToEnd deadlock. Now timeout 60s.
+if (-not $proc.WaitForExit(60000)) {
+  try { $proc.Kill(); $proc.WaitForExit(5000) } catch { }
+  $stdout = ""
+  $stderr = "TIMEOUT after 60s"
+} else {
+  $stdout = $proc.StandardOutput.ReadToEnd()
+  $stderr = $proc.StandardError.ReadToEnd()
+}
 
 $stamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
 "[$stamp] toolq_startup exit=$($proc.ExitCode)" | Out-File -FilePath $Log -Append -Encoding utf8

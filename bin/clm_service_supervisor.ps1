@@ -39,6 +39,16 @@ function Write-Sup([string]$m) {
   try { Add-Content -LiteralPath $Log -Value ("[{0}] {1}" -f (Get-Date -Format "s"), $m) -Encoding utf8 } catch { }
 }
 
+# Singleton guard (fix 2026-10-09): only one supervisor instance at a time.
+# Prevents pile-up when a hung instance never exits and the 15-min task fires again.
+$Script:SupervisorMutex = New-Object System.Threading.Mutex($false, "Global\ClmServiceSupervisor")
+$acquired = $false
+try { $acquired = $Script:SupervisorMutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+if (-not $acquired) {
+  Write-Sup "Another supervisor instance is already running. Exiting."
+  exit 0
+}
+
 $ExpectedQwenModel = "Qwen3.6-35B-A3B-MXFP4_MOE.gguf"
 
 . (Join-Path $PSScriptRoot "clm_port_identity.ps1")
@@ -163,17 +173,20 @@ if (-not (Test-Up 8082)) {
 }
 if (-not (Test-Up 8089)) {
   Write-Sup "DOWN :8089 bge-m3-embed -> start_bge_m3.bat"
-  try { & (Join-Path $InstallRoot "qsleep\bin\start_bge_m3.bat") | Out-Null }
+  # Fix 2026-10-09: fire-and-forget (was blocking & call that hung supervisor)
+  try { Start-Process -FilePath (Join-Path $InstallRoot "qsleep\bin\start_bge_m3.bat") -WindowStyle Hidden | Out-Null }
   catch { Write-Sup "restart 8089 FAILED: $($_.Exception.Message)" }
 }
 if (-not (Test-Up 8093)) {
   Write-Sup "DOWN :8093 bge-reranker -> start_bge_reranker.bat"
-  try { & (Join-Path $InstallRoot "qsleep\bin\start_bge_reranker.bat") | Out-Null }
+  # Fix 2026-10-09: fire-and-forget (was blocking & call that hung supervisor)
+  try { Start-Process -FilePath (Join-Path $InstallRoot "qsleep\bin\start_bge_reranker.bat") -WindowStyle Hidden | Out-Null }
   catch { Write-Sup "restart 8093 FAILED: $($_.Exception.Message)" }
 }
 if (-not (Test-Up 8094)) {
   Write-Sup "DOWN :8094 bge-m3-sparse -> start_bge_m3_sparse.bat"
-  try { & (Join-Path $InstallRoot "qsleep/bin/start_bge_m3_sparse.bat") | Out-Null }
+  # Fix 2026-10-09: fire-and-forget (was blocking & call that hung supervisor)
+  try { Start-Process -FilePath (Join-Path $InstallRoot "qsleep/bin/start_bge_m3_sparse.bat") -WindowStyle Hidden | Out-Null }
   catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
 }
 
@@ -383,9 +396,12 @@ if (Test-Path -LiteralPath $CapChecker) {
   foreach ($capPort in $CapPorts.Keys) {
     if (-not (Test-Up $capPort)) { continue }
     $rc = 99
+    $rc = 99
     try {
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $CapChecker -Port $capPort *> $null
-      $rc = $LASTEXITCODE
+      # Fix 2026-10-09: timeout guard (was blocking & call that could hang supervisor)
+      $job = Start-Job -ScriptBlock { param($c, $p) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $c -Port $p *> $null; $LASTEXITCODE } -ArgumentList $CapChecker, $capPort
+      if (Wait-Job $job -Timeout 30) { $rc = Receive-Job $job } else { Write-Sup "cap-check $capPort TIMEOUT after 30s"; Stop-Job $job }
+      Remove-Job $job -Force
     } catch { Write-Sup "cap-check $capPort FAILED: $($_.Exception.Message)"; continue }
     if ($rc -eq 0) { continue }
     if ($rc -ne 1) {
