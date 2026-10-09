@@ -609,7 +609,18 @@ def main(argv: list[str] | None = None) -> int:
         # phase khac dang giu write-lock lam vector nem "database is locked" NGAY,
         # Writer wait matches the 60s API/QNight policy.
         conn.execute("PRAGMA busy_timeout=60000")
-        init_db(conn)
+        try:
+            init_db(conn)
+        except sqlite3.OperationalError as exc:
+            code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            conn.rollback()
+            print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                              "skipped_overlap": True, "runner": "vector",
+                              "busy": "sqlite_writer", "error_name": "WRITER_BUSY",
+                              "reason": "SQLITE_BUSY"}, ensure_ascii=False))
+            return 0
         result = {
             "db": str(args.db),
             "model": MODEL,

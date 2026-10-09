@@ -494,11 +494,20 @@ def _hybrid_retrieve(
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
         leftover = _budget_left()
+        # Reserve time for independent evidence when broad FTS must rank many rows.
+        # This is inside (and never extends) the owning process's hard deadline.
+        quota = min(4.0, max(0.0, leftover) * 0.4) if stage_key.endswith(".fts") else leftover
         events = trace.setdefault("deadline_events", [])
         checkpoint(stage_key, trace)
-        return run_channel_bounded(
-            conn, leftover, stage_key, fn, *args, events=events,
+        event_start = len(events)
+        value, deadline = run_channel_bounded(
+            conn, quota, stage_key, fn, *args, events=events,
         )
+        if deadline and quota < leftover:
+            for event in events[event_start:]:
+                event.update(reason="channel_quota_exceeded", quota_ms=round(quota * 1000, 1),
+                             request_budget_left_ms=round(max(0.0, _budget_left()) * 1000, 1))
+        return value, deadline
     if os.environ.get("CLM_BENCH_TRACE", "0") == "1":
         trace["bench"] = {
             "channel_candidates": {}, "rrf_fused": [],
@@ -588,8 +597,7 @@ def _hybrid_retrieve(
             labels.append(stage_key)
             if _post_exhausted(stage_key + ".post"):
                 return _partial(hit_lists)
-            if ch_deadline:
-                break
+            # A channel quota is not a request deadline: keep independent channels.
 
         stage_start = time.perf_counter()
         stage_key = f"{branch_name}.semantic"
@@ -2092,8 +2100,10 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             if not exhausted(start, retrieval_trace, "enrich"):
                 try:
                     hits = enrich_query_hits(conn, query, hits)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Sprint 5b: trace marker for silent enrich failure.
+                    # Behavior unchanged (hits returned unenriched); now visible.
+                    retrieval_trace["enrich_failed"] = str(e)[:200]
         if exhausted(start, retrieval_trace, "graph_presearch"):
             graph_meta = skipped_graph()
         else:
