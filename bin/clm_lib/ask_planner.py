@@ -27,7 +27,7 @@ _PLANNER_SYS = (
     "\"use_graph\":bool, \"top_k\":int}. "
     "queries: 1-3 cau search cu the hon cau hoi goc "
     "(them synonym: phase/pha/p1_metadata/p5_embed/pipeline). "
-    "zones: [] = moi vung; chi duoc Z1 Z2 Z3 Z4 Z5. "
+    "zones: [] = moi vung; chi duoc Z1 Z2 Z3 Z4 Z5 Z6. "\
     + ZONE_HINT + ". "
     "Cau hoi ve pipeline/phase/thiet ke he thong -> uu tien Z5, "
     "co the kem Z1. Chat/hoi thoai -> Z1. Ten ham/class/file -> use_graph true. "

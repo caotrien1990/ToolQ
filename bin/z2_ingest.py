@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
-"""Z2 batch ingest: rules (.council/*.md), skills (SKILL.md x186), schema (code_tools.py, schema.py).
-Direct SQL INSERT into raw_turns + zone_index. Distill picks up status='captured' rows."""
-import sqlite3, hashlib, os, glob, time
+"""DEPRECATED - DO NOT RUN. bin/z2_ingest.py is retired.
+
+Why it was retired: this script is dormant (no live callers remain) and its
+content-hash scheme is incompatible with the folder watcher - running it by
+hand re-ingests Z2 files under different hashes and DUPLICATES Z2 rows in
+raw_turns. It is kept only so history and tests can reference it.
+
+main() refuses to run unless --force-deprecated is passed explicitly.
+
+Original purpose (retired): Z2 batch ingest: rules (.council/*.md), skills
+(SKILL.md x186), schema (code_tools.py, schema.py). Direct SQL INSERT into
+raw_turns + zone_index. Distill picks up status='captured' rows."""
+import sqlite3, hashlib, os, glob, time, sys, argparse
 from datetime import datetime, timezone
 
 DB = r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db"
@@ -93,7 +103,23 @@ def ingest_file(conn, path, zone, subzone, project, writer="A"):
     return (inserted, skipped, None)
 
 
-def main():
+def main(argv=None):
+    """Retired Z2 batch ingest. Refuses to run without --force-deprecated."""
+    parser = argparse.ArgumentParser(
+        description="DEPRECATED: bin/z2_ingest.py is retired; see module docstring.")
+    parser.add_argument(
+        "--force-deprecated", action="store_true",
+        help="Acknowledge the deprecation and run the retired ingest anyway.")
+    args = parser.parse_args(argv)
+    if not args.force_deprecated:
+        print(
+            "DEPRECATED: bin/z2_ingest.py is retired and must not be run. "
+            "Its content hash is incompatible with the folder watcher; "
+            "running it by hand duplicates Z2 rows. "
+            "Pass --force-deprecated only if you understand why it was retired.",
+            file=sys.stderr,
+        )
+        return 2
     conn = sqlite3.connect(DB, timeout=60)
     conn.execute("PRAGMA busy_timeout=60000")  # F021 standardized
     conn.execute("PRAGMA foreign_keys=ON")  # F026
@@ -154,4 +180,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
