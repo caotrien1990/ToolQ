@@ -866,10 +866,19 @@ def _reuse_existing_point(
         return None
     point_id = int(row[0])
     if len(row) > 1 and row[1] not in (None, ""):
+        # Fix 2026-10-09 (F1): refresh stale metadata on reuse, not just undelete.
+        # Without this, re-distilled points keep old confidence/tags/evidence/subject.
         conn.execute(
-            "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+            "UPDATE distilled_points SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL, "
+            "confidence=?, tags=?, evidence_snippet=?, subject=? "
             "WHERE id=?",
-            (point_id,),
+            (
+                point.confidence,
+                json.dumps(point.tags, ensure_ascii=False),
+                point.evidence_snippet,
+                point.subject,
+                point_id,
+            ),
         )
     return point_id
 
@@ -1046,12 +1055,15 @@ def build_chunk_text(turn: RawTurn, point: Point) -> str:
     return chunk_text
 
 
-def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int) -> bool:
+def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int, chunk_text: str) -> bool:
     """Reuse rag_chunks row for this point_id (first live row, else oldest).
 
     PLAN 2.7.1: rag_chunks.point_id is NOT UNIQUE. SELECT-before-INSERT still
     stops a BUSY retry from adding a second live chunk. Soft-deleted rows are
     undeleted. FTS + rag_indexed stay in sync. No schema change.
+
+    Fix 2026-10-09 (F2): refresh chunk_text on reuse so re-distilled points
+    don't keep stale chunk text. FTS mirror sync is out-of-scope (Codo Sprint 4).
     """
     existing = conn.execute(
         "SELECT id, deleted_at FROM rag_chunks WHERE point_id = ? "
@@ -1062,10 +1074,17 @@ def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int) -> bool:
         return False
     chunk_id = int(existing[0])
     if len(existing) > 1 and existing[1] not in (None, ""):
+        # Was soft-deleted: undelete AND refresh stale chunk_text
         conn.execute(
-            "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-            "WHERE id=?",
-            (chunk_id,),
+            "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL, "
+            "chunk_text=? WHERE id=?",
+            (chunk_text, chunk_id,),
+        )
+    else:
+        # Live row reused: refresh chunk_text to newly built text
+        conn.execute(
+            "UPDATE rag_chunks SET chunk_text=? WHERE id=?",
+            (chunk_text, chunk_id,),
         )
     fts_exists = conn.execute(
         "SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid=?", (chunk_id,)
@@ -1113,7 +1132,7 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
         chunk_text = build_chunk_text(turn, point)
     except ValueError:
         return False
-    if _reuse_existing_chunk(conn, point_id):
+    if _reuse_existing_chunk(conn, point_id, chunk_text):
         return True
     tags_json = json.dumps(point.tags, ensure_ascii=False)
     # STT-41: rag_chunks row, its FTS mirror, and the rag_indexed flag must move
@@ -1160,7 +1179,7 @@ def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: P
     except sqlite3.IntegrityError:
         conn.execute("ROLLBACK TO index_chunk")
         conn.execute("RELEASE index_chunk")
-        return _reuse_existing_chunk(conn, point_id)
+        return _reuse_existing_chunk(conn, point_id, chunk_text)
 
 
 def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int]:
@@ -1492,7 +1511,9 @@ def main() -> int:
             return 0
     readonly = bool(args.search or args.dry_run)
     target = args.db.resolve().as_uri() + "?mode=ro" if readonly else str(args.db)
-    conn = sqlite3.connect(target, uri=readonly, timeout=1.5 if readonly else 60)
+    from clm_lib.writer_admission import connect_writer
+    conn = (sqlite3.connect(target, uri=True, timeout=1.5) if readonly else
+            connect_writer(target, timeout=60, writer="distill"))
     orphans_closed: int | None = None
     try:
         if readonly:

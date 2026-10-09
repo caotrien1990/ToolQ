@@ -70,6 +70,8 @@ GRAPH_PRESEARCH_MAX_TERMS = 2
 GRAPH_PRESEARCH_MIN_TERM_LEN = 4
 # Actor / agent_id preview-log truncation width (STT-22).
 ACTOR_MAX_CHARS = 120
+# Sprint 2 (2026-10-09): log_event timeout — audit path must not block requests.
+LOG_EVENT_TIMEOUT_MS = _env_float("CLM_LOG_EVENT_TIMEOUT_MS", "2000", min_value=0)
 # STT-20/21: rule-bridge refresh controls (defaults preserve old behavior).
 RULE_BRIDGE_REFRESH = os.environ.get("CLM_RULE_BRIDGE_REFRESH", "1") not in ("0", "false", "False")
 RULE_BRIDGE_REFRESH_INTERVAL_SEC = float(os.environ.get("CLM_RULE_BRIDGE_REFRESH_INTERVAL_SEC", "0"))

@@ -94,6 +94,7 @@ from clm_lib.config import (
     LATEST_RESPONSE_RE,
     LEXICAL_MIN_DENOM,
     LOG_PATH,
+    LOG_EVENT_TIMEOUT_MS,
     MAX_ASK_BODY_BYTES,
     MAX_BODY_BYTES,
     MAX_QUERY_CHARS,
@@ -607,6 +608,33 @@ def log_event(event: dict[str, Any], *, durable: bool = False) -> bool:
     except Exception as exc:
         record_log_event_failure(f"{type(exc).__name__}: {exc}")
         return False
+
+
+def _log_event_with_timeout(event: dict[str, Any], *, durable: bool = False) -> str:
+    """Run log_event with a timeout. Returns "ok", "failed", or "timeout".
+
+    Sprint 2 (2026-10-09): the audit path must not block request dispatch.
+    On timeout the caller should warn to stderr (NOT via log_event, which may
+    be hung) and continue fail-open.
+    """
+    _result: list = []
+
+    def _run() -> None:
+        try:
+            _result.append(log_event(event, durable=durable))
+        except Exception:
+            _result.append(False)
+
+    _t = threading.Thread(target=_run, daemon=True)
+    _t.start()
+    _t.join(timeout=LOG_EVENT_TIMEOUT_MS / 1000.0)
+    if _t.is_alive():
+        sys.stderr.write(
+            f"[clm_librarian] log_event_timeout_ms={LOG_EVENT_TIMEOUT_MS} "
+            f"event_kind={event.get('kind')} proceeding fail-open\n"
+        )
+        return "timeout"
+    return "ok" if _result and _result[0] is True else "failed"
 
 
 def exception_event(kind: str, exc: Exception, **context: Any) -> dict[str, Any]:
@@ -3027,7 +3055,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, {"ok": False, "error": "forbidden host (loopback only)",
                              "error_name": "HOST_NOT_ALLOWED"})
             return
-        # Ingest flood guard (defense-in-depth; the API is loopback-only):
+        # Sprint 4 (2026-10-09): graceful shutdown endpoint (loopback-only).
+        # Runner calls this before Stop-Process -Force so in-flight requests
+        # finish and audit rows are not orphaned.
+        if path in ("/shutdown", "/api/shutdown"):
+            import threading
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            self._send(200, {"ok": True, "shutting_down": True})
+            return
         # check the token bucket BEFORE reading the request body, so a
         # flooding client cannot make the server parse large payloads.
         from clm_lib import rate_limit as _rate_limit
@@ -3052,9 +3087,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json(_max_body)
             # Persist intent before dispatch: post-commit diagnostics cannot undo
             # a mutation, and must not turn a successful commit into a retry.
-            if log_event({"kind": "request_intent", "method": "POST",
+            # Sprint 2 (2026-10-09): audit path has its own timeout so a slow/hung
+            # DB write cannot block request dispatch. "timeout" -> fail-open
+            # (warning already on stderr); "failed" keeps the old fail-closed 503.
+            _log_status = _log_event_with_timeout({"kind": "request_intent", "method": "POST",
                           "path": path, "request_id": uuid.uuid4().hex},
-                         durable=True) is not True:
+                         durable=True)
+            if _log_status == "failed":
                 self._send(503, {"ok": False, "result": "degraded",
                                  "error": "audit persistence unavailable; request not executed",
                                  "error_name": "AUDIT_UNAVAILABLE"})

@@ -110,8 +110,20 @@ try {
       }
       Write-Crash "api persistent health failure pid=$($owner.pid) name=$($owner.process_name) start_utc=$($owner.process_start_utc) command_line=$($owner.command_line) probes=$recoveryProbes last_error=$script:LastApiHealthError; killing verified owner"
       $killError = ""
+      # Sprint 4 (2026-10-09): 2-phase stop - try graceful shutdown first,
+      # only use -Force if the process is still alive after 10s.
       try {
-        Stop-Process -Id $owner.pid -Force -ErrorAction Stop
+        Invoke-RestMethod -Uri "http://127.0.0.1:8082/shutdown" -Method Post -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null
+        $gracefulDeadline = (Get-Date).AddSeconds(10)
+        while ((Get-Date) -lt $gracefulDeadline) {
+          if (-not (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue)) { break }
+          Start-Sleep -Milliseconds 500
+        }
+      } catch { }
+      try {
+        if (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue) {
+          Stop-Process -Id $owner.pid -Force -ErrorAction Stop
+        }
       } catch {
         $killError = $_.Exception.Message
       }
@@ -208,6 +220,18 @@ try {
   # Do not set CLM_P3_DISTILL / CLM_P3_DELTA here — those would hit live P5/qnight.
   $env:CLM_P3_BACKGROUND = "1"
   $env:CLM_P3_ADAPTIVE = "1"
+  # Cleanup orphan GUID logs (fix 2026-10-09): delete logs older than 7 days.
+  # Skip files with mtime < 1 hour (may be in use by a running process).
+  try {
+    $cutoff = (Get-Date).AddDays(-7)
+    $recent = (Get-Date).AddHours(-1)
+    Get-ChildItem -LiteralPath $LogDir -Filter "librarian-api-service.*.stdout.log" -ErrorAction SilentlyContinue |
+      Where-Object { $_.LastWriteTime -lt $cutoff -and $_.LastWriteTime -lt $recent } |
+      ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { } }
+    Get-ChildItem -LiteralPath $LogDir -Filter "librarian-api-service.*.stderr.log" -ErrorAction SilentlyContinue |
+      Where-Object { $_.LastWriteTime -lt $cutoff -and $_.LastWriteTime -lt $recent } |
+      ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { } }
+  } catch { }
   $launchId = [guid]::NewGuid().ToString("N")
   $StdOut = Join-Path $LogDir ("librarian-api-service." + $launchId + ".stdout.log")
   $StdErr = Join-Path $LogDir ("librarian-api-service." + $launchId + ".stderr.log")
