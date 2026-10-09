@@ -947,6 +947,9 @@ def ingest_file(
         content = _read_file(path)
     if content is None:
         return 0
+    # Redact the complete snapshot before chunk boundaries or digests can expose it.
+    from clm_librarian_capture import redact
+    content, redacted = redact(content)
     # D1 ingress policy: gate raw code-dumps (feature-flagged). Existing rows
     # are left untouched — we only refuse NEW inserts for this content digest.
     reject_reason = _code_dump_filter_reason(writer, path, content)
@@ -965,8 +968,8 @@ def ingest_file(
             "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
             "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
             "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ?)",
-            (writer, session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ch, ts, zone, "file"),
+            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ?)",
+            (writer, session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ch, int(redacted), ts, zone, "file"),
         )
         row_id = cur.lastrowid if cur.rowcount > 0 else None
         row_changed = row_id is not None
@@ -980,10 +983,10 @@ def ingest_file(
                 conn.execute(
                     "UPDATE raw_turns SET session_id=?, project=?, source_path=?, "
                     "source_line_start=?, source_line_end=?, turn_index=?, user_timestamp=?, "
-                    "user_prompt=?, prompt_sha256=?, status='captured', created_at=?, zone=?, "
+                    "user_prompt=?, prompt_sha256=?, redacted=?, status='captured', created_at=?, zone=?, "
                     "source_type='file', deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
                     "WHERE id=?",
-                    (session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ts, zone, row_id),
+                    (session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, int(redacted), ts, zone, row_id),
                 )
                 # FixQ-2607: this branch only fires on an exact content_hash match, i.e.
                 # the chunk text is byte-identical to what was distilled before, so the
