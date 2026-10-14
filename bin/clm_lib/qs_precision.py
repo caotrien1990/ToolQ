@@ -261,7 +261,9 @@ def run_candidate_page(db: Path, queue_path: Path, *, limit: int = 512) -> dict[
     source.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
     queue = None
     try:
-        queue = sqlite3.connect(queue_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=60.0)
+        from clm_lib.writer_admission import connect_writer
+        queue = connect_writer(queue_path.resolve().as_uri() + "?mode=rw", uri=True,
+                               timeout=60.0, writer="qs_precision.queue")
         queue.execute("PRAGMA busy_timeout=60000")
         if not columns(queue, "qs_precision_cursor"):
             raise RuntimeError("QS_PRECISION_QUEUE_SCHEMA_MISSING")

@@ -454,7 +454,8 @@ def main() -> int:
     db_path = str(Path(args.db).resolve())
     mode = "write" if args.write else "dry_run"
 
-    conn = sqlite3.connect(args.db)
+    from clm_lib.writer_admission import connect_writer
+    conn = connect_writer(args.db, timeout=5., writer="guardrail_review")
     try:
         report = generate(conn, args.candidate_id, args.max_packets)
 

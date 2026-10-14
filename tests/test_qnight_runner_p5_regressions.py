@@ -423,7 +423,7 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
         def close(self):
             calls["closed"] = True
 
-    def fake_connect(db, *, timeout):
+    def fake_connect(db, *, timeout, writer):
         calls["connect"] = (db, timeout)
         return FakeConnection()
 
@@ -432,7 +432,8 @@ def test_semantic_cli_configures_30_second_sqlite_busy_timeout(monkeypatch):
         model_url="unused", max_seconds=None, force=False
     )
     monkeypatch.setattr(semantic, "parse_args", lambda argv=None: args)
-    monkeypatch.setattr(semantic.sqlite3, "connect", fake_connect)
+    from clm_lib import writer_admission
+    monkeypatch.setattr(writer_admission, "connect_writer", fake_connect)
     monkeypatch.setattr(semantic, "ensure_table", lambda conn: None)
     monkeypatch.setattr(semantic, "_acquire_embed_slot", lambda **kwargs: ("owned", ""))
     monkeypatch.setattr(semantic, "_release_embed_slot", lambda slot: None)
@@ -918,15 +919,14 @@ def writer_gate_case(monkeypatch, tmp_path):
     calls = []
     state = SimpleNamespace(allowed=True, error=None)
 
-    def mark_writer_busy():
+    def active():
         if state.error is not None:
             raise state.error
-        return state.allowed
+        return not state.allowed
 
-    fake = SimpleNamespace(active=lambda: False, wait_clear=lambda *a, **k: None,
-                           mark_writer_idle=lambda *a, **k: None,
-                           clear_writer_idle=lambda *a, **k: None,
-                           mark_writer_busy=mark_writer_busy)
+    # Exercise the pre-write lease check after HTTP, independently of parking.
+    fake = SimpleNamespace(active=active, wait_clear=lambda *a, **k: None)
+    monkeypatch.setattr(semantic, "_park_if_interactive_hold", lambda *a, **k: False)
     monkeypatch.setitem(sys.modules, "clm_lib.interactive_hold", fake)
     monkeypatch.setenv("CLM_EMBED_HEARTBEAT_FLAG", "")
 

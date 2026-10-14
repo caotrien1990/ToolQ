@@ -1,14 +1,10 @@
-"""Isolated reader/writer handshake. Proof covers registered writers only."""
+"""Reader leases with shared OS admission and a retained SQLite writer fence."""
 from __future__ import annotations
 import json
 import logging
 import math
 import os
 import sqlite3
-try:
-    import psutil  # writer registry only: the reader half (active/wait_clear) needs none
-except ImportError:  # PATH python has none, and QSleep.bat / QnightResidentRunner may launch it
-    psutil = None
 import threading
 import time
 import uuid
@@ -21,6 +17,114 @@ GATE_PATH = HOME / "qsleep" / "ledger" / "interactive_gate.json"
 _LOCK = threading.Lock()
 _LOCAL = threading.local()
 
+# Readers in one API process share a writer fence. Membership stays thread-local
+# so an unrelated writer thread cannot inherit the reader's admission.
+_RESERVATIONS = {}
+_RESERVATIONS_LOCK = threading.Lock()
+
+
+def _acquire_reader_reservation(database, deadline):
+    from clm_lib.writer_admission import _Slot, WriterBusy
+
+    key = os.path.normcase(str(Path(database).resolve()))
+
+    def join(entry):
+        local = getattr(_LOCAL, "reservations", None)
+        if local is None:
+            local = _LOCAL.reservations = {}
+        local[key] = local.get(key, 0) + 1
+        entry[1] += 1
+        return key, entry[0]
+
+    slot = None
+    conn = None
+    published = False
+    try:
+        while True:
+            if not _RESERVATIONS_LOCK.acquire(timeout=max(0., deadline - time.monotonic())):
+                raise TimeoutError("reader_reservation_busy")
+            try:
+                entry = _RESERVATIONS.get(key)
+                if entry is not None:
+                    return join(entry)
+            finally:
+                _RESERVATIONS_LOCK.release()
+
+            # Never wait for an OS/process slot while holding the registry mutex.
+            # Short bounded attempts also notice a concurrent creator's published
+            # reservation instead of waiting for its entire reader lifetime.
+            if slot is None:
+                slot = _Slot(Path(database))
+            try:
+                slot.acquire(min(deadline, time.monotonic() + .05))
+                break
+            except WriterBusy:
+                if time.monotonic() >= deadline:
+                    raise
+
+        conn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=rw",
+                               uri=True, timeout=0, check_same_thread=False)
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) or 0
+                remaining = deadline - time.monotonic()
+                if code & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or remaining <= 0:
+                    raise
+                # The same admission deadline covers an old/raw SQLite writer.
+                time.sleep(min(.01, remaining))
+        if not _RESERVATIONS_LOCK.acquire(timeout=max(0., deadline - time.monotonic())):
+            raise TimeoutError("reader_reservation_busy")
+        try:
+            entry = _RESERVATIONS.get(key)
+            if entry is None:
+                entry = _RESERVATIONS[key] = [conn, 0, slot]
+                published = True
+            return join(entry)
+        finally:
+            _RESERVATIONS_LOCK.release()
+    finally:
+        # Own only unpublished candidates here. Includes second-lock timeout,
+        # SQLite failure and a losing double-check; cleanup cannot close a peer.
+        if not published:
+            try:
+                if conn is not None:
+                    try:
+                        conn.rollback()
+                    finally:
+                        conn.close()
+            finally:
+                if slot is not None:
+                    slot.release()
+
+
+def _release_reader_reservation(key):
+    # Cleanup may be handed to another thread. Global ownership must not depend
+    # on that thread having participated in acquisition.
+    with _RESERVATIONS_LOCK:
+        entry = _RESERVATIONS.get(key)
+        if entry is None:
+            return
+        local = getattr(_LOCAL, "reservations", None)
+        if local is not None and local.get(key):
+            local[key] -= 1
+            if local[key] == 0:
+                local.pop(key)
+        if entry[1] > 0:
+            entry[1] -= 1
+        if entry[1] == 0:
+            try:
+                try:
+                    entry[0].rollback()
+                finally:
+                    entry[0].close()
+            finally:
+                try:
+                    entry[2].release()
+                finally:
+                    _RESERVATIONS.pop(key, None)
 
 def _ttl():
     try:
@@ -120,6 +224,9 @@ def _read(path=GATE_PATH):
 
 
 def _write(payload, path=GATE_PATH):
+    # Idempotent retirement on the next lease write, including legacy_unknown.
+    # Old telemetry never participates in exclusion; preserve all lease fields.
+    payload = {k: v for k, v in payload.items() if k not in ("writers", "writing", "yielded_at")}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name("." + path.name + "." + uuid.uuid4().hex + ".pending")
     with tmp.open("x", encoding="utf-8") as h:
@@ -150,43 +257,6 @@ def _live_holder_expiries(data, now):
             min(_expiry(data.get("until")), _expiry(es.get(h, data.get("until")))) > now}
 
 
-def _birth():
-    # A writer claim is proven alive by pid + birth time. Without psutil it cannot be,
-    # so a claim is refused loudly (callers treat any raise as "do not write").
-    if psutil is None:
-        raise RuntimeError("interactive_gate_writer_needs_psutil")
-    return psutil.Process().create_time()
-
-
-def _writers(data):
-    ws = data.get("writers", {})
-    if not isinstance(ws, dict) or any(not isinstance(w, dict) for w in ws.values()):
-        raise ValueError("writer_registry_invalid")
-    if data.get("writing") is True and not ws:
-        return {"legacy_unknown": {"state": "busy"}}
-    alive = {}
-    for key, claim in ws.items():
-        pid, created = claim.get("pid"), claim.get("created")
-        # No psutil: a claim's death is unprovable, so it stays (fail closed).
-        if type(pid) is not int or not isinstance(created, (int, float)) or psutil is None:
-            alive[key] = claim
-            continue
-        try:
-            if abs(psutil.Process(pid).create_time() - created) < .001:
-                alive[key] = claim
-        except psutil.NoSuchProcess:
-            pass
-        except (psutil.AccessDenied, OSError):
-            alive[key] = claim
-    return alive
-
-
-def _save(data, ws, path):
-    data["writers"] = ws
-    data["writing"] = any(w.get("state") != "idle" for w in ws.values())
-    _write(data, path)
-
-
 def active(path=GATE_PATH, now=None):
     try:
         return (time.time() if now is None else now) < _expiry(_read(path).get("until"))
@@ -213,15 +283,13 @@ def hold(reason="query", path=GATE_PATH):
     hid = uuid.uuid4().hex
     with _locked(path):
         data = _read(path)
-        ws = _writers(data)
         es = _live_holder_expiries(data, time.time())
         if not es:
             data["generation"] = int(data.get("generation", 0)) + 1
-            data["yielded_at"] = 0.
         es[hid] = time.time() + _ttl()
         data.update(holders=list(es), holder_expires=es, until=max(es.values()), reason=reason, ttl_sec=_ttl())
-        data.pop("ts", None)  # legacy key: no writer produces it, so no reader may trust it
-        _save(data, ws, path)
+        data.pop("ts", None)  # No writer produces the legacy timestamp.
+        _write(data, path)
     return hid
 
 
@@ -254,57 +322,6 @@ def release(holder_id, path=GATE_PATH, deadline=None):
         _write(data, path)
 
 
-def _writer_id(path):
-    if not hasattr(_LOCAL, "ids"):
-        _LOCAL.ids = {}
-    key = str(path.resolve())
-    if key not in _LOCAL.ids:
-        _LOCAL.ids[key] = f"{os.getpid()}:{uuid.uuid4().hex}"
-    return _LOCAL.ids[key]
-
-
-def mark_writer_busy(path=GATE_PATH):
-    """False means caller MUST NOT start a transaction; never ignore this result."""
-    with _locked(path):
-        data = _read(path)
-        if time.time() < _expiry(data.get("until")):
-            return False
-        ws = _writers(data)
-        ws[_writer_id(path)] = {"state": "busy", "pid": os.getpid(), "created": _birth(), "since": time.time()}
-        data["yielded_at"] = 0.
-        _save(data, ws, path)
-        return True
-
-
-def mark_writer_idle(path=GATE_PATH):
-    """Owning writer calls ONLY after successful commit/rollback or no transaction."""
-    with _locked(path):
-        data = _read(path)
-        ws = _writers(data)
-        ws[_writer_id(path)] = {"state": "idle", "pid": os.getpid(), "created": _birth(), "yielded_at": time.time()}
-        data["yielded_at"] = time.time() if all(w.get("state") == "idle" for w in ws.values()) else 0.
-        _save(data, ws, path)
-
-
-def clear_writer_idle(path=GATE_PATH):
-    with _locked(path):
-        data = _read(path)
-        ws = _writers(data)
-        key = _writer_id(path)
-        if ws.get(key, {}).get("state") == "idle":
-            ws.pop(key)
-        # The stamp is a proof made by the parked claims. With none left to honour
-        # it, keeping the stamp would advertise a yield that no writer still gives.
-        if not ws or any(w.get("state") != "idle" for w in ws.values()):
-            data["yielded_at"] = 0.
-        _save(data, ws, path)
-
-
-def writer_idle(path=GATE_PATH, now=None):
-    with _locked(path):
-        return all(w.get("state") == "idle" for w in _writers(_read(path)).values())
-
-
 def wait_clear(path=GATE_PATH, max_wait=0., sleep_fn=time.sleep):
     waited = 0.
     while active(path):
@@ -314,31 +331,6 @@ def wait_clear(path=GATE_PATH, max_wait=0., sleep_fn=time.sleep):
         sleep_fn(step)
         waited += step
     return waited
-
-
-def wait_writer_outcome(path=GATE_PATH, max_wait=None, sleep_fn=time.sleep):
-    limit = _yield_wait() if max_wait is None else max_wait
-    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
-        raise ValueError("yield_wait_budget_invalid")
-    start = time.perf_counter()
-    while True:
-        with _locked(path):
-            data = _read(path)
-            ws = _writers(data)
-            if not any(w.get("state") != "idle" for w in ws.values()):
-                return {"status": "yielded" if ws else "no_writer", "safe": True,
-                        "reason": "writers_parked" if ws else "no_registered_writer",
-                        "waited_seconds": time.perf_counter()-start, "proof_scope": "registered_writers",
-                        "yielded_at": data.get("yielded_at", 0)}
-        if time.perf_counter()-start >= limit:
-            return {"status": "degraded", "safe": False, "reason": "yield_wait_exhausted",
-                    "waited_seconds": time.perf_counter()-start}
-        sleep_fn(min(_poll(), max(0., limit-(time.perf_counter()-start))))
-
-
-def wait_writer_idle(path=GATE_PATH, max_wait=None, sleep_fn=time.sleep):
-    """Legacy float return; HTTP must use the structured outcome through its hold."""
-    return float(wait_writer_outcome(path, max_wait, sleep_fn)["waited_seconds"])
 
 
 class InteractiveHold:
@@ -368,80 +360,70 @@ class InteractiveHold:
     def wait_for_writer_yield(self, max_wait=None):
         if self.outcome:
             return self.outcome
+        started = time.monotonic()
+        timings = dict(gate_wait_seconds=0., reservation_wait_seconds=0.,
+                       reservation_budget_seconds=0.)
         try:
-            # A migrated boolean has no owner that can ever acknowledge a yield.
-            # It may be recovered only by the retained database reservation below.
-            def needs_legacy_fence(writers):
-                return writers.get("legacy_unknown") == {"state": "busy"} and all(
-                    key == "legacy_unknown" or claim.get("state") == "idle"
-                    for key, claim in writers.items()
-                )
-
-            with _locked(self.path):
-                legacy_only = needs_legacy_fence(_writers(_read(self.path)))
-            wait_budget = max_wait
-            valid_budget = (
-                max_wait is None or
-                (not isinstance(max_wait, bool) and isinstance(max_wait, (int, float))
-                 and math.isfinite(max_wait) and max_wait >= 0)
-            )
-            if legacy_only and valid_budget:
-                wait_budget = 0.0
-            result = wait_writer_outcome(self.path, wait_budget)
-            with _locked(self.path):
-                data = _read(self.path)
-                legacy_fence = (
-                    result.get("reason") == "yield_wait_exhausted"
-                    and needs_legacy_fence(_writers(data))
-                )
-                if self.holder_id not in _live_holder_expiries(data, time.time()):
-                    result = {"status": "degraded", "safe": False, "reason": "interactive_hold_lost"}
-                    legacy_fence = False
-            if result.get("safe") or legacy_fence:
-                if self.db_path is None:
-                    result = {"status": "degraded", "safe": False, "reason": "writer_db_proof_unavailable"}
-                else:
-                    try:
-                        # A retained SQLite writer reservation fences even unregistered writers.
-                        # No rows/schema are read or written. mode=rw never creates a DB.
-                        key = str(Path(self.db_path).resolve())
-                        reservations = getattr(_LOCAL, "reservations", None)
-                        if reservations is None:
-                            reservations = _LOCAL.reservations = {}
-                        if key in reservations:
-                            reservations[key][1] += 1
-                            self._reservation = reservations[key][0]
-                        else:
-                            self._reservation = sqlite3.connect(Path(self.db_path).resolve().as_uri() + "?mode=rw",
-                                                                uri=True, timeout=0)
-                            self._reservation.execute("BEGIN IMMEDIATE")
-                            reservations[key] = [self._reservation, 1]
-                        self._reservation_key = key
-                        if legacy_fence:
-                            # Retire only the ownerless migration sentinel while BOTH
-                            # the hold and the SQLite write reservation are still ours.
-                            with _locked(self.path):
-                                current = _read(self.path)
-                                writers = _writers(current)
-                                if self.holder_id not in _live_holder_expiries(current, time.time()):
-                                    raise RuntimeError("interactive_hold_lost")
-                                if not needs_legacy_fence(writers):
-                                    raise RuntimeError("writer_claim_changed")
-                                _save(current, {k: v for k, v in writers.items()
-                                                if k != "legacy_unknown"}, self.path)
-                            result.update(status="fenced", safe=True, reason="legacy_writer_claim_fenced",
-                                          proof_scope="sqlite_reservation_for_legacy_claim")
-                        else:
-                            result["proof_scope"] = "registered_claims_and_sqlite_reservation"
-                    except sqlite3.Error:
-                        if self._reservation:
-                            self._reservation.close()
-                            self._reservation = None
-                        result = {"status": "degraded", "safe": False, "reason": "unregistered_writer_or_db_busy"}
+            budget = _yield_wait() if max_wait is None else max_wait
+            if (isinstance(budget, bool) or not isinstance(budget, (int, float))
+                    or not math.isfinite(budget) or budget < 0):
+                raise ValueError("yield_wait_budget_invalid")
+            # One deadline covers lease validation and the OS/SQLite fence.
+            # There is no registry acknowledgement or second gate-mutex phase.
+            # Atomic gate replacement permits a lock-free holder snapshot.
+            admission_deadline = started + budget
+            timings["reservation_budget_seconds"] = float(budget)
+            if (self._lease_error or
+                    self.holder_id not in _live_holder_expiries(_read(self.path), time.time())):
+                result = {"status": "degraded", "safe": False, "reason": "interactive_hold_lost"}
+            elif self.db_path is None:
+                result = {"status": "degraded", "safe": False, "reason": "writer_db_proof_unavailable"}
+            else:
+                reservation_started = time.monotonic()
+                try:
+                    self._reservation_key, self._reservation = _acquire_reader_reservation(
+                        self.db_path, admission_deadline)
+                    # Waiting must not admit a holder whose lease expired meanwhile.
+                    if (self._lease_error or
+                            self.holder_id not in _live_holder_expiries(_read(self.path), time.time())):
+                        _release_reader_reservation(self._reservation_key)
+                        self._reservation_key = None
+                        self._reservation = None
+                        result = {"status": "degraded", "safe": False, "reason": "interactive_hold_lost"}
+                    else:
+                        result = {"status": "fenced", "safe": True,
+                                  "reason": "writer_reservation_acquired",
+                                  "proof_scope": "writer_slot_and_sqlite_reservation"}
+                except sqlite3.Error as exc:
+                    from clm_lib.writer_admission import WriterBusy
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if isinstance(exc, WriterBusy):
+                        reason = "writer_slot_busy"
+                    elif (code or 0) & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        reason = "sqlite_writer_busy"
+                    else:
+                        reason = "sqlite_reservation_failed"
+                    result = {"status": "degraded", "safe": False, "reason": reason,
+                              "error_name": type(exc).__name__, "sqlite_errorcode": code,
+                              "sqlite_errorname": getattr(exc, "sqlite_errorname", None)}
+                    logging.getLogger(__name__).warning(
+                        "reader_reservation_failed reason=%s error_name=%s sqlite_errorcode=%s sqlite_errorname=%s",
+                        reason, result["error_name"], code, result["sqlite_errorname"])
+                finally:
+                    timings["reservation_wait_seconds"] = max(
+                        0., time.monotonic() - reservation_started)
             self.outcome = result
         except Exception as exc:
             self.outcome = {"status": "degraded", "safe": False, "fail_open": False,
                             "reason": "interactive_gate_unavailable", "error_name": type(exc).__name__}
+        finally:
+            if not self.outcome.get("safe") and self._reservation_key is not None:
+                try:
+                    _release_reader_reservation(self._reservation_key)
+                finally:
+                    self._reservation_key = None
+                    self._reservation = None
+        self.outcome.update(timings, waited_seconds=max(0., time.monotonic() - started))
         return self.outcome
 
     def _beat(self):
@@ -467,18 +449,7 @@ class InteractiveHold:
     def __exit__(self, *args):
         try:
             if self._reservation_key is not None:
-                reservations = getattr(_LOCAL, "reservations", {})
-                entry = reservations.get(self._reservation_key)
-                if entry:
-                    entry[1] -= 1
-                    if entry[1] == 0:
-                        try:
-                            try:
-                                entry[0].rollback()
-                            finally:
-                                entry[0].close()
-                        finally:
-                            reservations.pop(self._reservation_key, None)
+                _release_reader_reservation(self._reservation_key)
         finally:
             self._reservation = None
             self._reservation_key = None
@@ -505,5 +476,5 @@ class InteractiveHold:
 
 
 def reader_reservation_active(database):
-    key = str(Path(database).resolve())
+    key = os.path.normcase(str(Path(database).resolve()))
     return key in getattr(_LOCAL, "reservations", {})

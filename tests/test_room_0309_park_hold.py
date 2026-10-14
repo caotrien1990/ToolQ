@@ -22,7 +22,7 @@ def _route_gate(monkeypatch, gate):
                 k["path"] = gate
             return fn(*a, **k)
         return wrapped
-    for name in ("active", "wait_clear", "mark_writer_idle", "clear_writer_idle", "mark_writer_busy"):
+    for name in ("active", "wait_clear"):
         monkeypatch.setattr(hold, name, bind(getattr(hold, name)))
 
 
@@ -94,7 +94,9 @@ def test_park_after_wait_does_not_start_savepoint_if_still_active(tmp_path, monk
     conn.close()
 
 
-def test_park_clears_writer_idle_when_wait_raises(tmp_path, monkeypatch):
+def test_park_releases_sqlite_but_preserves_lease_when_wait_raises(tmp_path, monkeypatch):
+    import pytest
+
     sem = _load()
     gate = tmp_path / "gate.json"
     _route_gate(monkeypatch, gate)
@@ -105,11 +107,18 @@ def test_park_clears_writer_idle_when_wait_raises(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hold, "wait_clear", boom_wait)
     conn = sqlite3.connect(tmp_path / "e3.db")
-    conn.execute("BEGIN IMMEDIATE")
-    assert sem._park_if_interactive_hold(conn, {}, True) is False
-    gate_data = json.loads(gate.read_text(encoding="utf-8"))
-    assert float(gate_data.get("yielded_at") or 0) == 0.0
-    conn.close()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # WHY R14: False means "no hold" to callers. A failed wait must not
+        # let them continue after an unconfirmed yield; cleanup still runs.
+        with pytest.raises(RuntimeError, match="wait boom"):
+            sem._park_if_interactive_hold(conn, {}, True)
+        assert not conn.in_transaction
+        assert hold.active(gate)
+        gate_data = json.loads(gate.read_text(encoding="utf-8"))
+        assert not ({"writers", "writing", "yielded_at"} & gate_data.keys())
+    finally:
+        conn.close()
 
 
 def test_hold_acquired_during_embedding_blocks_following_savepoint(tmp_path, monkeypatch):

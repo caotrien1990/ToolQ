@@ -10,23 +10,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from clm_lib import interactive_hold as hold  # noqa: E402
 
 
-@pytest.mark.parametrize("operation", ["hold", "refresh", "release", "mark_writer_busy", "mark_writer_idle", "clear_writer_idle"])
-def test_lock_failure_never_rewrites_gate(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("operation", ["hold", "refresh", "release"])
+@pytest.mark.parametrize("failure", [PermissionError, TimeoutError])
+def test_lock_failure_never_rewrites_gate(tmp_path, monkeypatch, operation, failure):
     # Lock failure is fail-LOUD: the caller must learn it holds nothing (the HTTP
     # hold then answers degraded), and the gate bytes stay exactly as they were.
     path = tmp_path / "gate.json"
     owner = hold.hold("owner", path)
     before = path.read_bytes()
     def denied(*_a, **_k):
-        raise PermissionError("lock denied")
+        raise failure("lock denied")
     monkeypatch.setattr(hold, "_acquire_file_lock", denied)
-    with pytest.raises(PermissionError):
+    with pytest.raises(failure):
         if operation == "hold":
             hold.hold("intruder", path)
-        elif operation in ("refresh", "release"):
-            getattr(hold, operation)(owner, path=path)
         else:
-            getattr(hold, operation)(path=path)
+            getattr(hold, operation)(owner, path=path)
     assert path.read_bytes() == before
 
 

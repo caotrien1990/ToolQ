@@ -449,7 +449,8 @@ def main() -> int:
         print("ERROR: --ttl-days must be >= 1", file=sys.stderr)
         return 2
 
-    conn = sqlite3.connect(args.db)
+    from clm_lib.writer_admission import connect_writer
+    conn = connect_writer(args.db, timeout=5., writer="guardrail_candidate")
     try:
         if args.write or args.mark_stale:
             init_table(conn)

@@ -136,7 +136,10 @@ def _exec_busy(conn: sqlite3.Connection, sql: str, params: object = ()) -> sqlit
         except Exception as exc:
             if not _is_sqlite_busy(exc) or i == 3:
                 raise
-            _yield_if_interactive_hold()
+            # A row's claim cannot acknowledge idle until its transaction ends.
+            # Keep retries bounded here; park only after the row's finally cleanup.
+            if not conn.in_transaction and not getattr(conn, "admission_owned", False):
+                _yield_if_interactive_hold()
             time.sleep(delay)
             delay = min(2.0, delay * 2)
     raise RuntimeError("unreachable")
@@ -152,56 +155,40 @@ def _yield_if_interactive_hold() -> None:
 
 
 def _park_if_interactive_hold(conn: sqlite3.Connection, stats: dict[str, object], apply: bool) -> bool:
-    """If Ask holds: drop WAL (commit/rollback), stamp yield-ack, wait. No new writes."""
-    try:
-        from clm_lib.interactive_hold import (
-            active,
-            clear_writer_idle,
-            mark_writer_idle,
-            wait_clear,
-        )
-        if not active():
-            return False
-        if apply:
-            try:
-                delay = 0.25
-                for i in range(4):
-                    try:
-                        conn.commit()
-                        break
-                    except Exception as exc:
-                        if not _is_sqlite_busy(exc) or i == 3:
-                            raise
-                        _yield_if_interactive_hold()
-                        time.sleep(delay)
-                        delay = min(2.0, delay * 2)
-            except Exception:
-                rb_delay = 0.25
-                for _rb_i in range(4):
-                    try:
-                        conn.rollback()
-                        break
-                    except Exception as rb_exc:
-                        if not _is_sqlite_busy(rb_exc) or _rb_i == 3:
-                            break
-                        _yield_if_interactive_hold()
-                        time.sleep(rb_delay)
-                        rb_delay = min(2.0, rb_delay * 2)
-                stats["commit_failures"] = int(stats.get("commit_failures") or 0) + 1
-            try:
-                mark_writer_idle()
-            except Exception:
-                pass
-        try:
-            wait_clear()
-        finally:
-            try:
-                clear_writer_idle()
-            except Exception:
-                pass
-        return True
-    except Exception:
+    """Release transaction/admission before acknowledging a yield or parking."""
+    from clm_lib.interactive_hold import active, wait_clear
+    if not active():
         return False
+    if apply:
+        try:
+            delay = 0.25
+            for i in range(4):
+                try:
+                    conn.commit()
+                    break
+                except Exception as exc:
+                    if not _is_sqlite_busy(exc) or i == 3:
+                        raise
+                    # Waiting on readers while holding the writer would deadlock.
+                    time.sleep(delay)
+                    delay = min(2.0, delay * 2)
+        except Exception:
+            rb_delay = 0.25
+            for rb_i in range(4):
+                try:
+                    conn.rollback()
+                    break
+                except Exception as exc:
+                    if not _is_sqlite_busy(exc) or rb_i == 3:
+                        raise
+                    time.sleep(rb_delay)
+                    rb_delay = min(2.0, rb_delay * 2)
+            stats["commit_failures"] = int(stats.get("commit_failures") or 0) + 1
+    # A failed/no-op cleanup must not turn a retained lock into a false idle ack.
+    if conn.in_transaction or getattr(conn, "admission_owned", False):
+        raise RuntimeError("EMBED_WRITER_RELEASE_INCOMPLETE")
+    wait_clear()
+    return True
 
 
 def _commit_index_batch(conn: sqlite3.Connection, stats: dict[str, object]) -> None:
@@ -241,7 +228,8 @@ def _commit_index_batch(conn: sqlite3.Connection, stats: dict[str, object]) -> N
             rb_delay = min(2.0, rb_delay * 2)
 def _connect_embed_db(db_path: str | Path) -> sqlite3.Connection:
     """CLI/file writer PRAGMAs. Do not import dirty clm_lib.store."""
-    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    from clm_lib.writer_admission import connect_writer
+    conn = connect_writer(str(db_path), timeout=60.0, writer="semantic_embed")
     try:
         conn.row_factory = sqlite3.Row
         _exec_busy(conn, "PRAGMA busy_timeout=60000")
@@ -709,6 +697,36 @@ def _refresh_embed_heartbeat_from_env():
     return _refresh_embed_heartbeat(Path(raw)) if raw else False
 
 
+def _finish_embed_writer_claim(conn: sqlite3.Connection, *, savepoint_open: bool = False) -> None:
+    """Release the owned transaction/slot on every exit, including cancellation.
+
+    Failed rollback stays loud; a reader can only proceed after the actual
+    SQLite transaction and OS admission have both been released.
+    """
+    if savepoint_open:
+        try:
+            _exec_busy(conn, "ROLLBACK TO SAVEPOINT semantic_index_row")
+            _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
+        except Exception:
+            # If savepoint cleanup fails, settle the whole transaction below.
+            # Never acknowledge idle until SQLite and admission are both clear.
+            pass
+    if conn.in_transaction or getattr(conn, "admission_owned", False):
+        delay = 0.25
+        for attempt in range(4):
+            try:
+                conn.rollback()
+                break
+            except Exception as exc:
+                if not _is_sqlite_busy(exc) or attempt == 3:
+                    raise
+                # Never park while holding the very claim a reader is waiting on.
+                time.sleep(delay)
+                delay = min(2.0, delay * 2)
+    if conn.in_transaction or getattr(conn, "admission_owned", False):
+        raise RuntimeError("EMBED_WRITER_RELEASE_INCOMPLETE")
+
+
 def index(
     conn: sqlite3.Connection,
     apply: bool = False,
@@ -717,6 +735,8 @@ def index(
     model_version: str = MODEL_VERSION,
     max_seconds: float = 0.0,
 ) -> dict[str, object]:
+    from clm_lib.writer_admission import WriterBusy
+
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
         raise ValueError("limit must be a nonnegative integer")
     if isinstance(max_seconds, bool) or not math.isfinite(max_seconds) or max_seconds < 0:
@@ -767,7 +787,9 @@ def index(
             except Exception:
                 pass
         stats["attempted"] = int(stats["attempted"]) + 1
+        writer_claimed = False
         savepoint_open = False
+        row_busy = False
         try:
             vec = embed_text(row["chunk_text"], model_url)
             blob = vec.tobytes()
@@ -786,10 +808,11 @@ def index(
                     stats["stopped_on_budget"] = True
                     break
                 try:
-                    from clm_lib.interactive_hold import mark_writer_busy
-                    if mark_writer_busy() is not True:
+                    from clm_lib.interactive_hold import active
+                    if active():
                         stats["hold_deferred"] = int(stats["hold_deferred"]) + 1
                         continue
+                    writer_claimed = True
                 except Exception as exc:
                     stats["errors"] = int(stats["errors"]) + 1
                     stats["error_name"] = "WRITER_GATE_UNAVAILABLE"
@@ -803,9 +826,8 @@ def index(
                         savepoint_open = True
                         break
                     except Exception as exc:
-                        if not _is_sqlite_busy(exc) or _sp_i == 3:
+                        if isinstance(exc, WriterBusy) or not _is_sqlite_busy(exc) or _sp_i == 3:
                             raise
-                        _yield_if_interactive_hold()
                         time.sleep(savepoint_delay)
                         savepoint_delay = min(2.0, savepoint_delay * 2)
                 # HTTP runs outside the write transaction. Recheck the selected
@@ -904,28 +926,18 @@ def index(
                     candidate_vecs.append((int(row["point_id"]), blob))
                 invalidate_live_rows_cache()
         except Exception as exc:
-            if savepoint_open:
-                try:
-                    _exec_busy(conn, "ROLLBACK TO SAVEPOINT semantic_index_row")
-                    _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
-                except Exception:
-                    rb_delay = 0.25
-                    for _rb_i in range(4):
-                        try:
-                            conn.rollback()
-                            break
-                        except Exception as rb_exc:
-                            if not _is_sqlite_busy(rb_exc) or _rb_i == 3:
-                                raise
-                            _yield_if_interactive_hold()
-                            time.sleep(rb_delay)
-                            rb_delay = min(2.0, rb_delay * 2)
-            if _is_sqlite_busy(exc):
-                _yield_if_interactive_hold()
-                time.sleep(0.35)
+            row_busy = isinstance(exc, WriterBusy) or _is_sqlite_busy(exc)
             stats["errors"] = int(stats["errors"]) + 1
             print(f"[WARN] chunk_id={row['chunk_id']} error: {exc}", file=sys.stderr)
             continue
+        finally:
+            if writer_claimed:
+                _finish_embed_writer_claim(conn, savepoint_open=savepoint_open)
+            if row_busy:
+                # Cleanup precedes waiting: readers need our transaction/slot
+                # released before this writer waits for those readers to exit.
+                _yield_if_interactive_hold()
+                time.sleep(0.35)
 
         # Releasing the outer row savepoint commits that row immediately.
         # Keep periodic/final commit checks for caller compatibility; do not
@@ -1004,25 +1016,29 @@ def _build_sem_matrix(rows):
         blobs.append(b)
     if not blobs:
         return None, None, None, skipped
-    try:
-        mat = np.frombuffer(
-            b"".join(blobs), dtype=np.float32
-        ).reshape(len(blobs), DIM).copy()
-    except (ValueError, TypeError):
-        return None, None, None, skipped + len(blobs)
-    norms = np.linalg.norm(mat.astype(np.float64), axis=1)
-    good = np.isfinite(mat).all(axis=1) & np.isfinite(norms) & (norms > 0)
-    if not bool(good.all()):
-        bad = int((~good).sum())
-        skipped += bad
-        keep = [i for i, g in enumerate(good.tolist()) if g]
-        ids = [ids[i] for i in keep]
-        pids = [pids[i] for i in keep]
-        mat = mat[good]
-        norms = norms[good]
-    if mat.shape[0] == 0:
+    # Allocate the final matrix once. Whole-corpus join/copy/float64 norm
+    # temporaries used several extra GB and evicted the read cache under load.
+    mat = np.empty((len(blobs), DIM), dtype=np.float32)
+    kept = 0
+    for offset in range(0, len(blobs), 1024):
+        batch = np.frombuffer(b"".join(blobs[offset:offset + 1024]),
+                              dtype=np.float32).reshape(-1, DIM)
+        norms = np.linalg.norm(batch.astype(np.float64), axis=1)
+        good = np.isfinite(batch).all(axis=1) & np.isfinite(norms) & (norms > 0)
+        for relative in np.flatnonzero(good):
+            source = offset + int(relative)
+            ids[kept] = ids[source]
+            pids[kept] = pids[source]
+            kept += 1
+        count = int(good.sum())
+        start = kept - count
+        mat[start:kept] = batch[good] / norms[good, None].astype(np.float32)
+        skipped += len(batch) - count
+    if kept == 0:
         return None, None, None, skipped
-    mat /= norms.reshape(-1, 1).astype(np.float32)
+    del ids[kept:]
+    del pids[kept:]
+    mat = mat[:kept]
     mat.setflags(write=False)
     return tuple(ids), tuple(pids), mat, skipped
 
@@ -1042,6 +1058,19 @@ def invalidate_live_rows_cache() -> None:
         _SEM_MATRIX_CACHE["ids"] = None
         _SEM_MATRIX_CACHE["pids"] = None
         _SEM_MATRIX_CACHE["mat"] = None
+    # Do not import optional ANN on the default-OFF path. Invalidation also
+    # prevents a worker from publishing an index for an obsolete generation.
+    ann_module = sys.modules.get("clm_lib.semantic_ann")
+    ann_cache = getattr(ann_module, "CACHE", None)
+    if ann_cache is not None:
+        try:
+            ann_cache.invalidate()
+        except Exception as exc:
+            # Optional acceleration cannot make a writer/cache invalidation fail.
+            # Snapshot identity still prevents reuse of the retired generation.
+            import logging
+            logging.getLogger(__name__).warning(
+                "ANN invalidation unavailable: %s", type(exc).__name__)
 
 
 def _live_rows_ttl_sec() -> int:
@@ -1148,10 +1177,44 @@ def _semantic_rows_digest(rows):
 import atexit as _cache_atexit
 _cache_atexit.register(_close_live_rows_observer)
 
+def _guard_cold_semantic_read(conn, model_version: str, deadline: float) -> None:
+    """Budget a cold BLOB scan before it starts; warm, revision-checked rows bypass this.
+
+    A bounded count rejects an oversized cold read without counting the entire
+    corpus or fetching BLOBs. 32 MiB/s is a configurable admission estimate,
+    not a latency guarantee; the owning hard wall remains.
+    The HDD probe took >75s before fetchall completed; BLAS was never reached.
+    Offline callers without a deadline retain the unrestricted exact search.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("semantic_cold_budget: deadline_exhausted")
+    try:
+        read_mibs = float(os.environ.get("CLM_SEM_COLD_READ_MIB_PER_SEC", "32"))
+        if not 0 < read_mibs <= 1024:
+            raise ValueError("invalid cold-read estimate")
+    except ValueError:
+        read_mibs = 32.
+    # An exact corpus count is wasted work once a cold read cannot fit.
+    # Stop at the first count proving rejection; do not fetch embedding BLOBs.
+    row_limit = max(1, int(max(0., remaining - 6.) * read_mibs * 1024 * 1024
+                           / (DIM * 4)) + 1)
+    count = int(_exec_busy(conn, "SELECT COUNT(*) FROM (SELECT 1 FROM vector_chunks_semantic "
+                          "WHERE model_version = ? LIMIT ?)", (model_version, row_limit)).fetchone()[0])
+    # Reserve the existing 6s minimum for model I/O, normalization and scoring.
+    estimate = count * DIM * 4 / (read_mibs * 1024 * 1024) + 6.
+    remaining = deadline - time.monotonic()
+    if count and estimate > remaining:
+        raise TimeoutError(f"semantic_cold_budget: rows_at_least={count}, estimated_s={estimate:.3f}, "
+                           f"remaining_s={max(0., remaining):.3f}")
+
+
 def select_live_semantic_rows(
     conn: sqlite3.Connection,
     model_version: str = MODEL_VERSION,
     force_refresh: bool = False,
+    *,
+    cold_deadline: float | None = None,
 ) -> list[sqlite3.Row]:
     """Return semantic-vector rows whose entire live chain is intact.
 
@@ -1185,6 +1248,8 @@ def select_live_semantic_rows(
             if cached_key == cache_key and (now - _LIVE_ROWS_CACHE["ts"]) < ttl:
                 _LIVE_ROWS_TLS.last_key = _LIVE_ROWS_CACHE["snapshot"]
                 return list(_LIVE_ROWS_CACHE["rows"])
+    if cold_deadline is not None:
+        _guard_cold_semantic_read(conn, model_version, cold_deadline)
     # F4: a rejected/quarantine verdict hides a point on every serving path,
     # including an embedding written before that verdict landed.
     servable_filter = servable_point_sql(
@@ -1233,13 +1298,17 @@ def semantic_search(
     top_k: int = 5,
     model_url: str = DEFAULT_MODEL_URL,
     model_version: str = MODEL_VERSION,
+    *,
+    use_ann: bool = False,
+    cold_deadline: float | None = None,
 ) -> list[dict[str, object]]:
     _require_numpy()
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
         raise ValueError("top_k must be a nonnegative integer")
     if top_k == 0:
         return []
-    rows = select_live_semantic_rows(conn, model_version)
+    rows = (select_live_semantic_rows(conn, model_version, cold_deadline=cold_deadline)
+            if cold_deadline is not None else select_live_semantic_rows(conn, model_version))
     # Capture before embed_text: a nested search can replace thread-local state.
     _mat_key = getattr(_LIVE_ROWS_TLS, "last_key", None)
     if not rows:
@@ -1272,6 +1341,31 @@ def semantic_search(
                 if _mskip:
                     print(f"[WARN] semantic matrix skipped {_mskip} malformed vectors", file=sys.stderr)
         if _mat is not None and _ids is not None and _mat.shape[0] == len(_ids):
+            if use_ann:
+                # Bind immutable request data before any optional backend work.
+                # The builder receives no conn/rows closure and performs no DB IO.
+                try:
+                    from clm_lib.semantic_ann import CACHE, Snapshot
+                    snapshot = Snapshot(_mat_key, _ids, _pids, _mat)
+
+                    def still_current():
+                        with _LIVE_ROWS_LOCK:
+                            return _LIVE_ROWS_CACHE.get("snapshot") is _mat_key
+
+                    ready = CACHE.acquire(snapshot, still_current)
+                    if ready is not None:
+                        try:
+                            return ready._ann_search(qvec, top_k)
+                        except Exception:
+                            CACHE.reject(snapshot)
+                            raise
+                except Exception as exc:
+                    # Same qvec and matrix: never embed twice or return empty
+                    # results solely because the optional accelerator failed.
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "ANN search unavailable; exact fallback: %s",
+                        type(exc).__name__)
             scores = _mat @ qvec.astype(np.float32)
             np.clip(scores, -1.0, 1.0, out=scores)
             n_take = min(len(_ids), max(int(top_k), 1))

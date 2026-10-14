@@ -16,8 +16,6 @@ def test_transient_lock_on_park_rollback_retries(tmp_path, monkeypatch):
     import clm_lib.interactive_hold as hold
     monkeypatch.setattr(hold, "active", lambda: True)
     monkeypatch.setattr(hold, "wait_clear", lambda: None)
-    monkeypatch.setattr(hold, "mark_writer_idle", lambda: None)
-    monkeypatch.setattr(hold, "clear_writer_idle", lambda: None)
     monkeypatch.setattr(sem, "_yield_if_interactive_hold", lambda: None)
 
     conn = sqlite3.connect(tmp_path / "lock_park_rollback.db")

@@ -1,5 +1,5 @@
 # pyright: reportArgumentType=false, reportOptionalMemberAccess=false
-"""Recover an ownerless legacy gate only with a retained SQLite writer fence."""
+"""WHY: retired telemetry cannot veto admission or substitute for the real fence."""
 from __future__ import annotations
 
 import importlib.util
@@ -37,14 +37,13 @@ def test_ownerless_legacy_claim_requires_and_retains_sqlite_fence(files, legacy)
         with hold.InteractiveHold("probe", path=gate, db_path=db) as reader:
             result = reader.wait_for_writer_yield(max_wait=0)
             assert result["safe"] is True, result
-            assert result["reason"] == "legacy_writer_claim_fenced"
-            assert result["proof_scope"] == "sqlite_reservation_for_legacy_claim"
+            assert result["reason"] == "writer_reservation_acquired"
+            assert result["proof_scope"] == "writer_slot_and_sqlite_reservation"
             with pytest.raises(sqlite3.OperationalError, match="locked"):
                 competitor.execute("BEGIN IMMEDIATE")
-            # Retirement is allowed only while the retained fence blocks writers.
+            # Lease writes retire telemetry; the retained fence still blocks real writers.
             state = json.loads(gate.read_text())
-            assert state["writers"] == {}
-            assert state["writing"] is False
+            assert not ({"writers", "writing", "yielded_at"} & state.keys())
         competitor.execute("BEGIN IMMEDIATE")
         competitor.rollback()
     finally:
@@ -60,7 +59,7 @@ def test_legacy_claim_does_not_bypass_real_writer(files):
         with hold.InteractiveHold("probe", path=gate, db_path=db) as reader:
             result = reader.wait_for_writer_yield(max_wait=0)
             assert result["safe"] is False
-            assert result["reason"] == "unregistered_writer_or_db_busy"
+            assert result["reason"] == "sqlite_writer_busy"
     finally:
         writer.rollback()
         writer.close()
@@ -80,13 +79,13 @@ def test_legacy_claim_without_database_proof_is_unsafe(files):
     {"unknown_other": {"state": "busy"}},
     {"legacy_unknown": {"state": "busy", "extra": "untrusted"}},
 ])
-def test_other_busy_claims_are_not_treated_as_legacy(files, writers):
+def test_obsolete_busy_claims_do_not_replace_real_admission(files, writers):
     gate, db = files
     gate.write_text(json.dumps({"writing": True, "writers": writers}), encoding="utf-8")
     with hold.InteractiveHold("probe", path=gate, db_path=db) as reader:
         result = reader.wait_for_writer_yield(max_wait=0)
-        assert result["safe"] is False
-        assert result["reason"] == "yield_wait_exhausted"
+        assert result["safe"] is True
+        assert result["reason"] == "writer_reservation_acquired"
 
 
 def test_legacy_shortcut_still_refuses_lost_hold(files, monkeypatch):
@@ -112,17 +111,17 @@ def test_legacy_recovery_rejects_invalid_budget(files, budget):
 def test_legacy_recovery_never_waits_for_ownerless_ack(files, monkeypatch):
     gate, db = files
     gate.write_text('{"writing":true}', encoding="utf-8")
-    budgets = []
-    real_wait = hold.wait_writer_outcome
+    deadlines = []
+    real_acquire = hold._acquire_reader_reservation
 
-    def observe(path, max_wait=None, **kwargs):
-        budgets.append(max_wait)
-        return real_wait(path, max_wait, **kwargs)
+    def observe(database, deadline):
+        deadlines.append(deadline - hold.time.monotonic())
+        return real_acquire(database, deadline)
 
-    monkeypatch.setattr(hold, "wait_writer_outcome", observe)
+    monkeypatch.setattr(hold, "_acquire_reader_reservation", observe)
     with hold.InteractiveHold("probe", path=gate, db_path=db) as reader:
         assert reader.wait_for_writer_yield()["safe"] is True
-    assert budgets == [0.0]
+    assert len(deadlines) == 1 and 0 < deadlines[0] <= 2.0
 
 
 def test_idle_registered_writer_does_not_perpetuate_legacy_latch(files):
@@ -135,11 +134,11 @@ def test_idle_registered_writer_does_not_perpetuate_legacy_latch(files):
         assert reader.wait_for_writer_yield(max_wait=0)["safe"] is True
 
 
-def test_busy_registered_writer_with_legacy_is_still_unsafe(files):
+def test_obsolete_mixed_registry_cannot_perpetuate_latch(files):
     gate, db = files
     gate.write_text(json.dumps({"writing": True, "writers": {
         "legacy_unknown": {"state": "busy"},
         "working": {"state": "busy", "pid": os.getpid(), "created": psutil.Process().create_time()},
     }}), encoding="utf-8")
     with hold.InteractiveHold("probe", path=gate, db_path=db) as reader:
-        assert reader.wait_for_writer_yield(max_wait=0)["safe"] is False
+        assert reader.wait_for_writer_yield(max_wait=0)["safe"] is True

@@ -30,7 +30,7 @@ def test_transient_lock_on_flag_update_retries_same_row(tmp_path, monkeypatch):
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("network forbidden")),
     )
     import clm_lib.interactive_hold as hold
-    monkeypatch.setattr(hold, "mark_writer_busy", lambda: True)
+    monkeypatch.setattr(hold, "active", lambda: False)
     monkeypatch.setattr(sem, "_commit_index_batch", lambda *a, **k: None)
     monkeypatch.setattr(sem, "find_near_duplicate", lambda *a, **k: None)
 

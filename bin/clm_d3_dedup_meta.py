@@ -878,7 +878,8 @@ def open_db(db_path: str, readonly: bool) -> sqlite3.Connection:
     if readonly:
         uri = "file:" + db_path.replace("\\", "/") + "?mode=ro"
         return sqlite3.connect(uri, uri=True)
-    return sqlite3.connect(db_path)
+    from clm_lib.writer_admission import connect_writer
+    return connect_writer(db_path, timeout=5., writer="dedup_meta")
 
 
 def main() -> int:

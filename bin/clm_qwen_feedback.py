@@ -30,7 +30,8 @@ def utc_now() -> str:
 
 
 def connect(path: Path) -> sqlite3.Connection:
-    con = sqlite3.connect(path)
+    from clm_lib.writer_admission import connect_writer
+    con = connect_writer(path, timeout=5., writer="qwen_feedback")
     con.row_factory = sqlite3.Row
     return con
 

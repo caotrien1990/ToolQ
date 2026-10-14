@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import threading
 import subprocess
 import sys
 import time
@@ -23,12 +25,8 @@ from clm_lib.interactive_hold import (  # noqa: E402
     InteractiveHold,
     active,
     hold,
-    mark_writer_busy,
-    mark_writer_idle,
     release,
     wait_clear,
-    wait_writer_idle,
-    writer_idle,
 )
 from clm_qnight_common import (  # noqa: E402
     interactive_gate_active,
@@ -167,51 +165,47 @@ def test_wait_clear_unbounded_until_release(tmp_path):
     assert not active(gate)
 
 
-def test_hold_fresh_cycle_stamps_writing_false(tmp_path):
+def test_fresh_cycle_publishes_lease_without_writer_telemetry(tmp_path):
     gate = _gate(tmp_path)
-    hold("ask", gate)
+    hid = hold("ask", gate)
     data = json.loads(gate.read_text(encoding="utf-8"))
-    assert data["writing"] is False
-    assert float(data["yielded_at"]) == 0
-    assert writer_idle(gate) is True
+    assert data["holders"] == [hid] and data["until"] > time.time()
+    assert not ({"writers", "writing", "yielded_at"} & data.keys())
 
 
-def test_writer_idle_true_when_writing_unset(tmp_path):
-    gate = _gate(tmp_path)
-    hold("ask", gate)
-    data = json.loads(gate.read_text(encoding="utf-8"))
-    data.pop("writing", None)
-    gate.write_text(json.dumps(data), encoding="utf-8")
-    assert writer_idle(gate) is True
-    slept = []
-    waited = wait_writer_idle(gate, max_wait=2.0, sleep_fn=lambda s: slept.append(s))
-    # waited is measured wall time, never exactly 0.0; no sleep is the proof.
-    assert waited >= 0.0
-    assert slept == []
+def test_lease_blocks_new_writer_without_any_registry(tmp_path):
+    from clm_lib.writer_admission import WriterBusy, connect_writer, gate_path
+    db = tmp_path / "lease.db"
+    sqlite3.connect(db).close()
+    gate = gate_path(db)
+    hid = hold("ask", gate)
+    conn = connect_writer(db, timeout=0)
+    try:
+        with pytest.raises(WriterBusy, match="INTERACTIVE_READER_ACTIVE"):
+            conn.execute("CREATE TABLE forbidden (id INTEGER)")
+        assert not conn.admission_owned
+    finally:
+        conn.close()
+        release(hid, gate)
 
 
-def test_wait_writer_idle_until_mark_writer_idle(tmp_path):
-    gate = _gate(tmp_path)
-    # Busy is claimed BEFORE the reader arrives: a live hold refuses new busy
-    # claims (fail-closed), so no writer can start inside a reader's hold.
-    assert mark_writer_busy(gate) is True
-    hold("ask", gate)
-    assert mark_writer_busy(gate) is False
-    assert writer_idle(gate) is False
-    ticks = {"n": 0}
-
-    def _sleep(_s):
-        ticks["n"] += 1
-        if ticks["n"] >= 2:
-            mark_writer_idle(gate)
-
-    waited = wait_writer_idle(gate, max_wait=5.0, sleep_fn=_sleep)
-    assert waited > 0
-    assert writer_idle(gate) is True
-    data = json.loads(gate.read_text(encoding="utf-8"))
-    assert data["writing"] is False
-    assert float(data["yielded_at"]) > 0
-
+def test_reader_waits_for_real_slot_release(tmp_path):
+    from clm_lib.writer_admission import _Slot, gate_path
+    db = tmp_path / "slot.db"
+    sqlite3.connect(db).close()
+    slot = _Slot(db)
+    slot.acquire(time.monotonic() + 1)
+    timer = threading.Timer(.05, slot.release)
+    try:
+        with InteractiveHold("ask", path=gate_path(db), db_path=db) as reader:
+            timer.start()
+            result = reader.wait_for_writer_yield(max_wait=1)
+            assert result["safe"] and result["reservation_wait_seconds"] > 0
+    finally:
+        if timer.ident is not None:
+            timer.join(2)
+        if slot.fd is not None:
+            slot.release()
 
 def test_retrieve_busy_timeout_ms_clamps():
     from clm_lib.store import _retrieve_busy_timeout_ms
@@ -365,19 +359,20 @@ def test_recently_released_ignores_legacy_ts_and_garbage(tmp_path):
         assert _ih.recently_released(gate) is False, text
 
 
-def test_writer_half_without_psutil_fails_closed(tmp_path, monkeypatch):
-    # A claim is proven alive by pid + birth time. With psutil a claim whose birth
-    # time does not match is dropped; without it nothing is provable, so the stale
-    # claim stays (writer NOT idle) and a new claim is refused with a named error.
-    gate = _gate(tmp_path)
-    stale = {"state": "busy", "pid": os.getpid(), "created": 1.0}
-    gate.write_text(json.dumps({"until": 0.0, "writers": {"stale": stale}}), encoding="utf-8")
-    assert writer_idle(gate) is True
-    monkeypatch.setattr(_ih, "psutil", None)
-    assert writer_idle(gate) is False
-    with pytest.raises(RuntimeError, match="interactive_gate_writer_needs_psutil"):
-        mark_writer_busy(gate)
-    assert active(gate) is False
+def test_writer_lease_exclusion_does_not_need_psutil(tmp_path, monkeypatch):
+    from clm_lib.writer_admission import WriterBusy, connect_writer, gate_path
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    db = tmp_path / "no-psutil.db"
+    sqlite3.connect(db).close()
+    gate = gate_path(db)
+    hid = hold("ask", gate)
+    conn = connect_writer(db, timeout=0)
+    try:
+        with pytest.raises(WriterBusy, match="INTERACTIVE_READER_ACTIVE"):
+            conn.execute("CREATE TABLE forbidden (id INTEGER)")
+    finally:
+        conn.close()
+        release(hid, gate)
 
 
 # Every writer process must reach the gate through interactive_hold alone. The
