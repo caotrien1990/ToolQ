@@ -236,12 +236,17 @@ def vector_index_version(conn: sqlite3.Connection) -> str:
 
 
 def source_rows(conn: sqlite3.Connection, limit: int, *, include_indexed: bool = False,
-                after_chunk_id: int | None = None) -> list[sqlite3.Row]:
+                after_chunk_id: int | None = None,
+                chunk_ids: list[int] | None = None) -> list[sqlite3.Row]:
     target_table, target_model, eligibility_clause = index_target(conn)
     if target_table == QWEN_VECTOR_TABLE and not table_exists(conn, QWEN_VECTOR_TABLE):
         if conn.in_transaction:
             raise RuntimeError("initialize vector schema before reading candidates inside a transaction")
         init_db(conn)
+    if chunk_ids is not None and not chunk_ids:
+        return []
+    id_filter = ("" if chunk_ids is None else
+                 " AND r.id IN (" + ",".join("?" for _ in chunk_ids) + ")")
     sql = """
         SELECT r.id AS chunk_id, r.point_id, r.raw_turn_id, r.chunk_text, r.tags_json,
                r.created_at, p.verify_status, COALESCE(p.mood, 'neutral') AS point_mood,
@@ -250,14 +255,15 @@ def source_rows(conn: sqlite3.Connection, limit: int, *, include_indexed: bool =
         JOIN distilled_points p ON p.id = r.point_id
         JOIN raw_turns rt ON rt.id = r.raw_turn_id
         LEFT JOIN {target_table} v ON v.chunk_id = r.id AND v.model = ?
-        WHERE {eligibility_clause}{index_filter}{cursor_filter}
+        WHERE {eligibility_clause}{index_filter}{cursor_filter}{id_filter}
         ORDER BY r.id ASC
         LIMIT ?
     """.format(target_table=target_table, eligibility_clause=eligibility_clause,
                index_filter="" if include_indexed else " AND v.id IS NULL",
-               cursor_filter="" if after_chunk_id is None else " AND r.id > ?")
+               cursor_filter="" if after_chunk_id is None else " AND r.id > ?",
+               id_filter=id_filter)
     cursor = () if after_chunk_id is None else (after_chunk_id,)
-    return conn.execute(sql, (target_model, *cursor, limit)).fetchall()
+    return conn.execute(sql, (target_model, *cursor, *(chunk_ids or []), limit)).fetchall()
 
 
 def upsert_tag(conn: sqlite3.Connection, point_id: int, raw_turn_id: int, tag: str, priority: int) -> None:
@@ -307,92 +313,139 @@ def index_vectors(conn: sqlite3.Connection, limit: int, reindex: bool = False) -
 
 def _publish_window(conn: sqlite3.Connection, target_table: str, target_model: str, limit: int,
                     reindex: bool, after_chunk_id: int | None, stats: dict[str, Any]) -> int | None:
-    """Publish one window; answer the cursor of the next reindex window, or None."""
+    """Prepare without admission, then atomically publish an unchanged snapshot."""
     from uuid import uuid4
+    from clm_lib.writer_admission import WriterBusy
 
-    savepoint = "vector_build_" + uuid4().hex
-    conn.execute(f"SAVEPOINT {savepoint}")
-    try:
-        if after_chunk_id is None:
-            # The guard scans the whole model; later windows only add DIM rows.
-            require_vector_dim_guard(conn, target_table, target_model)
-        rows = (source_rows(conn, limit, include_indexed=True, after_chunk_id=after_chunk_id)
-                if reindex else source_rows(conn, limit))
-        stats["seen"] += len(rows)
-        prepared = []
-        for row in rows:
-            text = row["chunk_text"]
-            eligible, findings = vector_integrity_eligible(text)
-            if not eligible:
-                stats["skipped_integrity"] += 1
-                stats["integrity_findings"].extend(
-                    finding.to_dict() | {"object_id": int(row["chunk_id"])} for finding in findings
-                )
-                continue
-            low_signal = low_signal_findings(text, field="chunk_text", object_id=int(row["chunk_id"]))
-            if low_signal:
-                stats["skipped_low_signal"] += 1
-                stats["integrity_findings"].extend(finding.to_dict() for finding in low_signal)
-                continue
-            combined = f"{row['user_prompt']}\n{row['assistant_response']}\n{text}"
-            mood = "angry" if row["point_mood"] == "angry" or detect_mood(combined) == "angry" else "neutral"
-            priority = 10 if mood == "angry" else int(row["point_priority"] or 1)
-            vec = embed(text)
-            if len(vec) != DIM:
-                raise RuntimeError(
-                    "embedding_dim_mismatch_block:"
-                    + json.dumps(
-                        {
-                            "status": "BLOCK",
-                            "check_name": "embedding_dim_mismatch",
-                            "reason": "row_encoder_dim_mismatch",
-                            "expected_dim": DIM,
-                            "actual_dim": len(vec),
-                            "chunk_id": int(row["chunk_id"]),
-                        },
-                        sort_keys=True,
-                    )
-                )
-            prepared.append((
-                row["chunk_id"], row["point_id"], row["raw_turn_id"], target_model,
-                DIM, vec_to_blob(vec), sha256_text(text), mood, priority, utc_now(),
-            ))
-
-        next_cursor = None
-        # All fallible encoding completes before replacing the selected model.
-        if reindex:
-            # A full window owns the ids up to its last row; a short one is the
-            # tail, so it also owns every vector past it, orphans included.
-            if len(rows) >= limit:
-                next_cursor = int(rows[-1]["chunk_id"])
-            scope = "model = ?"
-            params: list[str | int] = [target_model]
-            if after_chunk_id is not None:
-                scope += " AND chunk_id > ?"
-                params.append(after_chunk_id)
-            if next_cursor is not None:
-                scope += " AND chunk_id <= ?"
-                params.append(next_cursor)
-            conn.execute(f"DELETE FROM {target_table} WHERE {scope}", params)
-        for values in prepared:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO {target_table}(
-                    chunk_id, point_id, raw_turn_id, model, dim, vector_blob,
-                    text_sha256, mood, priority, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """.format(target_table=target_table),
-                values,
+    owns_transaction = not conn.in_transaction
+    version = conn.execute("PRAGMA data_version").fetchone()[0]
+    changes = conn.total_changes
+    # Even a read-only SAVEPOINT claims the managed writer slot. Expensive guard
+    # scans, candidate SELECTs and hashing must finish before opening our write
+    # transaction. A transaction supplied by the caller remains theirs.
+    if after_chunk_id is None:
+        require_vector_dim_guard(conn, target_table, target_model)
+    rows = (source_rows(conn, limit, include_indexed=True, after_chunk_id=after_chunk_id)
+            if reindex else source_rows(conn, limit))
+    stats["seen"] += len(rows)
+    prepared = []
+    for row in rows:
+        text = row["chunk_text"]
+        eligible, findings = vector_integrity_eligible(text)
+        if not eligible:
+            stats["skipped_integrity"] += 1
+            stats["integrity_findings"].extend(
+                finding.to_dict() | {"object_id": int(row["chunk_id"])} for finding in findings
             )
-            if values[7] == "angry":
-                stats["angry"] += 1
-                upsert_tag(conn, values[1], values[2], "mood:angry", 10)
-                upsert_tag(conn, values[1], values[2], "behavioral_flag", 10)
-            stats["indexed"] += int(cur.rowcount > 0)
-        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            continue
+        low_signal = low_signal_findings(text, field="chunk_text", object_id=int(row["chunk_id"]))
+        if low_signal:
+            stats["skipped_low_signal"] += 1
+            stats["integrity_findings"].extend(finding.to_dict() for finding in low_signal)
+            continue
+        combined = f"{row['user_prompt']}\n{row['assistant_response']}\n{text}"
+        mood = "angry" if row["point_mood"] == "angry" or detect_mood(combined) == "angry" else "neutral"
+        priority = 10 if mood == "angry" else int(row["point_priority"] or 1)
+        vec = embed(text)
+        if len(vec) != DIM:
+            raise RuntimeError(
+                "embedding_dim_mismatch_block:"
+                + json.dumps(
+                    {
+                        "status": "BLOCK",
+                        "check_name": "embedding_dim_mismatch",
+                        "reason": "row_encoder_dim_mismatch",
+                        "expected_dim": DIM,
+                        "actual_dim": len(vec),
+                        "chunk_id": int(row["chunk_id"]),
+                    },
+                    sort_keys=True,
+                )
+            )
+        prepared.append((
+            row["chunk_id"], row["point_id"], row["raw_turn_id"], target_model,
+            DIM, vec_to_blob(vec), sha256_text(text), mood, priority, utc_now(),
+        ))
+
+    next_cursor = None
+    if reindex and len(rows) >= limit:
+        next_cursor = int(rows[-1]["chunk_id"])
+    if not reindex and not prepared:
+        return None
+    savepoint = "vector_build_" + uuid4().hex
+    if owns_transaction:
+        # Admission + SQLite's RESERVED lock close the check/publish race,
+        # including writers that do not participate in the managed OS slot.
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        if owns_transaction and (
+            conn.execute("PRAGMA data_version").fetchone()[0] != version
+            or conn.total_changes != changes
+        ):
+            # data_version also changes for query telemetry. Validate only the
+            # bounded source rows used by this window, never rescan the corpus.
+            current_table, current_model, _ = index_target(conn)
+            fresh = []
+            for offset in range(0, len(rows), 500):
+                batch = [int(row["chunk_id"]) for row in rows[offset:offset + 500]]
+                fresh.extend(source_rows(conn, len(batch), include_indexed=True, chunk_ids=batch))
+            if ((current_table, current_model) != (target_table, target_model)
+                    or [tuple(row) for row in fresh] != [tuple(row) for row in rows]):
+                raise WriterBusy("database is locked: VECTOR_SOURCE_CHANGED")
+        conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            if reindex:
+                # Each window owns only its range; the short tail owns orphans.
+                scope = "model = ?"
+                params: list[str | int] = [target_model]
+                if after_chunk_id is not None:
+                    scope += " AND chunk_id > ?"
+                    params.append(after_chunk_id)
+                if next_cursor is not None:
+                    scope += " AND chunk_id <= ?"
+                    params.append(next_cursor)
+                # Replace only rows actually prepared. A concurrently revived/new
+                # eligible vector was not in our snapshot and must survive this window.
+                chunk_ids = [int(row["chunk_id"]) for row in rows]
+                for offset in range(0, len(chunk_ids), 500):
+                    batch = chunk_ids[offset:offset + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    conn.execute(f"DELETE FROM {target_table} WHERE model = ? "
+                                 f"AND chunk_id IN ({placeholders})", [target_model, *batch])
+                # Preserve #83 cleanup of orphan/non-servable rows in the owned range.
+                # Membership is checked under the write lock, by chunk/point primary key.
+                _, _, eligibility = index_target(conn)
+                conn.execute(
+                    f"DELETE FROM {target_table} WHERE {scope} AND NOT EXISTS ("
+                    "SELECT 1 FROM rag_chunks r "
+                    "JOIN distilled_points p ON p.id = r.point_id "
+                    "JOIN raw_turns rt ON rt.id = r.raw_turn_id "
+                    f"WHERE r.id = {target_table}.chunk_id AND {eligibility})", params)
+            for values in prepared:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO {target_table}(
+                        chunk_id, point_id, raw_turn_id, model, dim, vector_blob,
+                        text_sha256, mood, priority, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """.format(target_table=target_table),
+                    values,
+                )
+                if values[7] == "angry":
+                    stats["angry"] += 1
+                    upsert_tag(conn, values[1], values[2], "mood:angry", 10)
+                    upsert_tag(conn, values[1], values[2], "behavioral_flag", 10)
+                stats["indexed"] += int(cur.rowcount > 0)
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+        if owns_transaction:
+            conn.commit()
     except BaseException:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        if owns_transaction:
+            conn.rollback()
         raise
     return next_cursor
 
@@ -602,7 +655,8 @@ def main(argv: list[str] | None = None) -> int:
 
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(args.db), timeout=60)
+        from clm_lib.writer_admission import connect_writer
+        conn = connect_writer(str(args.db), timeout=60, writer="vector")
         conn.row_factory = sqlite3.Row
         # Fix-S 2026-08-21: vector la writer THAT (init_db DDL + DELETE/INSERT o
         # index_vectors) nhung la runner duy nhat khong dat busy_timeout -> mot
@@ -627,6 +681,16 @@ def main(argv: list[str] | None = None) -> int:
             "stats": index_vectors(conn, args.limit, reindex=args.reindex),
         }
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except sqlite3.OperationalError as exc:
+        code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+        if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        # Preparation can race a source update or a new reader lease. Defer
+        # explicitly; never present a discarded window as completed indexing.
+        print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                          "runner": "vector", "error_name": "WRITER_BUSY",
+                          "reason": str(exc)}, ensure_ascii=False))
         return 0
     finally:
         if conn is not None:

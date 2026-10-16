@@ -19,7 +19,6 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
 
 from clm_text_integrity import validate_text_integrity
 from clm_lib.schema import NON_SERVABLE_POINT_STATUSES, ensure_schema, point_is_indexable
@@ -159,6 +158,15 @@ def _turn_is_code_dump(turn: "RawTurn") -> tuple[bool, str]:
 
     The gate fails open: classifier failure / unknown source_type => NOT a dump.
     """
+    filtered = _without_heartbeat(turn)
+    if filtered is not turn and not (filtered.user_prompt + filtered.assistant_response).strip():
+        return True, "operational_heartbeat"
+    turn = filtered
+    from clm_lib.ingest_content_policy import operational_file_reason
+    if (getattr(turn, "source_type", "") or "").strip().lower() == "file":
+        reason = operational_file_reason(turn.source_path or "", turn.user_prompt or turn.assistant_response or "")
+        if reason:
+            return True, reason
     if not _code_dump_distill_filter_enabled():
         return (False, "")
     text = turn.assistant_response or turn.user_prompt or ""
@@ -293,6 +301,23 @@ class RawTurn:
     # have NULL / missing source_type — the gate treats those as NOT file (never
     # silently defaults to file, which was the original B-D1-01 bug).
     source_type: str = ""
+
+
+def _without_heartbeat(turn: RawTurn) -> RawTurn:
+    """Apply provenance policy before either the batch or direct distill entry."""
+    from dataclasses import replace
+    from clm_lib.ingest_content_policy import is_operational_heartbeat_source, strip_operational_heartbeats
+    if ((turn.source_type or "").strip().lower() != "file"
+            or not is_operational_heartbeat_source(turn.source_path or "", turn.writer or "")):
+        return turn
+    subject = detect_subject(f"{turn.user_prompt}\n{turn.assistant_response}")
+    prompt = strip_operational_heartbeats(turn.source_path, turn.user_prompt or "",
+                                         writer=turn.writer, subject=subject)
+    response = strip_operational_heartbeats(turn.source_path, turn.assistant_response or "",
+                                           writer=turn.writer, subject=subject)
+    if prompt == turn.user_prompt and response == turn.assistant_response:
+        return turn
+    return replace(turn, user_prompt=prompt, assistant_response=response)
 
 
 @dataclass
@@ -775,6 +800,15 @@ def distill_candidate_preview(turn: RawTurn, judge):
 
 
 def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
+    filtered = _without_heartbeat(turn)
+    if filtered is not turn and not (filtered.user_prompt + filtered.assistant_response).strip():
+        return []
+    turn = filtered
+    # Direct callers and both extractive/fallback branches share this boundary.
+    from clm_lib.ingest_content_policy import operational_file_reason
+    if ((turn.source_type or "").strip().lower() == "file"
+            and operational_file_reason(turn.source_path or "", turn.user_prompt or turn.assistant_response or "")):
+        return []
     combined = f"{turn.user_prompt}\n{turn.assistant_response}"
     subject = detect_subject(combined)
     tags = extract_tags(combined, subject)
@@ -1056,14 +1090,11 @@ def build_chunk_text(turn: RawTurn, point: Point) -> str:
 
 
 def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int, chunk_text: str) -> bool:
-    """Reuse rag_chunks row for this point_id (first live row, else oldest).
+    """Reuse one chunk and keep its FTS mirror and indexed flag atomic.
 
-    PLAN 2.7.1: rag_chunks.point_id is NOT UNIQUE. SELECT-before-INSERT still
-    stops a BUSY retry from adding a second live chunk. Soft-deleted rows are
-    undeleted. FTS + rag_indexed stay in sync. No schema change.
-
-    Fix 2026-10-09 (F2): refresh chunk_text on reuse so re-distilled points
-    don't keep stale chunk text. FTS mirror sync is out-of-scope (Codo Sprint 4).
+    point_id is not UNIQUE: reuse the first live row, otherwise the oldest.
+    A local savepoint protects callers that catch an FTS error and later commit
+    unrelated work; it never commits their outer transaction.
     """
     existing = conn.execute(
         "SELECT id, deleted_at FROM rag_chunks WHERE point_id = ? "
@@ -1073,32 +1104,44 @@ def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int, chunk_text: s
     if not existing:
         return False
     chunk_id = int(existing[0])
-    if len(existing) > 1 and existing[1] not in (None, ""):
-        # Was soft-deleted: undelete AND refresh stale chunk_text
-        conn.execute(
-            "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL, "
-            "chunk_text=? WHERE id=?",
-            (chunk_text, chunk_id,),
-        )
-    else:
-        # Live row reused: refresh chunk_text to newly built text
-        conn.execute(
-            "UPDATE rag_chunks SET chunk_text=? WHERE id=?",
-            (chunk_text, chunk_id,),
-        )
-    fts_exists = conn.execute(
-        "SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid=?", (chunk_id,)
-    ).fetchone()[0]
-    if not fts_exists:
-        conn.execute(
-            "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
-            "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
-            "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
-            "FROM rag_chunks WHERE id=?",
-            (chunk_id,),
-        )
-    conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (point_id,))
-    return True
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    conn.execute("SAVEPOINT reuse_chunk")
+    try:
+        if len(existing) > 1 and existing[1] not in (None, ""):
+            conn.execute(
+                "UPDATE rag_chunks SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL, "
+                "chunk_text=? WHERE id=?",
+                (chunk_text, chunk_id),
+            )
+        else:
+            conn.execute("UPDATE rag_chunks SET chunk_text=? WHERE id=?", (chunk_text, chunk_id))
+        fts_exists = conn.execute(
+            "SELECT COUNT(*) FROM rag_chunks_fts WHERE rowid=?", (chunk_id,)
+        ).fetchone()[0]
+        if fts_exists:
+            conn.execute(
+                "UPDATE rag_chunks_fts SET (chunk_text, subject, subtopic, tags) = ("
+                "SELECT COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                "FROM rag_chunks WHERE id=?) WHERE rowid=?",
+                (chunk_id, chunk_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+                "SELECT id, COALESCE(chunk_text,''), COALESCE(subject,''), COALESCE(subtopic,''), "
+                "COALESCE(tags_json,'') || ' ' || COALESCE(aliases_json,'') "
+                "FROM rag_chunks WHERE id=?",
+                (chunk_id,),
+            )
+        conn.execute("UPDATE distilled_points SET rag_indexed=1 WHERE id=?", (point_id,))
+        conn.execute("RELEASE reuse_chunk")
+        return True
+    except BaseException:
+        conn.execute("ROLLBACK TO reuse_chunk")
+        conn.execute("RELEASE reuse_chunk")
+        raise
 
 
 def index_chunk(conn: sqlite3.Connection, turn: RawTurn, point_id: int, point: Point) -> bool:
@@ -1422,6 +1465,7 @@ def close_orphan_runs(conn: sqlite3.Connection) -> int:
 
 
 def search(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, object]]:
+    from clm_lib.schema import servable_point_sql
     terms = SEARCH_TOKEN_RE.findall(query)[:12]
     # A_Q Phase 4 Step 19 mirror: same shadow flag + weights as clm_librarian_api.
     weighted = os.environ.get("CLM_BM25_WEIGHTED", "1") in ("1", "true", "True")
@@ -1446,12 +1490,13 @@ def search(conn: sqlite3.Connection, query: str, limit: int) -> list[dict[str, o
                r.source_path, r.source_line_start, {rank_expr} AS rank
         FROM rag_chunks_fts
         JOIN rag_chunks r ON r.id = rag_chunks_fts.rowid
+        LEFT JOIN distilled_points dp ON dp.id = r.point_id
         WHERE rag_chunks_fts MATCH ?
           AND COALESCE(r.deleted_at, '') = ''
           AND NOT EXISTS (SELECT 1 FROM raw_turns rt WHERE rt.id=r.raw_turn_id
                           AND COALESCE(rt.deleted_at, '') <> '')
-          AND NOT EXISTS (SELECT 1 FROM distilled_points dp WHERE dp.id=r.point_id
-                          AND COALESCE(dp.deleted_at, '') <> '')
+          AND COALESCE(dp.deleted_at, '') = ''
+          {servable_point_sql(table_columns(conn, "distilled_points"), "dp")}
         ORDER BY rank
         LIMIT ?
         """,

@@ -100,11 +100,22 @@ def test_auto_cannot_replace_a_manual_pause_that_lands_mid_request(tmp_path, mon
     assert _source(pause) == "ui_pause"
 
 
-def test_auto_keeps_an_unreadable_latch(tmp_path):
+def test_auto_keeps_an_unreadable_latch(tmp_path, monkeypatch):
     """An unreadable pause is not the auto source's to take over, so auto-resume
     cannot clear it either; a manual resume still can."""
     mod = _load("qjobs_latch_corrupt", ROOT / REL)
     mod.HOME = tmp_path
+    from clm_lib import qnight_control
+    launches = []
+
+    def ensure_resident(home, code_root, env):
+        # Manual resume also wakes the resident. This latch unit test must never
+        # leave a real background process running against its temporary HOME.
+        launches.append((home, code_root, env))
+        return {"ok": True, "started": False}
+
+    monkeypatch.setattr(qnight_control, "ensure_resident", ensure_resident)
+    monkeypatch.setattr(mod, "_qnight_spawn_env", lambda: ("local", {}, True))
     pause = tmp_path / "qsleep" / "ledger" / "qnight_pause.json"
     pause.parent.mkdir(parents=True)
     pause.write_text("", encoding="utf-8")
@@ -113,7 +124,11 @@ def test_auto_keeps_an_unreadable_latch(tmp_path):
     assert out["kept_source"] == "unreadable"
     assert pause.read_text(encoding="utf-8") == ""
     assert mod.handle_qjobs_resume({"only_source": "a_council_auto"})["resumed"] is False
-    assert mod.handle_qjobs_resume({})["resumed"] is True
+    assert launches == []
+    resumed = mod.handle_qjobs_resume({})
+    assert resumed["ok"] is True and resumed["resumed"] is True
+    assert resumed["wake_queued"] is True and resumed["resume_token"]
+    assert launches == [(tmp_path, mod._CODE_ROOT, {})]
 
 
 def test_manual_pause_replaces_auto_and_auto_refresh_keeps_one_owner(tmp_path):

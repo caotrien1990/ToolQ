@@ -502,9 +502,14 @@ def _hybrid_retrieve(
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
         leftover = _budget_left()
-        # Reserve time for independent evidence when broad FTS must rank many rows.
-        # This is inside (and never extends) the owning process's hard deadline.
+        # Paired real-query probe: native FTS rank at 1s still loses most long
+        # queries; allow 4s while reserving >=60% of the wall for other channels.
+        # This never extends the owning process's hard deadline.
         quota = min(4.0, max(0.0, leftover) * 0.4) if stage_key.endswith(".fts") else leftover
+        if stage_key.endswith(".sparse"):
+            # Its final SQL lookup must yield before the parent kills the worker.
+            # Preserve the same 1s reserve already used by online reranking.
+            quota = max(0.0, leftover - 1.0)
         events = trace.setdefault("deadline_events", [])
         checkpoint(stage_key, trace)
         event_start = len(events)
@@ -548,22 +553,23 @@ def _hybrid_retrieve(
         "semantic": 1.0,
         "sparse": 0.9,
     }
+    raw_branch_s = 0.0
     for branch_name, branch_query, branch_weight in branches:
-        # FIX277-C: budget discipline. run_channel_bounded's watchdog only
-        # interrupts SQLite — once rows are inside Python the channel runs to
-        # completion, so the old loop overshot the stage budget (measured
-        # 21.5s vs 15.0s on /pre_search, client hard-timeout lost FTS results
-        # already in hand). Gate BEFORE starting work instead of relying on
-        # interrupt-after-the-fact: expansion branches only start with >=1.0s
-        # left. The raw branch always runs (its channels stay individually
-        # bounded). Skipping is recorded, never silent.
-        if branch_name != "raw" and _budget_left() < 1.0:
+        # Optional branches repeat the same channels. Admit them using the
+        # observed raw cost, leaving the existing 1s response reserve. A fixed
+        # 1s gate started multi-second sparse work and killed already-ready raw
+        # evidence plus the worker's freshly built cache at the hard deadline.
+        minimum_branch_s = max(1.0, raw_branch_s + 1.0)
+        if branch_name != "raw" and _budget_left() < minimum_branch_s:
             trace.setdefault("deadline_events", []).append({
                 "stage": f"{branch_name}.*",
                 "event": "budget_skipped_branch",
+                "reason": "branch_estimate_exceeds_budget",
+                "estimated_branch_ms": round(raw_branch_s * 1000, 1),
                 "budget_left_ms": round(_budget_left() * 1000, 1),
             })
             continue
+        branch_start = time.perf_counter()
         branch_channels = (
             ("schema", schema_hint_fast_path)
             if branch_name == "raw"
@@ -589,7 +595,9 @@ def _hybrid_retrieve(
                 (time.perf_counter() - stage_start) * 1000, 3
             )
             trace["channels"][stage_key] = len(channel_hits)
-            if channel_name == "fts" and channel_hits:
+            if channel_hits and (
+                channel_name == "fts" or (channel_name == "hash_vector" and not safe_partial_hits)
+            ):
                 verified = _checkpoint_fts(
                     conn, channel_hits, zones, subzones, top_k, stage_key, trace, query=query,
                 )
@@ -610,9 +618,9 @@ def _hybrid_retrieve(
 
         stage_start = time.perf_counter()
         stage_key = f"{branch_name}.semantic"
-        if _budget_left() < 1.0:
+        if _budget_left() < 6.0:
             # FIX277-C: semantic is the heaviest channel (full live-rows scan
-            # + scoring). Starting it with <1s left guarantees an interrupt
+            # + scoring). Starting it with <6s left guarantees an interrupt
             # mid-loop and 0 hits anyway — skip it cleanly and keep the FTS /
             # hash_vector results already collected.
             trace.setdefault("deadline_events", []).append({
@@ -626,7 +634,7 @@ def _hybrid_retrieve(
                 stage_key, _semantic_hits, conn, branch_query, candidate_k,
             )
             # Sprint 5: only discard on full interrupt; keep partial hits.
-            if sem_deadline == "deadline_interrupted":
+            if sem_deadline in ("deadline_interrupted", "deadline_skipped"):
                 semantic_hits, semantic_error = [], sem_deadline
             else:
                 semantic_hits, semantic_error = sem_out
@@ -670,8 +678,8 @@ def _hybrid_retrieve(
                 sp_out, sp_deadline = _run_channel_bounded(
                     stage_key, sparse_query, conn, branch_query, candidate_k, trace,
                 )
-            # Sprint 5: only discard on full interrupt; keep partial hits.
-            if sp_deadline == "deadline_interrupted":
+            # A skipped channel has no payload; completed partial results do.
+            if sp_deadline in ("deadline_interrupted", "deadline_skipped", "budget_skipped_sparse"):
                 sparse_hits, sparse_error = [], sp_deadline
             else:
                 sparse_hits, sparse_error = sp_out
@@ -695,6 +703,8 @@ def _hybrid_retrieve(
             labels.append(stage_key)
             if _post_exhausted(stage_key + ".post"):
                 return _partial(hit_lists)
+        if branch_name == "raw":
+            raw_branch_s = time.perf_counter() - branch_start
 
     if _post_exhausted("rrf"):
         return _partial(hit_lists)
@@ -1243,9 +1253,16 @@ def _semantic_hits(
     try:
         from clm_lib.embed import semantic_search as _sem_search
 
-        sem_raw = _sem_search(conn, query, top_k)
+        from clm_lib.retrieval_deadline import _WORKER_DEADLINE
+        search_options = {}
+        if _WORKER_DEADLINE is not None:
+            search_options["cold_deadline"] = _WORKER_DEADLINE
+        if os.environ.get("CLM_ANN_ENABLED", "0") == "1":
+            search_options["use_ann"] = True
+        sem_raw = _sem_search(conn, query, top_k, **search_options)
+        semantic_note = getattr(sem_raw, "partial_reason", None)
         if not sem_raw:
-            return [], None
+            return [], semantic_note
         sem_ids = list(dict.fromkeys(int(row["chunk_id"]) for row in sem_raw))
         enriched: dict[int, Any] = {}
         for offset in range(0, len(sem_ids), 500):
@@ -1288,7 +1305,7 @@ def _semantic_hits(
                 "created_at": row["rt_created_at"],
                 "priority": int(row["priority"] or 1),
             })
-        return hits, None
+        return hits, semantic_note
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
 
@@ -2385,6 +2402,10 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
         return result
     try:
         with closing(connect_readonly()) as conn:
+            # F4 applies both to query seeds and to every expanded point.
+            from clm_lib.schema import servable_point_sql
+            _point_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")}
+            _servable_dp = servable_point_sql(_point_cols)
             raw_rows = []
             if query:
                 match = '"' + query.replace('"', '""') + '"'
@@ -2395,7 +2416,8 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                        "LEFT JOIN distilled_points dp ON dp.raw_turn_id = rt.id AND dp.id = rc.point_id "
                        "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' "
                        "AND COALESCE(rc.deleted_at,'')='' "
-                       "AND (dp.id IS NULL OR COALESCE(dp.deleted_at,'')='') ")
+                       "AND (dp.id IS NULL OR COALESCE(dp.deleted_at,'')='') "
+                       + _servable_dp + " ")
                 params: list[Any] = [match]
                 if zone:
                     sql += "AND rt.zone=? "
@@ -2419,7 +2441,8 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                         "substr(COALESCE(user_prompt,''),1,240) FROM raw_turns rt "
                         "WHERE COALESCE(deleted_at,'')='' ")
                 dp_exists = ("AND EXISTS(SELECT 1 FROM distilled_points dp "
-                             "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='') ")
+                             "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='' "
+                             + _servable_dp + ") ")
                 if zone:
                     raw_rows = conn.execute(
                         base + "AND zone=? " + dp_exists
@@ -2444,7 +2467,8 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                         "substr(COALESCE(user_prompt,''),1,240) AS snip, "
                         "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
                         "ORDER BY EXISTS(SELECT 1 FROM distilled_points dp "
-                        "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='') DESC, id DESC) AS rn FROM raw_turns rt "
+                        "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='' "
+                        + _servable_dp + ") DESC, id DESC) AS rn FROM raw_turns rt "
                         "WHERE COALESCE(deleted_at,'')='' " +
                         ") WHERE rn<=? ORDER BY id DESC")
                     raw_rows = conn.execute(fair, [per]).fetchall()
@@ -2499,7 +2523,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                             f"EXISTS(SELECT 1 FROM rag_chunks rc WHERE rc.point_id=dp.id "
                             f"AND COALESCE(rc.deleted_at,'')='') DESC, id DESC) AS rn "
                             f"FROM distilled_points dp WHERE raw_turn_id IN ({_ph}) "
-                            f"AND COALESCE(deleted_at,'')='') ORDER BY rn, id DESC LIMIT ?",
+                            f"AND COALESCE(deleted_at,'')='' {_servable_dp}) ORDER BY rn, id DESC LIMIT ?",
                             _chunk + [dp_budget]).fetchall())
                     # gộp và sort lại theo id DESC (vì từng chunk đã sort nhưng gộp cần re-sort)
                     dp_rows_all.sort(key=lambda x: int(x[0]), reverse=True)

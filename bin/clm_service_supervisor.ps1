@@ -157,6 +157,49 @@ function Get-GwHealth([int]$Port) {
   return [pscustomobject]$result
 }
 
+# Liveness alone cannot detect an encoder stuck behind its model lock.
+# Probe one short input once per supervisor tick; failures are observable, not
+# permission to stack another GPU process on an already-live port.
+function Get-SparseHealth {
+  $h = Get-GwHealth 8094
+  $h | Add-Member -NotePropertyName encode_ok -NotePropertyValue $null
+  if (-not $h.local_up -or $h.loading) { return $h }
+  try {
+    $r = Invoke-WebRequest -Uri "http://127.0.0.1:8094/encode_sparse" -Method Post -Body '{"texts":["ToolQ sparse health probe"]}' -ContentType "application/json; charset=utf-8" -TimeoutSec 4 -UseBasicParsing
+    if ([int]$r.StatusCode -ne 200) { throw "encode HTTP status" }
+    $body = [string]$r.Content | ConvertFrom-Json
+    if ($body.sparse -isnot [array] -or $body.sparse.Count -ne 1 -or
+        $body.sparse[0] -isnot [pscustomobject]) { throw "encode payload shape" }
+    $weights = @($body.sparse[0].PSObject.Properties)
+    if ($weights.Count -eq 0) { throw "empty sparse probe" }
+    foreach ($entry in $weights) {
+      if ($entry.Name -notmatch '^\d+$' -or $entry.Value -isnot [ValueType] -or
+          $entry.Value -is [bool]) { throw "encode weight type" }
+      $weight = [double]$entry.Value
+      if ([double]::IsNaN($weight) -or [double]::IsInfinity($weight) -or $weight -le 0) {
+        throw "encode weight value"
+      }
+    }
+    $h.encode_ok = $true
+  } catch {
+    $h.encode_ok = $false; $h.degraded = $true; $h.state = "degraded"
+    $h.reason = "SPARSE_ENCODE_FAILED"; $h.error = $_.Exception.GetType().Name
+  }
+  return $h
+}
+
+function Ensure-SparseService {
+  $h = Get-SparseHealth
+  if (-not ($h.local_up -or $h.loading)) {
+    Write-Sup "DOWN :8094 bge-m3-sparse -> start_bge_m3_sparse.bat"
+    try { Start-Process -FilePath (Join-Path $InstallRoot "qsleep/bin/start_bge_m3_sparse.bat") -WindowStyle Hidden | Out-Null }
+    catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
+  } elseif ($h.encode_ok -eq $false) {
+    Write-Sup "DEGRADED :8094 encode_sparse reason=$($h.reason) error=$($h.error)"
+  }
+  return $h
+}
+
 # Isolated recovery: quote -File because MemHome has spaces. This script is a
 # 15-minute one-shot (ToolQ_QnightResident piggyback), NOT a resident loop.
 # Between ticks a killed :8082 stays down. An isolated runner start is visible
@@ -183,12 +226,7 @@ if (-not (Test-Up 8093)) {
   try { Start-Process -FilePath (Join-Path $InstallRoot "qsleep\bin\start_bge_reranker.bat") -WindowStyle Hidden | Out-Null }
   catch { Write-Sup "restart 8093 FAILED: $($_.Exception.Message)" }
 }
-if (-not (Test-Up 8094)) {
-  Write-Sup "DOWN :8094 bge-m3-sparse -> start_bge_m3_sparse.bat"
-  # Fix 2026-10-09: fire-and-forget (was blocking & call that hung supervisor)
-  try { Start-Process -FilePath (Join-Path $InstallRoot "qsleep/bin/start_bge_m3_sparse.bat") -WindowStyle Hidden | Out-Null }
-  catch { Write-Sup "restart 8094 FAILED: $($_.Exception.Message)" }
-}
+Ensure-SparseService | Out-Null
 
 # q_agent gateways (8088 cloud drop-in, 8090 generation): 3-state check.
 # - local_up = $false           -> DOWN, restart per the port-owner map below

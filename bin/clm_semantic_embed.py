@@ -1250,26 +1250,7 @@ def select_live_semantic_rows(
                 return list(_LIVE_ROWS_CACHE["rows"])
     if cold_deadline is not None:
         _guard_cold_semantic_read(conn, model_version, cold_deadline)
-    # F4: a rejected/quarantine verdict hides a point on every serving path,
-    # including an embedding written before that verdict landed.
-    servable_filter = servable_point_sql(
-        str(row[1]) for row in _exec_busy(conn, "PRAGMA table_info(distilled_points)"))
-    rows = _exec_busy(
-        conn,
-        f"""
-        SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
-        FROM vector_chunks_semantic vcs
-        JOIN rag_chunks rc ON rc.id = vcs.chunk_id
-        JOIN distilled_points dp ON dp.id = vcs.point_id
-        JOIN raw_turns rt ON rt.id = rc.raw_turn_id
-        WHERE vcs.model_version = ?
-          AND vcs.deleted_at IS NULL
-          AND rc.deleted_at IS NULL
-          AND dp.deleted_at IS NULL
-          AND rt.deleted_at IS NULL{servable_filter}
-        """,
-        (model_version,),
-    ).fetchall()
+    rows = _live_semantic_cursor(conn, model_version).fetchall()
     if ttl > 0:
         post_data, post_schema = _live_rows_data_version(conn)
         post_revision = _live_rows_revision(db_id)
@@ -1292,6 +1273,86 @@ def select_live_semantic_rows(
     return rows
 
 
+def _live_semantic_cursor(conn: sqlite3.Connection, model_version: str) -> sqlite3.Cursor:
+    """One live-chain/F4 predicate for both full materialization and streamed scoring."""
+    servable_filter = servable_point_sql(
+        str(row[1]) for row in _exec_busy(conn, "PRAGMA table_info(distilled_points)"))
+    return _exec_busy(conn, f"""
+        SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
+        FROM vector_chunks_semantic vcs
+        JOIN rag_chunks rc ON rc.id = vcs.chunk_id
+        JOIN distilled_points dp ON dp.id = vcs.point_id
+        JOIN raw_turns rt ON rt.id = rc.raw_turn_id
+        WHERE vcs.model_version = ?
+          AND vcs.deleted_at IS NULL
+          AND rc.deleted_at IS NULL
+          AND dp.deleted_at IS NULL
+          AND rt.deleted_at IS NULL{servable_filter}
+        """, (model_version,))
+
+
+class _SemanticResults(list):
+    """List-compatible evidence with explicit incomplete-corpus provenance."""
+    partial_reason: str | None = None
+
+
+def _stream_semantic_search(conn, query, top_k, model_url, model_version, deadline):
+    """Score bounded batches; the process hard wall still owns uncooperative I/O.
+
+    Cold admission estimates full materialization, not whether a useful prefix
+    can be searched. Streaming avoids a multi-GB allocation and returns the best
+    scores observed so far with explicit partial provenance if time expires.
+    No partial matrix/rows enter the complete-corpus cache or ANN.
+    """
+    import heapq
+
+    result = _SemanticResults()
+    stop = deadline - 1.0  # Preserve route enrichment/postprocessing time.
+    if time.monotonic() >= stop:
+        result.partial_reason = "semantic_partial: deadline; rows_scored=0"
+        return result
+    qvec = _as_unit_vec(embed_text(query, model_url))
+    if qvec is None or qvec.shape != (DIM,):
+        raise RuntimeError("invalid query embedding")
+    best = []
+    scored = 0
+    complete = False
+    cursor = None
+    try:
+        if time.monotonic() < stop:
+            cursor = _live_semantic_cursor(conn, model_version)
+        while cursor is not None and time.monotonic() < stop:
+            batch = cursor.fetchmany(1024)
+            if not batch:
+                complete = True
+                break
+            ids, pids, matrix, _ = _build_sem_matrix(batch)
+            if matrix is None or ids is None or pids is None:
+                continue
+            scores = matrix @ qvec.astype(np.float32)
+            np.clip(scores, -1.0, 1.0, out=scores)
+            # At most top_k candidates per batch; stable ties follow the SQL stream.
+            for i in np.argsort(-scores, kind="stable")[:top_k]:
+                item = (float(scores[i]), -(scored + int(i)), int(ids[i]), int(pids[i]))
+                if len(best) < top_k:
+                    heapq.heappush(best, item)
+                elif item > best[0]:
+                    heapq.heapreplace(best, item)
+            scored += len(ids)
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+            raise
+        # The enclosing channel guard may interrupt a slow fetch. Keep earlier batches.
+    finally:
+        if cursor is not None:
+            cursor.close()
+    result.extend({"id": cid, "chunk_id": cid, "point_id": pid, "score": round(score, 4)}
+                  for score, _, cid, pid in sorted(best, reverse=True))
+    if not complete:
+        result.partial_reason = f"semantic_partial: deadline; rows_scored={scored}"
+    return result
+
+
 def semantic_search(
     conn: sqlite3.Connection,
     query: str,
@@ -1307,8 +1368,15 @@ def semantic_search(
         raise ValueError("top_k must be a nonnegative integer")
     if top_k == 0:
         return []
-    rows = (select_live_semantic_rows(conn, model_version, cold_deadline=cold_deadline)
-            if cold_deadline is not None else select_live_semantic_rows(conn, model_version))
+    try:
+        rows = (select_live_semantic_rows(conn, model_version, cold_deadline=cold_deadline)
+                if cold_deadline is not None else select_live_semantic_rows(conn, model_version))
+    except TimeoutError as exc:
+        if cold_deadline is None or not str(exc).startswith("semantic_cold_budget:"):
+            raise
+        # A full BLOB materialization may not fit; useful bounded scoring can.
+        # Never warm the complete-corpus cache from this partial read.
+        return _stream_semantic_search(conn, query, top_k, model_url, model_version, cold_deadline)
     # Capture before embed_text: a nested search can replace thread-local state.
     _mat_key = getattr(_LIVE_ROWS_TLS, "last_key", None)
     if not rows:

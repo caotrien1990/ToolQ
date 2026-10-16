@@ -57,16 +57,21 @@ def normalize(body: dict[str, Any], snapshot: bytes | None = None) -> dict[str, 
         candidate = Path(source_path).expanduser()
         if candidate.is_symlink():
             raise ValueError("INPUT_SYMLINK_REJECTED")
-        path = candidate.resolve()
+        path = candidate.absolute()
         source_path = str(path)
         capability = resolve_capability(str(path))
         if capability is None:
             raise ValueError("INPUT_EXTENSION_UNSUPPORTED")
         if path.is_symlink() or not path.is_file():
             raise ValueError("INPUT_FILE_UNAVAILABLE")
+        from .ingest_paths import capture_contained, open_contained
         if snapshot is None:
-            with path.open("rb") as file:
-                snapshot = file.read(MAX_BYTES+1)
+            snapshot, source_path = capture_contained(path, MAX_BYTES)
+            path = Path(source_path)
+        else:
+            # An internal snapshot still cannot grant a filesystem root.
+            with open_contained(path):
+                pass
         if len(snapshot)>MAX_BYTES:
             raise ValueError("INPUT_TOO_LARGE")
         if capability.kind in {"image","pdf"} or path.suffix.lower() in {".pdf",".png",".jpg",".jpeg",".gif",".webp",".bmp"}:
@@ -94,6 +99,14 @@ def normalize(body: dict[str, Any], snapshot: bytes | None = None) -> dict[str, 
         result.update(source_type="manual_text", source_path=source_path, original_source_type=kind)
     result["source_sha256"] = hashlib.sha256(raw).hexdigest()
     result["writer"] = str(body.get("writer") or "A").strip().upper()
+    from .ingest_content_policy import is_operational_heartbeat_source, strip_operational_heartbeats
+    if result["source_type"] == "file" and is_operational_heartbeat_source(source_path, result["writer"]):
+        from clm_librarian_distill import detect_subject
+        original = result["content"]
+        result["content"] = strip_operational_heartbeats(
+            source_path, original, writer=result["writer"], subject=detect_subject(original))
+        if result["content"] != original and not result["content"].strip():
+            raise ValueError("INPUT_OPERATIONAL_HEARTBEAT")
     from clm_librarian_capture import redact
     result["content"], result["redacted"] = redact(result["content"])
     result["content_sha256"] = hashlib.sha256(result["content"].encode("utf-8")).hexdigest()
@@ -181,6 +194,9 @@ def run_job(conn: sqlite3.Connection, job_id: str,
         if later:
             raise ValueError("INPUT_SUPERSEDED")
         payload=json.loads(row[0])
+        if payload.get("source_type") == "file":
+            from .ingest_paths import revalidate_snapshot
+            revalidate_snapshot(payload["source_path"])
         payload["session_id"]="input-"+job_id
         receipt=consume(payload)
         if not conn.in_transaction:
@@ -235,10 +251,14 @@ def recover_job(conn: sqlite3.Connection, job_id: str, owner: str, *,
 
 def submit_folder(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[str, Any]:
     require_schema(conn)
-    root=Path(str(body.get("path") or "")).expanduser().resolve()
-    if not root.is_dir():
-        raise ValueError("INPUT_FOLDER_UNAVAILABLE")
-    paths=root.rglob("*") if body.get("recursive",True) else root.glob("*")
+    root = Path(str(body.get("path") or "")).expanduser()
+    from .ingest_paths import open_directory_contained
+    with open_directory_contained(root):
+        pass
+    from .ingest_paths import walk_contained
+    paths = (Path(directory) / name
+             for directory, _, names in walk_contained(root, recursive=body.get("recursive", True))
+             for name in names)
     jobs=[]
     captured_bytes=0
     for path in paths:

@@ -42,8 +42,30 @@ def fixture(tmp_path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def owned_workers(monkeypatch):
+    """A numeric PID may still exist (or be reused) after our child exits.
+    Retain the actual Popen handles so assertions can prove which child ended."""
+    original = wall.subprocess.Popen
+    children = []
+
+    def spawn(*args, **kwargs):
+        child = original(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(wall.subprocess, "Popen", spawn)
+    # Model a PID that still resolves; this must not decide owned-child liveness.
+    monkeypatch.setattr(psutil, "pid_exists", lambda _pid: True)
+    yield children
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
 @pytest.mark.parametrize("delay,cpu", [(2.4, False), (4.0, False), (4.0, True)])
-def test_2000ms_wall_preserves_fts_and_reaps_child(fixture, delay, cpu):
+def test_2000ms_wall_preserves_fts_and_reaps_child(fixture, delay, cpu, owned_workers):
     start = time.monotonic()
     result = wall.execute_route(fixture, "handle_query", {"delay":delay,"cpu":cpu}, 2.0)
     elapsed = time.monotonic()-start
@@ -54,17 +76,25 @@ def test_2000ms_wall_preserves_fts_and_reaps_child(fixture, delay, cpu):
     assert result["events"] and all(e.get("event") for e in result["events"])
     assert {e["event"] for e in result["events"]} >= {"budget_skipped_semantic","budget_skipped_sparse","budget_skipped_branch"}
     assert result["retrieval_trace"]["worker_reaped"]
-    assert not psutil.pid_exists(result["retrieval_trace"]["worker_pid"])
+    assert len(owned_workers) == 1
+    child = owned_workers[0]
+    assert child.pid == result["retrieval_trace"]["worker_pid"]
+    assert child.poll() is not None
 
 
-def test_success_and_crash_have_events_and_no_orphan(fixture):
+def test_success_and_crash_have_events_and_no_orphan(fixture, owned_workers):
     good = wall.execute_route(fixture, "handle_query", {}, 2)
     assert good["result"] == "hit" and good["events"] == []
     assert good["retrieval_trace"]["worker_reaped"]
+    assert len(owned_workers) == 1
+    assert owned_workers[0].pid == good["retrieval_trace"]["worker_pid"]
+    assert owned_workers[0].poll() is not None
     bad = wall.execute_route(fixture, "handle_pre_search", {"crash":True}, 2)
     assert bad["ok"] is False and bad["error_name"] == "ValueError"
     assert bad["events"] == []
-    assert not psutil.pid_exists(bad["retrieval_trace"]["worker_pid"])
+    assert len(owned_workers) == 2
+    assert owned_workers[1].pid == bad["retrieval_trace"]["worker_pid"]
+    assert owned_workers[1].poll() is not None
 
 
 def test_timeout_releases_worker_sqlite_connection(fixture,tmp_path):

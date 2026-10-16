@@ -240,3 +240,49 @@ $s=Get-SupervisorState 8088
     assert data["launches"] == 1
     assert data["pid_before"] == 124 and data["generation_before"] == "124:new"
     assert "--recover-pid 124" in data["command"] and '"124:new"' in data["command"]
+
+
+@pytest.mark.parametrize("health,reply,expected_state,encode_ok,probes,launches", [
+    ("ready", {"sparse": [{"12": 0.5}]}, "ready", True, 1, 0),
+    ("ready", {"sparse": []}, "degraded", False, 1, 0),
+    ("ready", {"sparse": [{}]}, "degraded", False, 1, 0),
+    ("ready", {"sparse": [{"12": "bad"}]}, "degraded", False, 1, 0),
+    ("ready", "timeout", "degraded", False, 1, 0),
+    ("loading", None, "loading", None, 0, 0),
+    ("down", None, "down", None, 0, 1),
+])
+def test_sparse_functional_probe_separates_encode_from_liveness(
+        tmp_path, health, reply, expected_state, encode_ok, probes, launches):
+    """A healthy HTTP loop must not hide a failed encoder or launch a duplicate.
+    Loading/down services must never receive an inference probe."""
+    status = 200 if health == "ready" else 503
+    health_body = '{"status":"ok"}' if health == "ready" else (
+        "Loading model" if health == "loading" else "backend unavailable")
+    payload = json.dumps(reply).replace("'", "''")
+    throws = "$true" if reply == "timeout" else "$false"
+    data = run_ps(tmp_path, f"""
+function Invoke-SupervisorHttp {{
+ [pscustomobject]@{{status={status};content='{health_body}';error=$null}}
+}}
+$script:encodeCalls=0
+function Invoke-WebRequest {{
+ param($Uri,$Method,$Body,$ContentType,$TimeoutSec,[switch]$UseBasicParsing)
+ $script:encodeCalls++
+ $request=$Body | ConvertFrom-Json
+ if($Uri -ne 'http://127.0.0.1:8094/encode_sparse' -or $Method -ne 'Post' -or
+    $request.texts.Count -ne 1 -or -not $request.texts[0] -or $TimeoutSec -ne 4) {{
+   throw 'invalid functional probe contract'
+ }}
+ if({throws}){{throw 'encoder request timed out'}}
+ [pscustomobject]@{{StatusCode=200;Content='{payload}'}}
+}}
+$s=Ensure-SparseService
+[pscustomobject]@{{state=$s.state;encode_ok=$s.encode_ok;probes=$script:encodeCalls;
+ launches=$script:launches.Count;logs=$script:logs}}|ConvertTo-Json -Depth 6 -Compress
+""")
+    assert data["state"] == expected_state
+    assert data["encode_ok"] is encode_ok
+    assert data["probes"] == probes and data["launches"] == launches
+    if expected_state == "degraded":
+        assert any("DEGRADED :8094" in line and "SPARSE_ENCODE_FAILED" in line
+                   for line in data["logs"])

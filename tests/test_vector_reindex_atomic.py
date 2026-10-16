@@ -172,6 +172,7 @@ def test_dimension_failure_does_not_clear_existing_vectors(vector, database, mon
     assert snapshot(conn) == before
 
 def test_concurrent_wal_writer_cannot_publish_a_stale_rebuild(vector, database, monkeypatch):
+    # WHY: source text changes invalidate vectors; unrelated project/telemetry changes do not.
     path, conn = database
     conn.execute("PRAGMA journal_mode=WAL")
     before = snapshot(conn)
@@ -181,7 +182,7 @@ def test_concurrent_wal_writer_cannot_publish_a_stale_rebuild(vector, database, 
         if text != "__vector_dim_probe__" and not modified:
             writer = sqlite3.connect(path)
             try:
-                writer.execute("UPDATE raw_turns SET project='concurrent change' WHERE id=1")
+                writer.execute("UPDATE rag_chunks SET chunk_text='concurrent changed evidence' WHERE id=1")
                 writer.commit()
                 modified.append(True)
             finally:
@@ -192,7 +193,7 @@ def test_concurrent_wal_writer_cannot_publish_a_stale_rebuild(vector, database, 
         vector.index_vectors(conn, 10, reindex=True)
     assert modified and not conn.in_transaction
     assert snapshot(conn) == before
-    assert conn.execute("SELECT project FROM raw_turns WHERE id=1").fetchone()[0] == "concurrent change"
+    assert conn.execute("SELECT chunk_text FROM rag_chunks WHERE id=1").fetchone()[0] == "concurrent changed evidence"
 
 
 @pytest.mark.parametrize("operation", ["source_rows", "index_vectors"])
@@ -304,3 +305,231 @@ def test_reindex_drops_a_non_servable_point(vector, database, column, status):
     assert vector.index_vectors(conn, 10, reindex=True)["indexed"] == 1
     assert sorted(model_shas(conn, vector.MODEL_V2)) == [1]
     assert not conn.in_transaction
+
+
+@pytest.mark.parametrize("phase", ["require_vector_dim_guard", "source_rows", "embed", "sqlite_select"])
+@pytest.mark.parametrize("reindex", [False, True])
+def test_starv1_reader_enters_during_vector_prepare(vector, database, monkeypatch, phase, reindex):
+    # WHY: a slow SELECT/hash encoder must not monopolize the writer slot.
+    # Real threads + the real SQLite fence expose starvation hidden by raw fixtures.
+    import threading
+    from clm_lib.interactive_hold import InteractiveHold
+    from clm_lib.writer_admission import connect_writer, gate_path
+
+    path, fixture_conn = database
+    if not reindex:
+        fixture_conn.execute("DELETE FROM vector_chunks_v2")
+        fixture_conn.commit()
+    entered = threading.Event()
+    proceed = threading.Event()
+    failures = []
+    result = []
+    target = "source_rows" if phase == "sqlite_select" else phase
+    original = getattr(vector, target)
+
+    def slow_prepare(*args, **kwargs):
+        def pause_select():
+            entered.set()
+            if not proceed.wait(10):
+                raise RuntimeError("test reader did not finish")
+            return 1
+
+        if phase == "sqlite_select":
+            # Pause inside SQLite while its cursor still holds a real read lock.
+            args[0].create_function("starv1_pause", 0, pause_select)
+            args[0].execute("SELECT starv1_pause() FROM rag_chunks LIMIT 1").fetchone()
+        elif phase != "embed" or args[0] != "__vector_dim_probe__":
+            pause_select()
+        return original(*args, **kwargs)
+
+    def run_vector():
+        conn = connect_writer(path, timeout=1, writer="starv1_test")
+        conn.row_factory = sqlite3.Row
+        try:
+            result.append(vector.index_vectors(conn, 10, reindex=reindex))
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(vector, target, slow_prepare)
+    worker = threading.Thread(target=run_vector, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5), failures
+        with InteractiveHold(path=gate_path(path), db_path=path) as hold:
+            outcome = hold.wait_for_writer_yield(max_wait=0.75)
+            assert outcome["safe"], outcome
+    finally:
+        proceed.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    assert failures == []
+    assert result[0]["indexed"] == 2
+    assert not fixture_conn.in_transaction
+
+
+@pytest.mark.parametrize("phase", ["source_rows", "embed"])
+@pytest.mark.parametrize("mutation", ["text", "quarantine"])
+def test_starv1_changed_source_discards_prepared_window(vector, database, monkeypatch, phase, mutation):
+    # WHY: moving reads outside the write transaction must not publish stale text
+    # or resurrect a quarantined point. Any concurrent commit invalidates this window.
+    from clm_lib.writer_admission import WriterBusy, connect_writer
+
+    path, fixture_conn = database
+    before = snapshot(fixture_conn)
+    changed = []
+    original = getattr(vector, phase)
+
+    def change_source():
+        if changed:
+            return
+        other = connect_writer(path, timeout=0.1, writer="starv1_source_change")
+        try:
+            if mutation == "text":
+                other.execute("UPDATE rag_chunks SET chunk_text='new evidence after snapshot' WHERE id=1")
+            else:
+                other.execute("UPDATE distilled_points SET qwen_verify_status='quarantine' WHERE id=1")
+            other.commit()
+            changed.append(True)
+        finally:
+            other.close()
+
+    def changing_prepare(*args, **kwargs):
+        value = original(*args, **kwargs)
+        if phase != "embed" or args[0] != "__vector_dim_probe__":
+            change_source()
+        return value
+
+    conn = connect_writer(path, timeout=1, writer="starv1_test")
+    conn.row_factory = sqlite3.Row
+    monkeypatch.setattr(vector, phase, changing_prepare)
+    try:
+        with pytest.raises(WriterBusy, match="VECTOR_SOURCE_CHANGED"):
+            vector.index_vectors(conn, 10, reindex=True)
+        assert changed
+        assert not conn.in_transaction and not conn.admission_owned
+        assert snapshot(conn) == before
+    finally:
+        conn.close()
+
+
+def test_starv1_publish_owns_sqlite_and_slot_and_releases_on_failure(vector, database, monkeypatch):
+    # WHY: shrinking the scope may not weaken atomic vector+tag publication,
+    # nor release admission while an SQL write transaction is still live.
+    from clm_lib.writer_admission import connect_writer
+
+    path, fixture_conn = database
+    before = snapshot(fixture_conn)
+    conn = connect_writer(path, timeout=1, writer="starv1_test")
+    conn.row_factory = sqlite3.Row
+    original = vector.upsert_tag
+    observed = []
+
+    def broken_tag(writer, *args):
+        observed.append((writer.in_transaction, writer.admission_owned))
+        original(writer, *args)
+        raise RuntimeError("starv1 injected publish failure")
+
+    monkeypatch.setattr(vector, "upsert_tag", broken_tag)
+    try:
+        with pytest.raises(RuntimeError, match="starv1 injected"):
+            vector.index_vectors(conn, 10, reindex=True)
+        assert observed == [(True, True)]
+        assert not conn.in_transaction and not conn.admission_owned
+        assert snapshot(conn) == before
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_starv1_cli_defers_busy_but_keeps_other_errors_loud(vector, database, monkeypatch, capsys, busy):
+    # WHY: snapshot/lease races are incomplete work, not a silent success or
+    # fatal pipeline failure. Unrelated SQL failures must remain visible.
+    import json
+    from clm_lib import disk_pressure, runlock
+    from clm_lib.writer_admission import WriterBusy
+
+    path, _conn = database
+    monkeypatch.setattr(disk_pressure, "writer_admission_decision", lambda *_a: {"defer": False})
+    monkeypatch.setattr(runlock, "acquire_singleton_lock", lambda *_a: object())
+    monkeypatch.setattr(runlock, "foreign_writer_running", lambda *_a: None)
+
+    def fail_index(*_args, **_kwargs):
+        if busy:
+            raise WriterBusy("database is locked: VECTOR_SOURCE_CHANGED")
+        raise sqlite3.OperationalError("unrelated SQL failure")
+
+    monkeypatch.setattr(vector, "index_vectors", fail_index)
+    if busy:
+        assert vector.main(["--db", str(path), "--limit", "2"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["deferred"] and result["incomplete"]
+        assert result["error_name"] == "WRITER_BUSY"
+        assert "VECTOR_SOURCE_CHANGED" in result["reason"]
+        assert "stats" not in result
+    else:
+        with pytest.raises(sqlite3.OperationalError, match="unrelated SQL failure"):
+            vector.main(["--db", str(path), "--limit", "2"])
+
+
+@pytest.mark.parametrize("reindex", [False, True])
+@pytest.mark.parametrize("noise", ["retrieval_log", "point_access", "unrelated_metadata"])
+def test_a1_unrelated_commits_cannot_starve_vector_publish(vector, database, monkeypatch, reindex, noise):
+    # WHY: query telemetry is not vector source; recurring commits must permit progress.
+    from clm_lib.writer_admission import connect_writer
+    path, conn = database
+    conn.execute("CREATE TABLE a1_retrieval_log(message TEXT)")
+    if not reindex:
+        conn.execute("DELETE FROM vector_chunks_v2")
+    conn.commit()
+    original = vector.embed
+    commits = []
+
+    def encode(text, *args, **kwargs):
+        if text != "__vector_dim_probe__":
+            with connect_writer(path, writer="a1_telemetry") as other:
+                if noise == "retrieval_log":
+                    other.execute("INSERT INTO a1_retrieval_log VALUES ('query hit')")
+                elif noise == "point_access":
+                    other.execute("UPDATE distilled_points SET retrieval_hits=COALESCE(retrieval_hits,0)+1")
+                else:
+                    other.execute("UPDATE raw_turns SET project='telemetry only' WHERE id=2")
+                other.commit()
+            commits.append(True)
+        return original(text, *args, **kwargs)
+
+    monkeypatch.setattr(vector, "embed", encode)
+    writer = connect_writer(path, writer="a1_vector")
+    writer.row_factory = sqlite3.Row
+    try:
+        result = vector.index_vectors(writer, 10, reindex=reindex)
+        assert result["indexed"] == 2 and len(commits) == 2
+        assert not writer.in_transaction and not writer.admission_owned
+        assert sorted(model_shas(conn, vector.MODEL_V2)) == [1, 2]
+    finally:
+        writer.close()
+
+
+def test_a1_reindex_preserves_concurrently_revived_unprepared_vector(vector, database, monkeypatch):
+    # WHY: the deletion range must not destroy a live vector absent from our prepared snapshot.
+    from clm_lib.writer_admission import connect_writer
+    path, conn = database
+    conn.execute("UPDATE distilled_points SET qwen_verify_status='quarantine' WHERE id=2")
+    conn.commit()
+    old_two = model_shas(conn, vector.MODEL_V2)[2]
+    original = vector.embed
+    changed = []
+
+    def encode(text, *args, **kwargs):
+        if text != "__vector_dim_probe__" and not changed:
+            with connect_writer(path, writer="a1_revive") as other:
+                other.execute("UPDATE distilled_points SET qwen_verify_status=NULL WHERE id=2")
+                other.commit()
+            changed.append(True)
+        return original(text, *args, **kwargs)
+
+    monkeypatch.setattr(vector, "embed", encode)
+    result = vector.index_vectors(conn, 10, reindex=True)
+    assert result["indexed"] == 1
+    assert model_shas(conn, vector.MODEL_V2)[2] == old_two

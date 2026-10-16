@@ -214,6 +214,9 @@ def _is_self_log(dirpath: str) -> bool:
     So khop theo TIEN TO DUONG DAN TUYET DOI (khong theo ten thu muc), nen mot
     du an khac co thu muc "logs" van duoc ingest binh thuong.
     """
+    from clm_lib.ingest_content_policy import operational_file_reason
+    if operational_file_reason(dirpath) == "operational_source":
+        return True
     norm = str(dirpath).replace("/", os.sep).replace(chr(92), os.sep).lower()
     if not norm.endswith(os.sep):
         norm += os.sep
@@ -934,6 +937,24 @@ def ingest_file(
     content: str | None = None,
 ) -> int:
     """Insert or revive file chunks. Flagged contract queues durable jobs instead."""
+    from clm_lib.ingest_content_policy import operational_file_reason
+    reason = operational_file_reason(path, content or "")
+    if reason:
+        print(f"[folder_watcher] skip {reason}: {path}", file=sys.stderr)
+        return 0
+    from clm_lib.ingest_content_policy import is_operational_heartbeat_source, strip_operational_heartbeats
+    heartbeat_content = None
+    if is_operational_heartbeat_source(path, writer):
+        if content is None:
+            content = _read_file(path)
+        if content is None:
+            return 0
+        from clm_librarian_distill import detect_subject
+        heartbeat_content = strip_operational_heartbeats(
+            path, content, writer=writer, subject=detect_subject(content))
+        if heartbeat_content != content and not heartbeat_content.strip():
+            print(f"[folder_watcher] skip operational_heartbeat: {path}", file=sys.stderr)
+            return 0
     from clm_lib.input_contract import contract_enabled
     if contract_enabled():
         from clm_lib.input_pipeline import submit
@@ -947,6 +968,12 @@ def ingest_file(
         content = _read_file(path)
     if content is None:
         return 0
+    reason = operational_file_reason(path, content)
+    if reason:
+        print(f"[folder_watcher] skip {reason}: {path}", file=sys.stderr)
+        return 0
+    if heartbeat_content is not None:
+        content = heartbeat_content
     # Redact the complete snapshot before chunk boundaries or digests can expose it.
     from clm_librarian_capture import redact
     content, redacted = redact(content)
@@ -1630,38 +1657,50 @@ def reconcile_orphans(conn: sqlite3.Connection, reason: str = "folder_watcher: o
 
 
 def revive_derived(conn: sqlite3.Connection, raw_turn_id: int) -> int:
-    """Bring back the derived rows the watcher itself retired for one raw turn.
+    """Revive watcher-retired lineage and its missing FTS mirror atomically.
 
-    replace_file_atomic() soft-deletes every row of a source and re-ingests it. Chunks
-    whose text did not change hash-match the existing row, so raw_turns is revived
-    (deleted_at=NULL) while its distilled_points stayed deleted - the raw turn went
-    live with its knowledge missing, and QNight then paid to distil identical text
-    again. Measured 849 raw turns in that state.
-
-    Only rows retired by the folder watcher are revived: a deliberate noise purge
-    (deleted_by='herm' and friends) must stay purged.
+    Other deletion owners stay retired. Optional vector tables may be absent;
+    an FTS failure must roll back this revival, never leave a live unindexed row.
     """
-    revived = 0
-    for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2"):
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    conn.execute("SAVEPOINT revive_derived")
+    try:
+        revived = 0
+        for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2"):
+            try:
+                cur = conn.execute(
+                    f"UPDATE {tbl} SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                    f"WHERE raw_turn_id=? AND deleted_at IS NOT NULL AND deleted_by='folder_watcher'",
+                    (raw_turn_id,),
+                )
+                revived += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            except sqlite3.OperationalError:
+                if tbl == "rag_chunks":
+                    raise
         try:
-            cur = conn.execute(
-                f"UPDATE {tbl} SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-                f"WHERE raw_turn_id=? AND deleted_at IS NOT NULL AND deleted_by='folder_watcher'",
+            conn.execute(
+                "UPDATE vector_chunks_semantic SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
+                "WHERE deleted_at IS NOT NULL AND deleted_by='folder_watcher' AND chunk_id IN "
+                "(SELECT id FROM rag_chunks WHERE raw_turn_id=? AND deleted_at IS NULL)",
                 (raw_turn_id,),
             )
-            revived += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         except sqlite3.OperationalError:
             pass
-    try:
         conn.execute(
-            "UPDATE vector_chunks_semantic SET deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
-            "WHERE deleted_at IS NOT NULL AND deleted_by='folder_watcher' AND chunk_id IN "
-            "(SELECT id FROM rag_chunks WHERE raw_turn_id=? AND deleted_at IS NULL)",
+            "INSERT INTO rag_chunks_fts(rowid, chunk_text, subject, subtopic, tags) "
+            "SELECT r.id, COALESCE(r.chunk_text,''), COALESCE(r.subject,''), COALESCE(r.subtopic,''), "
+            "COALESCE(r.tags_json,'') || ' ' || COALESCE(r.aliases_json,'') "
+            "FROM rag_chunks r WHERE r.raw_turn_id=? AND r.deleted_at IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM rag_chunks_fts f WHERE f.rowid=r.id)",
             (raw_turn_id,),
         )
-    except sqlite3.OperationalError:
-        pass
-    return revived
+        conn.execute("RELEASE revive_derived")
+        return revived
+    except BaseException:
+        conn.execute("ROLLBACK TO revive_derived")
+        conn.execute("RELEASE revive_derived")
+        raise
 
 
 def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | None) -> int:
@@ -2132,7 +2171,10 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
 
     try:
         mode = "ro" if dry_run else "rw"
-        folder_db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30 if dry_run else 60)
+        from clm_lib.writer_admission import connect_writer
+        uri = db_path.resolve().as_uri() + "?mode=" + mode
+        folder_db = (sqlite3.connect(uri, uri=True, timeout=30) if dry_run else
+                     connect_writer(uri, uri=True, timeout=60, writer="folder_watcher.scan"))
         folder_db.execute("PRAGMA busy_timeout=%d" % (30000 if dry_run else 60000))  # F021 standardized
         folder_db.execute("PRAGMA foreign_keys=ON")  # F026
     except Exception as e:
@@ -2504,7 +2546,8 @@ def main() -> int:
                 if _keep_yielding:
                     return 0
                 # yield_expired: fall through and purge anyway.
-            purge_conn = sqlite3.connect(args.db, timeout=60)
+            from clm_lib.writer_admission import connect_writer
+            purge_conn = connect_writer(args.db, timeout=60, writer="folder_watcher_purge")
             purge_conn.row_factory = sqlite3.Row
             purge_conn.execute("PRAGMA busy_timeout=60000")
             purge_conn.execute("PRAGMA foreign_keys=ON")
@@ -2566,7 +2609,10 @@ def main() -> int:
 
     mode = "ro" if args.dry_run else "rw"
     try:
-        conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=" + mode, uri=True, timeout=30 if args.dry_run else 60)
+        from clm_lib.writer_admission import connect_writer
+        uri = Path(args.db).resolve().as_uri() + "?mode=" + mode
+        conn = (sqlite3.connect(uri, uri=True, timeout=30) if args.dry_run else
+                connect_writer(uri, uri=True, timeout=60, writer="folder_watcher"))
     except sqlite3.Error as exc:
         print(json.dumps({"ok": False, "error_name": "WATCHER_DB_OPEN_FAILED", "error": str(exc)}))
         return 1
