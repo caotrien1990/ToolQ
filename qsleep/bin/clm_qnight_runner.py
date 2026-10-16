@@ -793,7 +793,7 @@ def _write_state(d):
         # A resumed/completed run must not inherit terminal flags from an earlier stop.
         for key in ("failed", "failed_at", "error", "finished", "finished_at",
                     "paused", "stopped_before", "partial", "incomplete",
-                    "top_level_exception"):
+                    "top_level_exception", "error_name", "detail", "model_state", "deferred"):
             merged.pop(key, None)
     if d.get("current") == "start" or d.get("finished"):
         # Failure diagnostics describe one pass. Keeping them across a resumed
@@ -912,7 +912,7 @@ def _parse_apply_result(txt):
 def _maintenance(db):
     """(a)+(b) deterministic, KHONG can Qwen: strip junk tags + rebuild rag_chunks_fts (prune stale).
     Chay sau P1-P4 -> QSleep redistill tren data DA SACH."""
-    import sqlite3 as _sq, re as _re
+    import re as _re
     JUNK = _re.compile(r"toolu_|task-id|task-notification|tool-use-id|output-file|^b[0-9a-z]{7,}$|^\\[a\\]$", _re.I)
     cleaned = 0
     cleaned_pids = []
@@ -934,7 +934,8 @@ def _maintenance(db):
     _BATCH = int(os.environ.get("CLM_MAINT_BATCH") or 2000)
     _CHUNK = 900
     fts = 0
-    con = _sq.connect(db, timeout=60)
+    from clm_lib.writer_admission import connect_writer
+    con = connect_writer(db, timeout=60, writer="qnight.maintenance")
     con.execute("PRAGMA busy_timeout=60000")
 
     def _reindex(pids):
@@ -1814,8 +1815,10 @@ def _drain_published_queues(qroot):
     groups and again after them. Returns (review_ingest, redistill_apply,
     paused, error); error is None when both calls answered ok.
     """
+    from clm_lib.qnight_apply_pause import pause_distill
     review_ingest = {}
     redistill_apply = {}
+    stage = "review_ingest"
     try:
         review_ingest = json.loads(_ka_post(
             "http://127.0.0.1:8082/review_ingest",
@@ -1827,17 +1830,27 @@ def _drain_published_queues(qroot):
         # R31-04: recheck pause before every mutation (apply_all / server commit).
         if qpause_requested():
             return review_ingest, {"ok": True, "skipped": "paused"}, True, None
-        redistill_apply = json.loads(_ka_post(
-            "http://127.0.0.1:8082/qjobs/apply_all",
-            json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode(),
-            1800,
-        ).decode())
+        stage = "redistill_apply"
+        with pause_distill(LEDGER):
+            redistill_apply = json.loads(_ka_post(
+                "http://127.0.0.1:8082/qjobs/apply_all",
+                json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode(),
+                1800,
+            ).decode())
         if not redistill_apply.get("ok"):
             raise RuntimeError("redistill_apply_failed:%s" % redistill_apply.get("error"))
     except Exception as exc:
-        if not redistill_apply:
-            redistill_apply = {"ok": False, "error": err_type_and_tail(exc, 200)}
-        return review_ingest, redistill_apply, False, err_type_and_tail(exc, 200)
+        error = err_type_and_tail(exc, 200)
+        failure = {"ok": False, "error_name": type(exc).__name__,
+                   "error": error, "stage": stage}
+        if stage == "review_ingest":
+            review_ingest = {**failure, **(review_ingest if isinstance(review_ingest, dict) else {}),
+                             "ok": False, "stage": stage}
+            redistill_apply = {"ok": False, "skipped": "review_ingest_failed", "error": error}
+        else:
+            redistill_apply = {**failure, **(redistill_apply if isinstance(redistill_apply, dict) else {}),
+                              "ok": False, "stage": stage}
+        return review_ingest, redistill_apply, False, error
     return review_ingest, redistill_apply, False, None
 
 
@@ -2089,12 +2102,17 @@ def _reset_stale_qsleep_progress(ledger):
 
 
 def main():
-    run_lock = acquire_singleton_lock("qnight", stale_after_s=24 * 60 * 60)
+    from clm_lib.qnight_apply_pause import pause_distill
+    from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC, acknowledge_runner
+    # The resident stops a pass at this bound. Retain runlock's cleanup grace,
+    # then reclaim a proven hung owner AND its children, never just its parent.
+    run_lock = acquire_singleton_lock("qnight", stale_after_s=QNIGHT_PASS_TIMEOUT_SEC,
+                                      reclaim_tree=True)
     if run_lock is None:
         result = {"ok": False, "error": "qnight_already_running"}
         print(json.dumps(result))
         return 3
-
+    acknowledge_runner(HOME)
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-qsleep", action="store_true")
     ap.add_argument("--p5-only", action="store_true")
@@ -2160,16 +2178,26 @@ def main():
     _mode_ok = bool(_mode_result.get("ok"))
     _mode_err = str(_mode_result.get("detail") or _mode_result.get("state"))
     if not _mode_ok:
-        sys.stderr.write(
-            f"[qnight] GPU mode switch FAILED ({_mode_err}); "
-            f"target={args.gpu_mode}\n"
-        )
-        if args.gpu_mode != "mid":
-            _state({"running": False, "error": f"gpu_mode_switch_failed: {_mode_err}",
-                    "target_mode": args.gpu_mode, "updated": time.time()})
-            print(json.dumps({"ok": False, "error": "gpu_mode_switch_failed",
-                              "detail": _mode_err, "target_mode": args.gpu_mode}))
-            return 2
+        loading = _mode_result.get("state") == "loading"
+        prior = apply_derived(read_json(STATE) or {})
+        resume_done = (list(prior.get("done") or []) if prior.get("run_id")
+                       and prior.get("status") in ("running", "paused", "failed", "partial") else [])
+        result = {
+            "ok": loading, "done": resume_done, "detail": _mode_err,
+            "target_mode": args.gpu_mode, "model_state": _mode_result.get("state"),
+            "error_name": "MODEL_LOADING" if loading else "GPU_MODE_SWITCH_FAILED",
+        }
+        if loading:
+            result.update(deferred=True, incomplete=True, deferred_phases=["gpu_mode"])
+        else:
+            result.update(error="gpu_mode_switch_failed", failed_at="gpu_mode")
+            sys.stderr.write(f"[qnight] GPU mode switch FAILED ({_mode_err}); target={args.gpu_mode}\n")
+        _state(dict(result, running=False, partial=loading, failed=not loading,
+                    current="gpu_mode", error=result.get("error"),
+                    failed_at=result.get("failed_at"), paused=False,
+                    finished=False, updated=time.time()))
+        print(json.dumps(result))
+        return 75 if loading else 2
     # RC-A 2026-09-03: p5 BEFORE qsleep. Old order put p5 last; QSLEEP_MAX=500
     # + thousands of distill_raw let qsleep eat the 21600s pass so p5 got 0.
     # Embeddings of THIS pass miss qsleep-new points (next pass picks them up).
@@ -2272,11 +2300,14 @@ def main():
                     "detail": _qsleep_mode.get("detail"),
                 }
             elif not _qsleep_mode.get("ok"):
+                _loading = _qsleep_mode.get("state") == "loading"
                 results[name] = {
-                    "ok": False,
-                    "error": "gpu_mode_switch_failed",
+                    "ok": _loading, "deferred": _loading,
+                    "error_name": "MODEL_LOADING" if _loading else "GPU_MODE_SWITCH_FAILED",
                     "detail": _qsleep_mode.get("detail"),
                 }
+                if not _loading:
+                    results[name]["error"] = "gpu_mode_switch_failed"
             else:
                 results[name] = run_qsleep_loop(args.qsleep_max)
         elif name == "maintenance":
@@ -2287,7 +2318,7 @@ def main():
             # resident timeout cannot cut the tree mid-commit.
             # timeout=21600s (clm_qnight_resident.py: _run_capture_tree(..., 21600)).
             # Tru 600s de con cho lo commit cuoi + ghi state kip.
-            _pass_cap = float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or 21600)
+            _pass_cap = min(float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or QNIGHT_PASS_TIMEOUT_SEC), QNIGHT_PASS_TIMEOUT_SEC)
             _left = _pass_cap - (time.time() - started) - 600
             results[name] = _embed_pending(str(HOME / "librarian.db"), budget_sec=_left)
         else:
@@ -2305,7 +2336,7 @@ def main():
             # (RESULT=kick_timeout rc=timeout elapsed=21601.8s) -> maintenance/p5 mat trang.
             # Sua theo dung khuon Fix-N (dong 1655-1662): thoi luong mot phase la
             # PHAN CON LAI cua pass chia cho so phase con lai, khong phai hang so.
-            _pass_cap = float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or 21600)
+            _pass_cap = min(float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or QNIGHT_PASS_TIMEOUT_SEC), QNIGHT_PASS_TIMEOUT_SEC)
             _left = _pass_cap - (time.time() - started) - 600
             _remaining_phases = max(1, len([n for n, _ in seq if n not in done]))
             _phase_cap = int(max(600.0, _left / _remaining_phases))
@@ -2336,7 +2367,7 @@ def main():
         # disk defer so its process succeeds, but a deferred phase did no work, so the
         # nightly runner must classify it as deferred here, not as a completed phase.
         _defer_reason = str(phase_result.get("reason") or "")
-        _is_admission_defer = (phase_result.get("error_name") == "WRITER_BUSY"
+        _is_admission_defer = (phase_result.get("error_name") in ("WRITER_BUSY", "MODEL_LOADING")
                                or _defer_reason.startswith("DISK_PRESSURE")
                                or _defer_reason.startswith("BOOT_WRITER_STAGGER"))
         if phase_result.get("deferred") and _is_admission_defer:
@@ -2380,14 +2411,21 @@ def main():
                    "p4_purge": "purge_candidate"}[name]
             try:
                 _b = json.dumps({"candidate_type": _ct, "limit": 5000, "generation": _live_apply_generation()}).encode("utf-8")
-                _raw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
+                with pause_distill(LEDGER):
+                    _raw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
                 results[name + "_apply"] = _parse_apply_result(_raw)
             except Exception as _e:
-                results[name + "_apply"] = "apply err: %s" % err_type_and_tail(_e, 120)
-                _state({"running": False, "failed": True, "failed_at": name + "_apply",
-                        "done": done, "results": results,
-                        "started": started, "updated": time.time()})
-                raise RuntimeError(results[name + "_apply"])
+                # Apply is phase-local: retain the failure without starving fresh
+                # distill, maintenance and embeddings in this same pass.
+                failed_phases.append(name + "_apply")
+                results[name + "_apply"] = {
+                    "ok": False, "error_name": type(_e).__name__,
+                    "error": err_type_and_tail(_e, 120),
+                }
+                _state({"running": True, "last_failed": name + "_apply",
+                        "failed_phases": list(failed_phases), "done": done,
+                        "results": results, "started": started, "updated": time.time()})
+                continue
         if phase_result.get("incomplete"):
             # Fix-AAC 2026-08-23 (Bug #11): TRUOC day moi phase != p5_embed ma bao
             # incomplete=True se `return` -> ca pass dung tai do. Nhung `incomplete`
@@ -2420,7 +2458,8 @@ def main():
         else:
             try:
                 _rb = json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode("utf-8")
-                _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
+                with pause_distill(LEDGER):
+                    _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
                 results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
             except Exception as _e:
                 results["redistill_self_adjudicate"] = "err: %s" % err_type_and_tail(_e, 120)

@@ -1531,9 +1531,19 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _qnight_apply_deferred() -> int:
+    print(json.dumps({"ok": True, "deferred": True, "incomplete": True,
+                      "runner": "distill", "reason": "QNIGHT_APPLY_ACTIVE"}))
+    return 0
+
+
 def main() -> int:
+    from clm_lib.qnight_apply_pause import apply_active
+    from clm_lib.writer_admission import QNightApplyActive
     args = parse_args()
     if not args.search and not args.dry_run:
+        if apply_active(args.db.resolve().parent / "qsleep" / "ledger"):
+            return _qnight_apply_deferred()
         # F022: overlap guard - a slow distill run must not stack a second one.
         from clm_lib.disk_pressure import writer_admission_decision
         from clm_lib.runlock import acquire_singleton_lock, foreign_writer_running
@@ -1557,8 +1567,11 @@ def main() -> int:
     readonly = bool(args.search or args.dry_run)
     target = args.db.resolve().as_uri() + "?mode=ro" if readonly else str(args.db)
     from clm_lib.writer_admission import connect_writer
-    conn = (sqlite3.connect(target, uri=True, timeout=1.5) if readonly else
-            connect_writer(target, timeout=60, writer="distill"))
+    try:
+        conn = (sqlite3.connect(target, uri=True, timeout=1.5) if readonly else
+                connect_writer(target, timeout=60, writer="distill"))
+    except QNightApplyActive:
+        return _qnight_apply_deferred()
     orphans_closed: int | None = None
     try:
         if readonly:
@@ -1571,6 +1584,8 @@ def main() -> int:
                 init_db(conn)
                 # The distill singleton proves no previous distill run is alive.
                 orphans_closed = close_orphan_runs(conn)
+            except QNightApplyActive:
+                raise
             except sqlite3.OperationalError as exc:
                 code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
                 if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
@@ -1588,6 +1603,9 @@ def main() -> int:
                       "orphan_runs_closed": orphans_closed}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    except QNightApplyActive:
+        conn.rollback()
+        return _qnight_apply_deferred()
     finally:
         if not readonly:
             try:
