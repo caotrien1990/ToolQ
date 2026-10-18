@@ -281,13 +281,21 @@ def load_query_clusters(extra_query, limit):
 
 
 def make_process_fn(url, clusters, top_n, job):
+    from clm_qnight_common import wait_interactive_checkpoint
+
     def process(conn, cid):
         q = clusters.get(cid)
         try:
+            stop = wait_interactive_checkpoint(job, conn, cid)
+            if stop:
+                return [], {stop: True}
             frags = candidates(conn, q, top_n)
             if len(frags) < 2:
                 return [], {"skipped": "frags<2"}
             try:
+                stop = wait_interactive_checkpoint(job, conn, cid)
+                if stop:
+                    return [], {stop: True}
                 ranked = rank_qwen(url, q, frags)
                 expected_ids = {int(row[0]) for row in frags}
                 if set(ranked) != expected_ids or sorted(ranked.values()) != list(range(1, len(frags) + 1)):
@@ -305,13 +313,32 @@ def make_process_fn(url, clusters, top_n, job):
                 ranked = {int(row[0]): rank for rank, row in enumerate(frags, start=1)}
             zones = {int(ch): zone for ch, _text, zone, _subzone in frags}
             ranked = apply_zone_weights(ranked, zones)
-            ensure_cache(conn)
-            conn.execute("DELETE FROM rerank_cache WHERE query_sha256=?", (cid,))
-            now = datetime.now(timezone.utc).isoformat()
-            for ch, rk in ranked.items():
-                conn.execute("INSERT OR REPLACE INTO rerank_cache(query_sha256,chunk_id,rank,created_at) "
-                             "VALUES(?,?,?,?)", (cid, ch, rk, now))
-            conn.commit()
+            from clm_lib.writer_admission import WriterBusy
+            # Keep the expensive model result; retry only this atomic cache write.
+            for attempt in range(5):
+                stop = wait_interactive_checkpoint(job, conn, cid)
+                if stop:
+                    return [], {stop: True}
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    ensure_cache(conn)
+                    conn.execute("DELETE FROM rerank_cache WHERE query_sha256=?", (cid,))
+                    now = datetime.now(timezone.utc).isoformat()
+                    for ch, rk in ranked.items():
+                        conn.execute("INSERT OR REPLACE INTO rerank_cache(query_sha256,chunk_id,rank,created_at) "
+                                     "VALUES(?,?,?,?)", (cid, ch, rk, now))
+                    conn.commit()
+                    break
+                except WriterBusy as exc:
+                    conn.rollback()
+                    if attempt == 4 or getattr(job, "cap_reached", lambda: False)():
+                        job.log("rerank deferred %s" % err_type_and_tail(exc, 160))
+                        return [], {"deferred": True, "error_name": "WRITER_BUSY", "reason": str(exc)}
+                    time.sleep(0.25 * (2 ** attempt))
+                except BaseException:
+                    conn.rollback()
+                    raise
         except Exception as exc:
             job.log("rerank err %s" % err_type_and_tail(exc, 160))
             raise

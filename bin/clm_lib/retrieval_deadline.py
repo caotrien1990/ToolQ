@@ -131,6 +131,8 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
         return out
     listener = channel = child = None
     result = None
+    # Completed partial results may reuse caches; synthetic timeout results may not.
+    completed = False
     retained = False
     cache_key = None
     try:
@@ -203,6 +205,7 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
                         if not isinstance(msg.get("value"), dict):
                             raise ValueError("invalid retrieval worker result")
                         result = msg["value"]
+                        completed = True
                         break
                 if result is not None:
                     break
@@ -220,7 +223,7 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
             listener.close()
         try:
             retained = bool(reuse_worker and cache_key is not None and child and channel
-                            and result and result.get("ok") and not result.get("partial")
+                            and completed and result and result.get("ok")
                             and child.poll() is None and time.monotonic() < deadline)
             if retained:
                 with _IDLE_LOCK:
@@ -262,8 +265,11 @@ def bounded_route(fn, routes_path):
                                max(0.0, budget - (time.monotonic() - start)), reuse_worker=True)
         feedback = fn.__globals__.get("_schedule_retrieval_feedback")
         if feedback and result.get("hits") and not result.get("partial"):
-            query = str(body.get("q") or body.get("query") or body.get("prompt") or "")
+            from clm_lib.retrieval_contract import query_text
+            query = query_text(body, allow_action=fn.__name__ == "handle_pre_search")
             feedback(result["hits"], query)
         result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+        from clm_lib.retrieval_health import record
+        record(result, elapsed_ms=result["elapsed_ms"], budget_s=budget)
         return result
     return bounded

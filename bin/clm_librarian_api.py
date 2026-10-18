@@ -72,7 +72,6 @@ from clm_lib.config import (
     BM25_WEIGHT_SUBJECT,
     BM25_WEIGHT_SUBTOPIC,
     BM25_WEIGHT_TAGS,
-    DATA_NOUN_RE,
     DB_PATH,
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -1087,6 +1086,14 @@ def _bm25_rank_expr(weighted: bool) -> str:
     return "bm25(rag_chunks_fts)"
 
 
+def _fts_rank_config(weighted: bool) -> str:
+    # FTS5 can stream rank order before joined-row enrichment. Keep the same
+    # BM25 weights, and apply live-chain filters before LIMIT (no pre-limit).
+    if weighted:
+        return (f"bm25({BM25_WEIGHT_CHUNK_TEXT}, {BM25_WEIGHT_SUBJECT}, "
+                f"{BM25_WEIGHT_SUBTOPIC}, {BM25_WEIGHT_TAGS})")
+    return "bm25()"
+
 def _fts_match_phrases(terms: list[str]) -> list[str]:
     phrases: list[str] = []
     seen: set[str] = set()
@@ -1119,7 +1126,12 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
     camel_terms = _split_camel_terms(raw_terms) if weighted else []
     ordered: list[str] = []
     seen_lower: set[str] = set()
-    for term in (*forced, *raw_terms, *camel_terms):
+    important_terms = important_query_terms(query)
+    # Candidate matching and lexical scoring must agree on useful terms.
+    # Otherwise framing fills the cap and common words sort ahead of the subject.
+    # Explicit quotes still lead; flag-off retains the legacy raw-term contract.
+    candidate_terms = important_terms if weighted else raw_terms
+    for term in (*forced, *candidate_terms, *camel_terms):
         key = term.casefold()
         if key in seen_lower:
             continue
@@ -1128,7 +1140,6 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
     terms = ordered[:16]
     if not terms:
         return []
-    important_terms = important_query_terms(query)
     if weighted and camel_terms:
         # Step 19: camel parts must also count in lexical_score's post-filter,
         # otherwise camel-only matches are retrieved by FTS then zero-scored.
@@ -1149,7 +1160,7 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
                r.chunk_text, r.source_path, r.source_line_start,
                COALESCE(v.mood, 'neutral') AS mood,
                COALESCE(v.priority, 1) AS priority,
-               {_bm25_rank_expr(weighted)} AS rank
+               rag_chunks_fts.rank AS rank
         FROM rag_chunks_fts
         JOIN rag_chunks r ON r.id = rag_chunks_fts.rowid
         JOIN distilled_points dp ON dp.id = r.point_id
@@ -1160,10 +1171,11 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
           AND dp.deleted_at IS NULL
           AND rt.deleted_at IS NULL
           {qwen_filter_where}
-        ORDER BY rank
+          AND rag_chunks_fts.rank MATCH ?
+        ORDER BY rag_chunks_fts.rank
         LIMIT ?
         """,
-        (match_query, top_k),
+        (match_query, _fts_rank_config(weighted), top_k),
     ).fetchall()
     hits = []
     for row in rows:
@@ -1244,20 +1256,30 @@ def lexical_score(terms: list[str], row: sqlite3.Row) -> float:
 
 def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str, Any]]:
     try:
+        import heapq
         ensure_bin_path()
         import clm_librarian_vector as lv  # type: ignore
 
+        if top_k <= 0:
+            return []
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
         qvec = lv.embed(query)
-        scored: list[tuple[float, int, sqlite3.Row]] = []
+        qarray = np.asarray(qvec, dtype=np.float64) if np is not None else None
+        query_angry = lv.detect_mood(query) == "angry"
+        best: list[tuple[float, int, sqlite3.Row]] = []
         seen_chunks: set[int] = set()
-        # F4: the same servable-point predicate as the lexical read and the index,
-        # so a vector indexed before a rejected/quarantine verdict is never served.
+        sequence = 0
+        # F4: filter the full live chain before scoring; never LIMIT the input
+        # by recency, which would silently lose older nearest neighbours.
         servable_filter = servable_point_sql(
             {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)").fetchall()})
         for table, model, namespace_rank in lv.vector_search_sources(conn):
             vector_cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             legacy_delete_filter = "AND v.deleted_at IS NULL" if "deleted_at" in vector_cols else ""
-            rows = conn.execute(
+            cursor = conn.execute(
                 """
                 SELECT v.vector_blob, v.mood, v.priority, r.id, r.raw_turn_id, r.writer, r.project,
                        r.subject, r.subtopic, r.chunk_text, r.source_path, r.source_line_start,
@@ -1275,19 +1297,46 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
                 """.format(table=table, legacy_delete_filter=legacy_delete_filter,
                            servable_filter=servable_filter),
                 ("qwen_v2" if namespace_rank == 0 else "legacy", model),
-            ).fetchall()
-            for row in rows:
-                chunk_id = int(row["id"])
-                if chunk_id in seen_chunks:
-                    continue
-                seen_chunks.add(chunk_id)
-                score = lv.dot(qvec, lv.blob_to_vec(row["vector_blob"]))
-                if row["mood"] == "angry" and lv.detect_mood(query) == "angry":
-                    score *= VECTOR_ANGRY_BOOST
-                if score >= VECTOR_SCORE_MIN:
-                    scored.append((score, namespace_rank, row))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        return add_zone_metadata(conn, [row_to_hit(row, score, source="vector") for score, _rank, row in scored[:top_k]])
+            )
+            try:
+                while batch := cursor.fetchmany(1024):
+                    rows = []
+                    for row in batch:
+                        chunk_id = int(row["id"])
+                        if chunk_id not in seen_chunks:
+                            seen_chunks.add(chunk_id)
+                            rows.append(row)
+                    if not rows:
+                        continue
+                    if np is None or qarray is None:
+                        scores = [lv.dot(qvec, lv.blob_to_vec(row["vector_blob"])) for row in rows]
+                    else:
+                        vectors = [np.frombuffer(row["vector_blob"], dtype=np.float32) for row in rows]
+                        if any(len(vec) != len(qvec) for vec in vectors):
+                            raise ValueError("dot_dim_mismatch")
+                        matrix = np.asarray(vectors, dtype=np.float64)
+                        # Float64 products + sequential sums preserve scalar dot's
+                        # threshold/tie semantics; no BLAS threads or whole-corpus matrix.
+                        products = matrix * qarray
+                        np.cumsum(products, axis=1, out=products)
+                        scores = products[:, -1]
+                    for row, raw_score in zip(rows, scores):
+                        score = float(raw_score)
+                        if row["mood"] == "angry" and query_angry:
+                            score *= VECTOR_ANGRY_BOOST
+                        item = (score, -sequence, row)
+                        sequence += 1
+                        if score >= VECTOR_SCORE_MIN:
+                            if len(best) < top_k:
+                                heapq.heappush(best, item)
+                            elif item[:2] > best[0][:2]:
+                                heapq.heapreplace(best, item)
+            finally:
+                cursor.close()
+        return add_zone_metadata(conn, [
+            row_to_hit(row, score, source="vector")
+            for score, _order, row in sorted(best, key=lambda item: item[:2], reverse=True)
+        ])
     except Exception as exc:
         log_event({"kind": "vector_query_error", "error": str(exc)})
         return []
@@ -2046,7 +2095,8 @@ def query_is_latest_responses(query: str) -> bool:
 
 def should_pre_search(body: dict[str, Any]) -> tuple[bool, str, str, list[str], dict[str, Any]]:
     planned_action = clean_space(body.get("planned_action") or body.get("action") or "")
-    prompt = clean_space(body.get("prompt") or body.get("prompt_or_intent") or body.get("q") or body.get("query") or "")
+    from clm_lib.retrieval_contract import query_text
+    prompt = query_text(body)
     if not planned_action and not prompt:
         raise ValueError("missing required field: one of planned_action, action, prompt, prompt_or_intent, q, query")
     gate_text = f"{planned_action}\n{prompt}".strip()
@@ -3102,6 +3152,11 @@ class Handler(BaseHTTPRequestHandler):
                 from clm_lib.interactive_hold import InteractiveHold
                 with InteractiveHold("pre_search", db_path=DB_PATH) as _hold:
                     _yield = _hold.wait_for_writer_yield()
+                    # D3 (F2 MAP): reader_yield telemetry — fail-open, never gates admission.
+                    _log_event_with_timeout(
+                        {"kind": "reader_yield", "route": "pre_search",
+                         "yield_handshake": _yield},
+                        durable=False)
                     if _yield.get("safe") is not True or _yield.get("fail_open"):
                         self._send(503, {"ok": False, "result": "degraded",
                                          "error_name": "WRITER_YIELD_UNAVAILABLE",
@@ -3121,6 +3176,11 @@ class Handler(BaseHTTPRequestHandler):
                 from clm_lib.interactive_hold import InteractiveHold
                 with InteractiveHold("query", db_path=DB_PATH) as _hold:
                     _yield = _hold.wait_for_writer_yield()
+                    # D3 (F2 MAP): reader_yield telemetry — fail-open, never gates admission.
+                    _log_event_with_timeout(
+                        {"kind": "reader_yield", "route": "query",
+                         "yield_handshake": _yield},
+                        durable=False)
                     if _yield.get("safe") is not True or _yield.get("fail_open"):
                         self._send(503, {"ok": False, "result": "degraded",
                                          "error_name": "WRITER_YIELD_UNAVAILABLE",
@@ -3149,6 +3209,11 @@ class Handler(BaseHTTPRequestHandler):
                 from clm_lib.interactive_hold import InteractiveHold
                 with InteractiveHold("ask", db_path=DB_PATH) as _hold:
                     _yield = _hold.wait_for_writer_yield()
+                    # D3 (F2 MAP): reader_yield telemetry — fail-open, never gates admission.
+                    _log_event_with_timeout(
+                        {"kind": "reader_yield", "route": "ask_stream",
+                         "yield_handshake": _yield},
+                        durable=False)
                     if _yield.get("safe") is not True or _yield.get("fail_open"):
                         self._send(503, {"ok": False, "result": "degraded",
                                          "error_name": "WRITER_YIELD_UNAVAILABLE",
@@ -3168,6 +3233,11 @@ class Handler(BaseHTTPRequestHandler):
                 from clm_lib.interactive_hold import InteractiveHold
                 with InteractiveHold("ask", db_path=DB_PATH) as _hold:
                     _yield = _hold.wait_for_writer_yield()
+                    # D3 (F2 MAP): reader_yield telemetry — fail-open, never gates admission.
+                    _log_event_with_timeout(
+                        {"kind": "reader_yield", "route": "ask",
+                         "yield_handshake": _yield},
+                        durable=False)
                     if _yield.get("safe") is not True or _yield.get("fail_open"):
                         self._send(503, {"ok": False, "result": "degraded",
                                          "error_name": "WRITER_YIELD_UNAVAILABLE",
@@ -3223,7 +3293,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_qagent_mode(body, control_token=self.headers.get("X-ToolQ-Control-Token", "")))
                 return
             if path in ("/qnight_backend", "/api/qnight_backend"):
-                self._send(200, handle_qnight_backend(body))
+                self._send(200, handle_qnight_backend(body, control_token=self.headers.get("X-ToolQ-Control-Token", "")))
                 return
             if path in ("/ask_pref", "/api/ask_pref"):
                 self._send(200, handle_ask_pref(body))

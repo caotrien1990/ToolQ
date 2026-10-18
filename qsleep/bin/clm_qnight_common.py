@@ -69,6 +69,41 @@ def qpause_requested(pause_signal=PAUSE_SIGNAL):
     return Path(pause_signal).exists()
 
 
+def wait_interactive_checkpoint(job, conn, cluster):
+    """Park between model/write units, never while owning a SQLite transaction.
+
+    Return an existing phase stop reason when manual pause/cap wins. In-memory
+    callers have no persistent database gate; real QNight jobs supply their ledger.
+    """
+    ledger = getattr(job, "ledger", None)
+    if ledger is None:
+        database = next((row[2] for row in conn.execute("PRAGMA database_list")
+                         if row[1] == "main"), "")
+        if not database:
+            return None
+        ledger = Path(database).resolve().parent / "qsleep" / "ledger"
+    gate = Path(ledger) / "interactive_gate.json"
+    heartbeat = getattr(job, "heartbeat", None)
+    waited = False
+    try:
+        while interactive_gate_active(gate):
+            if conn.in_transaction or getattr(conn, "admission_owned", False):
+                raise RuntimeError("INTERACTIVE_WAIT_IN_TRANSACTION")
+            waited = True
+            pause = getattr(job, "pause_signal", None)
+            if pause is not None and qpause_requested(pause):
+                return "paused"
+            cap = getattr(job, "cap_reached", None)
+            if callable(cap) and cap():
+                return "stopped_by_cap"
+            if callable(heartbeat):
+                heartbeat(current_cluster=str(cluster), waiting_for_interactive=True)
+            wait_interactive_hold(max_wait=1.0, gate_path=gate)
+    finally:
+        if waited and callable(heartbeat):
+            heartbeat(current_cluster=str(cluster), waiting_for_interactive=False)
+    return None
+
 WAREHOUSE_CURSOR_SCHEMA_VERSION = 1
 
 
@@ -860,7 +895,8 @@ class QNightJob:
         _spawned = getattr(self, "_spawned_at", None)
         self._cap_started = min(started, _spawned) if _spawned else started
         done = processed_set(self.job, self.processed_path) if track_processed else set()
-        conn = sqlite3.connect(self.db, timeout=60)
+        from clm_lib.writer_admission import connect_writer
+        conn = connect_writer(self.db, timeout=60, writer="qnight." + self.job)
         conn.row_factory = sqlite3.Row
         # Match store.connect() pragmas so QNight writers share the API policy.
         conn.execute("PRAGMA busy_timeout=60000")
@@ -872,6 +908,7 @@ class QNightJob:
         already_done = sum(1 for cid in cluster_ids if str(cid) in done)
         i = paused = lease_busy = cap_hit = 0
         failed_clusters = []  # Fix-B3 2026-08-20: cluster loi model, ghi nhan roi di tiep
+        deferred = {}
         completed_count = already_done
         initial_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         self.set_progress({"running": True, "job": self.job, "done": completed_count,
@@ -925,7 +962,7 @@ class QNightJob:
                 try:
                     cands, stats = process_fn(conn, cid)
                     stats = stats or {}
-                    if stats.get("cluster_failed"):
+                    if stats.get("cluster_failed") or stats.get("deferred"):
                         conn.rollback()
                     else:
                         conn.commit()
@@ -936,7 +973,14 @@ class QNightJob:
                     # (truoc: raise -> thoat ca job vi 1 cluster). Cluster loi KHONG
                     # duoc mark_processed nen lan sau se thu lai.
                     _cf = stats.get("cluster_failed")
-                    if stats.get("paused"):
+                    if stats.get("deferred"):
+                        deferred = {"deferred": True,
+                                    "error_name": stats.get("error_name") or "WRITER_BUSY",
+                                    "reason": stats.get("reason") or "writer admission busy"}
+                        cluster_paused = True
+                        lease_outcome = "deferred"
+                        self.log("deferred cluster %s: %s" % (cid, deferred["reason"]))
+                    elif stats.get("paused"):
                         paused = 1
                         cluster_paused = True
                         self.log("QPause -> incomplete cluster %s" % cid)
@@ -1001,7 +1045,7 @@ class QNightJob:
         # Fix-B3 2026-08-20: cluster loi model khong con raise giua vong lap; no
         # duoc gom vao failed_clusters. Phase phai BAO ok=False + error_name de
         # runner/UI thay, nhung van chay het cac cluster con lai truoc khi bao.
-        incomplete = bool(paused or cap_hit or lease_busy or failed_clusters)
+        incomplete = bool(paused or cap_hit or lease_busy or failed_clusters or deferred)
         completed_count = already_done + i
         final_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         finished = not incomplete and completed_count >= total
@@ -1009,7 +1053,7 @@ class QNightJob:
                            "done": completed_count, "total": total,
                            "pct": final_pct, "skipped_processed": already_done,
                            "paused": bool(paused), "lease_busy": lease_busy,
-                           "stopped_by_cap": bool(cap_hit),
+                           "stopped_by_cap": bool(cap_hit), "deferred": bool(deferred),
                            "failed_clusters": len(failed_clusters),
                            "final": str(final_path), "candidates": len(self.final_items),
                            "started_at": started, "updated_at": time.time(),
@@ -1021,12 +1065,14 @@ class QNightJob:
                  % (self.job, i, len(self.final_items), paused, cap_hit, lease_busy,
                     len(failed_clusters), final_path.name, _now - started,
                     _now - self._cap_started))
-        result = {"ok": lease_busy == 0 and not failed_clusters, "job": self.job,
+        result = {"ok": lease_busy == 0 and not failed_clusters and not deferred, "job": self.job,
                   "clusters": i,
                   "completed": completed_count, "skipped_processed": already_done,
                   "candidates": len(self.final_items), "paused": bool(paused),
                   "lease_busy": lease_busy, "incomplete": incomplete,
                   "finished": finished, "final": str(final_path)}
+        if deferred:
+            result.update(deferred)
         # Fix-AAB 2026-08-23: cap noi bo KHONG duoc bao "paused". Runner
         # (clm_qnight_runner.py:1711) thay paused=True la `return` -> dung CA
         # pass, maintenance va p5_embed mat trang, dung cai Fix-ZZ muon tranh.

@@ -1291,12 +1291,24 @@ def _live_semantic_cursor(conn: sqlite3.Connection, model_version: str) -> sqlit
         """, (model_version,))
 
 
+def _semantic_timed_call(diagnostics, stage, fn, *args, **kwargs):
+    """Measure actual work, including failure; never infer compute from total latency."""
+    if diagnostics is None:
+        return fn(*args, **kwargs)
+    started = time.perf_counter()
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        diagnostics[stage] = round(diagnostics.get(stage, 0.) +
+                                   (time.perf_counter() - started) * 1000, 3)
+
+
 class _SemanticResults(list):
     """List-compatible evidence with explicit incomplete-corpus provenance."""
     partial_reason: str | None = None
 
 
-def _stream_semantic_search(conn, query, top_k, model_url, model_version, deadline):
+def _stream_semantic_search(conn, query, top_k, model_url, model_version, deadline, diagnostics=None):
     """Score bounded batches; the process hard wall still owns uncooperative I/O.
 
     Cold admission estimates full materialization, not whether a useful prefix
@@ -1307,11 +1319,13 @@ def _stream_semantic_search(conn, query, top_k, model_url, model_version, deadli
     import heapq
 
     result = _SemanticResults()
+    if diagnostics is not None:
+        diagnostics.update(path="stream", rows_read=0, rows_scored=0, complete=False)
     stop = deadline - 1.0  # Preserve route enrichment/postprocessing time.
     if time.monotonic() >= stop:
         result.partial_reason = "semantic_partial: deadline; rows_scored=0"
         return result
-    qvec = _as_unit_vec(embed_text(query, model_url))
+    qvec = _as_unit_vec(_semantic_timed_call(diagnostics, "embedding_ms", embed_text, query, model_url))
     if qvec is None or qvec.shape != (DIM,):
         raise RuntimeError("invalid query embedding")
     best = []
@@ -1320,16 +1334,18 @@ def _stream_semantic_search(conn, query, top_k, model_url, model_version, deadli
     cursor = None
     try:
         if time.monotonic() < stop:
-            cursor = _live_semantic_cursor(conn, model_version)
+            cursor = _semantic_timed_call(diagnostics, "db_read_ms", _live_semantic_cursor, conn, model_version)
         while cursor is not None and time.monotonic() < stop:
-            batch = cursor.fetchmany(1024)
+            batch = _semantic_timed_call(diagnostics, "db_read_ms", cursor.fetchmany, 1024)
+            if diagnostics is not None:
+                diagnostics["rows_read"] += len(batch)
             if not batch:
                 complete = True
                 break
-            ids, pids, matrix, _ = _build_sem_matrix(batch)
+            ids, pids, matrix, _ = _semantic_timed_call(diagnostics, "matrix_ms", _build_sem_matrix, batch)
             if matrix is None or ids is None or pids is None:
                 continue
-            scores = matrix @ qvec.astype(np.float32)
+            scores = _semantic_timed_call(diagnostics, "score_ms", np.matmul, matrix, qvec.astype(np.float32))
             np.clip(scores, -1.0, 1.0, out=scores)
             # At most top_k candidates per batch; stable ties follow the SQL stream.
             for i in np.argsort(-scores, kind="stable")[:top_k]:
@@ -1348,6 +1364,8 @@ def _stream_semantic_search(conn, query, top_k, model_url, model_version, deadli
             cursor.close()
     result.extend({"id": cid, "chunk_id": cid, "point_id": pid, "score": round(score, 4)}
                   for score, _, cid, pid in sorted(best, reverse=True))
+    if diagnostics is not None:
+        diagnostics.update(rows_scored=scored, complete=complete)
     if not complete:
         result.partial_reason = f"semantic_partial: deadline; rows_scored={scored}"
     return result
@@ -1362,26 +1380,35 @@ def semantic_search(
     *,
     use_ann: bool = False,
     cold_deadline: float | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict[str, object]]:
     _require_numpy()
+    if diagnostics is not None:
+        diagnostics.clear()
+        diagnostics.update(path="materialized", rows_read=None, rows_scored=0, complete=False)
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
         raise ValueError("top_k must be a nonnegative integer")
     if top_k == 0:
         return []
     try:
-        rows = (select_live_semantic_rows(conn, model_version, cold_deadline=cold_deadline)
-                if cold_deadline is not None else select_live_semantic_rows(conn, model_version))
+        options = {"cold_deadline": cold_deadline} if cold_deadline is not None else {}
+        rows = _semantic_timed_call(diagnostics, "selection_ms", select_live_semantic_rows,
+                                    conn, model_version, **options)
     except TimeoutError as exc:
         if cold_deadline is None or not str(exc).startswith("semantic_cold_budget:"):
             raise
         # A full BLOB materialization may not fit; useful bounded scoring can.
         # Never warm the complete-corpus cache from this partial read.
-        return _stream_semantic_search(conn, query, top_k, model_url, model_version, cold_deadline)
+        return _stream_semantic_search(conn, query, top_k, model_url, model_version, cold_deadline, diagnostics)
     # Capture before embed_text: a nested search can replace thread-local state.
     _mat_key = getattr(_LIVE_ROWS_TLS, "last_key", None)
+    if diagnostics is not None:
+        diagnostics["rows_returned"] = len(rows)
     if not rows:
+        if diagnostics is not None:
+            diagnostics["complete"] = True
         return []
-    qvec = _as_unit_vec(embed_text(query, model_url))
+    qvec = _as_unit_vec(_semantic_timed_call(diagnostics, "embedding_ms", embed_text, query, model_url))
     if qvec is None or qvec.shape != (DIM,):
         raise RuntimeError("invalid query embedding")
     # FIX277-A2: matrix fast path. Only when the rows came from (or were just
@@ -1399,7 +1426,7 @@ def semantic_search(
                 _pids = _SEM_MATRIX_CACHE["pids"]
                 _mat = _SEM_MATRIX_CACHE["mat"]
             else:
-                _ids, _pids, _mat, _mskip = _build_sem_matrix(rows)
+                _ids, _pids, _mat, _mskip = _semantic_timed_call(diagnostics, "matrix_ms", _build_sem_matrix, rows)
                 # Build belongs to this request's rows. Publish only if that
                 # snapshot is still current; invalidation may occur during build.
                 with _LIVE_ROWS_LOCK:
@@ -1423,7 +1450,10 @@ def semantic_search(
                     ready = CACHE.acquire(snapshot, still_current)
                     if ready is not None:
                         try:
-                            return ready._ann_search(qvec, top_k)
+                            hits = _semantic_timed_call(diagnostics, "score_ms", ready._ann_search, qvec, top_k)
+                            if diagnostics is not None:
+                                diagnostics.update(path="ann", rows_scored=None, index_rows=len(_ids), complete=True)
+                            return hits
                         except Exception:
                             CACHE.reject(snapshot)
                             raise
@@ -1434,7 +1464,9 @@ def semantic_search(
                     logging.getLogger(__name__).warning(
                         "ANN search unavailable; exact fallback: %s",
                         type(exc).__name__)
-            scores = _mat @ qvec.astype(np.float32)
+            scores = _semantic_timed_call(diagnostics, "score_ms", np.matmul, _mat, qvec.astype(np.float32))
+            if diagnostics is not None:
+                diagnostics.update(rows_scored=len(_ids), complete=True)
             np.clip(scores, -1.0, 1.0, out=scores)
             n_take = min(len(_ids), max(int(top_k), 1))
             if len(_ids) > n_take:
@@ -1449,6 +1481,7 @@ def semantic_search(
             ]  # type: ignore[index]
     results: list[dict[str, object]] = []
     skipped = 0
+    score_start = time.perf_counter()
     for row in rows:
         stored = _as_unit_vec(row["embedding"])
         if stored is None or stored.shape != qvec.shape:
@@ -1459,6 +1492,9 @@ def semantic_search(
                         "point_id": row["point_id"], "score": round(score, 4)})
     if skipped:
         print(f"[WARN] semantic_search skipped {skipped} malformed vectors", file=sys.stderr)
+    if diagnostics is not None:
+        diagnostics.update(path="row_loop", rows_scored=len(results), complete=True,
+                           score_ms=round((time.perf_counter() - score_start) * 1000, 3))
     results.sort(key=lambda r: r["score"], reverse=True)
     return results[:top_k]
 

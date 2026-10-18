@@ -91,9 +91,16 @@ def build_clusters(db, limit, ledger=LEDGER):
 
 
 def make_process_fn(clusters, mode, stale_cut, job):
+    from clm_qnight_common import wait_interactive_checkpoint
+    from clm_lib.writer_admission import WriterBusy
+    import time
+
     def process(conn, cid):
         candidates = []
         for point_id in clusters.get(cid, []):
+            stop = wait_interactive_checkpoint(job, conn, cid)
+            if stop:
+                return candidates, {"flagged": len(candidates), stop: True}
             row = conn.execute(
                 "SELECT dp.id, dp.point, dp.point_type, dp.confidence, dp.evidence_snippet, "
                 "dp.created_at, dp.observation_count, dp.assist_score, "
@@ -110,15 +117,35 @@ def make_process_fn(clusters, mode, stale_cut, job):
                       "point": (row["point"] or "")[:120]}
             if mode == "delete":
                 queue_id = "purge_candidate__dp_%s__%s" % (point_id, kind)
-                inserted = conn.execute(
-                    "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
-                    "payload_json,source_refs_json,status,ingested_at) "
-                    "VALUES(?,?,?,?,?, 'pending', ?)",
-                    (queue_id, "purge_candidate", "purge_candidate",
-                     json.dumps({"target_id": point_id, "reason": reason, "kind": kind},
-                                ensure_ascii=False),
-                     json.dumps([]), datetime.now(timezone.utc).isoformat()),
-                ).rowcount
+                inserted = 0
+                for attempt in range(5):
+                    stop = wait_interactive_checkpoint(job, conn, cid)
+                    if stop:
+                        return candidates, {"flagged": len(candidates), stop: True}
+                    try:
+                        inserted = conn.execute(
+                            "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
+                            "payload_json,source_refs_json,status,ingested_at) "
+                            "VALUES(?,?,?,?,?, 'pending', ?)",
+                            (queue_id, "purge_candidate", "purge_candidate",
+                             json.dumps({"target_id": point_id, "reason": reason, "kind": kind},
+                                        ensure_ascii=False),
+                             json.dumps([]), datetime.now(timezone.utc).isoformat()),
+                        ).rowcount
+                        # Each idempotent candidate is a transaction boundary.
+                        # Never park while retaining a cluster-sized write lock.
+                        conn.commit()
+                        break
+                    except WriterBusy as exc:
+                        conn.rollback()
+                        if attempt == 4 or getattr(job, "cap_reached", lambda: False)():
+                            return candidates, {"flagged": len(candidates), "deferred": True,
+                                                "error_name": "WRITER_BUSY", "reason": str(exc)}
+                        if str(exc) != "INTERACTIVE_READER_ACTIVE":
+                            time.sleep(0.25 * (2 ** attempt))
+                    except BaseException:
+                        conn.rollback()
+                        raise
                 if not inserted:
                     continue
                 record["queue_id"] = queue_id

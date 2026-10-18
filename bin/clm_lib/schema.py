@@ -11,7 +11,7 @@ from typing import Iterable
 # nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
 # ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
 # mot nua he thong.
-SCHEMA_VERSION = 2026082301
+SCHEMA_VERSION = 2026101701
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -118,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_rag_chunks_point_id ON rag_chunks(point_id);
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_model ON vector_chunks(model);
 CREATE INDEX IF NOT EXISTS idx_vector_chunks_v2_model ON vector_chunks_v2(model);
 CREATE INDEX IF NOT EXISTS idx_vcs_chunk_model ON vector_chunks_semantic(chunk_id, model_version);
+CREATE INDEX IF NOT EXISTS idx_vcs_live_model ON vector_chunks_semantic(model_version) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_zone_index_raw ON zone_index(raw_turn_id);
 CREATE INDEX IF NOT EXISTS idx_zone_index_zone_subzone ON zone_index(zone, subzone);
 CREATE INDEX IF NOT EXISTS idx_watched_folders_zone ON watched_folders(zone);
@@ -173,7 +174,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     except sqlite3.OperationalError as exc:
         if "fts5" not in str(exc).lower():
             raise
-    conn.execute("INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES(?, ?)", (SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()))
+    # Warm startup must remain a reader while another writer owns SQLite.
+    # Do not fast-path the whole migration: columns/indexes may still be missing.
+    if conn.execute("SELECT 1 FROM schema_versions WHERE version=?", (SCHEMA_VERSION,)).fetchone() is None:
+        conn.execute("INSERT OR IGNORE INTO schema_versions(version, applied_at) VALUES(?, ?)", (SCHEMA_VERSION, datetime.now(timezone.utc).isoformat()))
     # Model-registry seed: runs after TABLE_SQL so the model_registry table
     # is guaranteed to exist. Localised import avoids a top-level cycle
     # (model_meta has no schema imports, but keeping it lazy matches the

@@ -28,6 +28,7 @@ from typing import Any
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from clm_lib.error_format import err_type_and_tail
+from clm_lib.retrieval_contract import QUERY_KEYS, query_text
 
 
 def _hint_of(hit: Any) -> dict[str, Any]:
@@ -499,6 +500,12 @@ def _hybrid_retrieve(
             class_filter=_env_flag("CODE_MEMORY_FILTER_ENABLED", False),
         )
 
+    def _semantic_budget() -> float:
+        # Preserve configured rerank time (S0: 5s), not only a last-second
+        # stream reserve. Never enlarge the process wall or bypass cold admission.
+        reserve = max(1.0, _stage_budget.rerank_s if _stage_budget is not None else 1.0)
+        return max(0.0, _budget_left() - reserve)
+
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
         leftover = _budget_left()
@@ -506,6 +513,8 @@ def _hybrid_retrieve(
         # queries; allow 4s while reserving >=60% of the wall for other channels.
         # This never extends the owning process's hard deadline.
         quota = min(4.0, max(0.0, leftover) * 0.4) if stage_key.endswith(".fts") else leftover
+        if stage_key.endswith(".semantic"):
+            quota = min(leftover, _semantic_budget())
         if stage_key.endswith(".sparse"):
             # Its final SQL lookup must yield before the parent kills the worker.
             # Preserve the same 1s reserve already used by online reranking.
@@ -618,11 +627,13 @@ def _hybrid_retrieve(
 
         stage_start = time.perf_counter()
         stage_key = f"{branch_name}.semantic"
-        if _budget_left() < 6.0:
-            # FIX277-C: semantic is the heaviest channel (full live-rows scan
-            # + scoring). Starting it with <6s left guarantees an interrupt
-            # mid-loop and 0 hits anyway — skip it cleanly and keep the FTS /
-            # hash_vector results already collected.
+        semantic_budget = _semantic_budget()
+        diagnostics = trace.setdefault("semantic_diagnostics", {}).setdefault(branch_name, {})
+        if semantic_budget < 1.15:
+            # Cold streaming keeps 1s for enrichment and can score a useful
+            # prefix in the remaining >=150ms; warm search may finish outright.
+            # The old 6s full-materialization floor starved both paths. Keep the
+            # channel deadline and postprocessing reserve, not that obsolete floor.
             trace.setdefault("deadline_events", []).append({
                 "stage": stage_key,
                 "event": "budget_skipped_semantic",
@@ -632,6 +643,7 @@ def _hybrid_retrieve(
         else:
             sem_out, sem_deadline = _run_channel_bounded(
                 stage_key, _semantic_hits, conn, branch_query, candidate_k,
+                time.monotonic() + semantic_budget, diagnostics,
             )
             # Sprint 5: only discard on full interrupt; keep partial hits.
             if sem_deadline in ("deadline_interrupted", "deadline_skipped"):
@@ -1248,6 +1260,8 @@ def _semantic_hits(
     conn: Any,
     query: str,
     top_k: int,
+    deadline: float | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Return semantic hits with an intact raw -> point -> RAG live chain."""
     try:
@@ -1255,8 +1269,11 @@ def _semantic_hits(
 
         from clm_lib.retrieval_deadline import _WORKER_DEADLINE
         search_options = {}
-        if _WORKER_DEADLINE is not None:
-            search_options["cold_deadline"] = _WORKER_DEADLINE
+        limits = [value for value in (deadline, _WORKER_DEADLINE) if value is not None]
+        if limits:
+            search_options["cold_deadline"] = min(limits)
+        if diagnostics is not None:
+            search_options["diagnostics"] = diagnostics
         if os.environ.get("CLM_ANN_ENABLED", "0") == "1":
             search_options["use_ann"] = True
         sem_raw = _sem_search(conn, query, top_k, **search_options)
@@ -1868,7 +1885,9 @@ def handle_health() -> dict[str, Any]:
             error = f"{type(exc).__name__}: {exc}"
     log_event_failures, last_log_event_error = get_log_event_status()
     _sem = semantic_capability()
-    if ok and not _sem["semantic_ready"]:
+    from clm_lib.retrieval_health import snapshot
+    _retrieval = snapshot()
+    if ok and (not _sem["semantic_ready"] or _retrieval["status"] == "degraded"):
         status = "degraded"
     elif ok:
         status = "healthy"
@@ -1886,6 +1905,7 @@ def handle_health() -> dict[str, Any]:
         "features": {"schema_hint_fast_path": True, "zone_diagnostics": True},
         "semantic_ready": _sem["semantic_ready"],
         "last_semantic_error": _sem["last_semantic_error"],
+        "retrieval": _retrieval,
         "log_event_failures": log_event_failures,
         "last_log_event_error": last_log_event_error,
         "generation": str(globals().get("SERVER_GENERATION") or os.getpid()),
@@ -1904,12 +1924,14 @@ def handle_help() -> dict[str, Any]:
             "POST /pre_search": {
                 "required_any": ["planned_action", "action", "prompt", "prompt_or_intent", "q", "query"],
                 "returns": ["result", "reason", "suggested_query", "memory_ids", "hints", "hits", "auto_queried", "chunks_checked", "gatekeeper", "hit_gate", "negation_gate", "elapsed_ms"],
+                "query_priority": list(QUERY_KEYS) + ["planned_action", "action"],
                 "result_values": ["no", "hint", "weak_hit", "negation_review", "error"],
                 "search_tips": 'Wrap a meaningful 2+ char term in double quotes (e.g. "CA") to force exact lexical matching/scoring; 1-char quoted terms are still ignored.',
             },
             "POST /query": {
                 "required_any": ["q", "query", "prompt", "prompt_or_intent"],
                 "returns": ["result", "query", "memory_ids", "hints", "hits", "hit_gate", "negation_gate", "elapsed_ms"],
+                "query_priority": list(QUERY_KEYS),
                 "result_values": ["no", "hit", "weak_hit", "negation_review", "error"],
                 "search_tips": 'Wrap a meaningful 2+ char term in double quotes (e.g. "CA") to force exact lexical matching/scoring; 1-char quoted terms are still ignored.',
             },
@@ -1989,10 +2011,22 @@ def handle_filter_preview(body: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "result": "error", "error": str(exc)}
 
 def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    """Q-3/Q-7 (2026-07-12): format=ca — agent-compact reply contract. Each hit
-    shrinks to 6 fields (id, score, zone, snippet, source, ts) and the gate/graph
-    wrapper is dropped. Errors and debug=true keep the full response. Default
-    (no format param) stays byte-identical for the UI and old callers."""
+    """Expose incomplete retrieval and apply the optional compact reply contract.
+    Each compact hit has six fields; errors and debug=true keep the full response.
+    Default replies retain their shape with explicit partial provenance when
+    requested retrieval work fails or cannot complete within its budget."""
+    # Completed cooperative partials need the same honesty as hard-wall responses.
+    # Keep negation/hit policy; incompleteness is an independent property.
+    trace = response.get("retrieval_trace")
+    if response.get("ok") and isinstance(trace, dict) and any(
+        trace.get(key) for key in ("semantic_errors", "sparse_errors", "deadline_events",
+                                  "enrich_failed", "postprocess_budget_exhausted")
+    ):
+        response.update(degraded=True, partial=True)
+        response["reason"] = response.get("reason") or "retrieval_partial"
+    if response.get("ok"):
+        response["partial"] = bool(response.get("partial"))
+        response["degraded"] = bool(response.get("degraded") or response["partial"])
     if str(body.get("format") or body.get("fmt") or "").strip().lower() != "ca":
         return response
     if bool(body.get("debug")) or not response.get("ok") or response.get("result") == "error":
@@ -2017,7 +2051,7 @@ def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str
             "ts": h.get("created_at"),
         })
     slim: dict[str, Any] = {"ok": response.get("ok"), "result": response.get("result"), "hits": compact}
-    for key in ("reason", "suggested_query", "query", "elapsed_ms"):
+    for key in ("reason", "suggested_query", "query", "elapsed_ms", "degraded", "partial"):
         if key in response:
             slim[key] = response[key]
     return slim
@@ -2048,7 +2082,7 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             "error_name": "InvalidSubzone",
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
-    raw_query = clean_space(body.get("prompt") or body.get("prompt_or_intent") or body.get("q") or body.get("query") or body.get("planned_action") or body.get("action") or "")
+    raw_query = query_text(body, allow_action=True)
     needed, query, reason, chunks, gatekeeper = should_pre_search(body)
     raw_neg_gate = negation_gate(raw_query, [])
     if raw_neg_gate["flagged"] and not needed:
@@ -2196,7 +2230,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
     # reuse the Ask reasoning contract (T1-T6) instead of adding flags here.
     _bind_api_globals()
     start = time.perf_counter()
-    query = require_text(body, ("q", "query", "prompt", "prompt_or_intent"))
+    query = require_text(body, QUERY_KEYS)
     # limit=0 fix (2026-07-12 stress-test): honor `limit` as an alias for `top_k`
     # and distinguish "not provided" (None -> default) from an explicit 0 (clamps to
     # the min of 1, instead of silently falling through to the default).
@@ -4425,18 +4459,23 @@ def _filter_retrieval_classes(conn, hits, query, *, strict=False):
 
 def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace, *, query=""):
     from clm_lib import retrieval_deadline as wall
+    started = time.perf_counter()
+    safe = []
     try:
         safe = filter_hits_by_zone(conn, hits, zones, subzones)
         if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
             safe, policy = _filter_retrieval_classes(conn, safe, query, strict=True)
             trace["checkpoint_class_filter"] = policy
         safe = safe[:top_k]
-        wall.checkpoint(stage, trace, safe or None)
-        return safe
     except Exception:
         # Keep an earlier verified checkpoint; never send unfiltered candidates.
-        wall.checkpoint(stage, trace)
-        return []
+        safe = []
+    finally:
+        # Separate from channel time: policy SQL also consumes the request wall.
+        trace.setdefault("stage_ms", {})[stage + ".checkpoint"] = round(
+            (time.perf_counter() - started) * 1000, 3)
+    wall.checkpoint(stage, trace, safe or None)
+    return safe
 
 
 from clm_lib.retrieval_deadline import bounded_route as _bounded_read_route

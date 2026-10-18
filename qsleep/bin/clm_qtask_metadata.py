@@ -145,7 +145,8 @@ def _fetch_with_transient_retry(url, content, timeout, attempts, deadline=None):
         try:
             return _post_chat(url, content, min(timeout, remaining))
         except _ue.HTTPError as exc:
-            if exc.code not in (401, 429) and not 500 <= exc.code <= 599:
+            # Authentication failures need corrected credentials, not backoff.
+            if exc.code != 429 and not 500 <= exc.code <= 599:
                 raise
             if attempt >= attempts - 1:
                 raise
@@ -285,6 +286,9 @@ class ModelBackendDown(RuntimeError):
 
 
 def make_process_fn(url, clusters, job):
+    from clm_qnight_common import wait_interactive_checkpoint
+    from clm_lib.writer_admission import WriterBusy
+
     consecutive_failures = 0
 
     def process(conn, cid):
@@ -294,6 +298,7 @@ def make_process_fn(url, clusters, job):
         skipped_dead = 0
         errors: list[str] = []
         paused = False
+        deferred = {}
         # Fix-AAB 2026-08-23: budget cua phase phai duoc ton trong GIUA cluster.
         # Mot cluster = toi 100 diem x ~11.4s ~ 19 phut, nen neu chi kiem o bien
         # cluster (run_clusters) thi phase co the vuot cap den 19 phut va bi
@@ -302,6 +307,11 @@ def make_process_fn(url, clusters, job):
         # mark_processed nen lan sau lam lai tu dau.
         cap_stop = False
         for pid in clusters.get(cid, []):
+            stop = wait_interactive_checkpoint(job, conn, cid)
+            if stop:
+                paused = stop == "paused"
+                cap_stop = stop == "stopped_by_cap"
+                break
             if qpause_requested(job.pause_signal):
                 paused = True
                 job.log("QPause -> stop metadata inside cluster %s after %d records"
@@ -377,6 +387,11 @@ def make_process_fn(url, clusters, job):
                        "suggested_aliases": res["aliases"], "suggested_confidence": res["confidence"],
                        "old_subject": row["subject"], "evidence": (row["evidence_snippet"] or "")[:400]}
             for lock_attempt in range(20):
+                stop = wait_interactive_checkpoint(job, conn, cid)
+                if stop:
+                    paused = stop == "paused"
+                    cap_stop = stop == "stopped_by_cap"
+                    break
                 try:
                     conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
                                  "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
@@ -385,11 +400,23 @@ def make_process_fn(url, clusters, job):
                                   datetime.now(timezone.utc).isoformat()))
                     conn.commit()
                     break
+                except WriterBusy as exc:
+                    conn.rollback()
+                    # A hold may arrive after the checkpoint. Keep the model result
+                    # and retry only publication after readers release the gate.
+                    if lock_attempt == 19:
+                        deferred = {"deferred": True, "error_name": "WRITER_BUSY",
+                                    "reason": str(exc)}
+                        break
+                    if str(exc) != "INTERACTIVE_READER_ACTIVE":
+                        time.sleep(0.05 * (lock_attempt + 1))
                 except sqlite3.OperationalError as exc:
                     conn.rollback()
                     if "locked" not in str(exc).casefold() or lock_attempt == 19:
                         raise
                     time.sleep(0.05 * (lock_attempt + 1))
+            if paused or cap_stop or deferred:
+                break
             cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
                           "tags": res["tags"], "confidence": res["confidence"]})
             job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
@@ -407,7 +434,7 @@ def make_process_fn(url, clusters, job):
                        "errors": len(errors), "paused": paused,
                        "stopped_by_cap": cap_stop,
                        "skipped_dead": skipped_dead,
-                       "cluster_failed": cluster_failed}
+                       "cluster_failed": cluster_failed, **deferred}
     return process
 
 

@@ -338,9 +338,9 @@ def _make_success_response():
     return io.BytesIO(json.dumps(payload).encode("utf-8"))
 
 
-@pytest.mark.parametrize("status", [401, 429, 500, 503])
+@pytest.mark.parametrize("status", [429, 500, 503])
 def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status, metadata):
-    """Transient 401/429/5xx should retry and succeed when later attempt works."""
+    """Transient 429/5xx should retry and succeed when later attempt works."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
@@ -371,9 +371,9 @@ def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status, me
     assert result["subjects"] == ["clau-mem/librarian", "general-session-memory"]
 
 
-@pytest.mark.parametrize("status", [400, 403])
+@pytest.mark.parametrize("status", [400, 401, 403])
 def test_enrich_one_does_not_retry_client_errors(monkeypatch, status, metadata):
-    """4xx client errors (except 401/429) should fail immediately without retry."""
+    """4xx client errors (except 429) should fail immediately without retry."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
@@ -401,9 +401,9 @@ def test_enrich_one_does_not_retry_client_errors(monkeypatch, status, metadata):
     assert len(calls) == 1
 
 
-def test_enrich_one_persistent_401_eventually_raises(monkeypatch, metadata):
-    """Persistent 401 should retry up to 5 times then raise."""
-    calls = []
+def test_enrich_one_401_stops_without_backoff_or_repair(monkeypatch, metadata):
+    """WHY: unchanged auth cannot recover through retry or model repair."""
+    calls, sleeps = [], []
 
     def mock_urlopen(*args, **kwargs):
         calls.append(1)
@@ -416,7 +416,7 @@ def test_enrich_one_persistent_401_eventually_raises(monkeypatch, metadata):
         )
 
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
-    monkeypatch.setattr(time, "sleep", lambda x: None)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         metadata.enrich_one(
@@ -428,7 +428,8 @@ def test_enrich_one_persistent_401_eventually_raises(monkeypatch, metadata):
         )
 
     assert exc_info.value.code == 401
-    assert len(calls) == 5
+    assert len(calls) == 1
+    assert sleeps == []
 
 
 def test_enrich_one_respects_retry_after_header(monkeypatch, metadata):
