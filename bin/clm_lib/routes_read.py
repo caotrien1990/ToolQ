@@ -163,6 +163,9 @@ def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, e
 
     worker = threading.Thread(target=_watchdog, name=f"hyb-{stage_key}", daemon=True)
     worker.start()
+    from clm_lib.retrieval_deadline import _CHANNEL_DEADLINE, _WORKER_DEADLINE
+    limits = [time.monotonic() + leftover, _CHANNEL_DEADLINE.get(), _WORKER_DEADLINE]
+    deadline_token = _CHANNEL_DEADLINE.set(min(value for value in limits if value is not None))
     try:
         value = fn(*args)
     except Exception:
@@ -173,6 +176,7 @@ def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, e
         with lock:
             done.set()
         worker.join(timeout=0.05)
+        _CHANNEL_DEADLINE.reset(deadline_token)
     if timed_out.is_set():
         # Sprint 5: preserve partial hits if fn completed before watchdog fired.
         # Race: fn returns valid hits at t=3.9s, watchdog fires at t=4.0s before done.set().

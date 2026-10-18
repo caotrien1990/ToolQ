@@ -1,6 +1,7 @@
 """Owned-process deadlines for read routes. No caller SQLite connection crosses IPC."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import functools
 import json
 import os
@@ -17,6 +18,7 @@ _MAX_WIRE = 4 * 1024 * 1024
 _SLOTS = threading.BoundedSemaphore(2)
 _WORKER_DEADLINE = None
 _CHECKPOINT = None
+_CHANNEL_DEADLINE: ContextVar[float | None] = ContextVar("retrieval_channel_deadline", default=None)
 
 
 def budget_seconds():
@@ -125,6 +127,7 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
     start = time.monotonic()
     deadline = start + budget
     trace, hits, stage = {}, [], "request.startup"
+    checkpoint_started = None
     if not _SLOTS.acquire(blocking=False):
         out = _degraded(stage, trace, hits, budget, "retrieval_capacity")
         out["elapsed_ms"] = round((time.monotonic() - start) * 1000)
@@ -196,7 +199,10 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
                     if not isinstance(msg, dict):
                         raise ValueError("invalid retrieval worker message")
                     if msg.get("kind") == "checkpoint":
-                        stage = str(msg.get("stage") or stage)
+                        next_stage = str(msg.get("stage") or stage)
+                        if checkpoint_started is None or next_stage != stage:
+                            checkpoint_started = time.monotonic()
+                        stage = next_stage
                         if isinstance(msg.get("trace"), dict):
                             trace = msg["trace"]
                         if isinstance(msg.get("hits"), list):
@@ -219,6 +225,11 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
                            child.pid if child else None)
         result["error_name"] = type(exc).__name__
     finally:
+        if not completed and result is not None and checkpoint_started is not None:
+            result["retrieval_trace"]["interrupted_stage_timing"] = {
+                "elapsed_ms": round((time.monotonic() - checkpoint_started) * 1000, 3),
+                "source": "parent_checkpoint_receipt",
+            }
         if listener:
             listener.close()
         try:
