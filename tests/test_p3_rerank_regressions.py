@@ -204,7 +204,7 @@ def test_main_reports_structured_failure_and_nonzero(monkeypatch, capsys):
     assert state["cleanup"] is False
 
 
-# --- Bounded retry tests for 401/429/5xx ---
+# --- Bounded retry tests for terminal 401 and bounded 429/5xx ---
 
 def _make_success_response():
     """Create a fake successful response for rank_qwen."""
@@ -218,9 +218,9 @@ def _make_success_response():
     return io.BytesIO(json.dumps(payload).encode("utf-8"))
 
 
-@pytest.mark.parametrize("status", [401, 429, 500, 503])
+@pytest.mark.parametrize("status", [429, 500, 503])
 def test_rank_qwen_retries_transient_http_then_succeeds(monkeypatch, status):
-    """Transient 401/429/5xx should retry and succeed when later attempt works."""
+    """WHY: 429/5xx can recover without changing credentials; 401 cannot."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
@@ -250,10 +250,11 @@ def test_rank_qwen_retries_transient_http_then_succeeds(monkeypatch, status):
     assert sorted(ranked.values()) == [1, 2, 3]
 
 
-@pytest.mark.parametrize("status", [400, 403])
+@pytest.mark.parametrize("status", [400, 401, 403])
 def test_rank_qwen_does_not_retry_client_errors(monkeypatch, status):
-    """4xx client errors (except 401/429) should fail immediately without retry."""
+    """WHY: terminal client errors cannot recover by resending the same request."""
     calls = []
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
 
     def mock_urlopen(*args, **kwargs):
         calls.append(1)
@@ -279,8 +280,8 @@ def test_rank_qwen_does_not_retry_client_errors(monkeypatch, status):
 
 
 def test_rank_qwen_persistent_401_eventually_raises(monkeypatch):
-    """Persistent 401 should retry up to 5 times then raise."""
-    calls = []
+    """WHY: unchanged credentials cannot recover from 401, even with Retry-After."""
+    calls, sleeps = [], []
 
     def mock_urlopen(*args, **kwargs):
         calls.append(1)
@@ -288,12 +289,12 @@ def test_rank_qwen_persistent_401_eventually_raises(monkeypatch):
             url="http://test",
             code=401,
             msg="unauthorized",
-            hdrs=_headers(),
+            hdrs=_headers({"Retry-After": "60"}),
             fp=None
         )
 
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
-    monkeypatch.setattr(time, "sleep", lambda x: None)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
     with pytest.raises(rerank.P3Error) as exc_info:
         rerank.rank_qwen(
@@ -303,7 +304,9 @@ def test_rank_qwen_persistent_401_eventually_raises(monkeypatch):
         )
 
     assert exc_info.value.error_name == "GATEWAY_REQUEST_FAILED"
-    assert len(calls) == 5
+    assert len(calls) == 1
+    assert sleeps == []
+    assert "HTTP 401" in str(exc_info.value)
 
 
 def test_rank_qwen_respects_retry_after_header(monkeypatch):

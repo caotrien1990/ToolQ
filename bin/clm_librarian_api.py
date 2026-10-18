@@ -2899,8 +2899,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "result": "error", "error": "internal_server_error",
                              "error_name": type(exc).__name__})
 
-    def _ask_stream_local(self, body) -> None:
-        """Stream local Ask with bounded reads, explicit completion and cleanup."""
+    def _ask_stream_local(self, body, *, from_ask=False) -> None:
+        """Stream local Ask; /ask opt-in preserves JSON token and backend policy."""
         import json as _json
         import math as _math
         import os as _os
@@ -2912,7 +2912,6 @@ class Handler(BaseHTTPRequestHandler):
         from clm_lib.routes_read import ask_prepare, _ASK_MAX_IMAGES
         from clm_lib.admission import AdmissionRejected, get_pool
 
-        prep = ask_prepare(body)
         self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2934,7 +2933,25 @@ class Handler(BaseHTTPRequestHandler):
         deadline_timer = None
         deadline_expired = _threading.Event()
         error_name = "ASK_STREAM_ERROR"
+        start = _t.perf_counter()
         try:
+            _stream_url = "http://127.0.0.1:8088/v1/chat/completions"
+            _stream_headers = {"Content-Type": "application/json"}
+            if from_ask:
+                from clm_lib.backend_guard import resolve_backend
+                target = str(body.get("model_target") or body.get("target") or "qnight").strip().lower()
+                if target not in ("qnight", "qsleep"):
+                    error_name = "ASK_TARGET_INVALID"
+                    raise ValueError("model_target must be qnight or qsleep")
+                decision = resolve_backend("ask", target=target, backend_override="local")
+                if decision["cloud"]:
+                    error_name = "ASK_STREAM_REQUIRES_LOCAL"
+                    raise ValueError("resolved backend is not local; use JSON /ask for this backend")
+                _stream_url = decision["url"]
+                _stream_headers.update(decision["headers"])
+            if not _emit("status", {"stage": "retrieval"}):
+                return
+            prep = ask_prepare(body)
             if not isinstance(prep, dict) or not prep.get("ok"):
                 _emit("error", {"error_name": prep.get("error_name") if isinstance(prep, dict) else "INVALID_PREPARATION",
                                 "error": prep.get("error") if isinstance(prep, dict) else "invalid preparation"})
@@ -2951,10 +2968,17 @@ class Handler(BaseHTTPRequestHandler):
                 idle_sec = min(600, max(1, int(_os.environ.get("CLM_ASK_LOCAL_IDLE_SEC") or 120)))
             except (TypeError, ValueError):
                 idle_sec = 120
-            try:
-                max_tokens = min(32768, max(1, int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)))
-            except (TypeError, ValueError):
-                max_tokens = 3072
+            if from_ask:
+                # /ask keeps its JSON token policy; legacy /ask_stream keeps its own.
+                try:
+                    max_tokens = min(8192, max(128, int(_os.environ.get("CLM_ASK_MAX_TOKENS") or 2048)))
+                except (TypeError, ValueError):
+                    max_tokens = 2048
+            else:
+                try:
+                    max_tokens = min(32768, max(1, int(_os.environ.get("CLM_ASK_LOCAL_MAX_TOKENS") or _os.environ.get("CLM_ASK_MAX_TOKENS") or 3072)))
+                except (TypeError, ValueError):
+                    max_tokens = 3072
 
             def _remaining():
                 remaining = float(_ticket.remaining())
@@ -2983,10 +3007,10 @@ class Handler(BaseHTTPRequestHandler):
                                     {"role": "user", "content": _uc}],
                        "temperature": 0.3, "max_tokens": max_tokens, "stream": True,
                        "chat_template_kwargs": {"enable_thinking": True}}
-            req = _ur.Request("http://127.0.0.1:8088/v1/chat/completions",
+            req = _ur.Request(_stream_url,
                               data=_json.dumps(payload).encode("utf-8"),
-                              headers={"Content-Type": "application/json"}, method="POST")
-            start = _t.perf_counter()
+                              headers=_stream_headers, method="POST")
+            # start includes retrieval and admission, not only model generation.
             error_name = "QWEN_UNAVAILABLE"
             resp = _ur.urlopen(req, timeout=min(idle_sec, _remaining()))
             error_name = "ASK_STREAM_ERROR"
@@ -3205,7 +3229,13 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/graph3d", "/api/graph3d"):
                 self._send(200, handle_graph3d(body))
                 return
-            if path in ("/ask_stream", "/api/ask_stream"):
+            # JSON remains compatible; streaming must be an explicit boolean opt-in.
+            _ask_stream_optin = path in ("/ask", "/api/ask") and body.get("stream") is True
+            if _ask_stream_optin and str(body.get("backend") or "").strip().lower() != "local":
+                self._send(400, {"ok": False, "error_name": "ASK_STREAM_REQUIRES_LOCAL",
+                                 "error": "stream=true requires backend=local; api/cli/auto streaming is not supported"})
+                return
+            if path in ("/ask_stream", "/api/ask_stream") or _ask_stream_optin:
                 from clm_lib.interactive_hold import InteractiveHold
                 with InteractiveHold("ask", db_path=DB_PATH) as _hold:
                     _yield = _hold.wait_for_writer_yield()
@@ -3225,7 +3255,10 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     self._hold_lease_check = _hold.check_lease
                     try:
-                        self._ask_stream_local(body)
+                        if _ask_stream_optin:
+                            self._ask_stream_local(body, from_ask=True)
+                        else:
+                            self._ask_stream_local(body)
                     finally:
                         self._hold_lease_check = None
                 return

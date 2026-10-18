@@ -152,7 +152,7 @@ def rank_qwen(url, q, frags, timeout=120):
             response = _u.urlopen(req, timeout=timeout)
             break
         except _ue.HTTPError as _e:
-            _retryable = _e.code in (401, 429) or 500 <= _e.code <= 599
+            _retryable = _e.code == 429 or 500 <= _e.code <= 599
             if not _retryable or _a >= _attempts - 1:
                 detail = _e.read().decode("utf-8", errors="replace")[:240]
                 raise P3Error("GATEWAY_REQUEST_FAILED", "gateway HTTP %s: %s" % (_e.code, detail)) from _e
