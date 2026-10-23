@@ -68,9 +68,16 @@ def test_post_response_loss_is_never_replayed(monkeypatch):
 def test_reused_connection_receives_each_calls_timeout(monkeypatch):
     conn = Conn(response=Reply(b"{}"))
     setup_conn(monkeypatch, conn)
+    # WHY: connection setup consumes the deadline; test that exact remainder,
+    # independently of wall-clock jitter or a stalled test runner.
+    ticks = iter([100.0, 100.25])
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    # The actual HTTP deadline helper must observe the same clock domain.
+    for fn in (runner.install_begin_deadline, runner.read_bounded):
+        monkeypatch.setitem(fn.__globals__, "time", SimpleNamespace(monotonic=lambda: 100.25))
     assert runner._ka_post("http://127.0.0.1:8082/x", b"{}", 3) == b"{}"
-    assert conn.timeouts == [3]
-    assert conn.timeout == 3
+    assert conn.timeouts == [2.75]
+    assert conn.timeout == 2.75
 
 
 def test_http_error_is_not_returned_as_success_bytes(monkeypatch):

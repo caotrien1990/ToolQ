@@ -104,7 +104,8 @@ def test_b13b_one_error_formatter_definition():
     for rel in sorted(set(files)):
         path = Path(rel)
         if (path.suffix != ".py" or "tests" in path.parts
-                or path.name.startswith("test_") or path.name.endswith("_test.py")):
+                or path.name.startswith("test_") or path.name.endswith("_test.py")
+                or not (root / rel).is_file()):
             continue
         tree = ast.parse((root / rel).read_text(encoding="utf-8-sig"), filename=rel)
         for node in ast.walk(tree):
@@ -119,7 +120,6 @@ _B15_EXPECTED_CALLS = (
     ("bin/clm_folder_watcher.py", "main", 120, 2),
     ("bin/clm_folder_watcher.py", "main", 160, 1),
     ("bin/clm_folder_watcher.py", "run_maintenance_purges", 120, 1),
-    ("bin/clm_cluster_candidate.py", "run_candidate", 800, 1),
     ("bin/clm_guardrail_pipeline_e2e.py", "read_json", 120, 1),
     ("bin/clm_lib/ask_planner.py", "run_planned_retrieval", 240, 3),
     ("bin/clm_lib/input_pipeline.py", "run_job", 1200, 1),
@@ -140,7 +140,7 @@ _B15_EXPECTED_CALLS = (
     ("bin/clm_lib/routes_write.py", "handle_qjobs_resume", 160, 1),
     ("bin/clm_lib/routes_write.py", "handle_qjobs_run", 160, 2),
     ("bin/clm_lib/routes_write.py", "handle_qjobs_run_qnight", 160, 2),
-    ("bin/clm_lib/routes_write.py", "record_error", 200, 1),
+    ("bin/clm_lib/review_ingest.py", "error", 200, 1),
     ("bin/clm_librarian_api.py", "_ask_stream_local", 500, 1),
     ("bin/clm_librarian_api.py", "_probe_gateway_health", 120, 1),
     ("bin/clm_librarian_api.py", "_probe_local_service", 120, 2),

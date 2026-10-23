@@ -128,7 +128,8 @@ def _collect_probe(tmp_path, *override):
     probe.write_text("import clm_lib.sql_identifiers\n\n\ndef test_probe():\n    pass\n", encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     argv = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
-            "-c", str(ROOT / "pyproject.toml"), "--rootdir", str(ROOT), *override, str(probe)]
+            "-c", str(ROOT / "pyproject.toml"), "--rootdir", str(ROOT),
+            "--confcutdir", str(tmp_path), *override, str(probe)]
     return subprocess.run(argv, cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=180)
 
 

@@ -24,6 +24,14 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
+# Optional accelerator: native wheels validated on Windows CPython 3.11.
+# 7.8.5 lacks a cp311 Windows wheel, so keep numkong pinned.
+ann = [
+    "usearch==2.26.4",
+    "numkong==7.8.4",
+    "tqdm==4.70.1",
+    "numpy==2.4.6",
+]
 
 # Single source of truth for pytest. pytest.ini used to exist alongside this
 # table; pytest.ini silently wins over pyproject.toml, so testpaths here was

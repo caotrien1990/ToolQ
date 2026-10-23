@@ -31,7 +31,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import time
@@ -135,7 +134,8 @@ def reindex_graph() -> dict:
 def reclassify_legacy(db: str) -> int:
     """Classify live points whose retrieval_class is NULL/'legacy'. Returns count."""
     from clm_lib.code_classifier import classify_record, classify_retrieval_class
-    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=rw", uri=True, timeout=1.5)
+    from clm_lib.writer_admission import connect_writer
+    con = connect_writer(Path(db).resolve().as_uri() + "?mode=rw", uri=True, timeout=60, writer="cd.reclassify")
     con.execute("PRAGMA busy_timeout=60000")
     try:
         rows = con.execute(

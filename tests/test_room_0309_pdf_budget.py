@@ -36,8 +36,14 @@ def pdf_modules(monkeypatch, texts):
             return SimpleNamespace(get_pixmap=lambda **kw: SimpleNamespace(tobytes=lambda fmt: b"png"))
         def close(self):
             calls["doc_closed"] += 1
-    monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=lambda path: reader))
-    monkeypatch.setitem(sys.modules, "pymupdf", SimpleNamespace(open=lambda path: Doc()))
+    from clm_lib import ingest_paths
+    # Parser unit tests receive bytes from the same capture seam as production.
+    monkeypatch.setattr(ingest_paths, "read_contained", lambda path, max_bytes: b"pdf fixture")
+    monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=lambda stream: reader))
+    def open_pdf(*, stream, filetype):
+        assert stream == b"pdf fixture" and filetype == "pdf"
+        return Doc()
+    monkeypatch.setitem(sys.modules, "pymupdf", SimpleNamespace(open=open_pdf))
     return calls
 
 

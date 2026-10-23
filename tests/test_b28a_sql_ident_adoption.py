@@ -39,11 +39,6 @@ def test_fts_integrity_table_columns_reads_the_odd_table():
     assert mod.table_columns(conn, ODD) == {"id", "payload"}
 
 
-def test_zone_migration_table_columns_reads_the_odd_table():
-    import clm_zone_migration as mod
-
-    conn = _table(ODD)
-    assert mod._table_columns(conn, ODD) == {"id", "payload"}
 
 
 def test_qs_precision_columns_reads_the_odd_table():
@@ -77,28 +72,6 @@ def test_apply_columns_adds_a_quoting_column(monkeypatch, module_name, attribute
     assert ODD in {str(row[1]) for row in conn.execute("PRAGMA table_info(rag_chunks)")}
 
 
-def test_migrate_raw_writer_a_keeps_no_private_quoter():
-    import clm_migrate_raw_writer_A as mod
-
-    assert not hasattr(mod, "_quote_identifier"), "a second quoting rule is back"
-    assert mod.quote_ident is quote_ident
-
-
-def test_migrate_raw_writer_a_quotes_the_temp_table_through_one_rule():
-    import clm_migrate_raw_writer_A as mod
-
-    schema = (
-        'CREATE TABLE "raw_turns" (id INTEGER PRIMARY KEY, '
-        "writer TEXT NOT NULL CHECK (writer IN ('claude', 'codex')))"
-    )
-    create_sql, renamed = mod._checked_schema(schema, ODD)
-    assert "'A'" in create_sql, "the migration still adds writer A"
-    assert renamed and quote_ident(ODD) in create_sql
-    conn = sqlite3.connect(":memory:")
-    conn.execute(create_sql)  # only a correctly quoted name parses
-    names = {str(r[0]) for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
-    assert names == {ODD}
 
 
 def test_ensure_schema_introspects_a_table_whose_name_needs_quoting(monkeypatch):

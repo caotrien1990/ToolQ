@@ -995,8 +995,10 @@ def ingest_file(
             "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
             "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
             "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ?)",
-            (writer, session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ch, int(redacted), ts, zone, "file"),
+            # Skip duplicates before BEFORE INSERT triggers, atomically with insert.
+            "SELECT ?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ? "
+            "WHERE NOT EXISTS (SELECT 1 FROM raw_turns WHERE content_hash=?)",
+            (writer, session_id, project, path, ls, le, idx, ts, chunk, prompt_sha, ch, int(redacted), ts, zone, "file", ch),
         )
         row_id = cur.lastrowid if cur.rowcount > 0 else None
         row_changed = row_id is not None
@@ -1814,8 +1816,9 @@ def replace_file_atomic(
                 "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
                 "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
                 "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-                "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ?)",
-                ("A", session_id, project, path, ls, le, idx, ts, chunk, psha, ch, ts, zone, "file"),
+                "SELECT ?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ? "
+                "WHERE NOT EXISTS (SELECT 1 FROM raw_turns WHERE content_hash=?)",
+                ("A", session_id, project, path, ls, le, idx, ts, chunk, psha, ch, ts, zone, "file", ch),
             )
             row_id = cur.lastrowid if cur.rowcount > 0 else None
             row_changed = row_id is not None

@@ -40,6 +40,34 @@ def checkpoint(stage, trace=None, hits=None):
         _CHECKPOINT(stage, trace or {}, hits)
 
 
+class ProgressDiagnostics(dict):
+    """Publish completed measurements before a hard wall can reap the worker.
+
+    Dictionary wire format stays unchanged. At most four intermediate sends per
+    second; the route flushes once at channel exit, including partial/errors.
+    No heartbeat thread invents timing for work that has not finished.
+    """
+    def __init__(self, stage, trace):
+        super().__init__()
+        self._stage = stage
+        self._trace = trace
+        self._last_sent = float("-inf")
+
+    def publish(self, *, force=False):
+        now = time.monotonic()
+        if force or now - self._last_sent >= .25:
+            checkpoint(self._stage, self._trace)
+            self._last_sent = now
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.publish(force=key == "complete" and value is True)
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self.publish(force=self.get("complete") is True)
+
+
 def _degraded(stage, trace, hits, budget, reason, pid=None):
     trace = dict(trace or {})
     events = trace.get("deadline_events")
@@ -87,7 +115,9 @@ _IDLE_LOCK = threading.Lock()
 def _worker_cache_key(routes_path, endpoint):
     root = Path(__file__).resolve().parents[1]
     files = [Path(routes_path), Path(__file__).with_name("retrieval_deadline_worker.py"),
-             root / "clm_semantic_embed.py", root / "clm_librarian_api.py"]
+             root / "clm_semantic_embed.py", root / "clm_librarian_api.py",
+             root / "clm_lib" / "semantic_snapshot.py", root / "clm_lib" / "semantic_epoch.py",
+             root / "clm_lib" / "schema.py"]
     versions = tuple((str(p.resolve()), p.stat().st_mtime_ns, p.stat().st_size) for p in files)
     return versions, tuple(sorted(os.environ.items()))
 
@@ -118,7 +148,7 @@ import atexit as _worker_atexit
 _worker_atexit.register(close_idle_workers)
 
 
-def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
+def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False, snapshot_db=None):
     """Hard request wall includes startup, imports, SQLite, Python, HTTP and BLAS.
 
     Only the dedicated child is terminated; it opens its own connections.
@@ -138,9 +168,20 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
     completed = False
     retained = False
     cache_key = None
+    snapshot_lease = None
     try:
         token = secrets.token_hex(24)
-        payload = json.dumps({"body": body, "deadline": deadline, "endpoint": endpoint}, ensure_ascii=False).encode() + b"\n"
+        snapshot_payload = None
+        if snapshot_db is not None:
+            try:
+                from clm_lib.semantic_snapshot import OWNER
+                from clm_semantic_embed import MODEL_VERSION
+                snapshot_lease = OWNER.offer(str(snapshot_db), MODEL_VERSION)
+                snapshot_payload = snapshot_lease.payload
+            except Exception as exc:
+                snapshot_payload = {"status": f"unavailable:{type(exc).__name__}", "ready": None}
+        payload = json.dumps({"body": body, "deadline": deadline, "endpoint": endpoint,
+                              "semantic_snapshot": snapshot_payload}, ensure_ascii=False).encode() + b"\n"
         if len(payload) > _MAX_WIRE:
             raise ValueError("retrieval request exceeds IPC bound")
         cache_key = _worker_cache_key(routes_path, endpoint) if reuse_worker else None
@@ -245,7 +286,11 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False):
                     channel.close()
                 stopped = _stop_owned(child) if child else True
         finally:
-            _SLOTS.release()
+            try:
+                if snapshot_lease is not None:
+                    snapshot_lease.close()
+            finally:
+                _SLOTS.release()
     if result is None:
         result = _degraded(stage, trace, hits, budget, "retrieval_worker_exit")
     trace = result.get("retrieval_trace")
@@ -273,7 +318,8 @@ def bounded_route(fn, routes_path):
         if bind:
             bind()
         result = execute_route(routes_path, fn.__name__, body,
-                               max(0.0, budget - (time.monotonic() - start)), reuse_worker=True)
+                               max(0.0, budget - (time.monotonic() - start)), reuse_worker=True,
+                               snapshot_db=fn.__globals__.get("DB_PATH"))
         feedback = fn.__globals__.get("_schedule_retrieval_feedback")
         if feedback and result.get("hits") and not result.get("partial"):
             from clm_lib.retrieval_contract import query_text

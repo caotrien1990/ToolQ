@@ -454,7 +454,13 @@ def test_qnight_runner_script_comes_from_install_not_home(monkeypatch, isolated,
 
     def popen(argv, **kwargs):
         calls.append((list(argv), kwargs))
-        return types.SimpleNamespace(pid=0)
+        # The runner now acknowledges singleton ownership with a launch-bound token.
+        # Simulate that child protocol in HOME; never launch a real runner.
+        ledger = home / "qsleep" / "ledger"
+        (ledger / "qnight_launch.json").write_text(json.dumps({
+            "token": kwargs["env"]["CLM_QNIGHT_LAUNCH_TOKEN"], "pid": 123,
+        }), encoding="utf-8")
+        return types.SimpleNamespace(pid=123, poll=lambda: None)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     out = ns["handle_qjobs_run_qnight"]({})
@@ -556,7 +562,6 @@ def test_bin_path_is_the_install_bin_not_home(monkeypatch, isolated, tmp_path):
 # W8: evaluate only the HOME assignment; importing a writer could touch live data.
 _W8_HOME_ASSIGNMENTS = [
     ("bin/clm_lib/interactive_hold.py", "HOME"),
-    ("bin/clm_llm_backfill.py", "HOME"),
     ("qsleep/bin/clm_assist_rerank.py", "HOME"),
     ("qsleep/bin/clm_qnight_common.py", "HOME"),
     ("qsleep/bin/clm_qnight_resident.py", "HOME"),
@@ -564,12 +569,6 @@ _W8_HOME_ASSIGNMENTS = [
     ("qsleep/bin/clm_wedge_watchdog.py", "HOME"),
     ("qsleep/bin/compact_failed_groups.py", "HOME"),
     ("bin/clm_distill_rag_coverage.py", "DEFAULT_DB"),
-    ("bin/clm_gemma_audit.py", "HOME"),
-    ("bin/clm_cluster_candidate.py", "HOME"),
-    ("bin/clm_gemma_influence_score.py", "HOME"),
-    ("bin/clm_gemma_quality_digest.py", "HOME"),
-    ("bin/clm_gemma_score_import.py", "HOME"),
-    ("bin/clm_golden_recall.py", "DEFAULT_DB"),
     ("bin/clm_guardrail_candidate_loop.py", "HOME"),
     ("bin/clm_guardrail_pipeline_e2e.py", "HOME"),
     ("bin/clm_guardrail_recommendation.py", "HOME"),
@@ -580,12 +579,9 @@ _W8_HOME_ASSIGNMENTS = [
     ("bin/clm_librarian_distill.py", "DEFAULT_DB"),
     ("bin/clm_librarian_vector.py", "DEFAULT_DB"),
     ("bin/clm_machine_cluster_report.py", "HOME"),
-    ("bin/clm_qwen_phase0_backup.py", "HOME"),
     ("bin/clm_semantic_embed.py", "DEFAULT_DB"),
-    ("bin/clm_toolq_schema_inventory.py", "HOME"),
     ("bin/mode_manager.py", "HOME"),
     ("qsleep/bin/idle_watcher.py", "HOME"),
-    ("bin/clm_d2_reindex_backfill.py", "DEFAULT_DB"),
     ("bin/clm_d3_dedup_meta.py", "DEFAULT_DB"),
     ("bin/clm_fts_integrity_verify.py", "DEFAULT_DB"),
     ("bin/clm_rag_chunks_reconcile.py", "DEFAULT_DB"),
@@ -613,8 +609,7 @@ def test_home_fallback_is_the_install_root(rel, variable, env):
     expected = Path(env["CLAUDE_MEM_HOME"]) if env.get("CLAUDE_MEM_HOME") else ROOT
     if variable == "DEFAULT_DB":
         expected = expected / "librarian.db"
-    if rel == "bin/clm_llm_backfill.py":
-        expected = str(expected)
+    # All active HOME assignments are Path-valued; legacy llm_backfill is retired.
     assert namespace[variable] == expected, (rel, env, namespace[variable])
 
 
@@ -631,6 +626,7 @@ def test_tracked_home_assignments_do_not_restore_legacy_roots():
         rel for rel in result.stdout.split("\0")
         if rel.endswith(".py") and "__pycache__" not in Path(rel).parts
         and not Path(rel).name.startswith("test_") and not Path(rel).name.endswith("_test.py")
+        and (ROOT / rel).is_file()  # ls-files includes deliberately retired WT paths until commit.
     ]
     assert files, "git ls-files returned no production Python files"
     violations = []
@@ -980,36 +976,6 @@ def _w5e_lines(rel):
     ]
 
 
-def test_w5e_stress_test_runs_scripts_from_the_install():
-    import io
-
-    path = ROOT / "bin" / "clm_toolq_stress_test.py"
-    nodes = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path)).body
-    starts = [
-        index for index, node in enumerate(nodes)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "_env_home" for target in node.targets)
-    ]
-    ends = [
-        index for index, node in enumerate(nodes)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "INVENTORY_SCRIPT" for target in node.targets)
-    ]
-    assert len(starts) == len(ends) == 1 and starts[0] < ends[0]
-    declarations = ast.Module(body=nodes[starts[0]:ends[0] + 1], type_ignores=[])
-    for env in ({"CLAUDE_MEM_HOME": r"X:\data"}, {}):
-        namespace = {
-            "os": types.SimpleNamespace(environ=env),
-            "Path": Path, "sys": types.SimpleNamespace(stderr=io.StringIO()),
-            "__file__": str(path),
-        }
-        exec(compile(declarations, str(path), "exec"), namespace)
-        data_home = Path(env["CLAUDE_MEM_HOME"]) if env else ROOT
-        assert namespace["BIN"] == ROOT / "bin"
-        assert namespace["REPORT_SCRIPT"] == ROOT / "bin" / "clm_guardrail_report.py"
-        assert namespace["INVENTORY_SCRIPT"] == ROOT / "bin" / "clm_toolq_schema_inventory.py"
-        assert namespace["HOME"] == data_home
-        assert namespace["DEFAULT_OUT"] == data_home / "staging" / "toolq-shadow" / "stress"
 
 
 def test_w5e_folder_watcher_db_follows_home():

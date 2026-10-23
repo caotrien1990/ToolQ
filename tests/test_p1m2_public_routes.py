@@ -39,10 +39,14 @@ for name,body in [
     assert isinstance(result["events"],list), result
     if not body:
         assert result["ok"] is False and result["error_name"]=="ValueError", result
+    elif body.get("q"):
+        # A 2s budget skips semantic; lexical success must retain that provenance.
+        assert result["ok"] and result["partial"] and result["degraded"], result
+        assert any(e["error"] == "budget_skipped_semantic"
+                   for e in result["retrieval_trace"]["semantic_errors"]), result
+        assert 1 in result["memory_ids"], result
     else:
         assert result["ok"] and not result.get("partial"), result
-    if body.get("q"):
-        assert 1 in result["memory_ids"], result
     print(name, result["elapsed_ms"])
 '''
     run = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env,

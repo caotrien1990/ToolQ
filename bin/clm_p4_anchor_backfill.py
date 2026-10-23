@@ -272,8 +272,13 @@ def main() -> int:
             f"DB file not found (refusing to create): {db_path}")
     try:
         mode = "ro" if dry_run else "rw"
-        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + f"?mode={mode}",
-                               uri=True, timeout=1.5)
+        database_uri = Path(db_path).resolve().as_uri() + f"?mode={mode}"
+        if dry_run:
+            conn = sqlite3.connect(database_uri, uri=True, timeout=1.5)
+        else:
+            from clm_lib.writer_admission import connect_writer
+            conn = connect_writer(database_uri, uri=True, timeout=1.5,
+                                  writer="anchor_backfill")
     except Exception as exc:
         return _fail_load(
             f"DB open failed (mode=rw, no-create): "

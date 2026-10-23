@@ -111,7 +111,7 @@ def llm_same(url, pa, pb, timeout: float = 120.0):
             return match.group(1).upper() == "YES"
         except _ue.HTTPError as exc:
             try:
-                if not (exc.code in (401, 429) or 500 <= exc.code <= 599) or attempt == 4:
+                if not (exc.code == 429 or 500 <= exc.code <= 599) or attempt == 4:
                     raise
                 try:
                     retry_after = float(exc.headers.get("Retry-After") or "")
@@ -134,12 +134,21 @@ def llm_same(url, pa, pb, timeout: float = 120.0):
 def _llm_failure_retryable(exc):
     # HTTPError is a URLError subclass: classify status before transport.
     if isinstance(exc, _ue.HTTPError):
-        return exc.code in (401, 429) or 500 <= exc.code <= 599
+        return exc.code == 429 or 500 <= exc.code <= 599
     if isinstance(exc, (TimeoutError, socket.timeout, _ue.URLError, ConnectionError)):
         return True
     if isinstance(exc, ValueError) and "DEDUP_RESPONSE_INVALID" in str(exc):
         return True
     return False
+
+
+def _llm_dependency_unavailable(exc):
+    """Distinguish shared transport/load failure from one bad input/auth/deadline."""
+    if isinstance(exc, _ue.HTTPError):
+        return exc.code in (429, 502, 503, 504)
+    if isinstance(exc, _ue.URLError):
+        return not isinstance(exc.reason, TimeoutError)
+    return isinstance(exc, ConnectionError)
 
 
 def _sanitize(value):
@@ -368,6 +377,9 @@ def _save_cluster_failures(path, records):
 
 
 def make_process_fn(url, clusters, no_llm, job):
+    from clm_qnight_common import wait_interactive_checkpoint
+    from clm_lib.writer_admission import WriterBusy
+
     ceiling = _llm_pairs_max()
     progress_path = _progress_path(job)
     done = _load_progress(progress_path)
@@ -487,6 +499,9 @@ def make_process_fn(url, clusters, no_llm, job):
                 if similarity >= SIM_AUTO:
                     duplicate_cluster.append(candidate)
                 elif similarity >= SIM_LLM and use_llm:
+                    stop = wait_interactive_checkpoint(job, conn, cid)
+                    if stop:
+                        return [], {"merges": 0, stop: True}
                     # Budget + timeout classification come from _qnight_budget, the
                     # same functions metadata uses: a TimeoutError against a deadline
                     # that came from the PASS cap is a cap stop by construction, and
@@ -504,8 +519,16 @@ def make_process_fn(url, clusters, no_llm, job):
                     except Exception as exc:
                         if stopped_by_cap(job, exc, from_cap):
                             return [], {"merges": 0, "stopped_by_cap": True}
-                        # Cluster-local: timeout/transport/poison retryable;
-                        # auth/config 4xx not. Never abort remaining clusters.
+                        # A shared dependency outage already exhausted llm_same's
+                        # bounded retries. Yield the phase; do not burn that budget
+                        # again for every cluster or mark any of them processed.
+                        if _llm_dependency_unavailable(exc):
+                            from clm_lib.error_format import err_type_and_tail
+                            return [], {"merges": 0, "deferred": True, "incomplete": True,
+                                        "error_name": "MODEL_UNAVAILABLE",
+                                        "reason": err_type_and_tail(exc, 200)}
+                        # Poison/per-request timeouts stay cluster-local; auth/config
+                        # errors remain visible failures, never dependency deferrals.
                         if isinstance(exc, ValueError) and "DEDUP_RESPONSE_INVALID" in str(exc):
                             status = poison_failure(cid, digest, members, exc)
                             if status:
@@ -548,6 +571,9 @@ def make_process_fn(url, clusters, no_llm, job):
             source_refs = [survivor["raw_turn_id"]] + [raw_by_id[pid] for pid in duplicate_ids]
             staged.append((queue_id, payload, source_refs, [dict(row) for row in duplicate_cluster]))
 
+        interactive_stop = wait_interactive_checkpoint(job, conn, cid)
+        if interactive_stop:
+            return [], {"merges": 0, interactive_stop: True}
         stop = stop_reason()
         if stop:
             return [], stop
@@ -556,7 +582,35 @@ def make_process_fn(url, clusters, no_llm, job):
             return [], dict({"merges": 0, "stale_groups": 0}, **auto_only)
         # No SQLite write lock was held while the model ran. Re-check the exact
         # evidence under the writer lock before publishing any merge proposal.
-        conn.execute("BEGIN IMMEDIATE")
+        for lock_attempt in range(20):
+            # A reader can arrive after the checkpoint; preserve staged model work.
+            if lock_attempt:
+                interactive_stop = wait_interactive_checkpoint(job, conn, cid)
+                if interactive_stop:
+                    return [], {"merges": 0, interactive_stop: True}
+                stop = stop_reason()
+                if stop:
+                    return [], stop
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except WriterBusy as exc:
+                conn.rollback()
+                if lock_attempt == 19:
+                    job.log("dedup publish deferred: %s" % exc)
+                    return [], {"merges": 0, "deferred": True, "incomplete": True,
+                                "error_name": "WRITER_BUSY", "reason": str(exc)}
+                if str(exc) != "INTERACTIVE_READER_ACTIVE":
+                    time.sleep(0.05 * (lock_attempt + 1))
+            except sqlite3.OperationalError as exc:
+                code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                # Raw SQLite callers retain the existing deferred outcome.
+                conn.rollback()
+                job.log("dedup publish deferred: SQLite writer busy")
+                return [], {"merges": 0, "deferred": True, "incomplete": True,
+                            "error_name": "WRITER_BUSY", "reason": "SQLITE_BUSY"}
         try:
             for queue_id, payload, source_refs, snapshots in staged:
                 current = []

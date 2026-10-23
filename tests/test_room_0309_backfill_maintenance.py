@@ -80,22 +80,7 @@ def test_backfill_preserves_concurrent_anchor(monkeypatch, capsys, corpus):
         assert c.execute("SELECT anchor_symbol FROM distilled_points WHERE id=2").fetchone()[0] == "newer"
     assert report["applied"] == 0 and report["race_skipped"] == 1
 
-def test_coverage_rounding_is_not_acceptance():
-    m = fresh("coverage_rounding", "clm_anchor_coverage.py")
-    rows = [("mod.py",2,"a")]*18999 + [("mod.py",2,"")]*1001
-    report = m.evaluate_coverage(rows, {"mod.py":[(1,5)]}, 95.0)
-    assert report["eligible_coverage_pct"] == 95.0
-    assert report["pass"] is False
-
-def test_coverage_soft_deleted_source_excluded(monkeypatch,capsys,corpus):
-    db,dto = corpus
-    with sqlite3.connect(db) as c:
-        c.execute("UPDATE raw_turns SET deleted_at='now' WHERE id=2")
-        c.execute("UPDATE distilled_points SET anchor_symbol='alpha' WHERE raw_turn_id=2")
-    m=fresh("coverage_tombstone","clm_anchor_coverage.py")
-    assert m.main(["--db",str(db),"--dto",str(dto)]) == 2
-    report=json.loads(capsys.readouterr().out)
-    assert report["total_code_points"] == 1 and report["status"] == "inconclusive"
+# Standalone clm_anchor_coverage was retired. Re-anchor contracts above remain live.
 
 def test_maintenance_nested_report_and_failure(monkeypatch, tmp_path):
     m=fresh("maintenance_report","clm_cd_maintenance.py")

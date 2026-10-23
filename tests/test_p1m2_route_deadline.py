@@ -21,9 +21,18 @@ def configured(monkeypatch,tmp_path):
     monkeypatch.setenv("CLM_SPARSE","1")
     monkeypatch.setenv("CLM_RERANK_DISABLED","1")
     monkeypatch.setenv("CODE_MEMORY_FILTER_ENABLED","0")
-    def make(rel,name):
+    def make(rel,name, *, block_vector=False):
         path=tmp_path/name
-        path.write_text("ROUTES="+repr(str(ROOT/rel))+"\n"+SETUP)
+        setup = SETUP
+        if block_vector:
+            # WHY: semantic can skip under 6s; an always-admitted channel
+            # still proves arbitrary Python work is reaped at the hard wall.
+            setup = setup.replace("rr._semantic_hits=semantic", """rr._semantic_hits=semantic
+ def slow_vector(*args):
+  time.sleep(body.get("delay",0))
+  return []
+ rr.vector_query=slow_vector""")
+        path.write_text("ROUTES="+repr(str(ROOT/rel))+"\n"+setup)
         return path
     return make
 
@@ -43,7 +52,7 @@ def test_old_shared_repro_is_unbounded(configured):
 @pytest.mark.parametrize("rel", ["bin/clm_lib/routes_read.py", "tests/fixtures/fix277_routes_read.py"])
 @pytest.mark.parametrize("delay",[2.4,4.0])
 def test_candidate_hybrid_stops_on_process_wall(configured,delay,rel):
-    path=configured(rel,"candidate.py")
+    path=configured(rel,"candidate.py", block_vector=True)
     start=time.monotonic()
     result=wall.execute_route(path,"handle_query",{"delay":delay},2.0)
     elapsed=time.monotonic()-start
@@ -61,3 +70,16 @@ def test_candidate_policy_filter_does_not_leak_unfiltered_checkpoint(configured,
     result=wall.execute_route(path,"handle_query",{"delay":4},2)
     assert result["reason"]=="deadline_exceeded"
     assert result["hits"]==[]
+
+
+def test_tight_budget_skips_semantic_without_claiming_request_timeout(configured):
+    """WHY: skipping optional work is success; the hard wall remains a separate guard."""
+    path = configured("bin/clm_lib/routes_read.py", "skip_semantic.py")
+    started = time.monotonic()
+    result = wall.execute_route(path, "handle_query", {"delay": 4}, 2.0)
+    assert time.monotonic() - started <= 2.35
+    assert result["ok"] is True
+    assert result.get("reason") != "deadline_exceeded"
+    assert result["hits"][0]["id"] == 7
+    assert any(e.get("event") == "budget_skipped_semantic"
+               for e in result["retrieval_trace"]["deadline_events"])

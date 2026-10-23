@@ -1,4 +1,7 @@
 $ErrorActionPreference = "Stop"
+# ANN remains OFF pending a separately approved canary. Task Scheduler may
+# retain Machine=1, so absence of an assignment is not a reliable rollback.
+$env:CLM_ANN_ENABLED = "0"
 
 $ClaudeMemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path -Parent $PSScriptRoot }
 $InstallRoot = Split-Path -Parent $PSScriptRoot

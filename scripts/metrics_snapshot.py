@@ -14,6 +14,8 @@ Usage:
 import argparse
 import json
 import math
+import os
+import time
 import uuid
 import sqlite3
 import subprocess
@@ -23,13 +25,13 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
-DEFAULT_DB = r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ\librarian.db"
-DEFAULT_OUT = r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ\metrics\metrics.json"
+TOOLQ_ROOT = Path(__file__).resolve().parents[1]
+DATA_ROOT = Path(os.environ.get("CLAUDE_MEM_HOME") or TOOLQ_ROOT)
+DEFAULT_DB = str(DATA_ROOT / "librarian.db")
+DEFAULT_OUT = str(DATA_ROOT / "metrics" / "metrics.json")
 DEFAULT_LATENCY_TIMEOUT = 240  # seconds per endpoint probe
 DEFAULT_SAMPLES = 1  # number of latency samples per endpoint
-
-TOOLQ_ROOT = Path(r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ")
-LEDGER_DIR = TOOLQ_ROOT / "qsleep" / "ledger"
+LEDGER_DIR = DATA_ROOT / "qsleep" / "ledger"
 LOCAL_QWEN_URL = "http://127.0.0.1:8088/v1/chat/completions"
 LOCAL_BGE_URL = "http://127.0.0.1:8089"
 LIBRARIAN_URL = "http://127.0.0.1:8082"
@@ -110,6 +112,17 @@ def _connect(db_path):
 
 def _table_rowcount(conn, table):
     try:
+        if table == "rag_chunks_fts":
+            # Internal FTS stores one docsize row per document. Counting the
+            # virtual table reads text pages; docsize counts the same documents
+            # without scanning their contents. External/contentless/columnsize=0
+            # tables must keep their original COUNT semantics.
+            shadows = {row[0] for row in conn.execute(
+                "SELECT name FROM pragma_table_list WHERE schema='main' "
+                "AND type='shadow' AND name IN (?,?)",
+                (table + "_content", table + "_docsize"))}
+            if shadows == {table + "_content", table + "_docsize"}:
+                return conn.execute("SELECT COUNT(*) FROM rag_chunks_fts_docsize").fetchone()[0]
         r = conn.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()
         return r[0] if r else None
     except Exception:
@@ -156,11 +169,17 @@ def collect_coverage(conn):
     def pct(n, total):
         return round(n / total * 100, 2) if n is not None and total is not None and total > 0 else None
     total_chunks = count("SELECT COUNT(*) FROM rag_chunks")
-    vector_count = count("SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN vector_chunks_semantic vcs ON vcs.chunk_id=rc.id")
+    # Materialize only IDs: rowid-ordered joins otherwise scan large text pages
+    # despite needing no payload columns. INTERSECT keeps duplicate/orphan semantics.
+    vector_count = count("WITH chunks AS MATERIALIZED (SELECT id FROM rag_chunks) "
+                         "SELECT COUNT(*) FROM (SELECT chunk_id FROM vector_chunks_semantic "
+                         "INTERSECT SELECT id FROM chunks)")
     vector_source = "vector_chunks_semantic"
     degraded = []
     if vector_count is None:
-        vector_count = count("SELECT COUNT(DISTINCT rc.id) FROM rag_chunks rc JOIN vector_chunks vc ON vc.chunk_id=rc.id")
+        vector_count = count("WITH chunks AS MATERIALIZED (SELECT id FROM rag_chunks) "
+                             "SELECT COUNT(*) FROM (SELECT chunk_id FROM vector_chunks "
+                             "INTERSECT SELECT id FROM chunks)")
         vector_source = "vector_chunks" if vector_count is not None else None
         degraded.append("semantic_vector_coverage_unavailable")
     total_points = count("SELECT COUNT(*) FROM distilled_points")
@@ -221,10 +240,12 @@ def collect_dimensions(conn):
     result = {"zones": [], "source_breakdown": [], "contamination": {
         "unknown_source": None, "orphan_total": None}, "degraded": []}
     for key, sql in (
-        ("zones", "SELECT z.zone, COUNT(*) FROM zone_index z JOIN raw_turns r "
-         "ON r.id=z.raw_turn_id WHERE COALESCE(r.deleted_at,'')='' GROUP BY z.zone ORDER BY z.zone LIMIT 101"),
-        ("source_breakdown", "SELECT writer, COUNT(*) FROM raw_turns WHERE COALESCE(deleted_at,'')='' "
-         "GROUP BY writer ORDER BY writer LIMIT 101"),
+        ("zones", "SELECT zone, COUNT(*) FROM zone_index WHERE raw_turn_id IN "
+         "(SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')='') GROUP BY zone ORDER BY zone LIMIT 101"),
+        ("source_breakdown", "WITH live AS MATERIALIZED "
+         "(SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')=''), "
+         "sources AS MATERIALIZED (SELECT id,writer FROM raw_turns) "
+         "SELECT writer, COUNT(*) FROM sources JOIN live USING(id) GROUP BY writer ORDER BY writer LIMIT 101"),
     ):
         try:
             rows = conn.execute(sql).fetchall()
@@ -251,8 +272,9 @@ def collect_orphans(conn):
     orphans = {}
     try:
         orphans["point_to_raw"] = conn.execute(
+            "WITH parents AS MATERIALIZED (SELECT id FROM raw_turns) "
             "SELECT COUNT(*) FROM distilled_points dp "
-            "LEFT JOIN raw_turns rt ON rt.id = dp.raw_turn_id "
+            "LEFT JOIN parents rt ON rt.id = dp.raw_turn_id "
             "WHERE dp.raw_turn_id IS NOT NULL AND rt.id IS NULL"
         ).fetchone()[0]
     except Exception:
@@ -260,8 +282,9 @@ def collect_orphans(conn):
 
     try:
         orphans["chunk_to_point"] = conn.execute(
+            "WITH parents AS MATERIALIZED (SELECT id FROM distilled_points) "
             "SELECT COUNT(*) FROM rag_chunks rc "
-            "LEFT JOIN distilled_points dp ON dp.id = rc.point_id "
+            "LEFT JOIN parents dp ON dp.id = rc.point_id "
             "WHERE rc.point_id IS NOT NULL AND dp.id IS NULL"
         ).fetchone()[0]
     except Exception:
@@ -269,8 +292,9 @@ def collect_orphans(conn):
 
     try:
         orphans["chunk_to_raw"] = conn.execute(
+            "WITH parents AS MATERIALIZED (SELECT id FROM raw_turns) "
             "SELECT COUNT(*) FROM rag_chunks rc "
-            "LEFT JOIN raw_turns rt ON rt.id = rc.raw_turn_id "
+            "LEFT JOIN parents rt ON rt.id = rc.raw_turn_id "
             "WHERE rc.raw_turn_id IS NOT NULL AND rt.id IS NULL"
         ).fetchone()[0]
     except Exception:
@@ -278,8 +302,9 @@ def collect_orphans(conn):
 
     try:
         orphans["vector_to_chunk"] = conn.execute(
+            "WITH parents AS MATERIALIZED (SELECT id FROM rag_chunks) "
             "SELECT COUNT(*) FROM vector_chunks_semantic vc "
-            "LEFT JOIN rag_chunks rc ON rc.id = vc.chunk_id "
+            "LEFT JOIN parents rc ON rc.id = vc.chunk_id "
             "WHERE vc.chunk_id IS NOT NULL AND rc.id IS NULL"
         ).fetchone()[0]
     except Exception:
@@ -445,10 +470,18 @@ def collect_cleanliness():
 # ---------------------------------------------------------------------------
 
 def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
-                  lock_samples=None, instrumented_writers=None):
-    """Explicit offline snapshot; no endpoint or process probe unless requested."""
+                  lock_samples=None, instrumented_writers=None, deadline=None,
+                  scan_filesystem=True):
+    """Consistent SQL snapshot; no endpoint or process probe unless requested."""
     conn = _connect(db_path)
+    snapshot_at = _now_iso()
     try:
+        if deadline is not None:
+            # Collectors may map missing schema to unknown; the outer deadline
+            # check must still reject interruption instead of publishing '+0'.
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            conn.execute("PRAGMA busy_timeout=%d" % min(60000, remaining_ms))
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         # All SQL metrics use one consistent read snapshot, never a writer transaction.
         conn.execute("BEGIN")
         database = collect_db(conn)
@@ -457,6 +490,8 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         dimensions = collect_dimensions(conn)
         orphan = collect_orphans(conn)
         context = collect_context(conn)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
     finally:
         conn.close()
     try:
@@ -469,7 +504,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
     health = runtime.get("librarian_8082", {})
     return {
         "schema_version": 12, "measurement_contract": "S2.3-R4",
-        "ts_utc": _now_iso(), "timezone": "UTC", "run_id": run_id or uuid.uuid4().hex,
+        "ts_utc": snapshot_at, "timezone": "UTC", "run_id": run_id or uuid.uuid4().hex,
         "source": {"head": head, "dirty": dirty != 0 if dirty is not None else None,
                    "dirty_count": dirty, "loaded_sha256": health.get("runtime_source_sha256"),
                    "disk_sha256": health.get("source_sha256_disk"),
@@ -481,8 +516,50 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
                     for name in ("pre_search", "query", "ask")},
         "admission": collect_admission(), "runtime": runtime, "watchdog": collect_watchdog(),
         "backend_provenance": collect_backend_provenance(),
-        "disk_context": collect_disk_context(db_path), "cleanliness": collect_cleanliness(),
+        "disk_context": collect_disk_context(db_path),
+        "cleanliness": collect_cleanliness() if scan_filesystem else {
+            "git_dirty_count": dirty, "bak_file_count": None,
+            "orphan_lock_count": None, "stale_state_file_count": None,
+            "cleanup_dir_bytes": None,
+        },
     }
+
+def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=60.0):
+    """Periodic SQL-only producer, independent of generative P3/post-dedup.
+
+    A SQLite read transaction pins one committed epoch without blocking WAL
+    writers. The exclusive P3 adapter below remains mandatory for runtime
+    measurements; this producer never calls it or measures services/models.
+    Failure keeps the prior artifact and timestamp intact.
+    """
+    if isinstance(budget_sec, bool) or not math.isfinite(budget_sec) or not 0 < budget_sec <= 120:
+        raise ValueError("METRICS_BUDGET_INVALID")
+    out = Path(out_path)
+    if out.resolve() == Path(db_path).resolve():
+        raise ValueError("METRICS_OUTPUT_IS_DATABASE")
+    started = time.monotonic()
+    deadline = started + budget_sec
+    metrics = build_metrics(db_path, deadline=deadline, scan_filesystem=False)
+    if any(type(metrics["db"].get(t, {}).get("rowcount")) is not int
+           for t in ("raw_turns", "distilled_points", "rag_chunks")):
+        raise ValueError("METRICS_CORE_COUNTS_UNAVAILABLE")
+    metrics.update(producer="scheduled_readonly", consistency="sqlite_read_transaction",
+                   duration_seconds=time.monotonic() - started)
+    raw = json.dumps(metrics, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pending = out.with_name(out.name + "." + uuid.uuid4().hex + ".pending")
+    # A failed replace retains its own pending file for diagnosis.
+    with pending.open("xb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if time.monotonic() >= deadline:
+        raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
+    os.replace(pending, out)
+    return {"status": "SNAPSHOT_PUBLISHED", "executed": True,
+            "path": str(out), "ts_utc": metrics["ts_utc"],
+            "duration_seconds": metrics["duration_seconds"]}
+
 
 def scheduled_snapshot(*, acquire_window=None, build=None, publish=None,
                        p5_active=None):
@@ -501,7 +578,20 @@ def main():
     parser.add_argument("--latency-timeout", type=int, default=DEFAULT_LATENCY_TIMEOUT,
                         help="Timeout per endpoint probe (seconds)")
     parser.add_argument("--probe-runtime", action="store_true", help="Read local health endpoints explicitly")
+    parser.add_argument("--scheduled-readonly", action="store_true",
+                        help="Refresh SQL metrics only; no runtime/model probes or writer window")
     args = parser.parse_args()
+    if args.scheduled_readonly:
+        if args.probe_runtime:
+            parser.error("--scheduled-readonly cannot probe runtime")
+        try:
+            result = refresh_readonly_snapshot(args.db, args.out)
+        except Exception as exc:
+            print(json.dumps({"status": "FAILED", "executed": False,
+                              "error_name": type(exc).__name__, "error": str(exc)}))
+            raise SystemExit(1) from exc
+        print(json.dumps(result))
+        return
 
     # Live publication needs a real scheduler-held exclusive writer window.
     # CLI has no coordinator capability; never scan or publish live by accident.

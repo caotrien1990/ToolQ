@@ -1,2 +1,2 @@
-Write-Host "[DISABLED] Legacy Gemma audit runner is disabled because the Gemma4 model file is absent. Use clm_gemma_audit.py --no-llama explicitly for heuristic-only audit."
+Write-Host "[DISABLED] Legacy Gemma audit was retired; this launcher performs no work."
 exit 0

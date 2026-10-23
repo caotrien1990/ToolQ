@@ -48,11 +48,20 @@ class FakeConnection:
         self.closed = True
 
 
+@pytest.fixture(autouse=True)
+def isolated_startup_reader(monkeypatch, tmp_path):
+    # Both factories must be isolated: startup now proves readiness read-only.
+    db = tmp_path / "startup.db"
+    db.touch()
+    monkeypatch.setattr(API, "DB_PATH", db)
+    monkeypatch.setattr(API, "connect_readonly", FakeConnection)
+    monkeypatch.setattr(API, "subzone_taxonomy", lambda _conn: {})
+
 def test_startup_defers_locked_refresh_when_schema_is_ready(monkeypatch) -> None:
     conn = FakeConnection()
     events: list[dict] = []
     taxonomy_calls: list[bool] = []
-    monkeypatch.setattr(API, "connect", lambda: conn)
+    monkeypatch.setattr(API, "connect", lambda **_kwargs: conn)
     monkeypatch.setattr(API, "_api_schema_ready", lambda _conn: True)
     monkeypatch.setattr(
         API,
@@ -78,7 +87,7 @@ def test_startup_defers_locked_refresh_when_schema_is_ready(monkeypatch) -> None
 
 def test_startup_does_not_hide_non_lock_database_error(monkeypatch) -> None:
     conn = FakeConnection()
-    monkeypatch.setattr(API, "connect", lambda: conn)
+    monkeypatch.setattr(API, "connect", lambda **_kwargs: conn)
     monkeypatch.setattr(API, "_api_schema_ready", lambda _conn: True)
     monkeypatch.setattr(
         API,
@@ -93,14 +102,13 @@ def test_startup_does_not_hide_non_lock_database_error(monkeypatch) -> None:
 def test_startup_fails_if_migration_does_not_complete_schema(monkeypatch) -> None:
     conn = FakeConnection()
     checks = iter([False, False])
-    monkeypatch.setattr(API, "connect", lambda: conn)
+    monkeypatch.setattr(API, "connect", lambda **_kwargs: conn)
     monkeypatch.setattr(API, "_api_schema_ready", lambda _conn: next(checks))
     monkeypatch.setattr(API, "ensure_api_tables", lambda _conn: None)
     monkeypatch.setattr(API, "ensure_filter_schema", lambda _conn: None)
 
     with pytest.raises(RuntimeError, match="schema remains incomplete"):
         API._prepare_startup_database()
-
 
 def test_completed_zone_migration_skips_raw_turn_backfill() -> None:
     conn = sqlite3.connect(":memory:")

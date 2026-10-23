@@ -10,7 +10,7 @@ import pytest
 
 from clm_lib.sql_identifiers import quote_ident, quote_ident_strict
 
-MODULES = ["clm_devine_rollback_harness","clm_distill_rag_coverage","clm_qwen_harness_foundation","clm_qwen_phase0_backup","clm_qwen_schema_migration","clm_qwen_verify_gate","clm_qwen_verify_runner","clm_toolq_schema_inventory"]
+MODULES = ["clm_distill_rag_coverage"]
 ROOT = Path(__file__).resolve().parents[1]
 
 

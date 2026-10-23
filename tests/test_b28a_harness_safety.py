@@ -25,7 +25,6 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-import warnings
 from pathlib import Path
 
 import pytest
@@ -120,10 +119,4 @@ def test_qsleep_cleanup_test_asserts_the_shipped_contract():
         "the removed prefix-glob cleanup is still being asserted")
 
 
-def test_llm_backfill_imports_without_an_invalid_escape_warning():
-    source = (ROOT / "bin" / "clm_llm_backfill.py").read_text(encoding="utf-8")
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        compile(source, "clm_llm_backfill.py", "exec")
-    escapes = [w for w in caught if "invalid escape sequence" in str(w.message)]
-    assert not escapes, [str(w.message) for w in escapes]
+# Legacy clm_llm_backfill was retired; its import hygiene is no longer a live contract.

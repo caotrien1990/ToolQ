@@ -98,7 +98,10 @@ def seed_model_registry(conn: sqlite3.Connection) -> int:
         )
     now = _utc_now()
     inserted = 0
+    existing_roles = {row[0] for row in conn.execute("SELECT role FROM model_registry")}
     for row in MODEL_REGISTRY_SEEDS:
+        if row["role"] in existing_roles:
+            continue
         cur = conn.execute(
             "INSERT OR IGNORE INTO model_registry"
             "(role, model_id, model_version, dim, build_time, recorded_at, notes)"

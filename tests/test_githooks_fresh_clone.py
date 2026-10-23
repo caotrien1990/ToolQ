@@ -36,19 +36,29 @@ def _git(args: list[str], cwd: Path, check: bool = True) -> subprocess.Completed
 
 
 def _bash_path() -> str:
-    bash: str | None = shutil.which("bash")
-    if bash is None:
-        pytest.skip("bash not on PATH (Git for Windows required)")
-    assert bash is not None  # pytest.skip raises, so this is unreachable
-    # Skip WSL ssh.exe-style bash: it cannot see the D: drive paths used here.
-    probe = subprocess.run(
-        [bash, "-c", "cd / && test -d /proc || true; uname -s"],
-        capture_output=True,
-        text=True,
-    )
-    if "MINGW" not in probe.stdout and "MSYS" not in probe.stdout:
-        pytest.skip("bash is not Git Bash / MSYS (WSL cannot see repo drive)")
-    return bash
+    candidates = []
+    if sys.platform == "win32":
+        git = shutil.which("git")
+        if git:
+            parent = Path(git).parent
+            candidates.extend((parent.parent / "bin" / "bash.exe", parent / "bash.exe",
+                               parent.parent.parent / "bin" / "bash.exe"))
+    fallback = shutil.which("bash")
+    if fallback:
+        candidates.append(Path(fallback))
+    for path in dict.fromkeys(candidates):
+        if not path.is_file():
+            continue
+        if sys.platform != "win32":
+            return str(path)
+        try:
+            probe = subprocess.run([str(path), "-c", "uname -s"],
+                                   capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0 and any(tag in probe.stdout for tag in ("MINGW", "MSYS")):
+            return str(path)
+    raise pytest.skip.Exception("compatible bash unavailable (Git for Windows required on Windows)")
 
 
 def _stage_setup_into(clone_dir: Path) -> None:

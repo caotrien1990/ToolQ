@@ -415,7 +415,9 @@ def _gate_child(tmp_path, entry, mode, dep):
     (home / "qsleep" / "ledger").mkdir(parents=True)
     (home / "qsleep" / "runs" / "r1").mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env.update(CLAUDE_MEM_HOME=str(home), CLM_INTERACTIVE_HOLD_POLL_SEC="0.05")
+    # This probe isolates live-lease routing; grace has its own clocked tests.
+    env.update(CLAUDE_MEM_HOME=str(home), CLM_INTERACTIVE_HOLD_POLL_SEC="0.05",
+               CLM_QNIGHT_INTERACTIVE_GRACE_S="0")
     try:
         proc = subprocess.run(
             [sys.executable, "-c", _GATE_CHILD, str(home), mode, entry, str(ROOT / "qsleep"), dep],

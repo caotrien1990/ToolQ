@@ -104,11 +104,11 @@ def test_full_request_framing(dedup, monkeypatch, answer, kind):
     assert response.isclosed()
 
 @pytest.mark.parametrize("answer", ["YES", "NO"])
-def test_401_retry_and_bytesio(dedup, monkeypatch, answer):
+def test_429_retry_and_bytesio(dedup, monkeypatch, answer):
     from email.message import Message
     headers = Message()
     headers["Retry-After"] = "0"
-    error = urllib.error.HTTPError("http://unused", 401, "auth", headers, io.BytesIO())
+    error = urllib.error.HTTPError("http://unused", 429, "busy", headers, io.BytesIO())
     reply = io.BytesIO(json.dumps({"choices":[{"message":{"content":answer}}]}).encode())
     replies = iter([error, reply])
     def opener(*a, **kw):

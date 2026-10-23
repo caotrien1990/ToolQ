@@ -52,7 +52,7 @@ def test_deferred_cycle_never_runs_post_dedup(resident, monkeypatch, distill):
 
 
 @pytest.mark.parametrize("blocker", ["embed(pid=47996)", "probe_unknown", None])
-def test_watcher_purge_admission_precedes_database_open(blocker, capsys):
+def test_watcher_purge_admission_precedes_database_open(blocker, capsys, monkeypatch):
     # Execute the actual admission prefix, ending at sqlite.connect. No live DB.
     path = ROOT / "bin/clm_folder_watcher.py"
     tree = ast.parse(path.read_text(encoding="utf-8-sig"))
@@ -68,8 +68,13 @@ def test_watcher_purge_admission_precedes_database_open(blocker, capsys):
     def connect(*a, **k):
         calls.append("connect")
         return object()
+    from clm_lib import writer_admission
+    monkeypatch.setattr(writer_admission, "connect_writer", connect)
     ns = {"foreign_writer_running": lambda job: calls.append(job) or blocker,
           "sqlite3": SimpleNamespace(connect=connect), "args": SimpleNamespace(db="isolated"),
+          # WHY: this admission test assumes an active (not expired) yield.
+          "_yield_lock_dir": None,
+          "_yield_expiry_state": lambda _: (True, {}),
           "json": json}
     exec(compile(compiled, str(path), "exec"), ns)
     result = ns["probe"]()

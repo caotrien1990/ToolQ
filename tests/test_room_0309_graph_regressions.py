@@ -90,11 +90,7 @@ def test_anchor_generator_failure_degrades():
     assert a.anchor_point_to_symbol("mod.py", 2, broken())[0] is None
     assert a.anchor_point_to_symbol("mod.py", 2, iter([])) == (None, "no_symbols")
 
-def test_coverage_ignores_phantom_spans(tmp_path):
-    m = fresh("audit_coverage", "clm_anchor_coverage.py")
-    p = tmp_path / "dto.json"
-    p.write_text(json.dumps(dto([symbol(start=0,end=0), symbol(file=""), None])))
-    assert m.load_spans(p) == {}
+# Standalone clm_anchor_coverage was retired; graph anchor/bridge tests remain live.
 
 def test_bridge_invalid_environment_is_safe(monkeypatch):
     monkeypatch.setenv("GRAPH_BRIDGE_TIMEOUT_S", "bad")

@@ -105,7 +105,8 @@ def test_writer_init_failure_closes_the_connection(vector, tmp_path, monkeypatch
         foreign_writer_running=lambda *_args: None))
     monkeypatch.setitem(sys.modules, "clm_lib.disk_pressure", _stub_module(
         "clm_lib.disk_pressure", writer_admission_decision=lambda *_args: {}))
-    monkeypatch.setattr(vector.sqlite3, "connect", lambda *_args, **_kwargs: broken)
+    from clm_lib import writer_admission
+    monkeypatch.setattr(writer_admission, "connect_writer", lambda *_args, **_kwargs: broken)
     monkeypatch.setattr(vector, "init_db", _raising(RuntimeError("init failed")))
     with pytest.raises(RuntimeError, match="init failed"):
         vector.main(["--db", str(tmp_path / "index.sqlite")])

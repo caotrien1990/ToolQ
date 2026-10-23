@@ -1,4 +1,4 @@
-"""Writer admission must use 60s; startup must not override the connection policy."""
+"""Writer policy stays 60s; warm startup explicitly opts into nonblocking maintenance."""
 from __future__ import annotations
 import ast
 from contextlib import closing
@@ -28,7 +28,7 @@ CASES = [
     ("bin/clm_librarian_capture.py", "main", "conn"),
     ("bin/clm_librarian_distill.py", "main", "conn"),
     ("bin/clm_librarian_vector.py", "main", "conn"),
-    ("bin/z2_ingest.py", "main", "conn"),
+    # z2_ingest is retired; active ingestion uses the guarded input pipeline.
 ]
 
 @pytest.mark.parametrize("rel,name,variable", CASES)
@@ -38,7 +38,9 @@ def test_writer_open_and_effective_timeout(rel,name,variable,tmp_path):
     fn=function(rel,name)
     opens=[n for n in ast.walk(fn) if isinstance(n,ast.Assign)
            and any(isinstance(t,ast.Name) and t.id==variable for t in n.targets)
-           and isinstance(n.value,ast.Call) and ast.unparse(n.value.func)=="sqlite3.connect"]
+           and isinstance(n.value,(ast.Call, ast.IfExp))
+           and any(isinstance(c, ast.Call) and ast.unparse(c.func) in {"sqlite3.connect", "connect_writer"}
+                   for c in ast.walk(n.value))]
     assert len(opens)==1
     opening=opens[0]
     settings=sorted([n for n in ast.walk(fn) if isinstance(n,ast.Expr)
@@ -50,8 +52,13 @@ def test_writer_open_and_effective_timeout(rel,name,variable,tmp_path):
     def connect(*a,**kw):
         calls.append(kw.get("timeout",5))
         return sqlite3.connect(*a,**kw)
+    from clm_lib.writer_admission import connect_writer as real_writer
+    def writer_connect(*a, **kw):
+        calls.append(kw.get("timeout", 5))
+        return real_writer(*a, **kw)
     env: dict[str,Any]={"sqlite3":SimpleNamespace(connect=connect),"Path":Path,
-        "self":SimpleNamespace(db=str(path)), "args":SimpleNamespace(db=path,dry_run=False),
+        "connect_writer":writer_connect, "uri":path.resolve().as_uri()+"?mode=rw",
+        "self":SimpleNamespace(db=str(path), job="metadata"), "args":SimpleNamespace(db=path,dry_run=False),
         "db_path":path,"DB":str(path),"mode":"rw","dry_run":False,"readonly":False,"target":str(path)}
     code=ast.fix_missing_locations(ast.Module(body=[opening,settings[0]],type_ignores=[]))
     exec(compile(code,str(SOURCE/rel),"exec"),env)
@@ -64,39 +71,40 @@ def test_writer_open_and_effective_timeout(rel,name,variable,tmp_path):
         conn.commit()
     finally: conn.close()
 
-@pytest.mark.parametrize("rel,name",[
-    ("bin/clm_llm_backfill.py","connect"),("bin/clm_zone_index_repair.py","connect_database")])
-@pytest.mark.parametrize("readonly",[False,True])
-def test_maintenance_factory_preserves_read_policy(rel,name,readonly,tmp_path):
-    path=tmp_path/"maintenance.db"
-    sqlite3.connect(path).close()
-    node=function(rel,name)
-    env: dict[str,Any]={"sqlite3":sqlite3,"Path":Path,"DB":str(path)}
-    exec(compile(ast.Module(body=[node],type_ignores=[]),str(SOURCE/rel),"exec"),env)
-    conn=env[name](path,readonly) if name=="connect_database" else env[name](readonly)
-    try:
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0]==(30000 if readonly else 60000)
-        if readonly:
-            with pytest.raises(sqlite3.OperationalError,match="readonly"):
-                conn.execute("CREATE TABLE forbidden(value)")
-    finally:conn.close()
+# Retired llm_backfill and zone_index_repair factories have no live writer contract.
 
 @pytest.mark.parametrize("timeout",[60000,45000])
-def test_startup_inherits_writer_policy_without_overriding(timeout):
+@pytest.mark.parametrize("schema_ready",[False,True])
+def test_startup_inherits_writer_policy_without_overriding(timeout, schema_ready, tmp_path):
+    # Cold migration keeps the factory policy; proven-ready maintenance opts
+    # into a zero budget at creation, without changing an open connection.
     rel="bin/clm_librarian_api.py"
     node=function(rel,"_prepare_startup_database")
-    seen=[]
-    conn=sqlite3.connect(":memory:",timeout=timeout/1000)
-    def probe(c):
-        seen.append(c.execute("PRAGMA busy_timeout").fetchone()[0])
-        return True
-    env: dict[str,Any]={"closing":closing,"sqlite3":sqlite3,"connect":lambda:conn,
-        "_api_schema_ready":probe,"refresh_rule_bridge":lambda c:None,
-        "subzone_taxonomy":lambda c:None}
+    db=tmp_path/"startup.db"
+    db.touch()
+    reader=sqlite3.connect(":memory:",timeout=1.5)
+    checks=iter([schema_ready,True])
+    calls=[]
+    writers=[]
+    observed=[]
+    def connect(**kwargs):
+        calls.append(kwargs)
+        conn=sqlite3.connect(":memory:",timeout=kwargs.get("timeout",timeout/1000))
+        writers.append(conn)
+        return conn
+    def refresh(conn):
+        observed.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    env: dict[str,Any]={"closing":closing,"sqlite3":sqlite3,"connect":connect,
+        "DB_PATH":db,"connect_readonly":lambda:reader,
+        "_api_schema_ready":lambda conn:next(checks),
+        "ensure_api_tables":lambda conn:None,"ensure_filter_schema":lambda conn:None,
+        "refresh_rule_bridge":refresh,"subzone_taxonomy":lambda conn:None}
     exec(compile(ast.Module(body=[node],type_ignores=[]),str(SOURCE/rel),"exec"),env)
-    assert env["_prepare_startup_database"]()=="ready"
-    assert seen==[timeout]
-    with pytest.raises(sqlite3.ProgrammingError,match="closed"):conn.execute("SELECT 1")
+    assert env["_prepare_startup_database"]()==("ready" if schema_ready else "migrated")
+    assert calls==([{"timeout":0.0}] if schema_ready else [{}])
+    assert observed==([0] if schema_ready else [timeout])
+    for conn in [reader,*writers]:
+        with pytest.raises(sqlite3.ProgrammingError,match="closed"):conn.execute("SELECT 1")
 
 @pytest.mark.parametrize("rel,name,variable,expected",[
     ("bin/clm_folder_watcher.py","watch_folder","folder_db",30),
@@ -106,9 +114,10 @@ def test_readonly_open_timeout_not_increased(rel,name,variable,expected):
     fn=function(rel,name)
     opening=next(n for n in ast.walk(fn) if isinstance(n,ast.Assign)
         and any(isinstance(t,ast.Name) and t.id==variable for t in n.targets)
-        and isinstance(n.value,ast.Call) and ast.unparse(n.value.func)=="sqlite3.connect")
-    assert isinstance(opening.value,ast.Call)
-    timeout=next(k.value for k in opening.value.keywords if k.arg=="timeout")
+        and isinstance(n.value,(ast.Call, ast.IfExp)))
+    call = opening.value.body if isinstance(opening.value, ast.IfExp) else opening.value
+    assert isinstance(call, ast.Call) and ast.unparse(call.func) == "sqlite3.connect"
+    timeout=next(k.value for k in call.keywords if k.arg=="timeout")
     value=eval(compile(ast.Expression(timeout),str(SOURCE/rel),"eval"),
                {"dry_run":True,"args":SimpleNamespace(dry_run=True),"readonly":True})
     assert value==expected

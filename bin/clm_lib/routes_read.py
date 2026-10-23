@@ -328,7 +328,14 @@ def _schedule_retrieval_feedback(hits: list[dict[str, Any]], query: str) -> None
             finally:
                 _FEEDBACK_PENDING.release()
 
-        _feedback_pool().submit(_job)
+        def _submit() -> None:
+            try:
+                _feedback_pool().submit(_job)
+            except Exception:
+                _FEEDBACK_PENDING.release()
+
+        from .interactive_hold import after_reader_release
+        after_reader_release(_submit)
         acquired = False
     except Exception:
         if acquired:
@@ -632,7 +639,9 @@ def _hybrid_retrieve(
         stage_start = time.perf_counter()
         stage_key = f"{branch_name}.semantic"
         semantic_budget = _semantic_budget()
-        diagnostics = trace.setdefault("semantic_diagnostics", {}).setdefault(branch_name, {})
+        from clm_lib.retrieval_deadline import ProgressDiagnostics
+        diagnostics = ProgressDiagnostics(stage_key, trace)
+        trace.setdefault("semantic_diagnostics", {})[branch_name] = diagnostics
         if semantic_budget < 1.15:
             # Cold streaming keeps 1s for enrichment and can score a useful
             # prefix in the remaining >=150ms; warm search may finish outright.
@@ -669,6 +678,7 @@ def _hybrid_retrieve(
                 "branch": branch_name,
                 "error": semantic_error,
             })
+        diagnostics.publish(force=True)
         hit_lists.append(semantic_hits)
         weights.append(branch_weight * channel_weights["semantic"])
         labels.append(stage_key)
@@ -2163,17 +2173,23 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
                     conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
                 )
             from clm_lib.retrieval_post_budget import exhausted, skipped_graph
+            from clm_lib.retrieval_deadline import checkpoint
+            _t_enrich = time.perf_counter()
             if not exhausted(start, retrieval_trace, "enrich"):
+                checkpoint("enrich", retrieval_trace, hits)
                 try:
                     hits = enrich_query_hits(conn, query, hits)
                 except Exception as e:
                     # Sprint 5b: trace marker for silent enrich failure.
                     # Behavior unchanged (hits returned unenriched); now visible.
                     retrieval_trace["enrich_failed"] = str(e)[:200]
+            retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
+                (time.perf_counter() - _t_enrich) * 1000, 3)
         if exhausted(start, retrieval_trace, "graph_presearch"):
             graph_meta = skipped_graph()
         else:
             _schedule_retrieval_feedback(hits, query)
+            checkpoint("graph_presearch", retrieval_trace, hits)
             graph_meta = graph_presearch(raw_query or query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(raw_query or query, hits)
@@ -2267,8 +2283,10 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                     conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
                 )
             from clm_lib.retrieval_post_budget import exhausted, skipped_graph
+            from clm_lib.retrieval_deadline import checkpoint
             _t_enrich = time.perf_counter()
             if not exhausted(start, retrieval_trace, "enrich"):
+                checkpoint("enrich", retrieval_trace, hits)
                 hits = enrich_query_hits(conn, query, hits)
             retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
                 (time.perf_counter() - _t_enrich) * 1000, 3)
@@ -2277,6 +2295,7 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             graph_meta = skipped_graph()
         else:
             _schedule_retrieval_feedback(hits, query)
+            checkpoint("graph_presearch", retrieval_trace, hits)
             graph_meta = graph_presearch(query, top_k)
         hit_gate = evaluate_hit_gate(hits)
         neg_gate = negation_gate(query, hits)
@@ -4417,7 +4436,9 @@ def handle_ui_watched(body: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _deadline_worker_init():
-    pass
+    # Only the parent may log an accepted response, after its reader lease exits.
+    globals()["_record_retrieval_feedback"] = lambda *a, **k: None
+    globals()["_schedule_retrieval_feedback"] = lambda *a, **k: None
 
 
 def _filter_retrieval_classes(conn, hits, query, *, strict=False):

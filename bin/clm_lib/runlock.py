@@ -155,8 +155,19 @@ def _win_process_snapshot(pid: int):
         kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(0x1000, False, int(pid))
         if not handle:
-            # ERROR_INVALID_PARAMETER is the normal response for a dead PID.
-            return (False, "") if ctypes.get_last_error() == 87 else (None, "")
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: no such process
+                return False, ""
+            if error == 5:  # Access denied also occurs for retained exited PIDs.
+                try:
+                    import psutil
+                    # Enumeration needs no owner handle. Absence proves exit;
+                    # presence or an unavailable probe must remain fail-closed.
+                    if pid not in psutil.pids():
+                        return False, ""
+                except Exception:
+                    pass
+            return None, ""
         try:
             code = wintypes.DWORD()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -327,7 +338,8 @@ def _lock_holder_alive(pid: int, epoch=None) -> bool:
     return _holder_alive(pid, written_at=claimed + 1 if claimed > 0 else None)
 
 
-def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str | None:
+def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
+                           reclaim_tree: bool = False) -> str | None:
     """Try to take the named lock. Returns the lock path on success (released
     automatically at interpreter exit), or None when a fresh lock is already
     held by another live run."""
@@ -356,6 +368,9 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str
                         _parts = fh.read().split("|", 1)
                         lock_pid = int(_parts[0])
                 except (OSError, ValueError):
+                    if reclaim_tree:
+                        _audit(name, "RECLAIM-ABORT owner-record-unreadable")
+                        return None
                     lock_pid = 0
                 else:
                     # Round-4 review: dinh dang cu "<pid>" khong co epoch KHONG
@@ -416,10 +431,14 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str
                         # khong kill, khong unlink.
                         _audit(name, "SKIP replaced-before-kill pid={}".format(lock_pid))
                         return None
+                    if reclaim_tree and (lock_epoch is None or _birth_matches(
+                            lock_pid, written_at=lock_epoch + 1) is not True):
+                        _audit(name, "RECLAIM-ABORT owner-birth-unverified")
+                        return None
                     _audit(name, f"RECLAIM hung-lock begin pid={lock_pid} age={int(age)}s reclaim_reason=ttl_expired")
                     try:
                         result = subprocess.run(
-                            [_TASKKILL_EXE, "/PID", str(lock_pid), "/F"],
+                            [_TASKKILL_EXE, "/PID", str(lock_pid), "/F"] + (["/T"] if reclaim_tree else []),
                             capture_output=True, timeout=10,
                         )
                         kill_rc = result.returncode
@@ -497,8 +516,8 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S) -> str
     except OSError as exc:
         # lock bookkeeping must never block the actual work — fail open here;
         # the DB busy_timeout still guards correctness.
-        _audit(name, f"FAIL-OPEN {type(exc).__name__}: {exc}")
-        return path
+        _audit(name, f"{'FAIL-CLOSED' if reclaim_tree else 'FAIL-OPEN'} {type(exc).__name__}: {exc}")
+        return None if reclaim_tree else path
 
     def _release() -> None:
         try:

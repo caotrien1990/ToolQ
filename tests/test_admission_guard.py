@@ -44,7 +44,10 @@ def test_normalize_kind_maps_endpoints_and_phases():
 
 
 def test_two_slots_grant_immediately():
-    pool = AdmissionPool(max_active=2, queue_depth=4, budget_sec=30.0)
+    # WHY: immediate means no queue sleep, not zero OS scheduling overhead.
+    clock = FakeClock()
+    pool = AdmissionPool(max_active=2, queue_depth=4, budget_sec=30.0,
+                         clock=clock, sleep_fn=clock.sleep)
     a = pool.acquire("ask")
     b = pool.acquire("ask")
     assert a.queue_wait_s == 0.0

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.test_audit_request_gate import audit as audit, request
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -107,41 +108,6 @@ class TestModeManagerPidReuse:
             assert len(call.args) >= 2, "_owner_alive called without the runlock record"
 
 
-class TestGemmaRename:
-    """WHY: the gemma model was dropped; the name was misleading."""
-
-    def test_renamed_module_exists(self):
-        assert (ROOT / "bin" / "clm_cluster_candidate.py").exists()
-
-    def test_renamed_test_module_exists(self):
-        assert (ROOT / "bin" / "clm_cluster_candidate_test.py").exists()
-
-    def test_no_stale_old_module_reference(self):
-        import subprocess
-        # The needle is assembled at runtime so this test file does not itself
-        # carry the old name and self-trip the sweep.
-        needle = "clm_" + "gemma" + "_cluster_candidate"
-        stale = subprocess.run(
-            ["git", "grep", "-n", "-I", "--untracked", "-e", needle],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        hits = [ln for ln in stale.stdout.splitlines() if ln.strip()]
-        assert hits == [], f"stale reference: {hits}"
-        # Positive control: the same invocation must find the NEW name, so a
-        # 0-hit above is a real absence and not a broken grep.
-        control = subprocess.run(
-            ["git", "grep", "-n", "-I", "--untracked", "-e", "clm_cluster_candidate"],
-            cwd=ROOT, capture_output=True, text=True,
-        )
-        assert control.stdout.strip(), "positive control found nothing: grep is broken"
-
-    def test_module_is_importable(self):
-        import subprocess, sys
-        result = subprocess.run(
-            [sys.executable, "-c", "import clm_cluster_candidate"],
-            cwd=ROOT / "bin", capture_output=True, text=True, timeout=10,
-        )
-        assert result.returncode == 0, result.stderr
 
 
 class TestRetrievalPostBudget:
@@ -220,37 +186,30 @@ class TestPrefWriteErrorTail:
 
 
 class TestRequestIntentAuditGate:
-    """WHY: a mutation must not run when its intent could not be persisted."""
+    """WHY: Sprint 2 bounds audit latency while rejecting confirmed persistence failures."""
 
-    def test_post_dispatch_is_gated_on_durable_log_event(self):
-        path = ROOT / "bin" / "clm_librarian_api.py"
-        text = path.read_text(encoding="utf-8-sig")
-        assert "AUDIT_UNAVAILABLE" in text, "the audit gate response is gone"
-        tree = ast.parse(text)
-        gates = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.If):
-                continue
-            src = ast.get_source_segment(text, node) or ""
-            if "request_intent" in src and "durable=True" in src:
-                gates.append("AUDIT_UNAVAILABLE" in src)
-        assert gates, "no request_intent durable gate found"
-        assert any(gates), "the request_intent gate no longer refuses with AUDIT_UNAVAILABLE"
+    def test_post_dispatch_is_gated_on_durable_log_event(self, audit):
+        ns, _ = audit
+        observed = []
+        def log(event, *, durable=False):
+            observed.append((event["kind"], durable))
+            return "ok"
+        ns["_log_event_with_timeout"] = log
+        calls, replies = request(ns)
+        assert observed == [("request_intent", True)]
+        assert len(calls) == 1 and replies[0][0] == 200
 
-    def test_gate_refuses_on_any_non_true_return(self):
-        # WHY: log_event returns False (not None) when the durable write fails,
-        # so a gate written as `is None` would execute the mutation anyway.
-        path = ROOT / "bin" / "clm_librarian_api.py"
-        text = path.read_text(encoding="utf-8-sig")
-        tree = ast.parse(text)
-        sources = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.If):
-                continue
-            src = ast.get_source_segment(text, node) or ""
-            if "request_intent" in src and "durable=True" in src:
-                sources.append(src)
-        assert sources, "no request_intent durable gate found"
-        assert any("is not True" in src for src in sources), (
-            "the gate must refuse on any non-True return, not only on None"
-        )
+    @pytest.mark.parametrize("status", ["failed", "timeout", None, False, "unknown"])
+    def test_gate_refuses_only_explicit_failure(self, audit, status):
+        """WHY: Sprint 2 accepts unconfirmed persistence; only failed blocks dispatch."""
+        ns, _ = audit
+        ns["_log_event_with_timeout"] = lambda *a, **kw: status
+        calls, replies = request(ns)
+        assert len(replies) == 1
+        if status == "failed":
+            assert not calls
+            assert replies[0][0] == 503
+            assert replies[0][1]["error_name"] == "AUDIT_UNAVAILABLE"
+        else:
+            assert calls == [{}]
+            assert replies[0][0] == 200

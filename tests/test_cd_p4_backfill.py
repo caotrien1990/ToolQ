@@ -624,3 +624,24 @@ def test_err_type_and_tail_semantics():
     assert out.startswith("RuntimeError:")
     assert out.endswith("TAIL"), f"must keep the tail; got {out!r}"
     assert len(out) <= 200
+
+
+def test_maintenance_reanchor_keeps_live_backfill_entrypoint(tmp_path):
+    """WHY: retiring a CLI with a live caller silently disabled re-anchor."""
+    db = _build_db(tmp_path / "restored-reanchor.db")
+    dto = _write_dto(tmp_path)
+    cdm = _load_cdm()
+
+    first = cdm.reanchor_missing(str(db), str(dto))
+    assert "skipped" not in first, first
+    assert first["exit"] == 0 and first["complete"] is True, first
+    assert first["error"] is None and first["applied"] == 3, first
+    with sqlite3.connect(str(db)) as conn:
+        anchors = conn.execute(
+            "SELECT anchor_symbol FROM distilled_points ORDER BY id"
+        ).fetchall()
+    assert len(anchors) == 3 and all(anchor[0] for anchor in anchors)
+
+    second = cdm.reanchor_missing(str(db), str(dto))
+    assert second["exit"] == 0 and second["complete"] is True, second
+    assert second["applied"] == 0 and second["already_same"] == 3, second

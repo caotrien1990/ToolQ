@@ -14,6 +14,16 @@ if str(BIN) not in sys.path:
 
 import clm_lib.interactive_hold as _hold  # noqa: E402
 
+
+@pytest.fixture(autouse=True)
+def _isolate_ingest_roots(monkeypatch, tmp_path_factory):
+    # Authorize only the test sandbox; production never trusts arbitrary TEMP.
+    import tempfile
+    from clm_lib import ingest_paths
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path_factory.getbasetemp()))
+    monkeypatch.setattr(ingest_paths, "HOME", tmp_path_factory.getbasetemp())
+
+
 _HOLD_ENV = ("CLM_INTERACTIVE_HOLD_TTL_SEC", "CLM_INTERACTIVE_HOLD_POLL_SEC", "CLM_HOLD_YIELD_WAIT_SEC")
 
 

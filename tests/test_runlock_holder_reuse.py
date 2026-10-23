@@ -805,6 +805,9 @@ def test_resident_flag_birth_failure_is_unknown(r5_resident, monkeypatch):
 def r5_loop(monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
     monkeypatch.setattr(sys, "path", list(sys.path))
+    # kick_qsleep supplies this path in production. A focused run must not
+    # depend on another test having imported the artifact schema first.
+    monkeypatch.syspath_prepend(str(ROOT / "qsleep" / "schema"))
     return _r3_load(monkeypatch, "_r5_loop", "qsleep/controller/loop_orchestrator.py")
 
 

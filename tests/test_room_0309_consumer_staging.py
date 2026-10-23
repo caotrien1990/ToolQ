@@ -45,6 +45,7 @@ def _bind(mod, tmp_path, qdir, db):
     mod._bind_api_globals = lambda: None
     mod._default_queue_dir = lambda: str(qdir)
     mod.connect = lambda: sqlite3.connect(db)
+    mod.connect_readonly = lambda: sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     mod._ensure_review_table = lambda _conn: None
     mod.datetime = datetime
     mod.timezone = timezone

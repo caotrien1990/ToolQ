@@ -1273,12 +1273,27 @@ def select_live_semantic_rows(
     return rows
 
 
-def _live_semantic_cursor(conn: sqlite3.Connection, model_version: str) -> sqlite3.Cursor:
-    """One live-chain/F4 predicate for both full materialization and streamed scoring."""
+def _live_semantic_cursor(conn: sqlite3.Connection, model_version: str, *,
+                          after_id: int | None = None, limit: int | None = None) -> sqlite3.Cursor:
+    """One live-chain/F4 predicate; optional keyset pages bound snapshot reads."""
     servable_filter = servable_point_sql(
         str(row[1]) for row in _exec_busy(conn, "PRAGMA table_info(distilled_points)"))
+    page = ""
+    extra = ""
+    params: tuple = (model_version,)
+    if limit is not None:
+        if not 1 <= limit <= 512:
+            raise ValueError("invalid semantic page")
+        extra = ", vcs.id AS snapshot_id"
+        if after_id is not None:
+            page = " AND vcs.id > ?"
+            params += (after_id,)
+        page += " ORDER BY vcs.id LIMIT ?"
+        params += (limit,)
+    elif after_id is not None:
+        raise ValueError("semantic page cursor requires a limit")
     return _exec_busy(conn, f"""
-        SELECT vcs.chunk_id, vcs.point_id, vcs.embedding
+        SELECT vcs.chunk_id, vcs.point_id, vcs.embedding{extra}
         FROM vector_chunks_semantic vcs
         JOIN rag_chunks rc ON rc.id = vcs.chunk_id
         JOIN distilled_points dp ON dp.id = vcs.point_id
@@ -1287,8 +1302,8 @@ def _live_semantic_cursor(conn: sqlite3.Connection, model_version: str) -> sqlit
           AND vcs.deleted_at IS NULL
           AND rc.deleted_at IS NULL
           AND dp.deleted_at IS NULL
-          AND rt.deleted_at IS NULL{servable_filter}
-        """, (model_version,))
+          AND rt.deleted_at IS NULL{servable_filter}{page}
+        """, params)
 
 
 def _semantic_timed_call(diagnostics, stage, fn, *args, **kwargs):
@@ -1390,6 +1405,14 @@ def semantic_search(
         raise ValueError("top_k must be a nonnegative integer")
     if top_k == 0:
         return []
+    # API-owned snapshot survives per-request worker reaping and TTL=0.
+    # Epoch proof rejects stale/F4-invalidated mappings before any score is used.
+    from clm_lib.semantic_snapshot import score_offer
+    snapshot_hits = score_offer(
+        conn, model_version, query, top_k, lambda text: embed_text(text, model_url),
+        _as_unit_vec, _semantic_timed_call, diagnostics)
+    if snapshot_hits is not None:
+        return snapshot_hits
     try:
         options = {"cold_deadline": cold_deadline} if cold_deadline is not None else {}
         rows = _semantic_timed_call(diagnostics, "selection_ms", select_live_semantic_rows,

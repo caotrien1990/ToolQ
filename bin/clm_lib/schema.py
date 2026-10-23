@@ -11,7 +11,7 @@ from typing import Iterable
 # nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
 # ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
 # mot nua he thong.
-SCHEMA_VERSION = 2026101701
+SCHEMA_VERSION = 2026101901
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -169,6 +169,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             if column not in existing:
                 conn.execute(f"ALTER TABLE {quote_ident(table)} ADD COLUMN {quote_ident(column)} {definition}")
     conn.executescript(INDEX_SQL)
+    from clm_lib.semantic_epoch import ensure_epoch
+    ensure_epoch(conn)
     try:
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(chunk_text, subject, subtopic, tags, tokenize='unicode61 remove_diacritics 2')")
     except sqlite3.OperationalError as exc:

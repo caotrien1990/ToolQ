@@ -63,7 +63,9 @@ def create_db(path: Path) -> sqlite3.Connection:
         );
         CREATE TABLE rag_chunks (
             id INTEGER PRIMARY KEY, raw_turn_id INTEGER, deleted_at TEXT,
-            deleted_by TEXT, deleted_reason TEXT
+            deleted_by TEXT, deleted_reason TEXT,
+            chunk_text TEXT, subject TEXT, subtopic TEXT,
+            tags_json TEXT, aliases_json TEXT
         );
         CREATE TABLE vector_chunks (
             id INTEGER PRIMARY KEY, raw_turn_id INTEGER, deleted_at TEXT,
@@ -81,7 +83,9 @@ def create_db(path: Path) -> sqlite3.Connection:
             raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT,
             ingested_at TEXT NOT NULL, PRIMARY KEY(raw_turn_id, zone)
         );
-        CREATE TABLE rag_chunks_fts (content TEXT);
+        CREATE VIRTUAL TABLE rag_chunks_fts USING fts5(
+            chunk_text, subject, subtopic, tags
+        );
         CREATE TABLE watched_folders (
             path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL,
             subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1,
@@ -122,6 +126,13 @@ def watcher_db(tmp_path: Path):
         conn.close()
 
 
+@pytest.fixture(autouse=True)
+def _settled_files_for_guard(monkeypatch: pytest.MonkeyPatch):
+    # WHY: these tests write files and watch them in the same tick; the
+    # fresh-mtime read guard would defer every file to the next cycle and
+    # every assertion below would pass/fail vacuously. Guard behavior itself
+    # is covered in test_watcher_read_guards.py.
+    monkeypatch.setenv("CLM_WATCHER_FRESH_MTIME_SEC", "0")
 def test_inventory_over_500_detects_true_removal(tmp_path: Path, watcher_db):
     watcher, conn, db_path = watcher_db
     root = tmp_path / "watched"
@@ -250,7 +261,7 @@ def test_changed_file_soft_deletes_downstream_indexes(tmp_path: Path, watcher_db
     conn.execute("INSERT INTO vector_chunks(id, raw_turn_id) VALUES(300, ?)", (old_id,))
     conn.execute("INSERT INTO vector_chunks_v2(id, raw_turn_id) VALUES(400, ?)", (old_id,))
     conn.execute("INSERT INTO vector_chunks_semantic(id, chunk_id) VALUES(500, 200)")
-    conn.execute("INSERT INTO rag_chunks_fts(rowid, content) VALUES(200, 'old')")
+    conn.execute("INSERT INTO rag_chunks_fts(rowid, chunk_text) VALUES(200, 'old')")
     conn.commit()
 
     path.write_text("new content", encoding="utf-8")

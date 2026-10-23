@@ -224,7 +224,8 @@ def main():
         _max_sec = 10 ** 9
     _stop_reason = "completed"
     try:
-        conn = sqlite3.connect(args.db, timeout=60)
+        from clm_lib.writer_admission import connect_writer
+        conn = connect_writer(args.db, timeout=60, writer="bm25")
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT id, subject, point, evidence_snippet FROM distilled_points "

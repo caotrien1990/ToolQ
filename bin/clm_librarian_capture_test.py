@@ -178,7 +178,9 @@ class CaptureOversizeWindowTest(unittest.TestCase):
                 conn.close()
 
             self.assertEqual(first["turns_inserted"], 1)
-            self.assertEqual(second["skipped_existing"], 1)
+            # An unchanged durable checkpoint now skips I/O before hash dedup.
+            self.assertEqual(second["files_scanned"], 0)
+            self.assertEqual(second["turns_inserted"], 0)
             self.assertEqual(count, 1)
 
     def test_scan_writer_dry_run_path_finds_turns_without_db_writes(self) -> None:

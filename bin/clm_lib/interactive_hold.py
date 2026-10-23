@@ -279,6 +279,14 @@ def recently_released(path=GATE_PATH, grace_s=180., now=None):
         return False
 
 
+def background_grace_seconds():
+    """One bounded grace policy for QNight and QSleep model checkpoints."""
+    try:
+        value = float(os.environ.get("CLM_QNIGHT_INTERACTIVE_GRACE_S", "60"))
+        return value if 0 <= value <= 600 else 60.0
+    except ValueError:
+        return 60.0
+
 def hold(reason="query", path=GATE_PATH):
     hid = uuid.uuid4().hex
     with _locked(path):
@@ -322,15 +330,24 @@ def release(holder_id, path=GATE_PATH, deadline=None):
         _write(data, path)
 
 
-def wait_clear(path=GATE_PATH, max_wait=0., sleep_fn=time.sleep):
+def wait_clear(path=GATE_PATH, max_wait=0., sleep_fn=time.sleep, *, grace_s=0.):
+    """Wait for active leases and, when requested by a writer, their grace."""
     waited = 0.
-    while active(path):
+    while active(path) or recently_released(path, grace_s=grace_s):
         if max_wait > 0 and waited >= max_wait:
             break
         step = _poll()
         sleep_fn(step)
         waited += step
     return waited
+
+def after_reader_release(callback):
+    """Dispatch nonblocking follow-up work after the calling reader's outer hold."""
+    stack = getattr(_LOCAL, "hold_stack", None)
+    if stack:
+        stack[-1]._release_callbacks.append(callback)
+    else:
+        callback()
 
 
 class InteractiveHold:
@@ -345,8 +362,15 @@ class InteractiveHold:
         self._stop = threading.Event()
         self._thread = None
         self.outcome: dict[str, Any] = {}
+        self._hold_stack = None
+        self._release_callbacks = []
 
     def __enter__(self):
+        stack = getattr(_LOCAL, "hold_stack", None)
+        if stack is None:
+            stack = _LOCAL.hold_stack = []
+        self._hold_stack = stack
+        stack.append(self)
         try:
             self.holder_id = hold(self.reason, self.path)
         except Exception as exc:
@@ -447,6 +471,23 @@ class InteractiveHold:
             return {"status": "degraded", "safe": False, "reason": "interactive_hold_check_failed"}
 
     def __exit__(self, *args):
+        try:
+            self._close()
+        finally:
+            stack = self._hold_stack
+            if stack is not None and self in stack:
+                stack.remove(self)
+            callbacks, self._release_callbacks = self._release_callbacks, []
+            if stack:
+                stack[-1]._release_callbacks.extend(callbacks)
+            else:
+                for callback in callbacks:
+                    try:
+                        callback()
+                    except Exception:
+                        logging.getLogger(__name__).warning("reader_release_callback_failed")
+
+    def _close(self):
         try:
             if self._reservation_key is not None:
                 _release_reader_reservation(self._reservation_key)

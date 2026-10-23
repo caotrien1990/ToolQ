@@ -134,11 +134,12 @@ def _insert_ingest_chunk(
             "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
             "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
             "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-            "VALUES(?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ?)",
+            "SELECT ?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ? "
+            "WHERE NOT EXISTS (SELECT 1 FROM raw_turns WHERE content_hash=?)",
             (
                 writer, session_id, project, source_path, int(line_start), int(line_end),
                 int(turn_index), created_at, text, prompt_hash, content_hash,
-                redacted, created_at, zone, source_type,
+                redacted, created_at, zone, source_type, content_hash,
             ),
         )
         if cur.rowcount:
@@ -806,10 +807,13 @@ def handle_capture(body: dict[str, Any]) -> dict[str, Any]:
                 "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
                 "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
                 "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-                "VALUES(?,?,?, 'A:capture',0,0, ?,?,?, ?,?, ?,?,?,?,?, ?,'captured',?,'Z2','capture')",
+                # A filtered SELECT emits no candidate row for an existing hash,
+                # so BEFORE INSERT cannot invalidate a snapshot on an IGNORE.
+                "SELECT ?,?,?, 'A:capture',0,0, ?,?,?, ?,?, ?,?,?,?,?, ?,'captured',?,'Z2','capture' "
+                "WHERE NOT EXISTS (SELECT 1 FROM raw_turns WHERE content_hash=?)",
                 (writer, session_id, project, sid_u, sid_a, turn_index,
                  user_timestamp, assistant_timestamp,
-                 up, ar, ph, rh, ch, redacted_flag, _dt.now(_tz.utc).isoformat()))
+                 up, ar, ph, rh, ch, redacted_flag, _dt.now(_tz.utc).isoformat(), ch))
             if cur.rowcount:
                 raw_id = int(cur.lastrowid)
                 inserted.append(raw_id)
@@ -869,6 +873,24 @@ def _handle_ingest_path_legacy(body: dict[str, Any], *, _validated_file: dict[st
     source_type = clean_space(body.get("source_type") or "")
     if source_type not in {"manual_text", "file", "folder"}:
         return _structured_ingest_error("source_type must be manual_text, file, or folder", "InvalidSourceType")
+    if source_type in {"file", "folder"}:
+        from clm_lib.ingest_paths import (
+            IngestPathError, open_contained, open_directory_contained, revalidate_snapshot,
+        )
+        raw_path = clean_space(body.get("path") or "")
+        if not raw_path:
+            return _structured_ingest_error("path required", "MissingPath")
+        try:
+            if _validated_file is not None and source_type == "file":
+                revalidate_snapshot(str(_validated_file["source_path"]))
+            else:
+                opener = open_directory_contained if source_type == "folder" else open_contained
+                with opener(raw_path):
+                    pass
+        except FileNotFoundError:
+            return _structured_ingest_error("path not found", "PathNotFound", path=raw_path)
+        except (OSError, IngestPathError) as exc:
+            return _structured_ingest_error(str(exc), "INGEST_PATH_REJECTED")
     job_id = uuid.uuid4().hex[:12]
     started_at = utc_now()
 
@@ -999,7 +1021,7 @@ def _handle_ingest_path_legacy(body: dict[str, Any], *, _validated_file: dict[st
         raw_path = clean_space(body.get("path") or "")
         if not raw_path:
             return _structured_ingest_error("path required for folder", "MissingPath")
-        folder_path = Path(raw_path).expanduser().resolve()
+        folder_path = Path(raw_path).expanduser().absolute()
         if not folder_path.is_dir():
             return _structured_ingest_error("folder path is not a directory", "NotADirectory", path=str(folder_path))
         db_path = db_target
@@ -1114,7 +1136,7 @@ def _handle_ingest_path_legacy(body: dict[str, Any], *, _validated_file: dict[st
     raw_path = clean_space(body.get("path") or "")
     if not raw_path:
         return _structured_ingest_error("path required", "MissingPath")
-    file_path = Path(raw_path).expanduser().resolve()
+    file_path = Path(raw_path).expanduser().absolute()
     file_check = _validated_file if _validated_file is not None else validate_ingest_file(file_path, max_bytes, max_file_mb=max_file_mb)
     if not file_check.get("ok"):
         return file_check
@@ -1383,10 +1405,9 @@ def _resolve_apply_anchor(conn: Any, refs: Any) -> tuple[int | None, str | None]
         last_err = err or last_err
     return None, last_err
 def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
-    """Import published candidate-queue.1 records, atomically per source file."""
+    """Import only new/changed publications; receipts and candidates commit together."""
     _bind_api_globals()
-    import glob
-    from datetime import datetime, timezone
+    from clm_lib.review_ingest import ingest_queue
 
     requested = body.get("queue_dir")
     try:
@@ -1400,120 +1421,16 @@ def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("queue_dir does not exist")
     except (OSError, ValueError, TypeError) as exc:
         return {"ok": False, "error_name": "INVALID_QUEUE_DIR", "error": str(exc)}
-    ingested = skipped_dup = skipped_invalid = files = error_count = 0
-    errors, invalid_samples = [], []
-    max_line_bytes, max_file_bytes = 4 * 1024 * 1024, 32 * 1024 * 1024
-
-    def record_error(path, exc):
-        nonlocal error_count
-        error_count += 1
-        if len(errors) < 20:
-            errors.append({"file": path, "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 200)})
-
-    def reject_constant(value):
-        raise ValueError("nonfinite JSON number")
-
-    conn = connect()
-    try:
-        _ensure_review_table(conn)
-        for fp in glob.iglob(os.path.join(qdir, "*.jsonl")):
-            files += 1
-            pending = []
-            try:
-                real_file = os.path.normcase(os.path.realpath(fp))
-                if os.path.commonpath([root, real_file]) != root:
-                    raise ValueError("queue file escapes HOME")
-                # Read and validate outside the writer transaction. A late I/O
-                # error or over-budget file cannot leave a half-imported file.
-                with open(fp, "rb") as fh:
-                    if os.fstat(fh.fileno()).st_size > max_file_bytes:
-                        raise ValueError("queue file exceeds 32 MiB; split into smaller files")
-                    total_bytes = line_number = 0
-                    while True:
-                        line = fh.readline(max_line_bytes + 1)
-                        if not line:
-                            break
-                        total_bytes += len(line)
-                        line_number += 1
-                        if len(line) > max_line_bytes or total_bytes > max_file_bytes:
-                            raise ValueError("queue read budget exceeded")
-                        if not line.strip():
-                            continue
-                        try:
-                            text = line.decode("utf-8-sig" if line_number == 1 else "utf-8")
-                            it = json.loads(text, parse_constant=reject_constant)
-                            if not isinstance(it, dict) or it.get("queue_version") != "candidate-queue.1":
-                                raise ValueError("expected candidate-queue.1 object")
-                            qid, cluster, kind = it.get("queue_id"), it.get("cluster_id", ""), it.get("candidate_type")
-                            if not isinstance(qid, str) or not qid.strip() or len(qid) > 512:
-                                raise ValueError("queue_id must be a nonempty string of at most 512 characters")
-                            if not isinstance(cluster, str) or not isinstance(kind, str) or not kind.strip():
-                                raise ValueError("cluster_id and candidate_type must be strings")
-                            payload, refs = it.get("payload"), it.get("source_refs")
-                            if not isinstance(payload, dict) or not isinstance(refs, list):
-                                raise ValueError("payload must be an object and source_refs a list")
-                            # allow_nan=False also rejects exponent overflow (1e999)
-                            # nested inside either object, without replacing UTF-8.
-                            pending.append((qid, cluster, kind,
-                                json.dumps(payload, ensure_ascii=False, allow_nan=False),
-                                json.dumps(refs, ensure_ascii=False, allow_nan=False)))
-                        except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
-                            skipped_invalid += 1
-                            if len(invalid_samples) < 20:
-                                invalid_samples.append({"file": fp, "line": line_number, "error": str(exc)[:160]})
-            except (OSError, ValueError) as exc:
-                record_error(fp, exc)
-                continue
-            if not pending:
-                continue
-            inserted = duplicates = 0
-            try:
-                _begin_immediate_with_retry(conn)
-                stamp = datetime.now(timezone.utc).isoformat()
-                for qid, cluster, kind, payload, refs in pending:
-                    prior = conn.execute(
-                        "SELECT cluster_id,candidate_type,payload_json,source_refs_json FROM review_queue WHERE queue_id=?",
-                        (qid,)).fetchone()
-                    if prior is not None:
-                        def canonical(value):
-                            return json.dumps(json.loads(value), sort_keys=True, ensure_ascii=False, allow_nan=False)
-                        if (prior[0] or "") != cluster or prior[1] != kind or canonical(prior[2]) != canonical(payload) or canonical(prior[3]) != canonical(refs):
-                            raise ValueError("QUEUE_ID_CONFLICT: existing candidate has different content")
-                        duplicates += 1
-                        continue
-                    conn.execute(
-                        "INSERT INTO review_queue(queue_id,cluster_id,candidate_type,payload_json,source_refs_json,status,ingested_at)"
-                        " VALUES(?,?,?,?,?,'pending',?)", (qid, cluster, kind, payload, refs, stamp))
-                    inserted += 1
-                conn.commit()
-                ingested += inserted
-                skipped_dup += duplicates
-            except (sqlite3.Error, ValueError, TypeError, RecursionError) as exc:
-                conn.rollback()
-                record_error(fp, exc)
-                # DB errors are operational failures, never swallowed as invalid
-                # input. Already committed files are counted; retry deduplicates.
-                break
-    except (sqlite3.Error, OSError) as exc:
-        conn.rollback()
-        record_error(qdir, exc)
-    finally:
-        conn.close()
-    return {"ok": error_count == 0, "result": "review_ingest", "queue_dir": qdir, "files": files,
-            "ingested": ingested, "skipped_dup": skipped_dup, "skipped_invalid": skipped_invalid,
-            "invalid_samples": invalid_samples, "error_count": error_count, "errors": errors}
+    return ingest_queue(qdir, root, connect, connect_readonly,
+                        _ensure_review_table, _begin_immediate_with_retry)
 
 def _begin_immediate_with_retry(conn: Any, attempts: int = 3) -> None:
-    """Acquire SQLite's single-writer slot before mutation, with bounded backoff."""
-    for attempt in range(attempts):
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            return
-        except sqlite3.OperationalError as exc:
-            conn.rollback()
-            if "locked" not in str(exc).casefold() or attempt + 1 >= attempts:
-                raise
-            time.sleep(0.05 * (attempt + 1))
+    """One bounded acquisition; connection admission owns the wait budget.
+
+    Keep the legacy call signature, but never multiply SQLite's busy timeout.
+    A busy result stays retryable in a later pass; no candidate has been claimed.
+    """
+    conn.execute("BEGIN IMMEDIATE")
 
 
 def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
@@ -2280,18 +2197,14 @@ def handle_qjobs_run(body):
 
 def handle_qjobs_run_qnight(body):
     _bind_api_globals()
-    import subprocess as _sp, sys as _sys
     try:
         ensure_bin_path()
-        resumed = _clear_qnight_pause()  # user chu dong chay QNight = resume
-        binp = _CODE_ROOT / "qsleep" / "bin"
-        cmd = [_sys.executable, str(binp / "clm_qnight_runner.py")]
-        if isinstance(body, dict) and body.get("skip_qsleep"):
-            cmd.append("--skip-qsleep")
+        resumed = _clear_qnight_pause()
         _be, _env, _need_llama = _qnight_spawn_env()
-        _sp.Popen(cmd, cwd=str(binp), env=_env, stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                  creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
-        return {"ok": True, "result": "qnight", "started": True, "qnight_pause_cleared": resumed}
+        from clm_lib.qnight_control import launch_runner
+        launched = launch_runner(HOME, _CODE_ROOT, _env,
+                                 skip_qsleep=bool(isinstance(body, dict) and body.get("skip_qsleep")))
+        return {**launched, "result": "qnight", "qnight_pause_cleared": resumed}
     except Exception as exc:
         from clm_lib.backend_guard import CloudNotAllowedForPipeline, ERROR_NAME
         if isinstance(exc, CloudNotAllowedForPipeline):
@@ -2351,6 +2264,9 @@ def handle_qjobs_resume(body):
             only = str(body.get("only_source")).strip()
         p = HOME / "qsleep" / "ledger" / "qnight_pause.json"
         existed = p.exists()
+        if only and not existed:
+            return {"ok": True, "result": "qwake_signal", "resumed": False,
+                    "wake_queued": False}
         if existed and only:
             try:
                 cur = json.loads(p.read_text(encoding="utf-8")).get("source", "")
@@ -2361,7 +2277,12 @@ def handle_qjobs_resume(body):
                         "kept_source": cur, "note": "pause thuoc nguon khac â€” khong xoa"}
         if existed:
             p.unlink()
-        return {"ok": True, "result": "qwake_signal", "resumed": existed}
+        from clm_lib.qnight_control import request_resume, ensure_resident
+        token = request_resume(HOME)
+        _be, _env, _need_llama = _qnight_spawn_env()
+        launched = ensure_resident(HOME, _CODE_ROOT, _env)
+        return {**launched, "result": "qwake_signal", "resumed": existed,
+                "wake_queued": True, "resume_token": token}
     except Exception as exc:
         return {"ok": False, "result": "error", "error": err_type_and_tail(exc, 160)}
 
@@ -2808,8 +2729,12 @@ def handle_zone_watch(body: dict[str, Any]) -> dict[str, Any]:
     if not name or not path:
         return {"ok": False, "error": "name and path required"}
     path = os.path.abspath(path)
-    if not os.path.isdir(path):
-        return {"ok": False, "error": f"path not a directory: {path}"}
+    from clm_lib.ingest_paths import IngestPathError, open_directory_contained
+    try:
+        with open_directory_contained(path):
+            pass
+    except (OSError, IngestPathError) as exc:
+        return {"ok": False, "error": str(exc), "error_name": "INGEST_PATH_REJECTED"}
     recursive = 1 if body.get("recursive", True) else 0
     ttl = body.get("auto_delete_after_hours")
     if ttl is not None:
@@ -2998,7 +2923,29 @@ def handle_qagent_models(body):
     return _qagent_forward("GET", "/api/v2/provider/models")
 
 
-def handle_qagent_save(body):
+def _qagent_control_refusal(control_token: str = "") -> dict[str, Any] | None:
+    """Disabled unless the operator enables control and provisions a header token.
+
+    A JSON body, Host header, or caller-supplied localhost claim is never authority.
+    Internal callers without this capability also fail closed.
+    """
+    import hmac
+    expected = os.environ.get("CLM_QAGENT_CONTROL_TOKEN", "")
+    enabled = os.environ.get("CLM_QAGENT_CONTROL_ENABLED", "").strip() == "1"
+    if not enabled or len(expected) < 32:
+        return {"ok": False, "result": "error", "error_name": "QAGENT_CONTROL_DISABLED",
+                "error": "Qagent controls are disabled; operator configuration is required."}
+    if (not isinstance(control_token, str) or len(control_token) > 4096
+            or not hmac.compare_digest(control_token.encode("utf-8"), expected.encode("utf-8"))):
+        return {"ok": False, "result": "error", "error_name": "QAGENT_CONTROL_UNAUTHORIZED",
+                "error": "A valid X-ToolQ-Control-Token header is required."}
+    return None
+
+
+def handle_qagent_save(body, *, control_token=""):
+    refusal = _qagent_control_refusal(control_token)
+    if refusal is not None:
+        return refusal
     payload = {"base_url": (body.get("base_url") or "").strip(),
                "model": (body.get("model") or "").strip()}
     key = (body.get("key") or "").strip()
@@ -3010,7 +2957,10 @@ def handle_qagent_save(body):
     return _qagent_forward("PUT", "/api/v2/provider/config", payload, timeout=240)
 
 
-def handle_qagent_probe(body):
+def handle_qagent_probe(body, *, control_token=""):
+    refusal = _qagent_control_refusal(control_token)
+    if refusal is not None:
+        return refusal
     payload = {}
     if isinstance(body, dict):
         target = str(body.get('target') or '').strip().lower()
@@ -3023,7 +2973,10 @@ def handle_qagent_probe(body):
     return _qagent_forward('POST', '/api/v2/provider/probe', payload, timeout=240)
 
 
-def handle_qagent_mode(body):
+def handle_qagent_mode(body, *, control_token=""):
+    refusal = _qagent_control_refusal(control_token)
+    if refusal is not None:
+        return refusal
     _bind_api_globals()
     mode = str(body.get("mode") or "").strip().lower()
     if mode == "cloud":
@@ -3159,7 +3112,7 @@ def _qnight_spawn_env() -> tuple:
     return backend, env, backend == "local"
 
 
-def handle_qnight_backend(body):
+def handle_qnight_backend(body, *, control_token=""):
     """Get/set independent backend config. target=qnight (P1-P5) or qsleep."""
     _bind_api_globals()
     import json as _j
@@ -3191,7 +3144,7 @@ def handle_qnight_backend(body):
             api_key = str(body.get("api_key") or "").strip()
             if api_key:
                 save_body["key"] = api_key
-            saved = handle_qagent_save(save_body)
+            saved = handle_qagent_save(save_body, control_token=control_token)
             if not saved.get("ok"):
                 return saved
         led.mkdir(parents=True, exist_ok=True)

@@ -67,7 +67,12 @@ def test_network_failure_is_not_poison_quarantine(db, ledger, monkeypatch):
     monkeypatch.setattr(d, "llm_same", down)
     for _ in range(4):
         _, stats = _run(_Job(ledger), {"c": [1, 2]}, db)
-        assert stats.get("cluster_failed") and not stats.get("parked")
+        # A shared dependency outage is pending work, not a poisoned cluster.
+        assert stats.get("deferred") and stats.get("incomplete")
+        assert stats.get("error_name") == "MODEL_UNAVAILABLE"
+        assert not stats.get("parked") and not stats.get("cluster_failed")
+        assert not (ledger / d._PROGRESS_FILE).exists()
+        assert db.execute("SELECT count(*) FROM review_queue").fetchone()[0] == 0
 
 
 def test_quarantine_save_failure_must_not_advance_window(db, ledger, monkeypatch):

@@ -1,8 +1,8 @@
-"""P2 dedup retry regression tests for bounded 401/429/5xx retry.
+"""P2 dedup retry regression tests for bounded 429/5xx retry.
 
-Tests verify that llm_same() retries transient HTTP errors (401/429/5xx)
+Tests verify that llm_same() retries transient HTTP errors (429/5xx)
 up to 5 attempts, honors Retry-After headers (clamped 0-60s), and fails
-immediately on non-retryable 4xx (400/403).
+immediately on non-retryable 4xx (400/401/403).
 """
 from __future__ import annotations
 
@@ -60,9 +60,9 @@ def _make_no_response():
     return io.BytesIO(json.dumps(payload).encode("utf-8"))
 
 
-@pytest.mark.parametrize("status", [401, 429, 500, 503])
+@pytest.mark.parametrize("status", [429, 500, 503])
 def test_llm_same_retries_transient_http_then_succeeds(monkeypatch, status):
-    """Transient 401/429/5xx should retry and succeed when later attempt works."""
+    """Transient 429/5xx should retry and succeed when a later attempt works."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
@@ -90,9 +90,9 @@ def test_llm_same_retries_transient_http_then_succeeds(monkeypatch, status):
     assert len(calls) == 3
 
 
-@pytest.mark.parametrize("status", [400, 403])
+@pytest.mark.parametrize("status", [400, 401, 403])
 def test_llm_same_does_not_retry_client_errors(monkeypatch, status):
-    """4xx client errors (except 401/429) should fail immediately without retry."""
+    """4xx client/auth errors except 429 must fail immediately without retry."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
@@ -118,8 +118,8 @@ def test_llm_same_does_not_retry_client_errors(monkeypatch, status):
     assert len(calls) == 1
 
 
-def test_llm_same_persistent_401_eventually_raises(monkeypatch):
-    """Persistent 401 should retry up to 5 times then raise."""
+def test_llm_same_persistent_401_fails_without_retry(monkeypatch):
+    """Identical credentials cannot recover from 401; do not burn the call budget."""
     calls = []
 
     def mock_urlopen(*args, **kwargs):
@@ -143,7 +143,7 @@ def test_llm_same_persistent_401_eventually_raises(monkeypatch):
         )
 
     assert exc_info.value.code == 401
-    assert len(calls) == 5
+    assert len(calls) == 1
 
 
 def test_llm_same_respects_retry_after_header(monkeypatch):

@@ -16,7 +16,9 @@ def rr(monkeypatch):
     spec = importlib.util.spec_from_file_location("bugc_routes", ROOT / "bin/clm_lib/routes_read.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 2.0)
+    # WHY: this isolated core test has no API process; bind only the scope policy.
+    monkeypatch.setattr(module, "filter_hits_by_zone", lambda c, h, z, s: h, raising=False)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 12.0)
     monkeypatch.setattr(wall, "_WORKER_DEADLINE", None)
     for name in ("schema_hint_fast_path", "fts_query", "vector_query", "sparse_query"):
         monkeypatch.setattr(module, name, lambda *a: [], raising=False)
@@ -25,7 +27,7 @@ def rr(monkeypatch):
 @pytest.mark.parametrize("channel", ["schema", "fts", "hash_vector", "semantic", "sparse"])
 def test_each_channel_cuts_optional_python_postprocess(rr, monkeypatch, channel):
     calls, expired = [], [False]
-    monkeypatch.setattr(post, "budget_left", lambda start: 0.49 if expired[0] else 2.0)
+    monkeypatch.setattr(post, "budget_left", lambda start: 0.49 if expired[0] else 12.0)
     monkeypatch.setattr(rr, "_env_flag", lambda name, default=False: name == "CLM_SPARSE")
     def run(conn, left, stage, fn, *args, **kwargs):
         calls.append(stage)

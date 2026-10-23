@@ -16,6 +16,7 @@ def queue(env):
     mod.HOME = db.parent
     mod._default_queue_dir = lambda: str(qdir)
     mod._ensure_review_table = lambda c: None
+    mod.connect_readonly = lambda: sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     mod.datetime, mod.timezone = datetime, timezone
     return mod, db, qdir
 

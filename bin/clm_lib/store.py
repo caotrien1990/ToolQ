@@ -47,11 +47,11 @@ def _retrieve_busy_timeout_ms() -> int:
         return 1500
 
 
-def _apply_writer_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
-    """Apply writer pragmas; close-then-raise on any failure (N-03)."""
+def _apply_writer_pragmas(conn: sqlite3.Connection, *, busy_timeout_ms: int = 60000) -> sqlite3.Connection:
+    """Apply writer pragmas without extending the caller's admission budget."""
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         conn.execute(f"PRAGMA synchronous={_SYNC_MODE}")  # Fix-S: HDD fsync -> lock hold
         conn.execute(f"PRAGMA cache_size={_CACHE_SIZE}")
         # DB is long-lived WAL; this pragma is a no-op except for the first creator.
@@ -70,9 +70,10 @@ def _apply_writer_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
         raise
 
 
-def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), timeout=60.0)
-    return _apply_writer_pragmas(conn)
+def connect(*, timeout: float = 60.0) -> sqlite3.Connection:
+    from .writer_admission import connect_writer
+    conn = connect_writer(str(DB_PATH), timeout=timeout, writer="api")
+    return _apply_writer_pragmas(conn, busy_timeout_ms=int(timeout * 1000))
 
 
 def connect_readonly() -> sqlite3.Connection:
@@ -109,6 +110,7 @@ def connect_readonly() -> sqlite3.Connection:
 
 
 def _connect_db_path(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    from .writer_admission import connect_writer
+    conn = connect_writer(str(db_path), timeout=60.0, writer="api.ingest")
     return _apply_writer_pragmas(conn)
 

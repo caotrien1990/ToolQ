@@ -55,7 +55,8 @@ def resident(monkeypatch, tmp_path):
         qsleep_active=lambda: False, mm=None, distill_pending=lambda: 1,
         resume_pending=lambda: False, has_work=lambda: False,
         _recover_gen_circuit=lambda: None, run_qnight_low=lambda **kw: True,
-        p5_coverage_pending=lambda: False, embed_slot_busy=lambda: False)
+        p5_coverage_pending=lambda: False, embed_slot_busy=lambda: False,
+        _PREFER_P5=False)
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), "exec"), ns)
     return ns, control, calls, logs
 

@@ -84,9 +84,14 @@ def wait_interactive_checkpoint(job, conn, cluster):
         ledger = Path(database).resolve().parent / "qsleep" / "ledger"
     gate = Path(ledger) / "interactive_gate.json"
     heartbeat = getattr(job, "heartbeat", None)
-    waited = False
+    waited = grace_logged = False
+    grace = _interactive_hold().background_grace_seconds()
     try:
-        while interactive_gate_active(gate):
+        while True:
+            held = interactive_gate_active(gate)
+            recent = not held and _interactive_hold().recently_released(gate, grace_s=grace)
+            if not held and not recent:
+                break
             if conn.in_transaction or getattr(conn, "admission_owned", False):
                 raise RuntimeError("INTERACTIVE_WAIT_IN_TRANSACTION")
             waited = True
@@ -98,7 +103,16 @@ def wait_interactive_checkpoint(job, conn, cluster):
                 return "stopped_by_cap"
             if callable(heartbeat):
                 heartbeat(current_cluster=str(cluster), waiting_for_interactive=True)
-            wait_interactive_hold(max_wait=1.0, gate_path=gate)
+            if held:
+                wait_interactive_hold(max_wait=1.0, gate_path=gate)
+            else:
+                if not grace_logged:
+                    import logging
+                    logging.getLogger(__name__).debug("interactive_grace_wait cluster=%s grace_s=%s", cluster, grace)
+                    grace_logged = True
+                # wait_clear returns immediately once the lease is clear: sleep
+                # during grace or this loop would spin at 100% CPU.
+                time.sleep(1.0)
     finally:
         if waited and callable(heartbeat):
             heartbeat(current_cluster=str(cluster), waiting_for_interactive=False)
@@ -999,8 +1013,13 @@ class QNightJob:
                     elif _cf:
                         lease_outcome = "failed"
                         failed_clusters.append({"cluster": str(cid), "error": str(_cf)[:300]})
-                    elif track_processed:
-                        mark_processed(self.job, cid, stats, self.processed_path)
+                    else:
+                        if track_processed:
+                            mark_processed(self.job, cid, stats, self.processed_path)
+                        # Count accepted work before lease cleanup can raise.
+                        # A failure never enters this branch; no subtraction of
+                        # partially recorded attempts is needed on error paths.
+                        completed_count += 1
                 except BaseException:
                     lease_outcome = "failed"
                     raise
@@ -1014,7 +1033,7 @@ class QNightJob:
                 if cluster_paused:
                     break
                 i += 1
-                completed_count = already_done + i
+                # Attempt count and durable completion are independent.
                 self.set_progress({"running": True, "job": self.job,
                                    "done": completed_count, "total": total,
                                    "pct": round(100.0 * completed_count / total, 1) if total else 100.0,
@@ -1026,7 +1045,6 @@ class QNightJob:
                 conn.rollback()
             except Exception:
                 pass
-            completed_count = already_done + i
             error_text = err_type_and_tail(exc, 500)
             self.set_progress({"running": False, "job": self.job,
                                "done": completed_count, "total": total,
@@ -1046,7 +1064,6 @@ class QNightJob:
         # duoc gom vao failed_clusters. Phase phai BAO ok=False + error_name de
         # runner/UI thay, nhung van chay het cac cluster con lai truoc khi bao.
         incomplete = bool(paused or cap_hit or lease_busy or failed_clusters or deferred)
-        completed_count = already_done + i
         final_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         finished = not incomplete and completed_count >= total
         self.set_progress({"running": False, "job": self.job,

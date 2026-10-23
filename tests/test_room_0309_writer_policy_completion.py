@@ -32,7 +32,8 @@ def test_pragma_replaces_initial_timeout():
 def test_store_writer_policy(name,tmp_path):
     path=tmp_path/"store.db"
     env=extract("bin/clm_lib/store.py",["_apply_writer_pragmas",name],
-                {"DB_PATH":path,"_SYNC_MODE":"NORMAL","_CACHE_SIZE":-8192})
+                 {"DB_PATH":path,"_SYNC_MODE":"NORMAL","_CACHE_SIZE":-8192,
+                  "__name__":"clm_lib.store", "__package__":"clm_lib"})
     conn=env[name](path) if name=="_connect_db_path" else env[name]()
     try:
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0]==60000
@@ -66,7 +67,9 @@ def test_connection_defaults_are_60s(rel,tmp_path):
     tree=ast.parse((SOURCE/rel).read_text(encoding="utf-8-sig"))
     targets=[]
     for n in ast.walk(tree):
-        if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=="connect":
+        if isinstance(n,ast.Call) and (
+            isinstance(n.func,ast.Attribute) and n.func.attr=="connect"
+            or isinstance(n.func,ast.Name) and n.func.id=="connect_writer"):
             for kw in n.keywords:
                 if kw.arg=="timeout" and isinstance(kw.value,ast.Constant):
                     targets.append(kw.value.value)
@@ -84,17 +87,7 @@ def test_redistill_effective_policy(tmp_path):
     try:assert env["con"].execute("PRAGMA busy_timeout").fetchone()[0]==60000
     finally:env["con"].close()
 
-@pytest.mark.parametrize("readonly",[False,True])
-def test_zone_migration_read_and_write_policy(tmp_path,readonly):
-    path=tmp_path/"zone.db"
-    sqlite3.connect(path).close()
-    env=extract("bin/clm_zone_migration.py",["connect_database"])
-    conn=env["connect_database"](path,readonly)
-    try:
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0]==(30000 if readonly else 60000)
-        if readonly:
-            with pytest.raises(sqlite3.OperationalError):conn.execute("CREATE TABLE forbidden(v)")
-    finally:conn.close()
+# Standalone zone migration is retired; purge and runner policies remain active.
 
 def test_purge_planning_is_readonly_and_preserves_file(tmp_path):
     path=tmp_path/"purge#fixture.db"

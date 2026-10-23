@@ -373,7 +373,8 @@ def test_vector_self_test_and_search_are_readonly_and_writer_init_failures_close
     runlock.foreign_writer_running = lambda *_args: None
     monkeypatch.setitem(sys.modules, "clm_lib.disk_pressure", pressure)
     monkeypatch.setitem(sys.modules, "clm_lib.runlock", runlock)
-    monkeypatch.setattr(vector.sqlite3, "connect", lambda *_args, **_kwargs: broken)
+    from clm_lib import writer_admission
+    monkeypatch.setattr(writer_admission, "connect_writer", lambda *_args, **_kwargs: broken)
     monkeypatch.setattr(vector, "init_db", lambda _conn: (_ for _ in ()).throw(RuntimeError("init failed")))
     with pytest.raises(RuntimeError, match="init failed"):
         vector.main(["--db", str(database)])

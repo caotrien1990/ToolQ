@@ -1,8 +1,9 @@
 # pyright: reportArgumentType=false, reportIncompatibleMethodOverride=false
-"""Audit intent must reach disk before legacy HTTP POST executes a handler."""
+"""Bound audit latency; refuse POST only on a confirmed audit failure."""
 import ast
 import json
 import os
+import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -20,11 +21,13 @@ def audit(tmp_path):
     source = ROOT / "bin/clm_librarian_api.py"
     tree = ast.parse(source.read_text(encoding="utf-8-sig"))
     handler = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Handler")
-    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "log_event"]
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+             and n.name in {"log_event", "_log_event_with_timeout"}]
     nodes += [n for n in handler.body if isinstance(n, ast.FunctionDef) and n.name == "do_POST"]
     errors = []
-    ns = {"json": json, "os": os, "threading": threading, "uuid": uuid,
+    ns = {"json": json, "os": os, "threading": threading, "uuid": uuid, "sys": sys,
           "Any": object, "urlparse": urlparse, "LOG_PATH": tmp_path / "audit.jsonl",
+          "LOG_EVENT_TIMEOUT_MS": 1000,
           "_LOG_WRITE_LOCK": threading.RLock(), "LOG_POLLING_ROUTES": ["/health"],
           "utc_now": lambda: "fixed", "rotate_log_if_needed": lambda: None,
           "record_log_event_failure": errors.append, "MAX_BODY_BYTES": 100000,
@@ -216,3 +219,30 @@ def test_unserializable_diagnostic_is_reported_as_failure(audit):
     assert ns["log_event"]({"kind": "diagnostic", "value": object()}) is False
     assert len(errors) == 1
     assert not ns["LOG_PATH"].exists()
+
+
+@pytest.mark.parametrize("late_result", [True, False])
+def test_audit_timeout_warns_and_dispatches_once(audit, capsys, late_result):
+    """WHY: Sprint 2 bounds audit latency; late audit results cannot replay a mutation."""
+    import time
+    ns, _ = audit
+    release, finished = threading.Event(), threading.Event()
+    def slow_log(event, *, durable=False):
+        assert durable
+        release.wait(2)
+        finished.set()
+        return late_result
+    ns["log_event"] = slow_log
+    ns["LOG_EVENT_TIMEOUT_MS"] = 20
+    started = time.monotonic()
+    try:
+        calls, replies = request(ns)
+        assert time.monotonic() - started < 0.5
+        assert not finished.is_set()
+        assert calls == [{}]
+        assert len(replies) == 1 and replies[0][0] == 200
+        assert "proceeding fail-open" in capsys.readouterr().err
+    finally:
+        release.set()
+        assert finished.wait(2)
+    assert calls == [{}]  # neither late success nor late failure replays the handler

@@ -178,7 +178,7 @@ def test_a_different_ceiling_does_not_vouch_for_the_cluster(db, ledger, monkeypa
 
 def test_failed_cluster_is_not_recorded(db, ledger, monkeypatch):
     def down(*a, **kw):
-        raise ConnectionError("model down")
+        raise ValueError("DEDUP_RESPONSE_INVALID: malformed model response")
     monkeypatch.setattr(d, "llm_same", down)
     _, stats = _run(_Job(ledger), {"c": [1, 2]}, db)
     assert stats["cluster_failed"].startswith("DEDUP_LLM_FAILURE")

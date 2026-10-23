@@ -345,7 +345,7 @@ def _summary_diagnostics(summary):
         return ""
     parts = []
     for key in ("failed_at", "stopped_before", "failed_phases", "partial_phases",
-                "deferred_phases", "incomplete"):
+                "deferred_phases", "incomplete", "error_name", "error", "detail"):
         value = summary.get(key)
         if value is None or value is False or value == "" or value == [] or value == {}:
             continue
@@ -372,6 +372,7 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
     QNIGHT_QSLEEP_MAX cum/pass de pass ngan, kip nha lease + check pause).
     p5_only=True -> runner skips p1-p4 so a metadata backlog cannot eat the
     21600s budget before p5_embed."""
+    from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC
     cmd = [PY, str(RUNNER), "--gpu-mode", "low"]
     if p5_only:
         cmd += ["--p5-only", "--skip-qsleep", "--qsleep-max", "0"]
@@ -389,7 +390,7 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
     _pass_id = time.strftime("%Y%m%dT%H%M%S")
     _t0 = time.time()
     code, out, err, run_error = _run_capture_tree(
-        cmd, timeout=21600, env=env, cwd=str(RUNNER.parent)
+        cmd, timeout=QNIGHT_PASS_TIMEOUT_SEC, env=env, cwd=str(RUNNER.parent)
     )
     _elapsed = time.time() - _t0
     # Parse the runner summary ONCE, before branching. The runner prints its
@@ -517,7 +518,12 @@ def embed_slot_busy():
     return True
 
 
+_PREFER_P5 = False
+_LAST_RESUME_TOKEN = ""
+
+
 def cycle():
+    global _PREFER_P5
     try:
         from clm_qnight_common import interactive_gate_active, wait_interactive_hold
         if interactive_gate_active():
@@ -533,11 +539,12 @@ def cycle():
     n_distill = distill_pending()
     resume_partial = resume_pending()
     enrich = has_work()
-    # New raw still needs a full distill pass. Metadata hunger (has_work) and a
-    # leftover partial must NOT starve P5: live search sits ~65% while p1 never
-    # drains (585k remaining / 2699s cap). Prefer a p5-only poll when the gap
-    # exists and the embed slot is free.
-    if n_distill:
+    # Alternate raw/full passes with P5 whenever both have work. Continuous
+    # ingest must not starve embeddings; P5 must not starve new raw turns either.
+    # _cycle_with_backoff persists the next lane across resident restarts.
+    p5_pending = p5_coverage_pending()
+    if n_distill and not (_PREFER_P5 and p5_pending):
+        _PREFER_P5 = True
         _recover_gen_circuit()
         _log("work found (distill_raw=%d resume_partial=%d) -> qnight low pass"
              % (n_distill, int(resume_partial)))
@@ -551,7 +558,9 @@ def cycle():
         if not _run_post_dedup():
             return "failed"
         return "ran"
-    if p5_coverage_pending():
+    if p5_pending:
+        # A blocked P5 lane consumes its turn too; its flag cannot pin scheduling.
+        _PREFER_P5 = False
         if embed_slot_busy():
             _log("p5 gap but embed slot busy; donot second-writer")
             return "paused(embed)"
@@ -592,7 +601,9 @@ def _release_lock():
 
 def _cycle_with_backoff():
     """Pace failed passes before DB scans/spawns; the bound survives resident restarts."""
+    global _LAST_RESUME_TOKEN, _PREFER_P5
     import math
+    from clm_lib.qnight_control import resume_token
     path = LED / "resident_retry.json"
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -603,11 +614,23 @@ def _cycle_with_backoff():
             or type(state.get("next_retry_at")) not in (int, float)
             or not math.isfinite(state["next_retry_at"]) or state["next_retry_at"] < 0):
         raise ValueError("RESIDENT_RETRY_STATE_INVALID")
-
+    try:
+        token = resume_token(HOME)
+    except (OSError, ValueError) as exc:
+        # Invalid wake is not authority to reset backoff, nor a reason to stop work.
+        _log("wake signal unreadable: %s" % str(exc)[:120])
+        token = state.get("resume_token", "")
+        if not isinstance(token, str):
+            token = ""
+    _LAST_RESUME_TOKEN = token
+    _PREFER_P5 = state.get("prefer_p5") is True
+    if token and token != state.get("resume_token", ""):
+        state["failures"], state["next_retry_at"] = 0, 0
     def save(failures, next_retry):
         LED.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"failures": failures, "next_retry_at": next_retry}),
+        tmp.write_text(json.dumps({"failures": failures, "next_retry_at": next_retry,
+                                   "resume_token": token, "prefer_p5": _PREFER_P5}),
                        encoding="utf-8")
         os.replace(tmp, path)
 
@@ -631,8 +654,10 @@ def _cycle_with_backoff():
         raise
     if result == "failed":
         failed()
-    elif result in ("ran", "ran_p5", "idle") and state["failures"]:
+    elif result in ("ran", "ran_p5", "idle"):
         save(0, 0)
+    else:
+        save(state["failures"], state["next_retry_at"])
     # Admission deferral/pause is not success; retain the failure history.
     return result
 
@@ -658,7 +683,18 @@ def main():
                     _log("loop err: %s" % err_type_and_tail(e, 80))
                 except ImportError:
                     _log("loop err: %s" % str(e)[:80])
-            time.sleep(POLL)
+            # Wake requests interrupt only the polling sleep, never an active pass.
+            from clm_lib.qnight_control import resume_token
+            deadline = time.monotonic() + POLL
+            while time.monotonic() < deadline:
+                try:
+                    if resume_token(HOME) != _LAST_RESUME_TOKEN:
+                        break
+                except (OSError, ValueError) as exc:
+                    _log("wake signal unreadable: %s" % str(exc)[:120])
+                    time.sleep(max(0.0, deadline - time.monotonic()))
+                    break
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
     finally:
         # Only unlink lock if it still belongs to us (avoid stealing another resident's lock)
         _release_lock()

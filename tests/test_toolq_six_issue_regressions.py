@@ -106,6 +106,10 @@ def test_resident_propagates_runner_failure_and_skips_post_dedup(monkeypatch):
         monkeypatch.setattr(resident.mm, "job_running", lambda: False)
     monkeypatch.setattr(resident, "distill_pending", lambda: 1)
     monkeypatch.setattr(resident, "has_work", lambda: False)
+    # Failure propagation is independent of real embedding coverage and lane history.
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: False)
+    monkeypatch.setattr(resident, "resume_pending", lambda: False)
+    monkeypatch.setattr(resident, "_PREFER_P5", False)
     monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
     monkeypatch.setattr(resident, "run_qnight_low", lambda **_: False)
     monkeypatch.setattr(

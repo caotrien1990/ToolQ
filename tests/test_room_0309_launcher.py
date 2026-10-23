@@ -28,6 +28,11 @@ $env:CLAUDE_MEM_HOME='ROOT'
 $script:started=$false;$script:killed=$false
 $script:probes=0;$script:identityReads=0;$script:seconds=0.0
 function Get-Command { [pscustomobject]@{Source='fake-python.exe'} }
+# WHY: runner probes process liveness before forced termination; never query a real PID.
+function Get-Process {
+ param($Id,$ErrorAction)
+ if ($Id -eq 123 -and -not $script:killed) {[pscustomobject]@{Id=123;HasExited=$false}}
+}
 $script:releaseReads=0;$script:eventIndex=0;$script:portReads=0
 $script:lastPortPid=$null;$script:lastPortRead=0
 function Get-FixturePortPid {
@@ -83,9 +88,9 @@ function Get-CimInstance {
  [pscustomobject]@{Name=$name;CreationDate=$started;CommandLine=$command}
 }
 function Invoke-RestMethod {
- param($Uri,$TimeoutSec,$ErrorAction)
+ param($Uri,$TimeoutSec,$ErrorAction,$Method)
  $script:probes++
- $entry=[ordered]@{number=$script:probes;at=$script:seconds;timeout=$TimeoutSec;started=$script:started}
+ $entry=[ordered]@{number=$script:probes;at=$script:seconds;timeout=$TimeoutSec;started=$script:started;method=$Method}
  [IO.File]::AppendAllText((Join-Path $env:CLAUDE_MEM_HOME 'probes.jsonl'),(($entry|ConvertTo-Json -Compress)+[char]10))
  $script:seconds += [double]$TimeoutSec
  if ('MODE' -eq 'existing' -or ($script:started -and 'MODE' -ne 'unready') -or
@@ -243,7 +248,8 @@ def test_persistent_owned_api_records_evidence_before_single_replacement(tmp_pat
     kills = effects(tmp_path, "kills.jsonl")
     assert [k["pid"] for k in kills] == [123]
     assert len(spawns.splitlines()) == 1
-    probes = [p for p in effects(tmp_path, "probes.jsonl") if not p["started"]][1:]
+    probes = [p for p in effects(tmp_path, "probes.jsonl")
+              if not p["started"] and p["method"] != "Post"][1:]
     assert len(probes) > 1 and all(p["timeout"] >= 10 for p in probes)
     assert kills[0]["at"] - probes[0]["at"] >= 90
     evidence = kills[0]["crash_before_kill"]

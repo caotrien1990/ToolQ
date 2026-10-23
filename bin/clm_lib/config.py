@@ -110,11 +110,6 @@ NEGATION_QUERY_RE = re.compile(
     r"kh[oô]ng\s+ph[aả]i|khong\s+phai|đừng\s+c[oó]",
     re.I,
 )
-DATA_NOUN_RE = re.compile(
-    r"(session|response|history|log|file|rule|protocol|context|memory|council|codex|claude|comc|clau|"
-    r"phiên|phien|trả\s*lời|tra\s*loi|lịch\s*sử|lich\s*su|dữ\s*liệu|du\s*lieu|quy\s*tắc|quy\s*tac)",
-    re.I,
-)
 # STT-6: word-boundary anchored gate signals for local_librarian_gatekeeper.
 # The broad SEARCH_ACTION_RE/DATA_NOUN_RE match substrings (e.g. "log" inside
 # "login"/"logic", "read" inside "already"), over-triggering search. These
@@ -133,7 +128,6 @@ GATE_DATA_NOUN_RE = re.compile(
     r"phiên|phien|trả\s*lời|tra\s*loi|lịch\s*sử|lich\s*su|dữ\s*liệu|du\s*lieu|quy\s*tắc|quy\s*tac)\b",
     re.I,
 )
-LOG_ROTATION_DAYS = 1
 LOG_RETENTION_DAYS = 7
 
 LOG_POLLING_ROUTES = {

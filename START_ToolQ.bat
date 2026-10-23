@@ -8,6 +8,10 @@ echo   ================================================
 echo(
 call "%~dp0Q_S.bat"
 set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" goto :resident_done
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0qsleep\bin\QnightResidentRunner.ps1"
+if errorlevel 1 set "RC=1"
+:resident_done
 echo(
 echo   ================================================
 if "%RC%"=="0" (

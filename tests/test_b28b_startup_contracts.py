@@ -12,8 +12,8 @@ Why these tests exist:
   * start_qagent.bat treated a LISTENING socket on :8092 as healthy. A wedged
     q-agent listens and answers nothing, so liveness must be the :8090 health
     probe, with recovery handed to QAgentRecovery.ps1.
-  * Every one of these files is LF in git. A CRLF rewrite makes the whole file
-    one diff hunk and hides the real change.
+  * Batch files need CRLF in the working tree for cmd.exe. Git still stores
+    normalized LF blobs; test_boot_crlf_contract checks both checkout and execution.
 """
 from __future__ import annotations
 
@@ -24,11 +24,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 LF_ONLY = [
-    "Q_S.bat",
-    "toolq_startup.bat",
-    "qsleep/QWake.bat",
-    "qsleep/bin/start_bge_m3_sparse.bat",
-    "qsleep/bin/start_qagent.bat",
     "qsleep/bin/idle_watcher.py",
     "pyproject.toml",
 ]

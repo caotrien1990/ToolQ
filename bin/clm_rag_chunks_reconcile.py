@@ -639,7 +639,8 @@ def open_db(db_path: str, readonly: bool) -> sqlite3.Connection:
     # mode=rw never creates: a mistyped --db fails here instead of running against
     # a new empty file. Same writer policy as clm_librarian_distill.main: the 5 s
     # default gave up long before a qnight phase or a vector pass released the DB.
-    conn = sqlite3.connect(_db_uri(db_path, "rw"), uri=True, timeout=60)
+    from clm_lib.writer_admission import connect_writer
+    conn = connect_writer(_db_uri(db_path, "rw"), uri=True, timeout=60, writer="reconcile")
     conn.execute("PRAGMA busy_timeout=60000")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")

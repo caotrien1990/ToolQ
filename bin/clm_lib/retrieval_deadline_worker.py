@@ -22,6 +22,10 @@ sys.modules["clm_librarian_api"] = _api_mod
 _api_spec.loader.exec_module(_api_mod)
 from clm_lib import retrieval_deadline as deadline
 from clm_lib.error_format import err_type_and_tail
+try:
+    from clm_lib import semantic_snapshot
+except ImportError:
+    semantic_snapshot = None  # NumPy stays optional for non-semantic routes.
 
 
 def main():
@@ -54,6 +58,8 @@ def main():
                     sock.sendall(raw)
                 deadline._CHECKPOINT = lambda stage, trace, hits: emit(
                     {"kind": "checkpoint", "stage": stage, "trace": trace, "hits": hits})
+                if semantic_snapshot is not None:
+                    semantic_snapshot._OFFER = request.get("semantic_snapshot")
                 try:
                     if module is None:
                         spec = importlib.util.spec_from_file_location("deadline_routes", routes_path)
@@ -74,6 +80,8 @@ def main():
                     value = {"ok": False, "result": "error", "error_name": type(exc).__name__,
                              "error": err_type_and_tail(exc, 300), "hits": []}
                 finally:
+                    if semantic_snapshot is not None:
+                        semantic_snapshot._OFFER = None
                     deadline._CHECKPOINT = None
                     deadline._WORKER_DEADLINE = None
                 emit({"kind": "result", "value": value})

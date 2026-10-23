@@ -169,6 +169,10 @@ def test_watcher_vision_signature_without_live_rows_does_not_skip_decode(watcher
     watcher, conn, db, root, row = watcher_case
     monkeypatch.setattr(watcher, "ensure_schema", lambda _: None)
     image = str(root / "image.png")
+    # WHY: a stale signature must not suppress decoding, but read guards still
+    # require a stable existing source; a fictitious path tests a different gate.
+    Path(image).write_bytes(b"fixtureimage")
+    os.utime(image, (100.0, 100.0))
     monkeypatch.setattr(watcher, "walk_files", lambda *a, **kw: iter([(image, 100.0, 12)]))
     monkeypatch.setattr(watcher, "_source_signature_enabled", lambda: True)
     monkeypatch.setattr(watcher, "get_source_signatures", lambda *a, **kw: {image: (12, 100.0)})

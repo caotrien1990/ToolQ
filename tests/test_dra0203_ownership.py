@@ -229,6 +229,7 @@ def test_dra02_ingest_skips_wrong_queue_version(tmp_path):
     mod._bind_api_globals = lambda: None
     mod._default_queue_dir = lambda: str(qdir)
     mod.connect = lambda: sqlite3.connect(db)
+    mod.connect_readonly = lambda: sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
     mod.datetime = datetime
     mod.timezone = timezone
     mod.json = json_mod

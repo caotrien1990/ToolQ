@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_FILES = (
-    "bin/clm_gemma_audit.py",
+    # Legacy Gemma audit is retired; only active launchers belong to this contract.
     "bin/clm_lib/routes_write.py",
     "bin/mode_manager.py",
     "qsleep/bin/clm_qnight_resident.py",
@@ -61,8 +61,5 @@ def test_production_launchers_never_detach_children():
 
 
 def test_pipe_launchers_hide_windows_without_detaching():
-    gemma_flags = _creationflags_expressions("bin/clm_gemma_audit.py")
     loop_flags = _creationflags_expressions("qsleep/controller/loop_orchestrator.py")
-
-    assert any("CREATE_NO_WINDOW" in expression for expression in gemma_flags)
     assert loop_flags and all("_hidden_process_flags()" == expression for expression in loop_flags)

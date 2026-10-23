@@ -95,7 +95,9 @@ def test_route_binding_preserves_module_identity_and_own_functions():
     assert mod.HOME == Path("C:/second")
 
 
-def test_cold_mode_handler_binds_guard_before_any_gateway_stop(tmp_path):
+def test_cold_mode_handler_binds_guard_before_any_gateway_stop(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLM_QAGENT_CONTROL_ENABLED", "1")
+    monkeypatch.setenv("CLM_QAGENT_CONTROL_TOKEN", "x" * 32)
     mod = load_module("room_cold_mode", "clm_lib/routes_write.py")
     marker = tmp_path / "qsleep" / "ledger" / "qbackend_cloud.flag"
     marker.parent.mkdir(parents=True)
@@ -105,7 +107,8 @@ def test_cold_mode_handler_binds_guard_before_any_gateway_stop(tmp_path):
     mod._active_api_module = lambda: api
     calls = []
     mod._qagent_forward = lambda *a, **kw: calls.append(a) or {"ok": True}
-    result = mod.handle_qagent_mode({"mode": "local"})
+    # This test owns cloud-mode safety after operator authorization.
+    result = mod.handle_qagent_mode({"mode": "local"}, control_token="x" * 32)
     assert result["error_name"] == "MODE_CLOUD_ONLY" and calls == [], result
 
 

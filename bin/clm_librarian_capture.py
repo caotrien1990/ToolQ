@@ -252,6 +252,8 @@ def discover_files(
     limit_files: int,
     max_file_mb: float,
     oversize_policy: str = "skip",
+    *,
+    known_files: dict[str, tuple[int, float]] | None = None,
 ) -> tuple[list[DiscoveredFile], int]:
     if not root.exists():
         return [], 0
@@ -265,7 +267,10 @@ def discover_files(
         except OSError:
             continue
         modified = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
-        if modified < cutoff:
+        if known_files is not None:
+            if known_files.get(str(path)) == (stat.st_size, stat.st_mtime):
+                continue
+        elif modified < cutoff:
             continue
         tail_window = False
         if stat.st_size > max_bytes:
@@ -275,7 +280,11 @@ def discover_files(
                 skipped_oversize += 1
                 continue
         found.append((stat.st_mtime, DiscoveredFile(path=path, tail_window=tail_window)))
-    found.sort(reverse=True, key=lambda item: item[0])
+    if known_files is None:
+        found.sort(reverse=True, key=lambda item: item[0])
+    else:
+        # Partial tails cannot monopolize the cap ahead of complete pending files.
+        found.sort(key=lambda item: (item[1].tail_window, item[0]))
     if limit_files > 0:
         found = found[:limit_files]
     return [item for _, item in found], skipped_oversize
@@ -629,8 +638,9 @@ def insert_turn(conn: sqlite3.Connection, turn: Turn) -> bool:
         return False
 
 
-def update_file_state(conn: sqlite3.Connection, path: Path, writer: str, line_count: int) -> None:
-    stat = path.stat()
+def update_file_state(conn: sqlite3.Connection, path: Path, writer: str, line_count: int,
+                      *, stat: os.stat_result | None = None) -> None:
+    stat = stat if stat is not None else path.stat()
     conn.execute(
         """
         INSERT INTO file_state(path, writer, size, mtime_epoch, line_count, last_seen_at)
@@ -661,12 +671,21 @@ def prune_stale_turns(conn: sqlite3.Connection, source_path: str, live_hashes: s
     return len(stale_ids)
 
 def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3.Connection | None) -> dict[str, Any]:
+    # Per-source durable watermarks survive arbitrarily long writer deferrals.
+    # Unseen/changed files stay eligible regardless of the rolling time window.
+    known_files = None if conn is None else {
+        str(path): (int(size), float(mtime))
+        for path, size, mtime in conn.execute(
+            "SELECT path,size,mtime_epoch FROM file_state WHERE writer=?", (writer,)
+        )
+    }
     files, skipped_oversize = discover_files(
         root,
         args.since_days,
-        args.limit_files,
+        args.limit_files if conn is None else 0,
         args.max_file_mb,
         args.oversize_policy,
+        known_files=known_files,
     )
     summary = {
         "files_seen": len(files),
@@ -682,8 +701,12 @@ def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3
         "oversize_policy": args.oversize_policy,
     }
     parser = parse_claude if writer == "claude" else parse_codex
+    completed_files = 0
     for item in files:
+        if conn is not None and args.limit_files > 0 and completed_files >= args.limit_files:
+            break
         path = item.path
+        before = path.stat()
         start_offset = tail_start_offset(path, args.max_file_mb) if item.tail_window else 0
         if item.tail_window:
             summary["tail_windowed_files"] += 1
@@ -707,6 +730,14 @@ def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3
                 line_count = sum(1 for _ in handle)
         except OSError:
             pass
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            summary.setdefault("files_changed_during_scan", 0)
+            summary["files_changed_during_scan"] += 1
+            continue
+        # Errors are not successful watermarks, and incomplete scans cannot prune.
+        if errors or any(f.get("disposition") == "quarantine" for f in file_findings):
+            continue
         if conn is not None:
             live_hashes = set()
             for turn in turns:
@@ -715,7 +746,9 @@ def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3
                 else:
                     summary["skipped_existing"] += 1
                 live_hashes.add(content_hash(turn))
-            update_file_state(conn, path, writer, line_count)
+            # A tail window is partial: it must not acknowledge the unseen prefix.
+            if not item.tail_window:
+                update_file_state(conn, path, writer, line_count, stat=before)
             # Feature 1: prune stale turns (file changed/truncated â€” old hashes not in live set)
             # --skip-prune: disable stale pruning (keep ingested turns even if source file rotates)
             # BUG1-fix: NEVER prune from a tail-window scan â€” live_hashes only covers the
@@ -726,6 +759,7 @@ def scan_writer(writer: str, root: Path, args: argparse.Namespace, conn: sqlite3
                     summary.setdefault("stale_pruned", 0)
                     summary["stale_pruned"] += pruned
             conn.commit()
+            completed_files += 1
     return summary
 
 
@@ -780,7 +814,8 @@ def main() -> int:
                               "runner": "capture", "busy": _busy}))
             return 0
         args.db.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(args.db), timeout=60)
+        from clm_lib.writer_admission import connect_writer
+        conn = connect_writer(str(args.db), timeout=60, writer="capture")
         # F021/F026: standardized writer settings
         conn.execute("PRAGMA busy_timeout=60000")
         # Fix-S 2026-08-21: default la FULL -> fsync moi commit xuong HDD D:, giu

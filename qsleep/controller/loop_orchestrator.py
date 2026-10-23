@@ -58,15 +58,16 @@ def _interactive_hold():
 
 
 def _yield_to_interactive(run_dir, phase):
-    """Cho hold het (TTL failsafe van ap dung). Khong resume giua Ask dai."""
+    """Park before model work, including queries that cleared before this checkpoint."""
     ih = _interactive_hold()
-    if not ih.active(ih.GATE_PATH):
+    grace = ih.background_grace_seconds()
+    if not ih.active(ih.GATE_PATH) and not ih.recently_released(ih.GATE_PATH, grace_s=grace):
         return 0.0
     try:
-        _log_event(run_dir, 'interactive_yield', phase=phase)
+        _log_event(run_dir, 'interactive_yield', phase=phase, grace_s=grace)
     except Exception:
         pass
-    return float(ih.wait_clear(path=ih.GATE_PATH) or 0.0)
+    return float(ih.wait_clear(path=ih.GATE_PATH, grace_s=grace) or 0.0)
 
 
 def _hidden_process_flags():
@@ -1162,6 +1163,42 @@ def step_qdreamer2(run_dir: Path, candidate_path: Path, audit_path: Path,
     return out
 
 
+def _repair_stalled(previous: dict, updated: dict, audit: dict) -> bool:
+    """Stop only when every audited failure survives the proposed repair.
+
+    For an extractive evidence mismatch, changing confidence/point text cannot
+    fix the fault: the quote, its sources or the finding type must change.
+    Removed or materially changed failures still go through the normal audit.
+    """
+    if audit.get('overall') != 'needs_fix':
+        return False
+    before = previous.get('findings', [])
+    after = updated.get('findings', [])
+    failures = [e for e in audit.get('findings_audit', [])
+                if e.get('audit_status') == 'fail']
+    if not failures:
+        return False
+
+    def signature(finding, evidence_only):
+        fields = ('point_type', 'evidence_snippet') if evidence_only else (
+            'subject', 'point', 'point_type', 'confidence', 'evidence_snippet')
+        value = {name: finding.get(name) for name in fields}
+        value['source_ids'] = sorted({str(s) for s in finding.get('source_ids', [])})
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+    for entry in failures:
+        index = entry.get('finding_index')
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(before):
+            return False
+        finding = before[index]
+        evidence_only = (finding.get('point_type') == 'extractive'
+                         and entry.get('evidence_matches') is False)
+        old = signature(finding, evidence_only)
+        if not any(signature(item, evidence_only) == old for item in after):
+            return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # loop
 # ---------------------------------------------------------------------------
@@ -1275,12 +1312,16 @@ def loop_until_clean(run_dir: Path, skill_dir: Path,
             )
             return _load_meta(run_dir)
 
-        # Chuan bi vong tiep
-        candidate_path = result_path
+        # A repair must change an audited fault before another model round.
         audit = _read_json(audit_path)
+        if _repair_stalled(_read_json(candidate_path), _read_json(result_path), audit):
+            _update_meta(run_dir, status='stopped', stopped_reason='no_converge',
+                         bail_out=True, repair_stall='unchanged_failed_findings',
+                         latest_candidate=str(result_path))
+            return _load_meta(run_dir)
+        candidate_path = result_path
         if audit.get('overall') in ('needs_fix', None):
             state['audit_fail_count'] += 1
-
         s = check_stop(state)
         if s['should_stop']:
             _update_meta(run_dir, status='stopped',

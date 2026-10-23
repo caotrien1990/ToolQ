@@ -1706,17 +1706,22 @@ def _distilled_points_by_raw(conn: sqlite3.Connection, raw_ids: list[int]) -> di
     if not needed.issubset(cols):
         return {}
     deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in cols else ""
-    ph = ",".join("?" * len(raw_ids))
     out: dict[int, str] = {}
-    for row in conn.execute(
-        "SELECT raw_turn_id, point FROM distilled_points "
-        f"WHERE raw_turn_id IN ({ph}) AND verify_status=? {deleted_filter} "
-        "ORDER BY id DESC",
-        (*raw_ids, "semantic_verified"),
-    ).fetchall():
-        rid = int(row["raw_turn_id"])
-        if rid not in out:
-            out[rid] = clean_space(row["point"])
+    # A global IN + ORDER BY can scan every live point through deleted_at.
+    # Each equality lookup uses raw_turn_id and stops at its newest verified row.
+    for raw_id in dict.fromkeys(raw_ids):
+        cursor = conn.execute(
+            "SELECT raw_turn_id, point FROM distilled_points "
+            f"WHERE raw_turn_id=? AND verify_status=? {deleted_filter} "
+            "ORDER BY id DESC LIMIT 1",
+            (raw_id, "semantic_verified"),
+        )
+        try:
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+        if row is not None:
+            out[int(row["raw_turn_id"])] = clean_space(row["point"])
     return out
 
 
@@ -3502,31 +3507,47 @@ def _api_schema_ready(conn: sqlite3.Connection) -> bool:
 
 
 def _prepare_startup_database() -> str:
-    with closing(connect()) as conn:
-        # Preserve the writer policy applied by connect().
-        schema_ready = _api_schema_ready(conn)
-        status = "ready"
-        if not schema_ready:
-            ensure_api_tables(conn)
-            ensure_filter_schema(conn)
-            schema_ready = _api_schema_ready(conn)
-            if not schema_ready:
-                raise RuntimeError("database schema remains incomplete after migration")
-            status = "migrated"
-        try:
-            refresh_rule_bridge(conn)
-        except sqlite3.OperationalError as exc:
-            conn.rollback()
-            if "locked" not in str(exc).casefold() or not schema_ready:
+    # Prove readiness without a writer slot. Optional warm-start maintenance must
+    # never queue behind QNight and outlive the launcher's readiness deadline.
+    schema_ready = False
+    if DB_PATH.exists():
+        with closing(connect_readonly()) as reader:
+            schema_ready = _api_schema_ready(reader)
+            if schema_ready:
+                subzone_taxonomy(reader)
+    try:
+        with closing(connect(timeout=0.0) if schema_ready else connect()) as conn:
+            try:
+                status = "ready"
+                if not schema_ready:
+                    ensure_api_tables(conn)
+                    ensure_filter_schema(conn)
+                    schema_ready = _api_schema_ready(conn)
+                    if not schema_ready:
+                        raise RuntimeError("database schema remains incomplete after migration")
+                    status = "migrated"
+                refresh_rule_bridge(conn)
+                subzone_taxonomy(conn)
+                return status
+            except BaseException:
+                conn.rollback()
                 raise
-            status = "migration_deferred"
-            log_event({
-                "kind": "startup_migration_deferred",
-                "error_name": type(exc).__name__,
-                "reason": "database_locked",
-            })
-        subzone_taxonomy(conn)
-    return status
+    except sqlite3.OperationalError as exc:
+        from clm_lib.writer_admission import WriterBusy
+        code = getattr(exc, "sqlite_errorcode", 0) or 0
+        contention = (
+            isinstance(exc, WriterBusy)
+            or (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            or "locked" in str(exc).casefold()
+        )
+        if not schema_ready or not contention:
+            raise
+        log_event({
+            "kind": "startup_migration_deferred",
+            "error_name": type(exc).__name__,
+            "reason": "database_locked",
+        })
+        return "migration_deferred"
 
 
 class ToolQHTTPServer(ThreadingHTTPServer):

@@ -2367,7 +2367,8 @@ def main():
         # disk defer so its process succeeds, but a deferred phase did no work, so the
         # nightly runner must classify it as deferred here, not as a completed phase.
         _defer_reason = str(phase_result.get("reason") or "")
-        _is_admission_defer = (phase_result.get("error_name") in ("WRITER_BUSY", "MODEL_LOADING")
+        _is_admission_defer = (phase_result.get("error_name") in ("WRITER_BUSY", "MODEL_LOADING",
+                                                                "MODEL_UNAVAILABLE")
                                or _defer_reason.startswith("DISK_PRESSURE")
                                or _defer_reason.startswith("BOOT_WRITER_STAGGER"))
         if phase_result.get("deferred") and _is_admission_defer:
