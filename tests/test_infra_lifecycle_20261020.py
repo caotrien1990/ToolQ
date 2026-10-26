@@ -117,8 +117,11 @@ def test_snapshot_contention_has_finite_exponential_retry(corpus, monkeypatch):
             clock[0] = manager.retry_after + .1
         manager.offer(path, "bge-m3-q8").close()
         _wait(manager)
-        assert len(calls) == 10, "ingest/lock failure cannot cause infinite disk reloads"
-        assert manager.status == "retry_exhausted"
+        assert len(calls) == 11, "after cooldown a real transient fault must remain recoverable"
+        assert manager.status.startswith("circuit_open:")
+        manager.offer(path, "bge-m3-q8").close()
+        _wait(manager)
+        assert len(calls) == 11, "requests during cooldown cannot cause disk reloads"
     finally:
         manager.close()
 
@@ -136,10 +139,10 @@ def test_chunked_snapshot_releases_sqlite_and_aborts_churn_early(corpus, monkeyp
     corpus.commit()
     real_cursor = scan.snapshot_cursor
     chunks = []
-    def cursor(conn, model, after_id=None):
+    def cursor(conn, model, after_id=None, include_embedding=True):
         assert not conn.in_transaction, "chunk SELECT must not pin an outer read transaction"
         chunks.append(True)
-        return real_cursor(conn, model, after_id)
+        return real_cursor(conn, model, after_id, include_embedding)
     monkeypatch.setattr(scan, "snapshot_cursor", cursor)
     manager = SnapshotManager()
     # Throttle wait is after cursor.close: DELETE-journal writer can commit here.
@@ -207,7 +210,7 @@ def test_snapshot_success_resets_retry_and_reports_observed_churn(corpus, monkey
         manager.offer(path, "bge-m3-q8").close()
         _wait(manager)
         assert manager.failures == 0 and manager.last_error == "" and manager.loads == 1
-        corpus.execute("UPDATE vector_chunks_semantic SET embedding=zeroblob(4096)")
+        corpus.execute("UPDATE distilled_points SET verify_status='quarantine' WHERE id=1")
         corpus.commit()
         clock[0] += 6
         caplog.set_level(logging.WARNING)

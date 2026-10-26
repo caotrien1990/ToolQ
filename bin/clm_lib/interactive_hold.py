@@ -210,17 +210,73 @@ def _locked(path, deadline=None):
             _LOCK.release()
 
 
+def _open_gate_reader(path):
+    """Allow atomic lease replacement while this reader retains the old file."""
+    if os.name != "nt":
+        return path.open("rb")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # Python's ordinary open() omits FILE_SHARE_DELETE on Windows. Every gate
+    # observer must permit replacement; reads stay on the already-open handle.
+    handle = create(str(path), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _read(path=GATE_PATH):
-    if not path.exists():
+    try:
+        with _open_gate_reader(path) as h:
+            raw = h.read(1048577)
+    except FileNotFoundError:
         return {}
-    with path.open("rb") as h:
-        raw = h.read(1048577)
     if len(raw) > 1048576:
         raise ValueError("interactive_gate_oversized")
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("interactive_gate_invalid")
     return data
+
+
+def _replace_gate_file(tmp, path):
+    """Replace an existing Windows gate without requiring all readers to close."""
+    if os.name != "nt":
+        os.replace(tmp, path)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    replace = kernel.ReplaceFileW
+    replace.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                        wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+    replace.restype = wintypes.BOOL
+    if replace(str(path), str(tmp), None, 0, None, None):
+        return
+    error = ctypes.get_last_error()
+    if error == 2:  # First publication has no destination to replace.
+        os.replace(tmp, path)
+        return
+    raise ctypes.WinError(error)
 
 
 def _write(payload, path=GATE_PATH):
@@ -233,7 +289,7 @@ def _write(payload, path=GATE_PATH):
         json.dump(payload, h, ensure_ascii=True, allow_nan=False)
         h.flush()
         os.fsync(h.fileno())
-    os.replace(tmp, path)
+    _replace_gate_file(tmp, path)
 
 
 def _gate_write(path, data, **updates):
@@ -266,7 +322,7 @@ def active(path=GATE_PATH, now=None):
 
 
 def recently_released(path=GATE_PATH, grace_s=180., now=None):
-    """True within grace_s after the gate last cleared (release or lease lapse). Fails closed."""
+    """Best-effort grace hint after release/lapse; writer admission reads the gate strictly."""
     try:
         data = _read(path)
         now = time.time() if now is None else now
@@ -336,7 +392,7 @@ def wait_clear(path=GATE_PATH, max_wait=0., sleep_fn=time.sleep, *, grace_s=0.):
     while active(path) or recently_released(path, grace_s=grace_s):
         if max_wait > 0 and waited >= max_wait:
             break
-        step = _poll()
+        step = min(_poll(), max_wait - waited) if max_wait > 0 else _poll()
         sleep_fn(step)
         waited += step
     return waited

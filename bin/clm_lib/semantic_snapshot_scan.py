@@ -72,11 +72,33 @@ def prepare_membership(conn, check, reserve):
     return chunks, points
 
 
-def snapshot_cursor(conn, model, after_id=None):
-    """Read only vector table pages; metadata membership is checked by the owner."""
+def snapshot_cursor(conn, model, after_id=None, include_embedding=True):
+    """Page compact metadata for delta builds; cold builds retain the BLOB scan."""
     page = "" if after_id is None else " AND vcs.id>?"
     params = (model,) if after_id is None else (model, after_id)
+    blob = ",vcs.embedding" if include_embedding else ""
+    index = "" if include_embedding else " INDEXED BY idx_semantic_snapshot_meta"
     return conn.execute(
-        "SELECT vcs.id AS snapshot_id,vcs.chunk_id,vcs.point_id,vcs.embedding "
-        "FROM vector_chunks_semantic vcs WHERE vcs.model_version=? AND vcs.deleted_at IS NULL"
+        "SELECT vcs.id AS snapshot_id,vcs.chunk_id,vcs.point_id,"
+        "COALESCE((SELECT revision FROM semantic_vector_revision WHERE vector_id=vcs.id),0) AS vector_revision"
+        + blob + " FROM vector_chunks_semantic vcs" + index
+        + " WHERE vcs.model_version=? AND vcs.deleted_at IS NULL"
         + page + " ORDER BY vcs.id LIMIT 512", params)
+
+
+def snapshot_changed_rows(conn, model, row_ids):
+    """Fetch only the bounded changed/new BLOB set; never open a write connection."""
+    if not row_ids:
+        return {}
+    if len(row_ids) > _PAGE:
+        raise ValueError("snapshot_delta_page_budget")
+    placeholders = ",".join("?" for _ in row_ids)
+    cursor = conn.execute(
+        "SELECT id,embedding FROM vector_chunks_semantic "
+        f"WHERE model_version=? AND deleted_at IS NULL AND id IN ({placeholders})",
+        (model, *row_ids),
+    )
+    try:
+        return {int(row[0]): row[1] for row in cursor.fetchmany(_PAGE)}
+    finally:
+        cursor.close()

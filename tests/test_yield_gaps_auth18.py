@@ -208,6 +208,7 @@ def test_qsleep_model_layer_already_uses_canonical_hold(tmp_path, monkeypatch):
     gate = tmp_path / "interactive_gate.json"
     monkeypatch.setattr(ih, "GATE_PATH", gate)
     monkeypatch.setattr(loop, "_log_event", lambda *a, **kw: None)
+    monkeypatch.setenv("CLM_QNIGHT_INTERACTIVE_GRACE_S", "0")  # this test owns active holds only
     holder = ih.hold("ask", gate)
     calls = []
 

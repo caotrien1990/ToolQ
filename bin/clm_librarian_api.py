@@ -2588,6 +2588,22 @@ class Handler(BaseHTTPRequestHandler):
         # Toggle off with CLM_HOST_GUARD=0.
         if os.environ.get("CLM_HOST_GUARD", "1").strip() == "0":
             return True
+        # Host alone does not stop a foreign page POSTing directly to localhost.
+        # Browser Origin is unforgeable by page JavaScript. No-Origin clients are
+        # trusted local automation; local ToolA/UI origins remain compatible.
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            from urllib.parse import urlsplit
+            try:
+                parsed = urlsplit(origin.strip())
+                if (parsed.scheme not in ("http", "https")
+                        or parsed.hostname not in self._HOST_ALLOWED
+                        or parsed.username is not None or parsed.password is not None
+                        or parsed.path or parsed.query or parsed.fragment):
+                    return False
+                _ = parsed.port  # validate malformed/out-of-range ports
+            except ValueError:
+                return False
         raw = (self.headers.get("Host") or "").strip().lower()
         if not raw:
             return True
@@ -3543,11 +3559,40 @@ def _prepare_startup_database() -> str:
         if not schema_ready or not contention:
             raise
         log_event({
-            "kind": "startup_migration_deferred",
+            "kind": "startup_rule_bridge_deferred",
             "error_name": type(exc).__name__,
             "reason": "database_locked",
         })
-        return "migration_deferred"
+        return "rule_bridge_deferred"
+
+
+def _retry_startup_rule_bridge(stop) -> None:
+    """Retry optional maintenance outside the HTTP accept/request threads."""
+    from clm_lib.writer_admission import WriterBusy
+    delay = 5.0
+    while not stop.wait(delay):
+        try:
+            with closing(connect(timeout=0.0)) as conn:
+                try:
+                    stats = refresh_rule_bridge(conn)
+                except BaseException:
+                    conn.rollback()
+                    raise
+            log_event({"kind": "startup_rule_bridge_ready", "stats": stats})
+            return
+        except Exception as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) or 0
+            contention = isinstance(exc, WriterBusy) or (
+                isinstance(exc, sqlite3.OperationalError) and (
+                    (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or "locked" in str(exc).casefold()))
+            if not contention:
+                log_event({"kind": "startup_rule_bridge_failed",
+                           "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 200)})
+                return
+            log_event({"kind": "startup_rule_bridge_deferred",
+                       "error_name": type(exc).__name__, "reason": "database_locked"})
+            delay = min(60.0, delay * 2.0)
 
 
 class ToolQHTTPServer(ThreadingHTTPServer):
@@ -3566,12 +3611,25 @@ def main() -> int:
     from clm_lib.p3_ask_adapter import install_trusted_p3_ask_adapter
     P3_ASK_ADAPTER = install_trusted_p3_ask_adapter()
     httpd = ToolQHTTPServer((DEFAULT_HOST, DEFAULT_PORT), Handler)
-    print(
-        f"clm-librarian-api listening on http://{DEFAULT_HOST}:{DEFAULT_PORT} "
-        f"database={database_status} p3_ask_adapter={'on' if P3_ASK_ADAPTER is not None else 'off'}",
-        flush=True,
-    )
-    httpd.serve_forever()
+    refresh_stop = threading.Event()
+    refresh_thread = None
+    if database_status == "rule_bridge_deferred":
+        refresh_thread = threading.Thread(
+            target=_retry_startup_rule_bridge, args=(refresh_stop,),
+            name="startup-rule-bridge", daemon=True)
+        refresh_thread.start()
+    try:
+        print(
+            f"clm-librarian-api listening on http://{DEFAULT_HOST}:{DEFAULT_PORT} "
+            f"database={database_status} p3_ask_adapter={'on' if P3_ASK_ADAPTER is not None else 'off'}",
+            flush=True,
+        )
+        httpd.serve_forever()
+    finally:
+        refresh_stop.set()
+        if refresh_thread is not None:
+            refresh_thread.join(1.0)
+        httpd.server_close()
     return 0
 
 

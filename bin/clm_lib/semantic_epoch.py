@@ -53,8 +53,61 @@ def _triggers() -> dict[str, str]:
             clause = event if event == "INSERT" else "UPDATE OF " + ", ".join(columns)
             result[name] = (f"CREATE TRIGGER {name} BEFORE {clause} ON {table} "
                             f"WHEN {victim} BEGIN UPDATE {_TABLE} SET revision=revision+1 WHERE id=1; END")
+    # A text rewrite invalidates its embedding in the SAME transaction, for
+    # every SQL producer. The embedder already rechecks source text under its
+    # row savepoint before publishing; a concurrent old-text result cannot land.
+    result["semantic_epoch_rag_text_update"] = (
+        "CREATE TRIGGER semantic_epoch_rag_text_update AFTER UPDATE OF chunk_text ON rag_chunks "
+        "WHEN OLD.chunk_text IS NOT NEW.chunk_text BEGIN "
+        "UPDATE vector_chunks_semantic SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
+        "deleted_by='semantic_content', deleted_reason='chunk_text_changed' "
+        "WHERE chunk_id=NEW.id AND deleted_at IS NULL; "
+        f"UPDATE {_TABLE} SET revision=revision+1 WHERE id=1 "
+        "AND EXISTS(SELECT 1 FROM vector_chunks_semantic WHERE chunk_id=NEW.id); END")
+    # Per-vector committed generations permit snapshot reuse without rereading
+    # unchanged BLOBs. Global revision is monotonic even after DELETE + same-ID
+    # INSERT/REPLACE; all updates roll back with their producer transaction.
+    columns = _COLUMNS["vector_chunks_semantic"]
+    for event in ("INSERT", "UPDATE"):
+        name = f"semantic_epoch_vector_revision_{event.lower()}"
+        clause = event
+        condition = ""
+        if event == "UPDATE":
+            clause += " OF " + ", ".join(columns)
+            condition = " WHEN " + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in columns)
+        result[name] = (
+            f"CREATE TRIGGER {name} AFTER {clause} ON vector_chunks_semantic{condition} BEGIN "
+            f"UPDATE {_TABLE} SET revision=revision+1 WHERE id=1; "
+            # An outer UPDATE OR IGNORE/ABORT also governs trigger conflicts.
+            # Avoid conflicts entirely instead of relying on inner OR REPLACE.
+            f"UPDATE semantic_vector_revision SET revision=(SELECT revision FROM {_TABLE} WHERE id=1) "
+            "WHERE vector_id=NEW.id; "
+            "INSERT INTO semantic_vector_revision(vector_id,revision) "
+            f"SELECT NEW.id,revision FROM {_TABLE} WHERE id=1 AND NOT EXISTS("
+            "SELECT 1 FROM semantic_vector_revision WHERE vector_id=NEW.id); END")
+    result["semantic_epoch_vector_revision_delete"] = (
+        "CREATE TRIGGER semantic_epoch_vector_revision_delete AFTER DELETE ON vector_chunks_semantic "
+        "BEGIN DELETE FROM semantic_vector_revision WHERE vector_id=OLD.id; END")
     return result
 
+
+# Frozen historical definitions: never infer safe migration from just a name
+# or normalize arbitrary drift into a match. Preserve these when evolving SQL.
+_LEGACY_REVISION_SQL = {
+    "semantic_epoch_vector_revision_insert":
+        "CREATE TRIGGER semantic_epoch_vector_revision_insert AFTER INSERT ON vector_chunks_semantic BEGIN "
+        "UPDATE semantic_snapshot_epoch SET revision=revision+1 WHERE id=1; "
+        "INSERT OR REPLACE INTO semantic_vector_revision(vector_id,revision) "
+        "SELECT NEW.id,revision FROM semantic_snapshot_epoch WHERE id=1; END",
+    "semantic_epoch_vector_revision_update":
+        "CREATE TRIGGER semantic_epoch_vector_revision_update AFTER UPDATE OF id, chunk_id, point_id, "
+        "embedding, model_version, deleted_at ON vector_chunks_semantic WHEN OLD.id IS NOT NEW.id OR "
+        "OLD.chunk_id IS NOT NEW.chunk_id OR OLD.point_id IS NOT NEW.point_id OR "
+        "OLD.embedding IS NOT NEW.embedding OR OLD.model_version IS NOT NEW.model_version OR "
+        "OLD.deleted_at IS NOT NEW.deleted_at BEGIN UPDATE semantic_snapshot_epoch SET revision=revision+1 "
+        "WHERE id=1; INSERT OR REPLACE INTO semantic_vector_revision(vector_id,revision) "
+        "SELECT NEW.id,revision FROM semantic_snapshot_epoch WHERE id=1; END",
+}
 
 TRIGGERS = _triggers()
 
@@ -62,7 +115,9 @@ TRIGGERS = _triggers()
 def _contract_present(conn: sqlite3.Connection) -> bool:
     rows = dict(conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'semantic_epoch_%'"))
-    return all(rows.get(name) == sql for name, sql in TRIGGERS.items())
+    return (all(rows.get(name) == sql for name, sql in TRIGGERS.items())
+            and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                             "AND name='semantic_vector_revision'").fetchone() is not None)
 
 
 def ensure_epoch(conn: sqlite3.Connection) -> None:
@@ -77,6 +132,10 @@ def ensure_epoch(conn: sqlite3.Connection) -> None:
             required.add("content_hash")
         elif table == "distilled_points":
             required.update(("raw_turn_id", "point"))
+        elif table == "rag_chunks":
+            required.add("chunk_text")
+        elif table == "vector_chunks_semantic":
+            required.update(("deleted_by", "deleted_reason"))
         present = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
         if not required <= present:
             return
@@ -90,11 +149,21 @@ def ensure_epoch(conn: sqlite3.Connection) -> None:
                      "(id INTEGER PRIMARY KEY CHECK(id=1), identity TEXT NOT NULL, revision INTEGER NOT NULL)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_semantic_rag_raw ON rag_chunks(raw_turn_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_semantic_point ON vector_chunks_semantic(point_id)")
+        conn.execute("CREATE TABLE IF NOT EXISTS semantic_vector_revision "
+                     "(vector_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_semantic_snapshot_meta ON "
+                     "vector_chunks_semantic(model_version,deleted_at,id,chunk_id,point_id)")
         conn.execute(f"INSERT OR IGNORE INTO {_TABLE} VALUES(1,lower(hex(randomblob(16))),0)")
         for name, sql in TRIGGERS.items():
             existing = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,)).fetchone()
             if existing is not None and existing[0] != sql:
-                raise RuntimeError(f"semantic epoch trigger drift: {name}")
+                # Only the exact shipped v1 contract is a recognized upgrade.
+                # The savepoint makes both replacements + identity rotation
+                # atomic; unknown drift still rolls everything back and fails.
+                if existing[0] != _LEGACY_REVISION_SQL.get(name):
+                    raise RuntimeError(f"semantic epoch trigger drift: {name}")
+                conn.execute(f'DROP TRIGGER "{name}"')
+                existing = None
             if existing is None:
                 conn.execute(sql)
         # Repair/install invalidates every snapshot from before the contract existed.

@@ -65,12 +65,14 @@ def test_busy_exhaustion_is_pending_not_success(runner, monkeypatch):
     assert result["error_name"]=="WRITER_BUSY"
     assert runner.test_clock[0]<=300
 
-def test_retry_reserves_full_phase_budget(runner, monkeypatch):
-    calls=[]
-    monkeypatch.setattr(runner,"_run_with_watchdog",lambda *a,**k:calls.append(1) or '{"ok":false,"skipped":"job_running:folder_watcher"}')
-    out,_,_=runner._run_phase_with_retry(["fake"],"metadata","p1_metadata",lambda _:None,
-                                        hard_cap_sec=100,budget_left_cb=lambda:50)
-    assert len(calls)==1
+def test_blocked_retry_consumes_remaining_pass_budget_only(runner, monkeypatch):
+    caps = []
+    monkeypatch.setattr(runner, "_run_with_watchdog",
+        lambda *a, **k: caps.append(k["hard_cap_sec"]) or '{"ok":false,"skipped":"job_running:folder_watcher"}')
+    monkeypatch.setattr(runner, "_qc_other_job_running", lambda *a, **k: "folder_watcher")
+    out, _, _ = runner._run_phase_with_retry(["fake"], "metadata", "p1_metadata", lambda _: None,
+        hard_cap_sec=100, budget_left_cb=lambda: 50 - runner.test_clock[0])
+    assert caps == [50] and runner.test_clock[0] == 50
     assert runner._normalize_phase_result(out)["deferred"] is True
 
 def test_pause_during_wait_does_not_spawn(runner, monkeypatch):

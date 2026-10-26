@@ -209,7 +209,8 @@ def check_lock(ledger_dir: str) -> Tuple[bool, str]:
 
 
 def write_lock(ledger_dir: str) -> None:
-    """Claim exclusively, recording process identity and a per-claim nonce."""
+    """Publish a complete identity atomically without replacing another owner."""
+    import logging
     import uuid
     lock_path = (Path(ledger_dir) / "qsleep.lock").resolve()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,10 +218,28 @@ def write_lock(ledger_dir: str) -> None:
     pid = os.getpid()
     payload = json.dumps({"pid": pid, "create_time": process_create_time(pid),
                           "owner_token": token, "written_at": time.time()})
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(payload)
-    _LOCK_CLAIMS[str(lock_path)] = (pid, token)
+    temporary = lock_path.with_name(lock_path.name + "." + token + ".tmp")
+    created = False
+    try:
+        # O_EXCL on the public path exposes an empty lock before its PID is
+        # written. A crash in that window strands every fail-closed reader.
+        with temporary.open("x", encoding="utf-8") as stream:
+            created = True
+            if stream.write(payload) != len(payload):
+                raise OSError("incomplete qsleep lock identity")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Same-volume hard-link publication is atomic and fails if the target
+        # exists. No replace fallback: unsupported filesystems fail closed.
+        os.link(temporary, lock_path)
+        _LOCK_CLAIMS[str(lock_path)] = (pid, token)
+    finally:
+        try:
+            if created:
+                temporary.unlink(missing_ok=True)
+        except OSError as exc:
+            logging.getLogger(__name__).warning(
+                "qsleep_lock_temp_cleanup_failed: %s", type(exc).__name__)
 
 
 def remove_lock(ledger_dir: str, owner_pid: int | None = None) -> bool:

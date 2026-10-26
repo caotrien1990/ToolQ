@@ -241,6 +241,12 @@ def run_one_cluster(
             mgr.rollback_pending(cluster_id, run_id=scope["run_id"])
             lease_acquired = False
             reason = meta.get("stopped_reason", "unknown")
+            if reason == "interactive_deferred":
+                return _finish({"ok": False, "bail": reason, "deferred": True,
+                                "incomplete": True, "retryable": True,
+                                "error_name": "WRITER_BUSY",
+                                "reason": "INTERACTIVE_READER_ACTIVE",
+                                "retry_kind": "recoverable"})
             # The loop names the phase stops a dead wire caused; say so here
             # instead of leaving the runner to guess it from the text (#44).
             if reason in loop_orchestrator._TRANSIENT_PHASE_REASONS:

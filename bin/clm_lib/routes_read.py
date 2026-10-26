@@ -471,11 +471,8 @@ def _hybrid_retrieve(
     # is recorded in the trace so a slow query is diagnosable instead of silent.
     _query_start = time.perf_counter()
     trace.setdefault("deadline_events", [])
-    # 12 s default: callers (the benchmark harness, CA tooling) use a 15 s client
-    # deadline. A server budget above that guarantees the *client* gives up
-    # first, so the request is recorded as a hard timeout instead of returning
-    # the lexical/sparse results already in hand. Stay under the caller's limit
-    # with room for response serialisation.
+    # Use the owning worker's configured retrieval deadline. Budget exhaustion
+    # is explicit partial/degraded output, never evidence that a channel was empty.
     # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, this retrieve+rerank wall is
     # pre_search_s + rerank_s (S0=15 / S1=8 / S2=5). LLM leftover stays outside.
     # Flag off uses the same configured wall as the owning read worker.
@@ -1883,7 +1880,19 @@ def semantic_capability() -> dict[str, Any]:
     except Exception as exc:
         return {"semantic_ready": False,
                 "last_semantic_error": f"{type(exc).__name__}: {exc}"}
-    return {"semantic_ready": True, "last_semantic_error": None}
+    if os.environ.get("CLM_SEM_SNAPSHOT_ENABLED", "1") != "1":
+        return {"semantic_ready": True, "semantic_available": True,
+                "last_semantic_error": None, "semantic_snapshot": {"status": "disabled"}}
+    try:
+        from clm_lib.semantic_snapshot import OWNER
+        with closing(connect_readonly()) as conn:
+            state = OWNER.readiness(conn, _cse.MODEL_VERSION)
+    except Exception as exc:
+        return {"semantic_ready": False, "semantic_available": True,
+                "last_semantic_error": f"{type(exc).__name__}: {exc}"}
+    return {"semantic_ready": state["current"], "semantic_available": True,
+            "last_semantic_error": None if state["current"] else "snapshot_" + state["status"],
+            "semantic_snapshot": state}
 
 
 def handle_health() -> dict[str, Any]:
@@ -1919,6 +1928,8 @@ def handle_health() -> dict[str, Any]:
         "features": {"schema_hint_fast_path": True, "zone_diagnostics": True},
         "semantic_ready": _sem["semantic_ready"],
         "last_semantic_error": _sem["last_semantic_error"],
+        "semantic_available": _sem.get("semantic_available", _sem["semantic_ready"]),
+        "semantic_snapshot": _sem.get("semantic_snapshot"),
         "retrieval": _retrieval,
         "log_event_failures": log_event_failures,
         "last_log_event_error": last_log_event_error,

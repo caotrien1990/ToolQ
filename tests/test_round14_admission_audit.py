@@ -64,9 +64,11 @@ def park_case(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(hold, "active", lambda: True)
 
-    def wait():
+    def wait(*, max_wait):
+        assert 0 < max_wait <= 1.0
         assert not conn.in_transaction and not conn.admission_owned
         events.append("wait")
+        return 0.0
 
     monkeypatch.setattr(hold, "wait_clear", wait)
     monkeypatch.setattr(module, "_yield_if_interactive_hold", lambda: events.append("unsafe-park"))
@@ -131,7 +133,7 @@ def test_park_retries_without_waiting_while_owning_transaction(park_case, operat
 def test_park_gate_error_is_loud_after_transaction_released(park_case, monkeypatch):
     module, conn, events = park_case
 
-    def fail():
+    def fail(**kwargs):
         raise OSError("gate unavailable")
 
     monkeypatch.setattr(hold, "wait_clear", fail)

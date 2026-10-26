@@ -2383,15 +2383,38 @@ def handle_qjobs_apply_all(body):
     except Exception:
         limit = 2000
     gated = ct == "redistill_candidate"
-    conn = connect()
+    total = applied = rejected = gated_out = failed = 0
+
+    def busy_exception(exc):
+        import sqlite3
+        code = getattr(exc, "sqlite_errorcode", None)
+        return (isinstance(exc, sqlite3.OperationalError) and isinstance(code, int)
+                and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+
+    def defer(reason):
+        _apply_log('apply_all DEFER type=%s applied=%d failed=%d reason=%s'
+                   % (ct, applied, failed, reason))
+        return {"ok": False, "result": "apply_all", "candidate_type": ct,
+                "deferred": True, "retryable": True, "incomplete": True, "drained": False,
+                "error_name": "WRITER_BUSY", "reason": str(reason),
+                "applied": applied, "rejected": rejected, "gated_out": gated_out,
+                "failed": failed, "total": total}
+
+    conn = None
     try:
+        conn = connect()
         _ensure_review_table(conn)
         rows = conn.execute(
             "SELECT queue_id, payload_json, source_refs_json FROM review_queue "
             "WHERE candidate_type=? AND status='pending' ORDER BY ingested_at LIMIT ?",
             (ct, limit)).fetchall()
+    except Exception as exc:
+        if busy_exception(exc):
+            return defer(str(exc))
+        raise
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     total = len(rows)
     gated_out = 0
     scoring_failed = 0
@@ -2407,8 +2430,9 @@ def handle_qjobs_apply_all(body):
                     "applied": 0, "rejected": 0, "gated_out": 0, "failed": total, "total": total}
         to_apply = []
         rejects = []
-        sconn = connect()
+        sconn = None
         try:
+            sconn = connect()
             for row in rows:
                 qid = row[0]
                 try:
@@ -2429,6 +2453,8 @@ def handle_qjobs_apply_all(body):
                 try:
                     verdict = _scorer(sconn, content, sids, pl.get("confidence", 0), None)
                 except Exception as _ge:
+                    if busy_exception(_ge):
+                        raise
                     verdict = {"approve": False, "retryable": True, "reason": "gate_error:%s" % type(_ge).__name__}
                 if (not isinstance(verdict, dict) or not isinstance(verdict.get("approve"), bool)
                         or verdict.get("retryable") is True
@@ -2440,8 +2466,14 @@ def handle_qjobs_apply_all(body):
                     to_apply.append(qid)
                 else:
                     rejects.append((qid, "%s/faith=%s" % (verdict.get("reason"), verdict.get("faithfulness"))))
+        except Exception as exc:
+            if busy_exception(exc):
+                failed = scoring_failed
+                return defer(str(exc))
+            raise
         finally:
-            sconn.close()
+            if sconn is not None:
+                sconn.close()
         gated_out = 0
         if rejects:
             if _qpause_requested():
@@ -2465,8 +2497,9 @@ def handle_qjobs_apply_all(body):
                 gen_rej['failed'] = 0
                 gen_rej['total'] = total
                 return gen_rej
-            rconn = connect()
+            rconn = None
             try:
+                rconn = connect()
                 _begin_immediate_with_retry(rconn)
                 for qid, reason in rejects:
                     original = snapshots[qid]
@@ -2481,11 +2514,17 @@ def handle_qjobs_apply_all(body):
                     else:
                         scoring_failed += 1
                 rconn.commit()
-            except Exception:
-                rconn.rollback()
+            except Exception as exc:
+                if rconn is not None:
+                    rconn.rollback()
+                if busy_exception(exc):
+                    gated_out = 0  # The rejected batch was rolled back, not landed.
+                    failed = scoring_failed
+                    return defer(str(exc))
                 raise
             finally:
-                rconn.close()
+                if rconn is not None:
+                    rconn.close()
     else:
         to_apply = [row[0] for row in rows]
     applied = rejected = 0
@@ -2522,9 +2561,14 @@ def handle_qjobs_apply_all(body):
                                       'expected_payload_json': original[1],
                                       'expected_source_refs_json': original[2]})
         except Exception as exc:
+            if busy_exception(exc):
+                return defer(str(exc))
             res = {'ok': False, 'error_name': type(exc).__name__}
         if not isinstance(res, dict):
             res = {'ok': False, 'error_name': 'INVALID_APPLY_RESPONSE'}
+        if res.get('ok') is False and res.get('error_name') in (
+                'WRITER_BUSY', 'WriterBusy', 'QNightApplyActive', 'SQLITE_BUSY', 'SQLITE_LOCKED'):
+            return defer(res.get('reason') or res.get('error') or res['error_name'])
         if res.get('ok') is True:
             applied += 1
             _apply_log('APPLIED %s point=%s mode=%s' % (qid, res.get('applied_point_id'), res.get('mode')))

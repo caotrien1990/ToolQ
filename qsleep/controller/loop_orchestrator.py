@@ -57,17 +57,38 @@ def _interactive_hold():
     return interactive_hold
 
 
-def _yield_to_interactive(run_dir, phase):
-    """Park before model work, including queries that cleared before this checkpoint."""
+class InteractiveYieldDeferred(RuntimeError):
+    """The phase yielded its budget; no content fault or model attempt occurred."""
+
+
+def _yield_to_interactive(run_dir, phase, max_wait=900.0):
+    """Bound reader/grace waiting by the same budget as the ensuing model call."""
     ih = _interactive_hold()
     grace = ih.background_grace_seconds()
     if not ih.active(ih.GATE_PATH) and not ih.recently_released(ih.GATE_PATH, grace_s=grace):
         return 0.0
+    waited = 0.0
+    started = time.monotonic()
     try:
-        _log_event(run_dir, 'interactive_yield', phase=phase, grace_s=grace)
-    except Exception:
-        pass
-    return float(ih.wait_clear(path=ih.GATE_PATH, grace_s=grace) or 0.0)
+        try:
+            _log_event(run_dir, 'interactive_yield', phase=phase, grace_s=grace)
+        except OSError:
+            import logging
+            logging.getLogger(__name__).warning("interactive_yield_log_failed", exc_info=True)
+        if max_wait <= 0:
+            raise InteractiveYieldDeferred('interactive phase budget exhausted')
+        waited = float(ih.wait_clear(path=ih.GATE_PATH, grace_s=grace,
+                                     max_wait=float(max_wait)) or 0.0)
+        if ih.active(ih.GATE_PATH) or ih.recently_released(ih.GATE_PATH, grace_s=grace):
+            raise InteractiveYieldDeferred('interactive phase budget exhausted')
+        return max(waited, time.monotonic() - started)
+    finally:
+        try:
+            _log_event(run_dir, 'interactive_yield_done', phase=phase, grace_s=grace,
+                       waited_s=max(waited, time.monotonic() - started))
+        except OSError:
+            import logging
+            logging.getLogger(__name__).warning("interactive_yield_log_failed", exc_info=True)
 
 
 def _hidden_process_flags():
@@ -217,6 +238,8 @@ def _write_phase_log(run_dir: Path, phase: str, timeout: int,
 
 
 def _classify_phase_error(exc: BaseException) -> str:
+    if isinstance(exc, InteractiveYieldDeferred):
+        return 'interactive_deferred'
     if isinstance(exc, subprocess.TimeoutExpired):
         return 'hermes_timeout'
     # The API path raises TimeoutError('HTTP_REQUEST_DEADLINE') / URLError, whose
@@ -241,13 +264,16 @@ def _classify_phase_error(exc: BaseException) -> str:
 # thresholds must not relabel it: at loop_count == max_versions a proxy timeout
 # was recorded as 'max_versions' and later quarantined as a bad group.
 _TRANSIENT_PHASE_REASONS = frozenset(
-    ('hermes_timeout', 'api_timeout', 'api_connection', 'api_unavailable'))
+    ('hermes_timeout', 'api_timeout', 'api_connection', 'api_unavailable',
+     'interactive_deferred'))
 
 
 def _stop_on_phase_error(run_dir: Path, state: dict, exc: BaseException) -> dict:
     """The ONE place a phase exception becomes a stop and picks its reason."""
-    state['json_error_count'] += 1
     reason = _classify_phase_error(exc)
+    # Resource scheduling says nothing about the candidate's JSON or evidence.
+    if reason != 'interactive_deferred':
+        state['json_error_count'] += 1
     _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
     if reason not in _TRANSIENT_PHASE_REASONS:
         s = check_stop(state)
@@ -440,8 +466,11 @@ def _run_hermes(prompt: str, run_dir: Path, timeout: int = 900, phase: str = 'he
         f'QSLEEP_{phase.upper()}_TIMEOUT_SEC',
         os.environ.get('QSLEEP_HERMES_TIMEOUT_SEC', str(timeout)),
     ))
-    # I1: nhường CPU + Qwen :8088 cho /query|/ask đang chờ TRƯỚC khi phát LLM call.
-    _yield_to_interactive(run_dir, phase)
+    # Reader yield consumes this phase's budget; it cannot extend the model deadline.
+    waited = _yield_to_interactive(run_dir, phase, max_wait=max(0, timeout))
+    timeout = int(timeout - waited)
+    if timeout <= 0:
+        raise InteractiveYieldDeferred('interactive phase budget exhausted')
     distill_backend = os.environ.get('QSLEEP_DISTILL_BACKEND', '').strip().lower()
     if distill_backend == 'api':
         return _run_api_model(prompt, run_dir, timeout, phase)

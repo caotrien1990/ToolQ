@@ -89,7 +89,11 @@ def test_model_index_is_migrated_idempotently_and_used_by_sqlite():
         plan = " ".join(str(r[3]) for r in conn.execute(
             "EXPLAIN QUERY PLAN SELECT chunk_id FROM vector_chunks_semantic "
             "WHERE model_version=? AND deleted_at IS NULL", ("m",)))
-        assert "idx_vcs_live_model" in plan and "SEARCH" in plan, plan
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(vector_chunks_semantic)")}
+        assert "idx_vcs_live_model" in indexes, "the earlier model-index migration must remain idempotent"
+        # A covering model/liveness index is a valid improvement over the old index.
+        assert "SEARCH" in plan and any(name in plan for name in (
+            "idx_vcs_live_model", "idx_semantic_snapshot_meta")), plan
 
 
 @pytest.mark.parametrize("compact", [False, True])

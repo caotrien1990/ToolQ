@@ -73,13 +73,13 @@ def test_startup_defers_locked_refresh_when_schema_is_ready(monkeypatch) -> None
 
     status = API._prepare_startup_database()
 
-    assert status == "migration_deferred"
+    assert status == "rule_bridge_deferred"
     assert conn.rolled_back is True
     assert conn.closed is True
     assert not any("busy_timeout" in sql.lower() for sql in conn.statements)
     assert taxonomy_calls == [True]
     assert events == [{
-        "kind": "startup_migration_deferred",
+        "kind": "startup_rule_bridge_deferred",
         "error_name": "OperationalError",
         "reason": "database_locked",
     }]

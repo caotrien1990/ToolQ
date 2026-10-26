@@ -189,8 +189,10 @@ def test_pause_does_not_block_readonly_cli(tmp_path, monkeypatch, capsys, readon
     ({"started_at": "1000"}, False), ({"pid": True}, False), ({"pid": 0}, False),
     ({"ttl_sec": 100000, "started_at": 199}, False),
 ])
-def test_pause_ttl_validation_is_bounded_fail_open(tmp_path, update, active):
-    from clm_lib import qnight_apply_pause as pause
+def test_pause_ttl_validation_is_bounded_fail_open(tmp_path, monkeypatch, update, active):
+    from clm_lib import qnight_apply_pause as pause, runlock
+    # TTL validation is independent of whether fixture PID 123 exists on this host.
+    monkeypatch.setattr(runlock, "owner_state", lambda *a, **kw: True)
     ledger = tmp_path / "ledger"
     put_flag(ledger, started_at=1000)
     data = dict(pid=123, started_at=1000, ttl_sec=1800)

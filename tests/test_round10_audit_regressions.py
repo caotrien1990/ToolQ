@@ -132,7 +132,7 @@ def test_cli_backend_does_not_require_provider_save(handler, monkeypatch):
 @pytest.mark.parametrize("age", [3600, 21600 + 299, 21600 + 301])
 @pytest.mark.parametrize("birth_known", [True, False])
 def test_qnight_live_hung_reclaim_matches_pass_deadline_and_owner(monkeypatch, tmp_path, age, birth_known):
-    """WHY: 24h is not the 6h pass cap; unknown owners must never be killed."""
+    """WHY: elapsed age proves neither a hang nor authority to terminate a live pass."""
     import os
     import time
     from types import SimpleNamespace
@@ -153,11 +153,9 @@ def test_qnight_live_hung_reclaim_matches_pass_deadline_and_owner(monkeypatch, t
     monkeypatch.setattr(runlock, "_pid_alive", lambda _: False)
     monkeypatch.setattr(runlock.atexit, "register", lambda *a: None)
     got = runlock.acquire_singleton_lock("qnight", stale_after_s=QNIGHT_PASS_TIMEOUT_SEC, reclaim_tree=True)
-    expected = age > 21900 and birth_known
-    assert bool(got) is expected
-    assert bool(calls) is expected
-    if calls:
-        assert "/T" in calls[0], "WHY: reclaiming only the parent strands child writers"
+    assert got is None
+    assert calls == [], "WHY: only the owning watchdog may cancel a live pass"
+    assert lock.read_text().startswith(str(pid) + "|")
 
 
 def test_runner_lock_uses_same_bound_as_resident(monkeypatch, tmp_path):

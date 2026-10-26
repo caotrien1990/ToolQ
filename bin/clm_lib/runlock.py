@@ -6,24 +6,22 @@ amplifying librarian.db lock contention (F021). Each runner now takes a
 per-name lockfile before doing any work and exits early when a live instance
 holds it.
 
-Lock protocol: <TEMP>/q_runlock_<name>.lock containing "<pid>|<epoch>".
-A lock is stale (and silently reclaimed) when its mtime is older than
-STALE_AFTER_S — covers SIGKILL/crash where atexit never ran.
+Lock protocol: HOME/locks/q_runlock_<name>.lock containing "<pid>|<epoch>".
+A dead owner or a reused PID permits reclamation after identity recheck.
+Age alone never proves a live owner is hung.
 """
 from __future__ import annotations
 
 import atexit
 import os
-import subprocess
+import subprocess as subprocess  # Compatibility probe; singleton acquisition never kills a process.
 import sys
 import time
 
 STALE_AFTER_S = 30 * 60  # matches the qnight .running orphan TTL
 
-# Q-PERF 2026-08-25: grace them cho muc thu hoi hung-lock ben duoi, de runner
-# dung sat ngan ngach (folder_watcher RUN_MAX_SEC=1800s bang dung
-# STALE_AFTER_S) co thoi gian thoat sach sau khi het budget. Ghi de boi env
-# CLM_RECLAIM_GRACE_S khi can tinh theo runner.
+# Legacy diagnostic/config compatibility only. Neither grace nor elapsed age
+# authorizes terminating a live singleton owner.
 _RECLAIM_GRACE_S = 300
 _TASKKILL_EXE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                              "System32", "taskkill.exe")
@@ -118,13 +116,32 @@ def _rotate_audit(path: str) -> bool:
 
 
 def _audit(name: str, action: str) -> None:
-    """One line per lock decision — evidence trail for overlap debugging.
+    """Bounded decision log; ACQUIRED binds a lock family/PID to its program.
 
-    Fix-Z2 2026-08-21: co tran. Truoc day day la append-only THUAN, khong ai
-    xoay -> 3.8 MB / 28.615 dong va tang mai tren o D: (HDD). Xoay TRUOC khi
-    ghi nen dong vua ghi luon nam nguyen trong file hien tai. Xoay that bai
-    KHONG duoc chan duong ghi (audit la best-effort).
+    Program provenance is diagnostic only, never an ownership/reclaim proof.
+    Keep the legacy prefix and pid|epoch lock wire format for existing readers.
+    No command arguments are recorded: they may carry private content/tokens.
     """
+    import json
+    import math
+
+    pid = os.getpid()
+    entrypoint = sys.argv[0] if sys.argv else ""
+    program = os.path.abspath(entrypoint) if entrypoint not in ("", "-c", "-m") else None
+    born = None
+    try:
+        probe = _birth_probe()
+        value = probe(pid) if probe is not None else None
+        if value is not None:
+            value = float(value)
+            if math.isfinite(value) and value > 0:
+                born = value
+    except Exception:
+        pass  # Unavailable diagnostic evidence must stay unknown, not block the lock.
+    provenance = json.dumps(
+        {"pid": pid, "create_time": born, "program": program, "executable": sys.executable},
+        ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    )
     path = os.path.join(_LOCK_DIR, "runlock_audit.log")
     try:
         _rotate_audit(path)
@@ -132,8 +149,8 @@ def _audit(name: str, action: str) -> None:
         pass
     try:
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
-                     f"exe={sys.executable} name={name} {action}\n")
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={pid} "
+                     f"exe={sys.executable} name={name} {action} provenance={provenance}\n")
     except OSError:
         pass
 
@@ -340,9 +357,11 @@ def _lock_holder_alive(pid: int, epoch=None) -> bool:
 
 def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
                            reclaim_tree: bool = False) -> str | None:
-    """Try to take the named lock. Returns the lock path on success (released
-    automatically at interpreter exit), or None when a fresh lock is already
-    held by another live run."""
+    """Return the owned lock path, or None when another owner still holds it.
+
+    Ownership is released at exit; live owners are never killed by lock age.
+    OS acquisition errors propagate instead of granting unproven ownership.
+    """
     path = _lock_path(name)
     try:
         if os.path.exists(path):
@@ -357,9 +376,9 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
             # nhien: HAI clm_folder_watcher.py cung song, do duoc bang hai ket noi
             # ESTABLISHED tới :8088 - dung cai song song bi cam.
             #
-            # unlink/getmtime nem FileNotFoundError nghia la khoa da di - dung y
-            # muon - nen di tiep va tao khoa moi. Loi THAT (PermissionError...) van
-            # fail open nhu cu.
+            # A vanished lock permits a fresh exclusive-create attempt.
+            # Other OS failures propagate: no lock path may be reported as owned
+            # without successfully creating and retaining that ownership.
             try:
                 age = time.time() - os.path.getmtime(path)
                 lock_epoch = None
@@ -385,93 +404,11 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
                 # A live python born after this lock's claim second reused a dead
                 # holder's PID: it is reclaimed as dead below, never killed.
                 if _lock_holder_alive(lock_pid, lock_epoch):
-                    # Q-PERF 2026-08-25 (su co 10:31-14:44): holder CON SONG nhung
-                    # TREO (pid=19136 chi con 164KB RAM sau khi llama :8088 wedge)
-                    # thi branch nay truoc day SKIP vo dieu kien -> chan toan bo
-                    # qnight/qsleep 4 tieng. Docstring dau file da cam ket "stale
-                    # khi mtime cu hon STALE_AFTER_S" nhung code short-circuit
-                    # pid-first khong bao gio den duoc.
-                    # V2 sau review: chi thu hoi khi nghiem ngat thoa man; kill co
-                    # xac minh (cho chet that roi moi unlink); audit ket qua that;
-                    # guard self-PID; POSIX than trong (khong unlink khi con song).
-                    if age <= stale_after_s + _reclaim_grace_s():
-                        _audit(name, f"SKIP live-lock pid={lock_pid} age={int(age)}s")
-                        return None
-                    if lock_pid == os.getpid():
-                        _audit(name, f"SKIP self-lock pid={lock_pid}")
-                        return None
-                    if os.name != "nt":
-                        # Chua co kill co xac minh tren POSIX: than trong, khong
-                        # reclaim khi holder con song (neu tranh chap double-run).
-                        _audit(name, f"SKIP live-lock posix pid={lock_pid} age={int(age)}s")
-                        return None
-
-                    def _still_victim():
-                        # V3: so KHOP ca pid + epoch (token yeu chong PID reuse);
-                        # tra True (van la nan nhan) / False (da doi chu) / None
-                        # (khong doc duoc - khong chac chan).
-                        try:
-                            with open(path, encoding="utf-8") as fh:
-                                parts = fh.read().split("|", 1)
-                                same_pid = int(parts[0]) == lock_pid
-                                same_epoch = (lock_epoch is None or
-                                              (len(parts) > 1 and
-                                               parts[1].strip() == str(lock_epoch)))
-                                return same_pid and same_epoch
-                        except (OSError, ValueError, IndexError):
-                            return None
-
-                    state = _still_victim()
-                    if state is None:
-                        # Khong doc duoc lock de xac minh -> khong du tin de kill.
-                        _audit(name, "RECLAIM-ABORT verify-read-failed")
-                        return None
-                    if state is False:
-                        # Lock doi chu TRUOC KHI kill (PID reuse/runner moi):
-                        # khong kill, khong unlink.
-                        _audit(name, "SKIP replaced-before-kill pid={}".format(lock_pid))
-                        return None
-                    if reclaim_tree and (lock_epoch is None or _birth_matches(
-                            lock_pid, written_at=lock_epoch + 1) is not True):
-                        _audit(name, "RECLAIM-ABORT owner-birth-unverified")
-                        return None
-                    _audit(name, f"RECLAIM hung-lock begin pid={lock_pid} age={int(age)}s reclaim_reason=ttl_expired")
-                    try:
-                        result = subprocess.run(
-                            [_TASKKILL_EXE, "/PID", str(lock_pid), "/F"] + (["/T"] if reclaim_tree else []),
-                            capture_output=True, timeout=10,
-                        )
-                        kill_rc = result.returncode
-                    except Exception as exc:
-                        _audit(name, f"RECLAIM-ABORT kill-spawn-failed {type(exc).__name__}")
-                        return None
-                    deadline = time.monotonic() + 10.0
-                    while time.monotonic() < deadline and _pid_alive(lock_pid):
-                        time.sleep(0.5)
-                    if _pid_alive(lock_pid):
-                        _audit(name, f"RECLAIM-ABORT kill-rc={kill_rc} still-alive pid={lock_pid}")
-                        return None
-                    state = _still_victim()
-                    if state is False:
-                        # Fix bug V2 (2.1): lock da DOI CHU sau khi kill -> tuyet
-                        # doi khong unlink lock cua runner khac; chu moi dang giu.
-                        _audit(name, "SKIP replaced-mid-reclaim")
-                        return None
-                    # state None = bien mat hoac khong doc duoc -> KHONG unlink mu,
-                    # nhay thang buoc O_EXCL ben duoi quyet dinh quyen so huu.
-                    may_unlink = state is True
-                    if not may_unlink:
-                        # Lock da bien mat o buoc xac minh -> nhay thang buoc
-                        # O_EXCL ben duoi quyet dinh quyen so huu, khong unlink mu.
-                        _audit(name, "VANISHED lock gone before-unlink")
-                    else:
-                        try:
-                            os.unlink(path)
-                        except FileNotFoundError:
-                            pass
-                        except OSError as exc:
-                            _audit(name, f"RECLAIM-ABORT unlink-failed {type(exc).__name__}")
-                            return None
+                    # A lock timestamp measures job age, not lack of progress.
+                    # Cancellation belongs to the owner/watchdog, never a rival
+                    # spawner guessing health from elapsed wall time.
+                    _audit(name, f"SKIP live-lock pid={lock_pid} age={int(age)}s")
+                    return None
                 else:
                     # Q-PERF: audit CA truong hop dead-lock (truoc day im lang khi
                     # age >= stale_after_s).
@@ -514,10 +451,8 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
         _audit(name, "SKIP lost-race")
         return None  # lost the race to another instance
     except OSError as exc:
-        # lock bookkeeping must never block the actual work — fail open here;
-        # the DB busy_timeout still guards correctness.
-        _audit(name, f"{'FAIL-CLOSED' if reclaim_tree else 'FAIL-OPEN'} {type(exc).__name__}: {exc}")
-        return None if reclaim_tree else path
+        _audit(name, f"FAIL-CLOSED {type(exc).__name__}: {exc}")
+        raise  # SQLite exclusion cannot substitute for job singleton ownership.
 
     def _release() -> None:
         try:

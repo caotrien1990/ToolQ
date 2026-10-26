@@ -41,7 +41,7 @@ def test_ready_schema_defers_admission_failure_before_connection(ready_database,
         calls.append(kwargs)
         raise WriterBusy("WRITER_ADMISSION_BUSY")
     monkeypatch.setattr(API, "connect", blocked)
-    assert API._prepare_startup_database() == "migration_deferred"
+    assert API._prepare_startup_database() == "rule_bridge_deferred"
     assert calls == [{"timeout": 0.0}]
     assert ready_database[1][0]["error_name"] == "WriterBusy"
 
@@ -54,7 +54,7 @@ def test_warm_startup_does_not_wait_for_real_writer_slot(ready_database, monkeyp
     monkeypatch.setattr(API, "connect", store.connect)
     try:
         started = time.monotonic()
-        assert API._prepare_startup_database() == "migration_deferred"
+        assert API._prepare_startup_database() == "rule_bridge_deferred"
         assert time.monotonic() - started < 2
         assert events[0]["error_name"] == "WriterBusy"
     finally:
@@ -69,7 +69,7 @@ def test_warm_startup_does_not_wait_for_unmanaged_sqlite_writer(ready_database, 
     monkeypatch.setattr(API, "connect", store.connect)
     try:
         started = time.monotonic()
-        assert API._prepare_startup_database() == "migration_deferred"
+        assert API._prepare_startup_database() == "rule_bridge_deferred"
         assert time.monotonic() - started < 2
         assert events
     finally:

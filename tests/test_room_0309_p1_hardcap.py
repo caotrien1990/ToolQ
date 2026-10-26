@@ -1,8 +1,8 @@
 """ST02: P1 hardcap is budget exhaustion, not model/queue/lock.
 
-Invariant: remaining pass budget smaller than one hardcap attempt
-must not spawn another watchdog kill. Retry only when leftover
-budget can finish one attempt. stale_kill / lock / model stay
+Invariant: admission, execution and retries consume one phase wall
+within the remaining pass budget. A retry receives only its remainder;
+an exhausted wall never respawns. stale_kill / lock / model stay
 non-retryable and separately classed.
 """
 from __future__ import annotations
@@ -25,12 +25,15 @@ def _load_runner():
 
 
 def test_hardcap_retry_skipped_when_remaining_budget_lt_attempt(monkeypatch):
-    """Handover hardcap_2999s x3: leftover < attempt still respawns then SIGKILL."""
+    """One exhausted phase wall cannot respawn and spend the same budget twice."""
     runner = _load_runner()
     calls = []
+    clock = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
 
     def fake_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec=14400):
         calls.append(int(hard_cap_sec))
+        clock[0] += hard_cap_sec
         return "err: watchdog hardcap_%ss (last_progress_ts=1)" % hard_cap_sec
 
     monkeypatch.setattr(runner, "_run_with_watchdog", fake_watchdog)
@@ -46,7 +49,7 @@ def test_hardcap_retry_skipped_when_remaining_budget_lt_attempt(monkeypatch):
         budget_left_cb=lambda: 900.0,
     )
 
-    assert calls == [3000], calls
+    assert calls == [900], calls  # Even the first child must fit the pass remainder.
     assert retries == 0
     assert "hardcap_budget_exhausted" in attempts[-1]
     assert "hardcap_budget_exhausted" in result
@@ -113,10 +116,13 @@ def test_lock_error_is_not_hardcap_retry(monkeypatch):
 def test_retry_allowed_only_when_leftover_covers_attempt(monkeypatch):
     runner = _load_runner()
     calls = []
+    clock = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
 
     def fake_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec=14400):
         calls.append(int(hard_cap_sec))
         if len(calls) == 1:
+            clock[0] += 1000.0
             return "err: watchdog hardcap_%ss (last_progress_ts=1)" % hard_cap_sec
         return '{"ok":true,"stopped_by_cap":true,"cap_sec":%s}' % hard_cap_sec
 
@@ -132,7 +138,7 @@ def test_retry_allowed_only_when_leftover_covers_attempt(monkeypatch):
         hard_cap_sec=3000,
         budget_left_cb=lambda: 3500.0,
     )
-    assert calls == [3000, 3000]
+    assert calls == [3000, 2000]  # The retry cannot buy a fresh phase wall.
     assert retries == 1
     assert runner._normalize_phase_result(result).get("ok") is True
     assert runner._normalize_phase_result(result).get("stopped_by_cap") is True

@@ -135,7 +135,7 @@ def test_plain_acquire_and_stale_reclaim(lockdir, monkeypatch):
 
 
 def test_real_oserror_still_fails_open(lockdir, monkeypatch):
-    """Giu nguyen hop dong cu: loi THAT (khong phai dua) thi fail open."""
+    """WHY: acquisition failure must propagate, never authorize duplicate writers."""
     real_open = os.open
 
     def boom(path, *a, **kw):
@@ -144,9 +144,9 @@ def test_real_oserror_still_fails_open(lockdir, monkeypatch):
         return real_open(path, *a, **kw)
 
     monkeypatch.setattr(os, "open", boom)
-    got = rl.acquire_singleton_lock("fw5")
-    monkeypatch.setattr(os, "open", real_open)
-    assert got == str(_lock(lockdir, "fw5")), got
+    import pytest
+    with pytest.raises(PermissionError, match="denied"):
+        rl.acquire_singleton_lock("fw5")
     assert not _lock(lockdir, "fw5").exists()
 
 
@@ -195,7 +195,7 @@ def test_live_lock_under_ttl_skips_without_reclaim_reason(lockdir, monkeypatch):
 
 
 def test_live_hung_lock_reclaims_with_ttl_expired(lockdir, monkeypatch):
-    """Live holder past TTL+grace => kill+reclaim, reclaim_reason=ttl_expired."""
+    """WHY: stale timestamps alone cannot distinguish long work from a hang."""
     monkeypatch.setenv("CLM_RECLAIM_GRACE_S", "0")
     lk = _lock(lockdir, "fw_ttl")
     lk.write_text("123456|%d" % int(time.time() - 10000), encoding="utf-8")
@@ -226,7 +226,7 @@ def test_live_hung_lock_reclaims_with_ttl_expired(lockdir, monkeypatch):
     monkeypatch.setattr(rl.subprocess, "run", fake_run)
     actions = _capture_audit(monkeypatch)
     got = rl.acquire_singleton_lock("fw_ttl", stale_after_s=60)
-    assert got is not None, actions
-    assert _owner(lk) == str(os.getpid())
-    assert any("reclaim_reason=ttl_expired" in a for a in actions), actions
-    assert not any("reclaim_reason=dead_pid" in a for a in actions), actions
+    assert got is None, actions
+    assert _owner(lk) == "123456" and holder["alive"]
+    assert any(a.startswith("SKIP live-lock") for a in actions), actions
+    assert not any("reclaim_reason=" in a for a in actions), actions

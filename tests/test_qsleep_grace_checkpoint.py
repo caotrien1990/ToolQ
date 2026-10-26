@@ -23,7 +23,8 @@ def test_qsleep_observes_a_query_released_before_model_checkpoint(tmp_path, monk
     monkeypatch.setattr(ih, "wait_clear", lambda **kw: real_wait(**kw, sleep_fn=sleep))
     assert lo._yield_to_interactive(tmp_path, "qdreamer2") == 10.
     assert len(sleeps) == 10, "grace must sleep, not spin"
-    assert len(logs) == 1
+    assert len(logs) == 2
+    assert logs[-1][1]['waited_s'] == 10., 'completed yield must report elapsed time'
 
 
 def test_grace_wait_obeys_max_wait_and_notices_renewed_lease(tmp_path, monkeypatch):

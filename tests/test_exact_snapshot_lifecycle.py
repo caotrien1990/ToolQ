@@ -206,7 +206,7 @@ def test_retired_mapping_waits_for_inflight_lease(corpus, owner):
     old = manager.offer(path, "bge-m3-q8")
     _wait(manager)
     old_name = old.payload["ready"]["name"]
-    corpus.execute("UPDATE vector_chunks_semantic SET embedding=zeroblob(4096)")
+    corpus.execute("UPDATE distilled_points SET verify_status='quarantine' WHERE id=1")
     corpus.commit()
     manager.offer(path, "bge-m3-q8").close()
     _wait(manager)

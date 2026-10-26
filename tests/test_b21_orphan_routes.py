@@ -215,7 +215,7 @@ def test_b21_preferences_lock_covers_read_modify_publish(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("fault", ["none", "ingest_false", "apply_false", "ingest_raise", "apply_raise", "decode", "pause"])
 def test_b21_drain_orders_mutations_and_keeps_tail(tmp_path, fault):
-    ns = namespace(RUNNER, ["_drain_published_queues"], tmp_path)
+    ns = namespace(RUNNER, ["_drain_published_queues", "_review_ingest_deferred", "_apply_result_deferred"], tmp_path)
     calls = []
     def post(url, body, timeout):
         calls.append((url, json.loads(body), timeout))
@@ -248,7 +248,7 @@ def test_b21_drain_orders_mutations_and_keeps_tail(tmp_path, fault):
 
 
 def test_b21_runner_uses_shared_drain_at_closing_boundary(tmp_path):
-    ns = namespace(RUNNER, ["run_qsleep_loop"], tmp_path)
+    ns = namespace(RUNNER, ["run_qsleep_loop", "_review_ingest_deferred", "_apply_result_deferred"], tmp_path)
     selected = {"groups": [], "eligible_groups_total": 0, "deferred_raw_total": 0,
                 "eligible_raw_total": 0, "eligible_by_zone": {}, "selected_by_zone": {},
                 "zone_quota_default": 0, "zone_quotas": {}, "group_size": 15}

@@ -407,6 +407,12 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
                 _diag or "err=" + (err or out).strip()[-1200:]))
         return False
     if code in (0, 75):
+        if code == 75 and not summary:
+            # stdout is a bounded tail: losing the summary cannot turn the
+            # runner\'s explicit TEMPFAIL into a hard failure/backoff escalation.
+            _log("qnight pass %s RESULT=deferred_summary_unavailable rc=75 elapsed=%.1fs %s"
+                 % (_pass_id, _elapsed, (err or out).strip()[-400:]))
+            return None
         if (summary.get("incomplete") is True
                 and isinstance(summary.get("deferred_phases"), list)
                 and summary["deferred_phases"]):
@@ -525,11 +531,10 @@ _LAST_RESUME_TOKEN = ""
 def cycle():
     global _PREFER_P5
     try:
-        from clm_qnight_common import interactive_gate_active, wait_interactive_hold
+        from clm_qnight_common import interactive_gate_active
         if interactive_gate_active():
-            wait_interactive_hold()
-            if interactive_gate_active():
-                return "paused(interactive)"
+            # Yield this tick; the outer scheduler owns polling and shutdown.
+            return "paused(interactive)"
     except Exception:
         pass
     if qsleep_active():

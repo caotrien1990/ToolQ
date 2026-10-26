@@ -398,5 +398,6 @@ def test_watchdog_hands_the_phase_the_stamp_its_hard_deadline_uses(monkeypatch):
     out = runner._run_with_watchdog(["x"], "metadata", ".", hard_cap_sec=1000)
     t1 = time.time()
     assert out.startswith("err: popen_fail")
-    assert seen["QNIGHT_PHASE_MAX_SEC"] == str(1000 - runner._CAP_GRACE_SEC)
+    # Cleanup gets a bounded slice; a short phase must retain execution time.
+    assert seen["QNIGHT_PHASE_MAX_SEC"] == "900"
     assert t0 <= float(seen["QNIGHT_PHASE_SPAWNED_AT"]) <= t1

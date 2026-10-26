@@ -64,8 +64,8 @@ def test_apply_all_terminal_rejects_stale_targets_and_fails_retryable_errors(tmp
     mod.handle_review_apply = lambda _body: {'ok': False, 'error_name': 'SQLITE_BUSY'}
     retryable = mod.handle_qjobs_apply_all({'candidate_type': 'metadata_enrich', 'limit': 10, 'generation': 'live-gen-1'})
     assert retryable['ok'] is False
-    assert retryable['failed'] == 2
-    assert retryable['error_name'] == 'APPLY_ALL_FAILED'
+    assert retryable['failed'] == 0  # Busy is admission, not a corrupt candidate.
+    assert retryable['error_name'] == 'WRITER_BUSY' and retryable['deferred']
 def test_model_sync_watchdog_converges_atomically_and_fails_loud(tmp_path, monkeypatch):
     # Run as a script, the watchdog's own directory is sys.path[0], which is where
     # `_qbackend_shim` lives. load_module adds no path, so the test used to pass only

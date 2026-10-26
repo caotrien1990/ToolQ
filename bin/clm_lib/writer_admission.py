@@ -18,6 +18,30 @@ import time
 import uuid
 import weakref
 from pathlib import Path
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_WRITER_DEADLINE: ContextVar[float | None] = ContextVar("writer_deadline", default=None)
+
+
+@contextmanager
+def writer_deadline(deadline: float):
+    """Cap nested admission waits by one request's monotonic deadline."""
+    if not math.isfinite(deadline):
+        raise ValueError("writer deadline must be finite")
+    outer = _WRITER_DEADLINE.get()
+    token = _WRITER_DEADLINE.set(deadline if outer is None else min(outer, deadline))
+    try:
+        yield
+    finally:
+        _WRITER_DEADLINE.reset(token)
+
+
+def writer_budget_remaining() -> float | None:
+    deadline = _WRITER_DEADLINE.get()
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 _LOG = logging.getLogger(__name__)
 _THREADS: dict[str, threading.Lock] = {}
 # Metrics can trigger GC of another connection on this same thread. Its
@@ -37,6 +61,10 @@ _READ_PRAGMAS = {
 }
 
 
+class WriterDeadline(TimeoutError):
+    """The enclosing request deadline ended an admission wait."""
+
+
 class WriterBusy(sqlite3.OperationalError):
     """Admission failed before mutation; callers must defer, not spawn a writer."""
 
@@ -45,11 +73,11 @@ class WriterBusy(sqlite3.OperationalError):
 
 
 class QNightApplyActive(WriterBusy):
-    """Distill must defer a new transaction while QNight is applying."""
+    """Background distill/vector defer new transactions while QNight has priority."""
 
 
 def _check_distill_apply_pause(database: Path | None, writer: str) -> None:
-    if writer == "distill" and database is not None:
+    if writer in ("distill", "vector") and database is not None:
         from .qnight_apply_pause import apply_active
         if apply_active(database.parent / "qsleep" / "ledger"):
             raise QNightApplyActive("QNIGHT_APPLY_ACTIVE")
@@ -331,10 +359,19 @@ class WriterConnection(sqlite3.Connection):
         self._need_admission = False
         self._statement_write = False
         deadline = time.monotonic() + self._timeout
+        scoped_deadline = _WRITER_DEADLINE.get()
+        if scoped_deadline is not None:
+            deadline = min(deadline, scoped_deadline)
+            if deadline <= time.monotonic():
+                raise WriterDeadline("WRITER_REQUEST_DEADLINE")
         old_busy = sqlite3.Connection.execute(self, "PRAGMA busy_timeout").fetchone()[0]
         was_transaction = self.in_transaction
         changed_busy = False
         try:
+            if scoped_deadline is not None:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                sqlite3.Connection.execute(self, "PRAGMA busy_timeout=%d" % min(old_busy, remaining_ms))
+                changed_busy = True
             if preclaim:
                 self._acquire(deadline)
                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
@@ -364,11 +401,16 @@ class WriterConnection(sqlite3.Connection):
                 else:
                     self._pending.discard(id(cursor))
             return result
-        except BaseException:
+        except BaseException as exc:
             # A failed implicit BEGIN/DML must not retain an empty transaction.
             # Existing transactions keep ownership until their caller rolls back.
             if not was_transaction and self.in_transaction:
                 sqlite3.Connection.rollback(self)
+            if (scoped_deadline is not None and deadline == scoped_deadline
+                    and isinstance(exc, WriterBusy) and str(exc) == "WRITER_ADMISSION_BUSY"):
+                # Lock.acquire timing can precede the next Windows monotonic tick.
+                # The wait used the request deadline, so its timeout belongs to it.
+                raise WriterDeadline("WRITER_REQUEST_DEADLINE") from exc
             raise
         finally:
             if changed_busy:
@@ -397,7 +439,7 @@ class WriterConnection(sqlite3.Connection):
     def commit(self):
         self._check_thread()
         try:
-            return sqlite3.Connection.commit(self)
+            return self._run(lambda: sqlite3.Connection.commit(self))
         finally:
             self._release_if_done("commit")
 
@@ -417,7 +459,15 @@ class WriterConnection(sqlite3.Connection):
     def __exit__(self, *args):
         self._check_thread()
         try:
-            return sqlite3.Connection.__exit__(self, *args)
+            if args[0] is not None:
+                self.rollback()
+            elif self.in_transaction:
+                try:
+                    self.commit()
+                except BaseException:
+                    self.rollback()
+                    raise
+            return False
         finally:
             self._release_if_done("rollback" if args[0] else "commit")
 

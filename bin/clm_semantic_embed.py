@@ -149,7 +149,7 @@ def _yield_if_interactive_hold() -> None:
     try:
         from clm_lib.interactive_hold import active, wait_clear
         if active():
-            wait_clear()
+            wait_clear(max_wait=1.0)
     except Exception:
         pass
 
@@ -187,7 +187,8 @@ def _park_if_interactive_hold(conn: sqlite3.Connection, stats: dict[str, object]
     # A failed/no-op cleanup must not turn a retained lock into a false idle ack.
     if conn.in_transaction or getattr(conn, "admission_owned", False):
         raise RuntimeError("EMBED_WRITER_RELEASE_INCOMPLETE")
-    wait_clear()
+    waited = wait_clear(max_wait=1.0)
+    stats["interactive_wait_seconds"] = float(str(stats.get("interactive_wait_seconds") or 0)) + waited
     return True
 
 
@@ -797,6 +798,23 @@ def index(
                 raise RuntimeError(f"blob size mismatch: {len(blob)}")
             stats["encoded"] = int(stats["encoded"]) + 1
             if apply:
+                # Corpus-wide CPU work must not hold the writer slot/transaction.
+                # The source and every target used for a mutation are rechecked
+                # below after SAVEPOINT acquires admission.
+                maintenance_eligible = bool(int(row["vector_eligible"] or 0))
+                dup_pid = None
+                suspect_ids = []
+                scored_candidates = set()
+                decision_ids = []
+                if maintenance_eligible:
+                    others = [(pid, data) for pid, data in candidate_vecs if pid != int(row["point_id"])]
+                    dup_pid = find_near_duplicate(vec, others)
+                    if dup_pid is None:
+                        suspect_ids = [int(s) for s in detect_potential_contradiction(vec, others)
+                                       if int(s) != int(row["point_id"])]
+                    chosen = {dup_pid} if dup_pid is not None else set(suspect_ids)
+                    decision_ids = sorted(chosen)
+                    scored_candidates = {(pid, data) for pid, data in others if pid in chosen}
                 if _park_if_interactive_hold(conn, stats, apply):
                     try:
                         from clm_lib.interactive_hold import active
@@ -850,18 +868,30 @@ def index(
                 ).fetchone()
                 if (fresh is None or resolved or fresh["point_id"] != row["point_id"]
                         or fresh["chunk_text"] != row["chunk_text"]
+                        or bool(int(fresh["vector_eligible"] or 0)) != maintenance_eligible
                         or fresh["verify_status"] in NON_SERVABLE_POINT_STATUSES
                         or fresh["qwen_verify_status"] in NON_SERVABLE_POINT_STATUSES):
                     _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
                     savepoint_open = False
                     stats["stale_skipped"] = int(stats.get("stale_skipped", 0)) + 1
                     continue
-                maintenance_eligible = bool(int(fresh["vector_eligible"] or 0))
+                # Revalidate only decision targets under admission. Scoring used
+                # an immutable cache; changed/tombstoned vectors cannot authorize
+                # a merge or adjudication after the unlocked compute window.
+                current_candidates = set()
+                for offset in range(0, len(decision_ids), 400):
+                    current_candidates.update(
+                        (int(r["point_id"]), bytes(r["embedding"]))
+                        for r in select_live_point_vectors(
+                            conn, decision_ids[offset:offset + 400], model_version))
+                if current_candidates != scored_candidates:
+                    _exec_busy(conn, "RELEASE SAVEPOINT semantic_index_row")
+                    savepoint_open = False
+                    stats["stale_skipped"] = int(stats.get("stale_skipped", 0)) + 1
+                    continue
                 row_delta = {"inserted": 0, "retrieval_only_indexed": 0, "contradictions_flagged": 0}
                 if maintenance_eligible:
-                    others = [(pid, data) for pid, data in candidate_vecs if pid != int(row["point_id"])]
-                    dup_pid = find_near_duplicate(vec, others)
-                    if dup_pid is not None and select_live_point_vectors(conn, [dup_pid], model_version):
+                    if dup_pid is not None:
                         disposed_at = utc_now()
                         cur = _exec_busy(
                             conn,
@@ -891,8 +921,7 @@ def index(
                         invalidate_live_rows_cache()
                         continue
 
-                    suspect_ids = detect_potential_contradiction(vec, others)
-                    suspect_ids = [int(s) for s in suspect_ids if int(s) != int(row["point_id"])]
+                    # Suspect scores were prepared without holding writer admission.
                     if suspect_ids:
                         all_ids = sorted(set(suspect_ids + [int(row["point_id"])]))
                         flagged = flag_for_adjudication(conn, all_ids, actor="q9_contradiction_flag")
@@ -927,6 +956,10 @@ def index(
                 invalidate_live_rows_cache()
         except Exception as exc:
             row_busy = isinstance(exc, WriterBusy) or _is_sqlite_busy(exc)
+            if row_busy:
+                stats.update(deferred=int(stats["errors"]) == 0, retryable=True,
+                             error_name="WRITER_BUSY", reason=str(exc))
+                break  # Finally rolls back this row; prior row commits remain resumable.
             stats["errors"] = int(stats["errors"]) + 1
             print(f"[WARN] chunk_id={row['chunk_id']} error: {exc}", file=sys.stderr)
             continue
@@ -952,9 +985,10 @@ def index(
         remaining = pending_total
     stats["remaining"] = remaining
     commit_fail = int(stats.get("commit_failures") or 0)
-    stats["drained"] = remaining == 0 and int(stats["errors"]) == 0 and commit_fail == 0
+    stats["drained"] = (remaining == 0 and int(stats["errors"]) == 0
+                        and commit_fail == 0 and not stats.get("deferred"))
     stats["incomplete"] = not bool(stats["drained"])
-    stats["ok"] = int(stats["errors"]) == 0 and commit_fail == 0
+    stats["ok"] = int(stats["errors"]) == 0 and commit_fail == 0 and not stats.get("deferred")
     return stats
 
 
@@ -1865,12 +1899,20 @@ def main(argv: list[str] | None = None) -> int:
                           max_seconds=args.max_seconds)
             print(json.dumps(stats, ensure_ascii=False, indent=2))
             if stats.get("ok") is not True:
-                exit_code = 1
+                exit_code = 75 if stats.get("deferred") and not stats.get("errors") else 1
         else:
             print(json.dumps({"info": "use --index or --search", "db": args.db}))
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": "SEMANTIC_EMBED_FAILED", "detail": str(exc)}))
-        exit_code = 1
+        from clm_lib.writer_admission import WriterBusy
+        if args.index and args.apply and (isinstance(exc, WriterBusy) or _is_sqlite_busy(exc)):
+            print(json.dumps({"ok": False, "deferred": True, "retryable": True,
+                              "error_name": "WRITER_BUSY", "reason": str(exc),
+                              "errors": 0, "pending_total": None, "remaining": None,
+                              "incomplete": True, "drained": False}))
+            exit_code = 75
+        else:
+            print(json.dumps({"ok": False, "error": "SEMANTIC_EMBED_FAILED", "detail": str(exc)}))
+            exit_code = 1
     finally:
         try:
             if conn is not None:
