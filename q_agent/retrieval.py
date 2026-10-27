@@ -33,7 +33,7 @@ class HTTPLegacyRetrieval:
 
     def __init__(self, base_url: str = "http://127.0.0.1:8082", *,
                  transport: Callable[[str, dict[str, Any], float], Any] | None = None,
-                 timeout: float = 30.0):
+                 timeout: float = 60.0):
         self.base_url = base_url.rstrip("/")
         self.transport = transport or _urllib_json_post
         self.timeout = float(timeout)

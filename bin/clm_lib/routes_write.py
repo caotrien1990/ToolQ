@@ -1424,11 +1424,11 @@ def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
     return ingest_queue(qdir, root, connect, connect_readonly,
                         _ensure_review_table, _begin_immediate_with_retry)
 
-def _begin_immediate_with_retry(conn: Any, attempts: int = 3) -> None:
-    """One bounded acquisition; connection admission owns the wait budget.
+def _begin_immediate_with_retry(conn: Any) -> None:
+    """Acquire once; the connection owns the busy/admission wait budget.
 
-    Keep the legacy call signature, but never multiply SQLite's busy timeout.
-    A busy result stays retryable in a later pass; no candidate has been claimed.
+    Propagate refusal to the caller without replaying a human-gated operation
+    or multiplying the connection's timeout. No candidate has been claimed.
     """
     conn.execute("BEGIN IMMEDIATE")
 

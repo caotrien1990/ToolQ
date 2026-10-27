@@ -77,6 +77,10 @@ def test_actual_hybrid_keeps_filtered_fts_when_later_channel_exhausts_budget(tmp
     source = r'''
 import sqlite3,time
 from clm_lib import routes_read as rr
+from clm_lib import retrieval_deadline as deadline_policy
+# Test only the process wall, not the separately tested quality allocation.
+deadline_policy.split_budget = lambda total: {
+ "total_s":total, "retrieval_s":total, "rerank_s":0., "assembly_s":0.}
 from clm_lib.retrieval_deadline import checkpoint
 def handle_pre_search(body):
     conn=sqlite3.connect(":memory:")

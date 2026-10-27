@@ -23,7 +23,13 @@ def configured(monkeypatch,tmp_path):
     monkeypatch.setenv("CODE_MEMORY_FILTER_ENABLED","0")
     def make(rel,name, *, block_vector=False):
         path=tmp_path/name
-        setup = SETUP
+        # Isolate hard-wall reaping from quality allocation (covered in A3).
+        # The skip case gets a 1s slice, below semantic's 1.15s admission floor.
+        setup = SETUP + """
+from clm_lib import retrieval_deadline as deadline_policy
+deadline_policy.split_budget = lambda total: {
+ "total_s":total, "retrieval_s":SLICE, "rerank_s":0., "assembly_s":0.}
+""".replace("SLICE", "total" if block_vector else "min(1., total)")
         if block_vector:
             # WHY: semantic can skip under 6s; an always-admitted channel
             # still proves arbitrary Python work is reaped at the hard wall.

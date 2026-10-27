@@ -59,6 +59,10 @@ def test_owned_worker_reap_retains_semantic_progress_from_real_route(tmp_path, m
         import sqlite3
         import time
         from clm_lib import routes_read as rr, retrieval_deadline as wall
+        # The hard-reap probe needs an admitted semantic call, independently
+        # of production quality reserves (covered in A3 policy tests).
+        wall.split_budget = lambda total: {
+            "total_s":total, "retrieval_s":total, "rerank_s":0., "assembly_s":0.}
         rr._env_flag = lambda *args: False
         for name in ("schema_hint_fast_path", "fts_query", "vector_query"):
             setattr(rr, name, lambda *args: [])

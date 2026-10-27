@@ -28,7 +28,7 @@ def test_registry_is_retired_on_lease_write_without_veto(tmp_path, obsolete):
         outcome = reader.wait_for_writer_yield(max_wait=.1)
         assert outcome["safe"]
         assert outcome["proof_scope"] == "writer_slot_and_sqlite_reservation"
-        assert outcome["gate_wait_seconds"] == 0
+        assert "gate_wait_seconds" not in outcome
 
 
 def test_admission_has_no_between_phase_gate_mutex_and_keeps_entire_budget(tmp_path, monkeypatch):
@@ -53,7 +53,7 @@ def test_admission_has_no_between_phase_gate_mutex_and_keeps_entire_budget(tmp_p
             result = reader.wait_for_writer_yield()
         assert result["safe"], result
         assert deadlines == [102.]
-        assert result["gate_wait_seconds"] == 0
+        assert "gate_wait_seconds" not in result
         assert result["reservation_budget_seconds"] == 2
         assert result["reservation_wait_seconds"] == 0
 
@@ -94,7 +94,7 @@ def test_single_admission_waits_until_actual_writer_releases(tmp_path, kind):
             assert done.wait(1)
             assert result["reservation_budget_seconds"] == .8
             assert result["reservation_wait_seconds"] >= .02
-            assert result["gate_wait_seconds"] == 0
+            assert "gate_wait_seconds" not in result
     finally:
         release.set()
         thread.join(3)

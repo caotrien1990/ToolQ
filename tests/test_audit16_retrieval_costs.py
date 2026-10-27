@@ -130,14 +130,14 @@ def test_checkpoint_db_work_is_timed_even_when_policy_fails(monkeypatch, broken)
     assert saved == ([None] if broken else [[{"id": 1}]])
 
 
-@pytest.mark.parametrize("elapsed,admitted", [(4.6, True), (8., True), (9.9, False)])
+@pytest.mark.parametrize("elapsed,admitted", [(12.6, True), (16., True), (17.9, False)])
 def test_semantic_admission_uses_available_budget_not_obsolete_six_second_floor(monkeypatch, elapsed, admitted):
     from clm_lib import stage_budget
     clock = [0.]
     monkeypatch.setattr(stage_budget, "stage_budget_enabled", lambda: True)
     monkeypatch.setattr(stage_budget, "get_budget", lambda: SimpleNamespace(stage="S0", rerank_s=5., as_dict=lambda: {}))
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 15.)
-    monkeypatch.setattr(wall, "_WORKER_DEADLINE", 15.)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 40.)
+    monkeypatch.setattr(wall, "_WORKER_DEADLINE", 40.)
     monkeypatch.setattr(rr.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(rr.time, "perf_counter", lambda: clock[0])
     monkeypatch.setattr(rr, "_env_flag", lambda *a: False)
@@ -159,8 +159,8 @@ def test_semantic_admission_uses_available_budget_not_obsolete_six_second_floor(
     rr._hybrid_retrieve(None, "fixture", 5, [], [], 50, {})
     assert bool(seen) is admitted
     if admitted:
-        assert seen == [(10., elapsed)]
-        assert quotas["raw.semantic"] == pytest.approx(10. - elapsed)
+        assert seen == [(18., elapsed)]
+        assert quotas["raw.semantic"] == pytest.approx(18. - elapsed)
     assert quotas["raw.fts"] == 4.  # retain measured lexical allowance
 
 

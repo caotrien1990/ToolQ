@@ -76,6 +76,9 @@ def test_real_sqlite_error_is_not_a_quota_success(search, monkeypatch):
 
 def test_exhausted_global_budget_still_stops_before_later_channels(search, monkeypatch):
     conn, calls = search
+    # Isolate global-wall exhaustion, not the earlier quality-slice cutoff.
+    monkeypatch.setattr(wall, "split_budget", lambda total: {
+        "total_s": total, "retrieval_s": total, "rerank_s": 0., "assembly_s": 0.})
     monkeypatch.setattr(routes, "schema_hint_fast_path", slow_fts, raising=False)
     monkeypatch.setattr(routes, "fts_query", lambda *args: pytest.fail("global budget exhausted"),
                         raising=False)

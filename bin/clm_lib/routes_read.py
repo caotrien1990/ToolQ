@@ -471,24 +471,14 @@ def _hybrid_retrieve(
     # is recorded in the trace so a slow query is diagnosable instead of silent.
     _query_start = time.perf_counter()
     trace.setdefault("deadline_events", [])
-    # Use the owning worker's configured retrieval deadline. Budget exhaustion
-    # is explicit partial/degraded output, never evidence that a channel was empty.
-    # PLAN 3.4 S0/S1/S2: when CLM_STAGE_BUDGET=1, this retrieve+rerank wall is
-    # pre_search_s + rerank_s (S0=15 / S1=8 / S2=5). LLM leftover stays outside.
-    # Flag off uses the same configured wall as the owning read worker.
-    _stage_budget = None
-    try:
-        from clm_lib.stage_budget import get_budget, stage_budget_enabled
-        if stage_budget_enabled():
-            _stage_budget = get_budget()
-            trace["retrieve_stage"] = _stage_budget.stage
-            trace["stage_budget"] = _stage_budget.as_dict()
-    except Exception:
-        _stage_budget = None
-    from clm_lib.retrieval_deadline import budget_seconds
-    _budget_ms = round(budget_seconds() * 1000)
-    _query_budget_s = _budget_ms / 1000.0
+    # A3 quality policy is shared with the owning worker. The legacy P3 LLM
+    # stage flag cannot silently shorten /query or /pre_search to 15 seconds.
+    from clm_lib.retrieval_deadline import budget_seconds, split_budget
+    _query_budget_s = budget_seconds()
+    _budget_ms = round(_query_budget_s * 1000)
+    _policy = split_budget(_query_budget_s)
     trace["query_budget_ms"] = _budget_ms
+    trace["retrieval_budget"] = _policy
 
     def _budget_left() -> float:
         from clm_lib.retrieval_deadline import _WORKER_DEADLINE
@@ -508,25 +498,22 @@ def _hybrid_retrieve(
             class_filter=_env_flag("CODE_MEMORY_FILTER_ENABLED", False),
         )
 
+    def _retrieval_left() -> float:
+        # Every retrieval channel/checkpoint shares the same slice. Time spent
+        # before entering this function also counts against the owning worker.
+        return max(0.0, min(
+            _policy["retrieval_s"] - (time.perf_counter() - _query_start),
+            _budget_left() - _policy["rerank_s"] - _policy["assembly_s"],
+        ))
+
     def _semantic_budget() -> float:
-        # Preserve configured rerank time (S0: 5s), not only a last-second
-        # stream reserve. Never enlarge the process wall or bypass cold admission.
-        reserve = max(1.0, _stage_budget.rerank_s if _stage_budget is not None else 1.0)
-        return max(0.0, _budget_left() - reserve)
+        return _retrieval_left()
 
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
-        leftover = _budget_left()
-        # Paired real-query probe: native FTS rank at 1s still loses most long
-        # queries; allow 4s while reserving >=60% of the wall for other channels.
-        # This never extends the owning process's hard deadline.
-        quota = min(4.0, max(0.0, leftover) * 0.4) if stage_key.endswith(".fts") else leftover
-        if stage_key.endswith(".semantic"):
-            quota = min(leftover, _semantic_budget())
-        if stage_key.endswith(".sparse"):
-            # Its final SQL lookup must yield before the parent kills the worker.
-            # Preserve the same 1s reserve already used by online reranking.
-            quota = max(0.0, leftover - 1.0)
+        leftover = _retrieval_left()
+        # Retain the measured lexical cap, inside the shared retrieval slice.
+        quota = min(4.0, leftover * 0.4) if stage_key.endswith(".fts") else leftover
         events = trace.setdefault("deadline_events", [])
         checkpoint(stage_key, trace)
         event_start = len(events)
@@ -572,18 +559,16 @@ def _hybrid_retrieve(
     }
     raw_branch_s = 0.0
     for branch_name, branch_query, branch_weight in branches:
-        # Optional branches repeat the same channels. Admit them using the
-        # observed raw cost, leaving the existing 1s response reserve. A fixed
-        # 1s gate started multi-second sparse work and killed already-ready raw
-        # evidence plus the worker's freshly built cache at the hard deadline.
+        # Expansion shares the retrieval slice, including its observed raw
+        # cost and one second of margin; rerank/assembly reserves stay intact.
         minimum_branch_s = max(1.0, raw_branch_s + 1.0)
-        if branch_name != "raw" and _budget_left() < minimum_branch_s:
+        if branch_name != "raw" and _retrieval_left() < minimum_branch_s:
             trace.setdefault("deadline_events", []).append({
                 "stage": f"{branch_name}.*",
                 "event": "budget_skipped_branch",
                 "reason": "branch_estimate_exceeds_budget",
                 "estimated_branch_ms": round(raw_branch_s * 1000, 1),
-                "budget_left_ms": round(_budget_left() * 1000, 1),
+                "budget_left_ms": round(_retrieval_left() * 1000, 1),
             })
             continue
         branch_start = time.perf_counter()
@@ -612,11 +597,15 @@ def _hybrid_retrieve(
                 (time.perf_counter() - stage_start) * 1000, 3
             )
             trace["channels"][stage_key] = len(channel_hits)
-            if channel_hits and (
+            channel_post_exhausted = _post_exhausted(stage_key + ".post")
+            if not channel_post_exhausted and channel_hits and (
                 channel_name == "fts" or (channel_name == "hash_vector" and not safe_partial_hits)
             ):
-                verified = _checkpoint_fts(
-                    conn, channel_hits, zones, subzones, top_k, stage_key, trace, query=query,
+                verified, _ = _run_channel_bounded(
+                    stage_key + ".checkpoint",
+                    lambda: _checkpoint_fts(
+                        conn, channel_hits, zones, subzones, top_k, stage_key, trace, query=query,
+                    ),
                 )
                 if verified:
                     safe_partial_hits = verified
@@ -629,7 +618,7 @@ def _hybrid_retrieve(
             hit_lists.append(channel_hits)
             weights.append(branch_weight * channel_weights[channel_name])
             labels.append(stage_key)
-            if _post_exhausted(stage_key + ".post"):
+            if channel_post_exhausted or _post_exhausted(stage_key + ".post"):
                 return _partial(hit_lists)
             # A channel quota is not a request deadline: keep independent channels.
 
@@ -686,15 +675,13 @@ def _hybrid_retrieve(
             stage_start = time.perf_counter()
             stage_key = f"{branch_name}.sparse"
             sp_out = None
-            if _budget_left() < 0.5:
-                # FIX277-C: sparse rebuild alone measured ~7s mid-request;
-                # don't start it without at least 0.5s of budget. Set
-                # sp_deadline so the existing skip bookkeeping below handles
-                # hits/errors identically to a deadline skip.
+            if _retrieval_left() < 0.5:
+                # Optional work shares the retrieval slice; it cannot borrow
+                # the reserved rerank/response time.
                 trace.setdefault("deadline_events", []).append({
                     "stage": stage_key,
                     "event": "budget_skipped_sparse",
-                    "budget_left_ms": round(_budget_left() * 1000, 1),
+                    "budget_left_ms": round(_retrieval_left() * 1000, 1),
                 })
                 sp_deadline = "budget_skipped_sparse"
             else:
@@ -986,12 +973,11 @@ def _hybrid_retrieve(
                     ).fetchall():
                         _rtext[int(_row[0])] = _row[1]
                 _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
-                # Reranking is a refinement, not a requirement: give it only the
-                # remaining query budget and fall back to the fused ranking when
-                # there is no time left (FixQ-2612).
-                # Reserve time for response assembly so the reranker cannot use
-                # the entire remaining budget and still overshoot the caller.
-                _rerank_budget = min(15.0, max(0.0, _budget_left() - 1.0))
+                # A3: retain the full pool and the approved rerank allowance,
+                # bounded by this request's remaining wall and response reserve.
+                _rerank_budget = min(
+                    _policy["rerank_s"], max(0.0, _budget_left() - _policy["assembly_s"]),
+                )
                 if _rerank_budget < 0.5:
                     _ranked = None
                     _rerank_source = "deadline_skipped"

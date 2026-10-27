@@ -21,18 +21,29 @@ _CHECKPOINT = None
 _CHANNEL_DEADLINE: ContextVar[float | None] = ContextVar("retrieval_channel_deadline", default=None)
 
 
+DEFAULT_QUERY_BUDGET_SECONDS = 40.0
+
+
 def budget_seconds():
+    # A3: /query and /pre_search own a quality-first wall. Legacy P3 LLM
+    # stage budgets are a different policy and cannot override this one.
     try:
-        from clm_lib.stage_budget import get_budget, stage_budget_enabled
-        if stage_budget_enabled():
-            b = get_budget()
-            return max(2.0, min(120.0, b.pre_search_s + b.rerank_s))
-    except (ImportError, ValueError, AttributeError):
-        pass
-    try:
-        return max(2.0, min(120.0, int(str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip() or "20000") / 1000))
-    except ValueError:
-        return 20.0
+        raw = str(os.environ.get("CLM_QUERY_DEADLINE_MS") or "").strip()
+        return max(2.0, min(120.0, int(raw) / 1000)) if raw else DEFAULT_QUERY_BUDGET_SECONDS
+    except (ValueError, OverflowError):
+        return DEFAULT_QUERY_BUDGET_SECONDS
+
+
+def split_budget(total_s: float) -> dict[str, float]:
+    """18/20/2 at the approved 40s wall; explicit overrides retain one wall.
+
+    Scale retrieval/rerank together for a shorter operator override, retaining
+    at least 1s for response assembly. No channel may extend the hard deadline.
+    """
+    assembly_s = min(total_s, max(1.0, total_s * .05))
+    work_s = max(0.0, total_s - assembly_s)
+    return {"total_s": total_s, "retrieval_s": work_s * 9 / 19,
+            "rerank_s": work_s * 10 / 19, "assembly_s": assembly_s}
 
 
 def checkpoint(stage, trace=None, hits=None):
@@ -114,7 +125,7 @@ _IDLE_LOCK = threading.Lock()
 
 def _worker_cache_key(routes_path, endpoint):
     root = Path(__file__).resolve().parents[1]
-    files = [Path(routes_path), Path(__file__).with_name("retrieval_deadline_worker.py"),
+    files = [Path(routes_path), Path(__file__), Path(__file__).with_name("retrieval_deadline_worker.py"),
              root / "clm_semantic_embed.py", root / "clm_librarian_api.py",
              root / "clm_lib" / "semantic_snapshot.py", root / "clm_lib" / "semantic_epoch.py",
              root / "clm_lib" / "schema.py"]

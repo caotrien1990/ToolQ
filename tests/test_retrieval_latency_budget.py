@@ -13,13 +13,13 @@ def test_sparse_deadline_outcomes_do_not_unpack_none(monkeypatch, outcome):
     def cross_sparse_boundary(start, trace, stage):
         exhausted = original_exhausted(start, trace, stage)
         if stage == "raw.semantic.post" and outcome == "skip":
-            now[0] = 9.75  # Time can cross the threshold between consecutive checks.
+            now[0] = 17.75  # Time can cross the retrieval-slice threshold between checks.
         return exhausted
     monkeypatch.setattr(post, "exhausted", cross_sparse_boundary)
     monkeypatch.setenv("CLM_STAGE_BUDGET", "0")
     monkeypatch.setenv("CLM_QUERY_EXPAND", "0")
     monkeypatch.setenv("CLM_SPARSE", "1")
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 10.0)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 40.0)
     monkeypatch.setattr(wall, "_WORKER_DEADLINE", None)
     monkeypatch.setattr(rr.time, "perf_counter", lambda: now[0])
     for name in ("schema_hint_fast_path", "fts_query", "vector_query"):
@@ -29,7 +29,7 @@ def test_sparse_deadline_outcomes_do_not_unpack_none(monkeypatch, outcome):
     def bounded(conn, budget, stage, fn, *args, **kwargs):
         calls.append(stage)
         if stage.endswith(".semantic"):
-            now[0] = 9.0
+            now[0] = 17.0
             return ([], None), None
         if stage.endswith(".sparse"):
             return (None, "deadline_interrupted") if outcome == "interrupt" else (([], "partial_fixture"), None)
@@ -73,7 +73,7 @@ def test_cold_admission_preserves_small_corpus_and_model_filter(monkeypatch, row
         sem._guard_cold_semantic_read(conn, "m", 120.0)
 
 
-@pytest.mark.parametrize("raw_cost,expanded", [(6.0, False), (2.0, True)])
+@pytest.mark.parametrize("raw_cost,expanded", [(10.0, False), (2.0, True)])
 def test_optional_expansion_admitted_only_when_observed_cost_fits(monkeypatch, raw_cost, expanded):
     """WHY: optional expansion must not kill a worker after raw evidence is ready."""
     from clm_lib import routes_read as rr, retrieval_deadline as wall
@@ -82,7 +82,7 @@ def test_optional_expansion_admitted_only_when_observed_cost_fits(monkeypatch, r
     monkeypatch.setenv("CLM_STAGE_BUDGET", "0")
     monkeypatch.setenv("CLM_QUERY_EXPAND", "1")
     monkeypatch.setenv("CLM_SPARSE", "0")
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 10.0)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 40.0)
     monkeypatch.setattr(wall, "_WORKER_DEADLINE", None)
     monkeypatch.setattr(rr.time, "perf_counter", lambda: now[0])
     monkeypatch.setattr(clm_query_expand, "build_search_branches",
@@ -112,7 +112,7 @@ def test_sparse_sql_has_response_reserve_inside_unchanged_wall(monkeypatch):
     monkeypatch.setenv("CLM_QUERY_EXPAND", "0")
     monkeypatch.setenv("CLM_SPARSE", "1")
     monkeypatch.setenv("CLM_STAGE_BUDGET", "0")
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 10.0)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 40.0)
     monkeypatch.setattr(wall, "_WORKER_DEADLINE", None)
     monkeypatch.setattr(rr.time, "perf_counter", lambda: 0.0)
     for name in ("schema_hint_fast_path", "fts_query", "vector_query", "sparse_query"):
@@ -127,5 +127,5 @@ def test_sparse_sql_has_response_reserve_inside_unchanged_wall(monkeypatch):
     trace = {}
     with sqlite3.connect(":memory:") as conn:
         rr._hybrid_retrieve(conn, "needle", 5, [], [], 10, trace)
-    assert seen == [9.0]
+    assert seen == [18.0]
     assert trace["sparse_errors"] == [{"branch": "raw", "error": "deadline_skipped"}]

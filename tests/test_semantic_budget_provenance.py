@@ -9,14 +9,14 @@ from clm_lib import routes_read as rr, retrieval_deadline as wall, retrieval_pos
 from test_final_audit_semantic_stream import corpus, reject_cold
 
 
-@pytest.mark.parametrize("stage_enabled,reserve", [(True, 5.), (False, 1.)])
-def test_semantic_quota_reserves_postprocessing_and_reaches_search(monkeypatch, stage_enabled, reserve):
+@pytest.mark.parametrize("stage_enabled", [True, False])
+def test_semantic_quota_reserves_postprocessing_and_reaches_search(monkeypatch, stage_enabled):
     from clm_lib import stage_budget
     monkeypatch.setattr(stage_budget, "stage_budget_enabled", lambda: stage_enabled)
     monkeypatch.setattr(stage_budget, "get_budget", lambda: SimpleNamespace(
         stage="S0", rerank_s=5., as_dict=lambda: {}))
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 15.)
-    monkeypatch.setattr(wall, "_WORKER_DEADLINE", 15.)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 40.)
+    monkeypatch.setattr(wall, "_WORKER_DEADLINE", 40.)
     monkeypatch.setattr(rr.time, "monotonic", lambda: 0.)
     monkeypatch.setattr(rr.time, "perf_counter", lambda: 0.)
     monkeypatch.setattr(rr, "_env_flag", lambda *a: False)
@@ -31,7 +31,7 @@ def test_semantic_quota_reserves_postprocessing_and_reaches_search(monkeypatch, 
     monkeypatch.setattr(rr, "_semantic_hits", semantic)
     def bounded(conn, budget, stage, fn, *args, **kwargs):
         if stage.endswith(".semantic"):
-            assert budget <= 15. - reserve
+            assert budget <= 18.
             return fn(*args), None
         return [], None
     monkeypatch.setattr(rr, "run_channel_bounded", bounded)
@@ -39,7 +39,7 @@ def test_semantic_quota_reserves_postprocessing_and_reaches_search(monkeypatch, 
     trace = {}
     with sqlite3.connect(":memory:") as conn:
         rr._hybrid_retrieve(conn, "q", 5, [], [], 50, trace)
-    assert seen == [15. - reserve]
+    assert seen == [18.]
     assert trace["semantic_diagnostics"]["raw"]["embedding_ms"] == 20.
 
 

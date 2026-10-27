@@ -167,7 +167,7 @@ def test_reader_reports_authoritative_reservation_and_shared_budget(tmp_path, mo
         result = reader.wait_for_writer_yield(max_wait=.2)
         assert result["safe"] is True
         assert result["reason"] == "writer_reservation_acquired"
-        assert result["gate_wait_seconds"] == pytest.approx(0)
+        assert "gate_wait_seconds" not in result
         assert result["reservation_budget_seconds"] == pytest.approx(.2)
         assert result["reservation_wait_seconds"] == pytest.approx(.01)
         assert result["waited_seconds"] == pytest.approx(.02)
@@ -184,7 +184,7 @@ def test_reader_slot_timeout_keeps_phase_attribution(tmp_path):
             result = reader.wait_for_writer_yield(max_wait=.02)
         assert not result["safe"] and result["reason"] == "writer_slot_busy"
         assert result["reservation_wait_seconds"] > 0
-        assert result["gate_wait_seconds"] >= 0
+        assert "gate_wait_seconds" not in result
         assert result["waited_seconds"] >= result["reservation_wait_seconds"]
         # Monotonic subtraction can overshoot by floating-point roundoff.
         assert 0 <= result["reservation_budget_seconds"] <= .02 + 1e-6

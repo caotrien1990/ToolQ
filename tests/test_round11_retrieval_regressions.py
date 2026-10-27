@@ -169,9 +169,9 @@ def test_hit_gate_does_not_discard_single_channel_candidates():
 
 
 def test_fts_quota_allows_moderate_query_and_reserves_other_channels(monkeypatch):
-    """WHY: 1s rejected real queries; 4s still leaves most of a 20s wall to other work."""
+    """WHY: retain the measured 4s lexical cap inside the 18s retrieval slice."""
     from clm_lib import routes_read as rr, retrieval_deadline as wall, retrieval_post_budget as post
-    monkeypatch.setattr(wall, "budget_seconds", lambda: 20.)
+    monkeypatch.setattr(wall, "budget_seconds", lambda: 40.)
     monkeypatch.setattr(wall, "_WORKER_DEADLINE", None)
     monkeypatch.setattr(rr, "_env_flag", lambda *a: False)
     monkeypatch.setattr(rr, "schema_hint_fast_path", lambda *a: [], raising=False)
