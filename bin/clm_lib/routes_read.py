@@ -2413,6 +2413,76 @@ def handle_machine_cluster_report(body: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
 
+def _graph_label_snip(s: Any, n: int) -> str:
+    """Human-first one-liner for graph node labels: strip markdown/code noise
+    so a person reads CONTENT, not syntax (Anh 11-07: 'chỉ cần đọc nội dung
+    chính').
+
+    B7: labels derive from 240-char SQL prefixes (user_prompt / point /
+    chunk_text) whose source text is often a raw JSON document, and a bare
+    json.loads almost always fails on the truncated prefix — so a JSON ladder
+    runs BEFORE the legacy pipeline:
+      1. trimmed text starts with { or [ and parses -> first non-empty string
+         among the human keys (text, content, title, subject, point,
+         summary), one level of nesting, then the legacy pipeline;
+      2. parse fails -> tolerant regex extraction of the first human-key
+         string value, JSON-unescaped, then the legacy pipeline;
+      3. neither yields a string -> legacy pipeline on the ORIGINAL text,
+         byte-identical to the pre-B7 _snip.
+    An extraction that yields an empty string returns "" — every label call
+    site owns an `or` fallback (writer · session / subject / id).
+    """
+
+    def _pipeline(t: str) -> str:
+        t = re.sub(r"```.*?```", " ", t, flags=re.S)       # code blocks
+        t = re.sub(r"`[^`]*`", " ", t)                       # inline code
+        t = re.sub(r"https?://\S+", " ", t)                  # urls
+        t = re.sub(r"[#*|>~\[\]{}]{1,}", " ", t)             # md tokens
+        t = re.sub(r"[=-]{3,}", " ", t)                      # md rulers
+        t = " ".join(t.split())
+        return t[:n]
+
+    t = str(s or "")
+    tt = t.strip()
+    if tt[:1] in ("{", "["):
+        human_keys = ("text", "content", "title", "subject", "point", "summary")
+        try:
+            parsed = json.loads(tt)
+        except Exception:
+            parsed = None
+            m = re.search(
+                r'"?(text|content|title|subject|point|summary)"?\s*:\s*"((?:[^"\\]|\\.)*)"',
+                tt)
+            if m:
+                frag = m.group(2)
+                try:
+                    frag = json.loads('"' + frag + '"')
+                except Exception:
+                    pass
+                if isinstance(frag, str):
+                    return "" if frag == "" else _pipeline(frag)
+        if parsed is not None:
+            containers: list[dict[str, Any]] = []
+            if isinstance(parsed, dict):
+                containers.append(parsed)
+                containers.extend(
+                    v for v in parsed.values() if isinstance(v, dict))
+            elif isinstance(parsed, list):
+                containers.extend(
+                    v for v in parsed if isinstance(v, dict))
+            found_string = False
+            for key in human_keys:
+                for box in containers:
+                    val = box.get(key)
+                    if isinstance(val, str):
+                        if val != "":
+                            return _pipeline(val)
+                        found_string = True
+            if found_string:
+                return ""
+    return _pipeline(t)
+
+
 def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
     """Nodes+links for the interactive 3D data-graph card (2026-07-11).
 
@@ -2428,17 +2498,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
     dp_budget_target = max(1, limit // 3)
 
     def _snip(s: Any, n: int) -> str:
-        """Human-first one-liner: strip markdown/code noise so a person reads
-        CONTENT, not syntax (Anh 11-07: 'chỉ cần đọc nội dung chính')."""
-        import re as _re
-        t = str(s or "")
-        t = _re.sub(r"```.*?```", " ", t, flags=_re.S)       # code blocks
-        t = _re.sub(r"`[^`]*`", " ", t)                       # inline code
-        t = _re.sub(r"https?://\S+", " ", t)                  # urls
-        t = _re.sub(r"[#*|>~\[\]{}]{1,}", " ", t)             # md tokens
-        t = _re.sub(r"[=-]{3,}", " ", t)                      # md rulers
-        t = " ".join(t.split())
-        return t[:n]
+        return _graph_label_snip(s, n)
 
     def _fair(rows, key, budget):
         from collections import defaultdict, deque
@@ -3316,7 +3376,7 @@ def _load_state_io():
 def _qgen_heartbeat(led) -> dict:
     """api/cli generation heartbeat: markers + :8090 gateway health probe."""
     import time as _t
-    now = _t.time()
+    now = _t.monotonic()
     if _QGEN_HB_CACHE["data"] is not None and now - _QGEN_HB_CACHE["ts"] < 10:
         return _QGEN_HB_CACHE["data"]
 
@@ -3345,7 +3405,7 @@ def _qgen_heartbeat(led) -> dict:
             hb["gateway_alive"] = True
             hb["gateway_mode"] = str(info.get("mode") or "")
             hb["gateway_model"] = str(info.get("model") or "")
-            hb["last_ok_at"] = _t.strftime("%H:%M:%S", _t.localtime(now))
+            hb["last_ok_at"] = _t.strftime("%H:%M:%S", _t.localtime())
             _QGEN_HB_CACHE["last_ok_at"] = hb["last_ok_at"]
     except Exception:
         pass
@@ -3398,7 +3458,7 @@ def _embed_throughput() -> dict[str, Any]:
       counters reset per task, so a task change yields null, never a spike).
     """
     import time as _t
-    now = _t.time()
+    now = _t.monotonic()
     with _EMBED_TP_LOCK:
         if _EMBED_TP_CACHE["data"] is not None and now - _EMBED_TP_CACHE["ts"] < 10:
             return _EMBED_TP_CACHE["data"]

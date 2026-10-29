@@ -8,6 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from clm_lib.observability import stamp_age_seconds
 
@@ -91,12 +92,8 @@ def collect(database, metrics_path, budget=1.0):
             "ORDER BY dp.id DESC LIMIT 100) WHERE COALESCE(deleted_at,'')='' "
             "AND COALESCE(raw_deleted_at,'')=''").fetchall()
         out["recent_distilled"] = [{k: row[k] for k in row.keys() if k != "raw_deleted_at"} for row in rows]
-        try:
-            rows = conn.execute("SELECT name FROM zones ORDER BY name LIMIT 100").fetchall()
-            names = {str(row[0]) for row in rows}
-        except sqlite3.Error:
-            names = set()
-        names.update(str(row.get("zone") or "unknown") for row in out["recent_raw_turns"])
+        rows = conn.execute("SELECT name FROM zones ORDER BY name LIMIT 100").fetchall()
+        names = {str(row[0]) for row in rows}
         try:
             if time.monotonic() >= deadline:
                 out["distill_coverage"] = _empty_distill_coverage("coverage_scan_timeout")
@@ -145,7 +142,6 @@ def collect(database, metrics_path, budget=1.0):
                     subzones.setdefault(str(zone), []).append(str(sub))
             except sqlite3.Error:
                 subzones = {}  # subzone tags are optional; the counts stand without them
-        names.update(zone_counts)
         known = counts_status == "ok"
         out["zones"] = [{"name": name,
                          "raw_turns_alive": zone_counts.get(name, (0, 0))[1] if known else None,
@@ -168,15 +164,100 @@ class Publisher:
         self.database = Path(database)
         self.metrics_path = Path(metrics_path)
         self.interval = interval
-        self._snapshot = None
+        self._snapshot: dict[str, Any] | None = None
         self._started = False
         self._start_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
+        self._last_good: dict[str, Any] | None = None
+        self._refresh_lock = threading.Lock()
+        self._refresh_dirty = False
 
     def refresh(self):
-        value = collect(self.database, self.metrics_path)
-        self._snapshot = value  # one immutable reference publication
+        # Dirty-flag protocol (fix 3): the flag is set BEFORE the lock is
+        # attempted, cleared at the top of each holder iteration, and
+        # re-checked once after release — no trigger wakeup is lost.
+        self._refresh_dirty = True
+        if not self._refresh_lock.acquire(blocking=False):
+            current = self._snapshot
+            if current is None:
+                return None
+            return {key: val for key, val in current.items() if key != "_published_mono"}
+        pending = None
+        result = None
+        try:
+            while True:
+                self._refresh_dirty = False
+                started_mono = time.monotonic()
+                try:
+                    value = collect(self.database, self.metrics_path)
+                    value = self._merge_last_good(value)
+                except Exception as exc:
+                    # The iteration ends with the previous snapshot retained;
+                    # the failure is re-raised after the release + re-check
+                    # routing below, so it is swallowed exactly where it is
+                    # swallowed today (_run / the async trigger wrapper).
+                    pending = exc
+                    break
+                # Publish data and its clock together; readers cannot combine generations.
+                self._snapshot = dict(value, _published_mono=started_mono)
+                self._last_good = value
+                result = value
+                if not self._refresh_dirty:
+                    break
+        finally:
+            self._refresh_lock.release()
+        if self._refresh_dirty:
+            refreshed = self.refresh()
+            if pending is None:
+                result = refreshed
+        if pending is not None:
+            raise pending
+        return result
+
+    def request_refresh_async(self):
+        """Best-effort off-request refresh trigger (fixes 3+4): a daemon
+        thread runs refresh(); failures keep the last-good snapshot, exactly
+        as the periodic _run treats them, so a trigger can never raise into
+        a mutation handler."""
+        def _trigger():
+            try:
+                self.refresh()
+            except Exception:
+                pass
+
+        threading.Thread(target=_trigger, name="dashboard-publisher-trigger",
+                         daemon=True).start()
+
+    def _merge_last_good(self, value):
+        """Phase-level last-good merge (fix 2), keyed on collect()'s real
+        failure signals. The new generation's errors[] is published
+        unchanged; only the failed phases are replaced by last-good values."""
+        last = self._last_good
+        if last is None:
+            return value
+        errors = value.get("errors") or []
+        if any(str(entry).startswith("recent:") for entry in errors):
+            for key in ("zones", "recent_raw_turns", "recent_distilled"):
+                if key in last:
+                    value[key] = last[key]
+        new_coverage = value.get("distill_coverage") or {}
+        last_coverage = last.get("distill_coverage") or {}
+        if new_coverage.get("status") == "unknown" and last_coverage.get("status") == "ok":
+            value["distill_coverage"] = last_coverage
+        counts = value.get("counts") or {}
+        last_counts = last.get("counts") or {}
+        if counts and all(item is None for item in counts.values()) \
+                and any(item is not None for item in last_counts.values()):
+            # The counts block moves as one unit; old numbers keep their
+            # ORIGINAL observed_at/source — never re-stamped fresh.
+            for key in ("counts", "counts_observed_at", "counts_source", "exact_live"):
+                if key in last:
+                    value[key] = last[key]
+        if len(json.dumps(value).encode()) > MAX_BYTES:
+            fallback = dict(last)
+            fallback["errors"] = list(errors)
+            return fallback
         return value
 
     def start(self):
@@ -202,8 +283,9 @@ class Publisher:
 
     def read(self, kind, body=None):
         value = self._snapshot
-        data = copy.deepcopy(value) if value else {}
-        age = max(0., time.time() - data["published_at"]) if value else None
+        data = copy.deepcopy(value) if value is not None else {}
+        started_mono = data.pop("_published_mono", None)
+        age = max(0., time.monotonic() - started_mono) if started_mono is not None else None
         observed = data.get("counts_observed_at")
         counts_age = stamp_age_seconds(observed)
         result = {"ok": True, "result": kind, "read_only": True, "partial": True,
@@ -228,7 +310,8 @@ class Publisher:
         elif kind == "zone_list":
             result["zones"] = data.get("zones", [])
         elif kind == "maintenance_diagnostics":
-            result.update(status="degraded", counts=counts, zones=data.get("zones", []), coverage={},
+            status = "snapshot" if value is not None and not data.get("errors") else "degraded"
+            result.update(status=status, counts=counts, zones=data.get("zones", []), coverage={},
                           query_only=True, integrity_check=["skipped_request_budget"],
                           foreign_key_violations={"count": None, "sample": []},
                           reason="bounded_publisher_snapshot_no_request_scan")

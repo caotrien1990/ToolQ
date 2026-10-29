@@ -1421,8 +1421,11 @@ def handle_review_ingest(body: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("queue_dir does not exist")
     except (OSError, ValueError, TypeError) as exc:
         return {"ok": False, "error_name": "INVALID_QUEUE_DIR", "error": str(exc)}
-    return ingest_queue(qdir, root, connect, connect_readonly,
-                        _ensure_review_table, _begin_immediate_with_retry)
+    from clm_lib.review_outcomes import OutcomeStore, execute_ingest
+    return execute_ingest(
+        OutcomeStore(HOME), body.get("client_key"), {"queue_dir": os.path.normcase(qdir)},
+        lambda: ingest_queue(qdir, root, connect, connect_readonly,
+                             _ensure_review_table, _begin_immediate_with_retry))
 
 def _begin_immediate_with_retry(conn: Any) -> None:
     """Acquire once; the connection owns the busy/admission wait budget.
@@ -2633,8 +2636,14 @@ def handle_zone_create(body: dict[str, Any]) -> dict[str, Any]:
             conn.rollback()
             return {"ok": False, "error": f"zone {name} already exists", "idempotent": True, "race_recovered": True}
         conn.commit()
-        invalidate_zone_cache()
-        return {"ok": True, "zone": name, "subzones": subzones, "auto_update": bool(auto_update), "rank": rank}
+        result = {"ok": True, "zone": name, "subzones": subzones, "auto_update": bool(auto_update), "rank": rank}
+        try:
+            invalidate_zone_cache()
+            from clm_lib.dashboard_publisher import get_publisher
+            get_publisher(HOME, DB_PATH).request_refresh_async()
+        except Exception:
+            pass
+        return result
     except Exception as exc:
         try: conn.rollback()
         except Exception: pass
@@ -2748,8 +2757,7 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
         )
         conn.execute("DELETE FROM zones WHERE name=?", (name,))
         conn.commit()
-        invalidate_zone_cache()
-        return {
+        result = {
             "ok": True,
             "result": "zone_deleted",
             "zone": name,
@@ -2757,6 +2765,13 @@ def handle_zone_delete(body: dict[str, Any]) -> dict[str, Any]:
             "removed_references": references if purge_data else {},
             "event_id": event_id,
         }
+        try:
+            invalidate_zone_cache()
+            from clm_lib.dashboard_publisher import get_publisher
+            get_publisher(HOME, DB_PATH).request_refresh_async()
+        except Exception:
+            pass
+        return result
     except Exception as exc:
         try:
             conn.rollback()
@@ -2787,8 +2802,9 @@ def handle_zone_watch(body: dict[str, Any]) -> dict[str, Any]:
         subzone = normalize_subzone(name, body.get("subzone"))
     except InvalidSubzone as exc:
         return {"ok": False, "error": str(exc)}
-    conn = connect()
+    conn = None
     try:
+        conn = connect(timeout=5.0)
         conn.execute("BEGIN")
         # verify zone exists
         z = conn.execute("SELECT 1 FROM zones WHERE name=?", (name,)).fetchone()
@@ -2807,15 +2823,28 @@ def handle_zone_watch(body: dict[str, Any]) -> dict[str, Any]:
         conn.execute("UPDATE zones SET auto_update=1 WHERE name=?", (name,))
         register_subzone(conn, name, subzone)
         conn.commit()
-        invalidate_zone_cache()
-        return {"ok": True, "zone": name, "path": path, "recursive": bool(recursive),
+        result = {"ok": True, "zone": name, "path": path, "recursive": bool(recursive),
                 "auto_delete_after_hours": ttl, "auto_update": True}
+        try:
+            invalidate_zone_cache()
+            from clm_lib.dashboard_publisher import get_publisher
+            get_publisher(HOME, DB_PATH).request_refresh_async()
+        except Exception:
+            pass
+        return result
+    except sqlite3.OperationalError as exc:
+        try: conn.rollback()
+        except Exception: pass
+        if "locked" in str(exc).casefold() or "busy" in str(exc).casefold():
+            return {"ok": False, "error_name": "WATCH_DB_BUSY", "error": "database busy — retry shortly"}
+        return {"ok": False, "error": str(exc)}
     except Exception as exc:
         try: conn.rollback()
         except Exception: pass
         return {"ok": False, "error": str(exc)}
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 def handle_zone_unwatch(body: dict[str, Any]) -> dict[str, Any]:
     _bind_api_globals()
@@ -2833,8 +2862,14 @@ def handle_zone_unwatch(body: dict[str, Any]) -> dict[str, Any]:
         removed = cur.rowcount
         conn.execute("UPDATE zones SET auto_update=0 WHERE name=?", (name,))
         conn.commit()
-        invalidate_zone_cache()
-        return {"ok": True, "zone": name, "removed": removed, "auto_update": False}
+        result = {"ok": True, "zone": name, "removed": removed, "auto_update": False}
+        try:
+            invalidate_zone_cache()
+            from clm_lib.dashboard_publisher import get_publisher
+            get_publisher(HOME, DB_PATH).request_refresh_async()
+        except Exception:
+            pass
+        return result
     except Exception as exc:
         try: conn.rollback()
         except Exception: pass

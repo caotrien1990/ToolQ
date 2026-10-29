@@ -1,5 +1,7 @@
 """Real graph handler against disposable SQLite only."""
 import ast
+import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -31,12 +33,13 @@ def graph(tmp_path):
     conn.close()
     tree=ast.parse((ROOT/"bin/clm_lib/routes_read.py").read_text(encoding="utf-8"))
     node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="handle_graph3d")
-    env={"Any":Any,"time":time,"closing":closing,"_bind_api_globals":lambda:None,
+    helper=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="_graph_label_snip")
+    env={"Any":Any,"time":time,"closing":closing,"json":json,"re":re,"_bind_api_globals":lambda:None,
          "connect_readonly":lambda:sqlite3.connect("file:"+str(path)+"?mode=ro",uri=True),
          "clean_space":lambda s:" ".join(str(s).split()),
          "clamp_int":lambda v,d,lo,hi:max(lo,min(hi,int(v if v is not None else d))),
          "log_event":lambda *a:None,"exception_event":lambda *a,**kw:None}
-    exec(compile(ast.Module(body=[node],type_ignores=[]),str(ROOT/"bin/clm_lib/routes_read.py"),"exec"),env)
+    exec(compile(ast.Module(body=[helper,node],type_ignores=[]),str(ROOT/"bin/clm_lib/routes_read.py"),"exec"),env)
     return env["handle_graph3d"]
 
 def check(result,limit):

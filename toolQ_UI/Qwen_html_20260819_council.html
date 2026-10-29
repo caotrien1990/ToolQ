@@ -1136,7 +1136,7 @@ function savePrefs(p){try{localStorage.setItem('toolq.prefs',JSON.stringify(p));
   catch(e){toast('Không lưu được: localStorage bị chặn','err')}}
 
 /* ═════════════════ API layer — mọi fetch đi qua đây ═════════════════ */
-const TQ={zones:[],jobs:new Map(),lastEventId:null,svc:null};
+const TQ={zones:[],pend:null,jobs:new Map(),lastEventId:null,svc:null};
 TQ.api={
   async req(method,path,body,timeoutMs=30000,extSignal){
     const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),timeoutMs);
@@ -2129,15 +2129,34 @@ async function _stabFetch(fn,tries,delayMs){let last;
     if(e&&e.error_name==='ABORTED')throw e;
     if(i<tries-1)await new Promise(r=>setTimeout(r,delayMs*(i+1)))}}
   throw last}
+function snapDecision(r,incomingEmpty,currentCount){
+  const errors=Array.isArray(r.errors)&&r.errors.length>0;
+  const stale=!!(r.snapshot&&r.snapshot.stale===true);
+  if(!incomingEmpty)return{paint:true,cache:true};
+  if(!errors&&!stale)return{paint:true,cache:true};
+  if(currentCount>0)return{paint:false,cache:false};
+  return{paint:true,cache:false};
+}
 async function loadBrowse(){
   if(_browseInflight)return _browseInflight;
   _browseInflight=(async()=>{
-    const cached=_stabCacheGet('toolq.cache.browse');
-    if(cached&&!BROWSE){BROWSE=cached;refreshAskCount();renderRecent();renderOverview();}
+    const cached=_stabCacheGet('toolq.cache.browse.v2');
+    if(cached&&!BROWSE&&!((Array.isArray(cached.errors)&&cached.errors.length)&&!(cached.recent_raw_turns||[]).length&&!(cached.recent_distilled||[]).length)){BROWSE=cached;refreshAskCount();renderRecent();renderOverview();}
     try{
       const r=await _stabFetch(()=>TQ.api.post('/browse',{limit:20},90000),2,3000);
       if(!r.ok)throw r;
-      r.ts=Date.now();BROWSE=r;_stabCacheSet('toolq.cache.browse',r);
+      r.ts=Date.now();
+      const prev=BROWSE;
+      const listsEmpty=!(r.recent_raw_turns||[]).length&&!(r.recent_distilled||[]).length;
+      const dLists=snapDecision(r,listsEmpty,prev?(prev.recent_raw_turns||[]).length+(prev.recent_distilled||[]).length:0);
+      const countsEmpty=!r.counts||Object.values(r.counts).every(v=>v==null);
+      const dCounts=snapDecision(r,countsEmpty,(prev&&prev.counts&&Object.values(prev.counts).some(v=>v!=null))?1:0);
+      const merged={...r};
+      if(!dLists.paint&&prev){merged.recent_raw_turns=prev.recent_raw_turns;merged.recent_distilled=prev.recent_distilled;}
+      if(!dCounts.cache&&prev&&prev.counts)merged.counts=prev.counts;
+      BROWSE=merged;
+      if(dLists.cache)_stabCacheSet('toolq.cache.browse.v2',merged);
+      if(listsEmpty&&((Array.isArray(r.errors)&&r.errors.length)||(r.snapshot&&r.snapshot.stale)))toast(dLists.paint?'snapshot lỗi pha — danh sách chưa xác minh':'snapshot lỗi pha — giữ danh sách cũ','wr',5200);
       refreshAskCount();renderRecent();renderOverview();
     }catch(e){
       if(BROWSE&&BROWSE.ok)toast('Đang hiển thị dữ liệu cache'+(_stabFresh(BROWSE)?'':' (cũ)')+' — /browse thất bại: '+TQ.api.err(e),'wr',5200);
@@ -2277,10 +2296,10 @@ function renderDistill(){
     if(pct!=null){
       const tot=(d.total_raw!=null?nf(d.total_raw):'—');
       const dis=(d.distilled!=null?nf(d.distilled):'—');
-      const pend=(d.total_raw!=null&&d.distilled!=null)?nf(Math.max(d.total_raw-d.distilled,0)):'—';
+      const pendNum=(d.total_raw!=null&&d.distilled!=null)?Math.max(d.total_raw-d.distilled,0):null;TQ.pend=pendNum;const pend=pendNum==null?'—':nf(pendNum);
       const stamp=dFresh?LAST_OPS_AT:LAST_DISTILL_AT;const ts=stamp?new Date(stamp).toTimeString().slice(0,8):'\u2014';
       barTxt.innerHTML=pct+'% lượt thô đã được chắt lọc<div style="font:10px var(--mono);color:var(--dim);margin-top:3px">'+dis+' / '+tot+' lượt có điểm tri thức · '+pend+' đang chờ · cập nhật '+ts+'</div>';
-    }else barTxt.textContent='—';
+    }else{barTxt.textContent='—';TQ.pend=null;}
   }
 }
 function ovAgeStr(s){if(s==null)return '';if(s<90)return Math.round(s)+'s';if(s<5400)return Math.round(s/60)+'m';if(s<172800)return Math.round(s/3600)+'h';return Math.round(s/86400)+'d';}
@@ -2296,7 +2315,7 @@ function renderOverview(){
   if(ok){
     anim($('#ovPts'),c.distilled_points||0);anim($('#ptsTop'),c.distilled_points||0);
     anim($('#ovRaw'),c.raw_turns||0);
-    const ov2=$('#ovRaw2');if(ov2)ov2.textContent=nf(c.raw_turns||0);
+    const ov2=$('#ovRaw2');if(ov2)ov2.textContent=(typeof TQ.pend==='number')?nf(TQ.pend):'—';
     /* recent_raw_turns is a CAPPED window (<=limit of a 100-row snapshot), so a day
        count taken from it is a FLOOR, never a total. When every row returned is from
        today the window is saturated: say 'at least'. */
@@ -3092,12 +3111,15 @@ async function loadZones(){
     renderZones();renderZoneSel();renderCmZone();fillKwZone();fillAskZone();renderOverview();
     if(typeof G!=='undefined'&&G&&typeof G.fillZone==='function')G.fillZone();};
   if(!(TQ.zones&&TQ.zones.length)){const c=_stabCacheGet('toolq.cache.zones');
-    if(c&&Array.isArray(c)&&c.length)paint(c);}
+    if(c&&Array.isArray(c.zones)&&c.zones.length)paint(c.zones);}
   try{
     const r=await _stabFetch(()=>TQ.api.get('/zone/list',90000),2,3000);
     if(!r.ok)throw r;
-    _stabCacheSet('toolq.cache.zones',r.zones||[]);
-    paint(r.zones||[]);
+    const empty=!(r.zones&&r.zones.length);
+    const dec=snapDecision(r,empty,TQ.zones.length);
+    if(dec.cache)_stabCacheSet('toolq.cache.zones',r);
+    if(dec.paint)paint(r.zones||[]);
+    if(empty&&((Array.isArray(r.errors)&&r.errors.length)||(r.snapshot&&r.snapshot.stale)))toast(dec.paint?'snapshot lỗi pha — danh sách chưa xác minh':'snapshot lỗi pha — giữ danh sách cũ','wr',5200);
   }catch(e){
     if(TQ.zones&&TQ.zones.length)toast('Đang hiển thị vùng từ cache — tải /zone/list thất bại: '+TQ.api.err(e),'wr',5200);
     else toast('Không tải được danh sách vùng: '+TQ.api.err(e),'err');
@@ -3121,7 +3143,8 @@ function renderZones(){
     '<div><h3 style="font-size:15px">'+esc(z.name)+'</h3><div class="sub">'+esc(z.description||'')+'</div>'+
     '<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap"><span class="tag">'+label+' lượt thô</span>'
     +(z.subzones&&z.subzones.length?'<span class="tag dim">'+z.subzones.map(esc).join(' · ')+'</span>':'')
-    +(z.auto_update?'<span class="tag blu">auto-ingest</span>':'')+'</div></div></div></div>'}).join('')||'<div class="sub">chưa có vùng nào</div>';
+    +(z.auto_update?'<span class="tag blu">auto-ingest</span>':'')+'</div><div style="margin-top:8px"><button class="btn danger small" data-delzone="'+esc(z.name)+'">xoá</button></div></div></div></div>'}).join('')||'<div class="sub">chưa có vùng nào</div>';
+  $$('#zoneCards [data-delzone]').forEach(b=>b.onclick=async()=>{const name=b.dataset.delzone;if(!confirm('Xoá vùng '+name+'?'))return;try{const r=await TQ.api.post('/zone/delete',{name});if(!r.ok)throw r;toast('Đã xoá vùng '+name,'ok');loadZones();}catch(e){toast('Xoá vùng thất bại: '+TQ.api.err(e),'err',6000)}});
   $('#zCnt').textContent=zs.length;initTilt();
 }
 async function createZone(){
@@ -3488,27 +3511,28 @@ function initDiag(){
         const r=await TQ.api.post('/maintenance_diagnostics',{samples:20,scan:true,budget_s:60},180000);
         const cov=r.coverage&&r.coverage.rag_to_vector;
         const pct=(cov&&typeof cov.ratio==='number')?(cov.ratio*100).toFixed(1)+'%':'?';
-        return (r.status||'?')+' · rag→vec '+pct+(r.reason?' · '+r.reason:'');
+        return (r.status||'?')+' · rag→vec '+pct;
       }});
       rows.push({name:'P5 /ops_progress',fn:async()=>{
         const r=await TQ.api.post('/ops_progress',{},15000);
         const p=r.p5||{};
-        const bits=['reason='+(p.reason||'?')];
+        const bits=[];if(typeof p.reason==='string'&&p.reason)bits.push('reason='+p.reason);
         if(p.pid!=null)bits.push('pid '+p.pid);
         if(p.ws_mb!=null)bits.push(p.ws_mb+' MB');
         if(p.wal_mtime_age!=null)bits.push('WAL '+p.wal_mtime_age+'s');
         if(p.stall)bits.push('STALL');
         return bits.join(' · ');
       }});
+      const THREW={};
       for(const r of rows){
         const d=document.createElement('div');d.className='drow';
         d.innerHTML='<span>'+esc(r.name)+'</span><span class="st">đang đo…</span>';box.appendChild(d);
         await new Promise(res=>setTimeout(res,120));
-        let v;try{v=await r.fn()}catch(e){v=false}
+        let v;try{v=await r.fn()}catch(e){v=THREW}
         const warn=typeof v==='string'&&/STALL|degraded|failed|probe_unknown|\bempty\b|unknown/i.test(v);
         const okv=v===true||(typeof v==='string'&&v.length>0&&!warn);
-        d.classList.add('show',v===false?'bad':(!v||warn)?'wr':okv?'ok':'wr');
-        d.querySelector('.st').textContent=v===false?'✕ lỗi':(v===true?'✓ đạt':v);
+        d.classList.add('show',(v===THREW||v===false)?'bad':(!v||warn)?'wr':okv?'ok':'wr');
+        d.querySelector('.st').textContent=v===THREW?'✕ lỗi':v===false?'✕ không đạt':(v===true?'✓ đạt':v);
       }
       refreshServices(false);
       toast('Chẩn đoán hoàn tất','ok');
@@ -3626,7 +3650,7 @@ async function runTrace(){
   const request=++_traceRequest;
   box.innerHTML='<div class="sub">POST /pre_search…</div>';
   try{
-    const r=await TQ.api.post('/pre_search',{q:q,query:q,prompt:q,top_k:5,agent_id:'ui-p4'},22000);
+    const r=await TQ.api.post('/pre_search',{q:q,query:q,prompt:q,top_k:5,agent_id:'ui-p4'},60000);
     if(request!==_traceRequest)return;
     const tr=r.retrieval_trace||r.trace||{};
     const ch=tr.channels||tr.channel||{};

@@ -82,6 +82,7 @@ def test_collect_drops_points_whose_raw_turn_is_tombstoned(tmp_path):
             point TEXT, confidence REAL, verify_status TEXT, rag_indexed INTEGER, deleted_at TEXT);
         CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY);
         CREATE TABLE vector_chunks(id INTEGER PRIMARY KEY);
+        CREATE TABLE zones(name TEXT PRIMARY KEY);
         INSERT INTO raw_turns(id, zone, deleted_at) VALUES (1, 'Z1', NULL), (2, 'Z1', 'gone');
         INSERT INTO distilled_points(id, raw_turn_id, deleted_at)
             VALUES (1, 1, NULL), (2, 2, NULL), (3, NULL, NULL), (4, 1, 'gone');
@@ -113,7 +114,7 @@ def _zone_db(path):
         INSERT INTO raw_turns(id, zone, deleted_at) VALUES
             (1, 'Z1', NULL), (2, 'Z1', 'gone'), (3, NULL, NULL), (4, 'Z2', 'gone');
         INSERT INTO distilled_points(id, raw_turn_id, deleted_at) VALUES (1, 1, NULL);
-        INSERT INTO zones VALUES ('Z9');
+        INSERT INTO zones VALUES ('Z1'), ('Z2'), ('Z9');
         INSERT INTO zone_index VALUES (1, 'Z1', 'docs'), (2, 'Z1', 'docs'), (3, 'Z1', '');
         """
     )
@@ -133,7 +134,7 @@ def test_collect_counts_raw_turns_per_zone_off_request(tmp_path):
     _zone_db(db)
     out = collect(str(db), str(tmp_path / "missing_metrics.json"), budget=5.0)
     assert out["zones"] == [_zone("Z1", 1, 2, ["docs"]), _zone("Z2", 0, 1),
-                            _zone("Z9", 0, 0), _zone("unknown", 1, 1)]
+                            _zone("Z9", 0, 0)]
     assert (out["distill_coverage"]["distilled"], out["distill_coverage"]["total_raw"]) == (1, 2)
     # Subzone tags are optional: without zone_index the counts still stand.
     con = sqlite3.connect(db)
@@ -174,7 +175,7 @@ def test_collect_zone_counts_fail_alone_and_keep_coverage(tmp_path, monkeypatch,
     monkeypatch.setattr(pub.sqlite3, "connect",
                         lambda *a, **k: _ZoneCountFails(real_connect(*a, **k), message))
     out = collect(str(db), str(tmp_path / "missing_metrics.json"), budget=5.0)
-    assert out["zones"] == [_zone(n, None, None, status=status) for n in ("Z1", "Z9", "unknown")]
+    assert out["zones"] == [_zone(n, None, None, status=status) for n in ("Z1", "Z2", "Z9")]
     assert out["distill_coverage"]["status"] == "ok"
     assert out["distill_coverage"]["distilled"] == 1
 
@@ -190,7 +191,7 @@ def test_counts_age_only_for_zone_aware_stamps(observed, aware):
 
     from clm_lib.dashboard_publisher import Publisher
     pub = Publisher("unused.db", "unused.json")
-    pub._snapshot = {"published_at": time.time(), "counts_observed_at": observed}
+    pub._snapshot = {"published_at": time.time(), "counts_observed_at": observed, "_published_mono": time.monotonic()}
     age = pub.read("zone_list")["snapshot"]["counts_age_s"]
     if aware:
         expected = time.time() - datetime.fromisoformat(observed.replace("Z", "+00:00")).timestamp()

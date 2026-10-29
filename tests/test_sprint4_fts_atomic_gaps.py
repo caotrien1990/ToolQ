@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -19,8 +21,13 @@ ROOT = Path(__file__).resolve().parents[1]
 def load_function(rel, name, **namespace):
     tree = ast.parse((ROOT / rel).read_text(encoding="utf-8-sig"))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    helper = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_graph_label_snip"), None)
     env = {"sqlite3": sqlite3, "Any": Any, "time": time, "closing": closing, **namespace}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(ROOT / rel), "exec"), env)
+    nodes: list[ast.stmt] = [node]
+    if helper is not None and name != "_graph_label_snip":
+        nodes.insert(0, helper)
+        env.update({"json": json, "re": re})
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(ROOT / rel), "exec"), env)
     return env[name]
 
 
