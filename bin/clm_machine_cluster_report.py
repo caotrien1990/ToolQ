@@ -11,6 +11,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from clm_lib.utf8_stdout import force_utf8_stdout
 force_utf8_stdout()
@@ -240,12 +241,33 @@ def raw_id_in_zone(conn: sqlite3.Connection, raw_id: int, zone: str | None) -> b
 def rows_by_raw_id(conn: sqlite3.Connection, table: str, raw_ids: list[int]) -> list[dict[str, Any]]:
     if not raw_ids:
         return []
-    ph = ",".join("?" * len(raw_ids))
-    cols = table_columns(conn, table)
-    alias = TABLE_ALIASES.get(table, "t")
-    live = live_filter(cols, alias)
-    sql = f"SELECT * FROM {table} {alias} WHERE raw_turn_id IN ({ph}){live} ORDER BY raw_turn_id, id"
-    return [dict(row) for row in conn.execute(sql, raw_ids)]
+    # Discover only keys before touching overflow text/BLOB pages. Keep both
+    # reads on one snapshot: a concurrent writer may retire or move a match.
+    owns_snapshot = not conn.in_transaction
+    if owns_snapshot:
+        conn.execute("BEGIN")
+    try:
+        ph = ",".join("?" * len(raw_ids))
+        cols = table_columns(conn, table)
+        alias = TABLE_ALIASES.get(table, "t")
+        live = live_filter(cols, alias)
+        sql = f"SELECT {alias}.id FROM {table} {alias} WHERE raw_turn_id IN ({ph}){live} ORDER BY raw_turn_id, id"
+        ids = [row[0] for row in conn.execute(sql, raw_ids)]
+        if not ids:
+            return []
+        # Fan-out can exceed the bind limit even for a ten-raw-id cluster.
+        # This batches hydration, not selection; every match remains present.
+        batch_size = min(900, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+        by_id: dict[int, dict[str, Any]] = {}
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset:offset + batch_size]
+            placeholders = ",".join("?" * len(batch))
+            for row in conn.execute(f"SELECT * FROM {table} WHERE id IN ({placeholders})", batch):
+                by_id[row["id"]] = dict(row)
+        return [by_id[row_id] for row_id in ids]
+    finally:
+        if owns_snapshot:
+            conn.rollback()
 
 
 def raw_rows(conn: sqlite3.Connection, raw_ids: list[int]) -> list[dict[str, Any]]:
@@ -442,8 +464,18 @@ def build_report(
     limit: int = 10,
     zone: str | None = None,
 ) -> dict[str, Any]:
+    started = last_stage = perf_counter()
+    stage_ms: dict[str, float] = {}
+
+    def mark_stage(name: str) -> None:
+        nonlocal last_stage
+        now = perf_counter()
+        stage_ms[name] = round((now - last_stage) * 1000, 3)
+        last_stage = now
+
     issues = schema_issues(conn)
     query_only = int(conn.execute("PRAGMA query_only").fetchone()[0])
+    mark_stage("schema")
     selected_zone = normalize_zone(zone)
     if raw_ids is None:
         raw_ids = ids_for_query(conn, query or "", limit, selected_zone)
@@ -477,17 +509,27 @@ def build_report(
         "schema_issues": issues,
         "scope": scope_echo(selected_zone),
     }
+    mark_stage("selection")
     if issues:
         report["warnings"].append("schema_issues")
         validate_report_contract(report)
+        mark_stage("validate")
+        report["stage_ms"] = stage_ms
+        report["build_ms"] = round((last_stage - started) * 1000, 3)
         return report
 
     raw = raw_rows(conn, raw_ids)
+    mark_stage("raw_rows")
     points = rows_by_raw_id(conn, "distilled_points", raw_ids)
+    mark_stage("distilled_points")
     chunks = rows_by_raw_id(conn, "rag_chunks", raw_ids)
+    mark_stage("rag_chunks")
     vectors = rows_by_raw_id(conn, "vector_chunks", raw_ids)
+    mark_stage("vector_chunks")
     cov = coverage(raw_ids, points, chunks, vectors)
+    mark_stage("coverage")
     quality = retrieval_quality(chunks, vectors)
+    mark_stage("quality")
     report.update(
         {
             "raw_ids": [int(r["id"]) for r in raw],
@@ -504,7 +546,11 @@ def build_report(
             },
         }
     )
+    mark_stage("assemble")
     validate_report_contract(report)
+    mark_stage("validate")
+    report["stage_ms"] = stage_ms
+    report["build_ms"] = round((last_stage - started) * 1000, 3)
     return report
 
 

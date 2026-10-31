@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import sqlite3
 import threading
@@ -14,6 +15,70 @@ from clm_lib.observability import stamp_age_seconds
 
 MAX_BYTES = 1048576
 TABLES = ("raw_turns", "distilled_points", "rag_chunks", "vector_chunks")
+COLLECT_PHASES = ("metrics", "live_counts", "recent", "coverage", "zones")
+COLLECT_RECORDS_NAME = "dashboard_collect_records.jsonl"
+RECENT_BUDGET_S = 0.5  # SP-3.2 WI-1: recent block's own budget ceiling
+COVERAGE_CACHE_TTL_S = 60.0  # SP-3.2 WI-1: side-computation cache TTL
+
+
+def _phase_record(phase, duration_s, outcome, exc=None, message=None, cache_age_s=None):
+    """One phase entry of a collect generation record (SP-3.1). cache_age_s is
+    the side-computation cache-age field: present in the schema from the
+    start; SP-3.2 populates it on the cache-served coverage/zones records."""
+    return {"phase": phase, "duration_s": round(float(duration_s), 6),
+            "outcome": outcome,
+            "error_class": type(exc).__name__ if exc is not None else None,
+            "error_message": (str(exc) if exc is not None else message),
+            "cache_age_s": (round(float(cache_age_s), 6) if cache_age_s is not None else None)}
+
+
+def _collect_records_path(metrics_path):
+    """Append-only collect record stream in the qsleep ledger directory of
+    the publisher's home (the ledger_dir convention: home / "qsleep" /
+    "ledger"; the publisher's home is the parent of its metrics/ dir)."""
+    metrics = Path(metrics_path).resolve()
+    if metrics.parent.name != "metrics":
+        return None  # no established home: ad-hoc callers/tests pass a bare
+        # metrics filename; there is no ledger home to write to.
+    return metrics.parent.parent / "qsleep" / "ledger" / COLLECT_RECORDS_NAME
+
+
+def _emit_collect_record(metrics_path, record):
+    """Best-effort persistence of one generation record. Failure-isolated: a
+    failed write never propagates into collect's caller and never alters the
+    returned payload."""
+    try:
+        path = _collect_records_path(metrics_path)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+    except Exception:
+        pass
+
+
+def _finish_collect_record(metrics_path, phase_records, total_s, errors, teardown_s=0.0):
+    """Fill phases that never ran, assemble the generation record in
+    canonical phase order, and persist it. Called only after collect's
+    measured span has closed (duration_s already computed), so the write
+    never sits inside the measured budget. teardown_s is the timer-measured
+    connection-teardown time (the two close() calls): it sits inside the
+    measured span but outside every phase, so the phases alone do not sum
+    to the total -- phases + teardown_s do. On the re-raise path it carries
+    only the closes completed by then, matching that record's pre-close
+    total."""
+    seen = {entry["phase"] for entry in phase_records}
+    for phase in COLLECT_PHASES:
+        if phase not in seen:
+            phase_records.append(_phase_record(phase, 0.0, "not_reached"))
+    phase_records.sort(key=lambda entry: COLLECT_PHASES.index(entry["phase"]))
+    record = {"ts_utc": datetime.now(timezone.utc).isoformat(),
+              "duration_s": round(float(total_s), 6),
+              "teardown_s": round(float(teardown_s), 6),
+              "phases": list(phase_records),
+              "errors": list(errors)}
+    _emit_collect_record(metrics_path, record)
 
 
 def _empty_distill_coverage(reason, computed_at=None):
@@ -22,17 +87,139 @@ def _empty_distill_coverage(reason, computed_at=None):
             "reason": reason, "exact_live": False}
 
 
-def collect(database, metrics_path, budget=1.0):
-    """Off-request, one budget for every phase: live counts, indexed recent rows,
-    lineage coverage, then per-zone counts. A request only ever reads the result."""
+def _coverage_zones_compute(database, deadline=None):
+    """Compute the distill-coverage + per-zone counts block on its own
+    connection (SP-3.2 WI-1) -- the single source for this block. The
+    publisher's side computation calls it with no deadline (off the collect
+    clock); a standalone collect() calls it with the collect deadline.
+    Returns the payloads plus the per-part outcomes a caller mirrors into
+    collect's phase records: coverage / coverage_exc /
+    coverage_degraded_timeout, zones / zones_exc / counts_status,
+    names_exc / connect_exc, per-part durations, the connection close time
+    (close_s: in standalone mode it lands in collect's teardown bucket), and
+    computed_mono / duration_s for the cache's TTL + age reads."""
+    started = time.monotonic()
+    result = {"coverage": _empty_distill_coverage("covered_raw_count_unavailable"),
+              "coverage_exc": None, "coverage_degraded_timeout": False,
+              "zones": [], "zones_exc": None, "counts_status": "ok",
+              "names_exc": None, "connect_exc": None,
+              "durations": {"names": 0.0, "coverage": 0.0, "zones": 0.0},
+              "close_s": 0.0, "computed_mono": None, "duration_s": 0.0}
+    conn = None
+    try:
+        conn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
+        conn.execute("PRAGMA query_only=ON")
+        if deadline is not None:
+            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+        _t0 = time.monotonic()
+        try:
+            rows = conn.execute("SELECT name FROM zones ORDER BY name LIMIT 100").fetchall()
+            names = {str(row[0]) for row in rows}
+        except sqlite3.Error as exc:
+            result["names_exc"] = exc
+            result["durations"]["names"] = time.monotonic() - _t0
+            return result
+        result["durations"]["names"] = time.monotonic() - _t0
+        _t0 = time.monotonic()
+        if deadline is not None and time.monotonic() >= deadline:
+            result["coverage"] = _empty_distill_coverage("coverage_scan_timeout")
+            result["coverage_degraded_timeout"] = True
+        else:
+            try:
+                raw_ids = {row[0] for row in conn.execute(
+                    "SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')=''")}
+                point_raws = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT raw_turn_id FROM distilled_points "
+                    "WHERE COALESCE(deleted_at,'')='' AND raw_turn_id IS NOT NULL")}
+                live = raw_ids
+                covered = live & point_raws
+                total = len(live)
+                distilled = len(covered)
+                result["coverage"] = {
+                    "total_raw": total, "distilled": distilled,
+                    "pct": (round(100.0 * distilled / total, 2) if total else 0.0),
+                    "by_zone": {},
+                    "computed_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "status": "ok",
+                    "reason": "distinct_live_raw_lineage" if total else "no_live_raw",
+                    "exact_live": False,
+                }
+            except sqlite3.Error as exc:
+                result["coverage_exc"] = exc
+                reason = "coverage_scan_timeout" if "interrupt" in str(exc).lower() else "coverage_scan_error"
+                result["coverage"] = _empty_distill_coverage(reason)
+        result["durations"]["coverage"] = time.monotonic() - _t0
+        # Per-zone raw counts for the Zones page. They run after coverage, so
+        # a coverage failure never costs these counts, nor the reverse.
+        _t0 = time.monotonic()
+        zone_counts, subzones, counts_status = {}, {}, "ok"
+        zones_exc = None
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("zone_counts_budget")
+            for zone, total, alive in conn.execute(
+                    "SELECT zone, COUNT(*), SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END) "
+                    "FROM raw_turns GROUP BY zone"):
+                zone_counts[str(zone or "unknown")] = (int(total or 0), int(alive or 0))
+        except (sqlite3.Error, TimeoutError) as exc:
+            zones_exc = exc
+            zone_counts = {}
+            counts_status = ("unknown_budget" if isinstance(exc, TimeoutError)
+                             or "interrupt" in str(exc).lower() else "unknown_error")
+        if counts_status == "ok":
+            try:
+                for zone, sub in conn.execute(
+                        "SELECT zone, subzone FROM zone_index WHERE COALESCE(subzone,'')!='' "
+                        "GROUP BY zone, subzone LIMIT 1000"):
+                    subzones.setdefault(str(zone), []).append(str(sub))
+            except sqlite3.Error as exc:
+                zones_exc = zones_exc or exc
+                subzones = {}  # subzone tags are optional; the counts stand without them
+        known = counts_status == "ok"
+        result["zones"] = [{"name": name,
+                            "raw_turns_alive": zone_counts.get(name, (0, 0))[1] if known else None,
+                            "raw_turns_total": zone_counts.get(name, (0, 0))[0] if known else None,
+                            "description": "", "subzones": subzones.get(name, []), "auto_update": False,
+                            "counts_status": counts_status} for name in sorted(names)[:100]]
+        result["zones_exc"] = zones_exc
+        result["counts_status"] = counts_status
+        result["durations"]["zones"] = time.monotonic() - _t0
+        return result
+    except (sqlite3.Error, OSError) as exc:
+        result["connect_exc"] = exc
+        return result
+    finally:
+        if conn is not None:
+            _close_t0 = time.monotonic()
+            try:
+                conn.close()
+            except Exception:
+                pass
+            result["close_s"] = time.monotonic() - _close_t0
+        result["computed_mono"] = time.monotonic()
+        result["duration_s"] = result["computed_mono"] - started
+
+
+def collect(database, metrics_path, budget=1.0, coverage_cache=None):
+    """Off-request collect (SP-3.2 WI-1 budget structure). Metrics first;
+    then recent FIRST on its OWN budget (RECENT_BUDGET_S, capped by the
+    collect budget) behind an entry guard; live counts on the remaining
+    collect budget; coverage + zone counts last, read from the publisher's
+    TTL side-computation cache when one is supplied (coverage_cache: a
+    zero-arg callable returning the cache dict, or None before the first
+    fill). A standalone call without a cache computes that block inline, as
+    collect did before WI-1. A request only ever reads the result."""
     started = time.monotonic()
     deadline = started + budget
+    phase_records = []
+    _teardown_s = 0.0
     out = {"counts": {key: None for key in TABLES}, "writers": [], "zones": [],
            "recent_raw_turns": [], "recent_distilled": [], "errors": [],
            "counts_source": "unknown", "counts_observed_at": None,
            "database": str(Path(database).resolve()), "published_at": time.time(),
            "distill_coverage": _empty_distill_coverage("covered_raw_count_unavailable")}
     out["counts"]["vector_chunks_semantic"] = None
+    _phase_t0 = time.monotonic()
     try:
         with Path(metrics_path).open("rb") as handle:
             raw = handle.read(MAX_BYTES + 1)
@@ -44,116 +231,168 @@ def collect(database, metrics_path, budget=1.0):
             out["counts"][table] = n if type(n) is int and n >= 0 else None
         out["counts_observed_at"] = metrics.get("ts_utc")
         out["counts_source"] = "historical_metrics_not_live_count"
+        phase_records.append(_phase_record("metrics", time.monotonic() - _phase_t0, "ok"))
     except (OSError, ValueError, TypeError) as exc:
         out["errors"].append("metrics:" + type(exc).__name__)
+        phase_records.append(_phase_record("metrics", time.monotonic() - _phase_t0, "error", exc))
+    _phase_t0 = time.monotonic()
+    if time.monotonic() >= deadline:
+        # Entry guard: the collect budget is already spent, so an attempt
+        # would be aborted by the progress handler on its first statement.
+        # Record exactly that comparable failure (recent error, ~0s,
+        # OperationalError "interrupted" -- the shape the records already
+        # carry for a starved recent) without opening a connection.
+        phase_records.append(_phase_record("recent", 0.0, "error",
+                                           sqlite3.OperationalError("interrupted")))
+        out["errors"].append("recent:OperationalError")
+    else:
+        recent_deadline = min(deadline, _phase_t0 + RECENT_BUDGET_S)
+        conn = None
+        try:
+            conn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.set_progress_handler(lambda: int(time.monotonic() >= recent_deadline), 100)
+            # LIMIT materialized before tombstone/zone filtering bounds row work.
+            rows = conn.execute("SELECT * FROM (SELECT id,writer,session_id,project,turn_index,"
+                "substr(user_prompt,1,80) AS up,substr(assistant_response,1,80) AS ar,status,"
+                "created_at,zone,deleted_at,source_path,source_type,source_line_start,source_line_end "
+                "FROM raw_turns ORDER BY id DESC LIMIT 100) WHERE COALESCE(deleted_at,'')=''").fetchall()
+            out["recent_raw_turns"] = [dict(row) for row in rows]
+            # A point whose raw turn is tombstoned is dead lineage: the scan route drops it
+            # (rt.deleted_at), so the snapshot must not list a point that a scan would not.
+            rows = conn.execute("SELECT * FROM (SELECT dp.id,dp.raw_turn_id,dp.subject,"
+                "substr(dp.point,1,60) AS point,dp.confidence,dp.verify_status,dp.rag_indexed,"
+                "dp.deleted_at,rt.deleted_at AS raw_deleted_at,rt.writer,rt.session_id,rt.project,"
+                "rt.zone,rt.source_path,rt.source_type,rt.source_line_start,rt.source_line_end "
+                "FROM distilled_points dp LEFT JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+                "ORDER BY dp.id DESC LIMIT 100) WHERE COALESCE(deleted_at,'')='' "
+                "AND COALESCE(raw_deleted_at,'')=''").fetchall()
+            out["recent_distilled"] = [{k: row[k] for k in row.keys() if k != "raw_deleted_at"} for row in rows]
+            phase_records.append(_phase_record("recent", time.monotonic() - _phase_t0, "ok"))
+        except (sqlite3.Error, OSError) as exc:
+            out["errors"].append("recent:" + type(exc).__name__)
+            phase_records.append(_phase_record("recent", time.monotonic() - _phase_t0, "error", exc))
+        except Exception as exc:
+            phase_records.append(_phase_record("recent", time.monotonic() - _phase_t0, "error", exc))
+            _finish_collect_record(metrics_path, phase_records, time.monotonic() - started, out["errors"],
+                                   _teardown_s)
+            raise
+        finally:
+            if conn is not None:
+                _close_t0 = time.monotonic()
+                try:
+                    conn.close()
+                finally:
+                    _teardown_s += time.monotonic() - _close_t0
     live_ok = False
+    _phase_t0 = time.monotonic()
     if time.monotonic() < deadline:
         lconn = None
         try:
             lconn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
             lconn.execute("PRAGMA query_only=ON")
             lconn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+            # Interruptibility (SP-3.2, R7(i) item): WHERE id IS NOT NULL --
+            # id is the INTEGER PRIMARY KEY of every TABLES member
+            # (clm_lib/schema.py), so the count stays exact -- forces a
+            # row-visiting scan. A bare COUNT(*) takes SQLite's OP_Count
+            # fast path, which never dispatches the progress handler, so a
+            # single large count could overrun the deadline unbounded
+            # (records: one COUNT ran 1.6-7.3s past the 1.0s wall).
             for table in TABLES:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("live_count_budget")
-                n = lconn.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+                n = lconn.execute("SELECT COUNT(*) FROM " + table + " WHERE id IS NOT NULL").fetchone()[0]
                 out["counts"][table] = int(n)
             live_ok = True
             out["counts_source"] = "live_count"
             out["counts_observed_at"] = datetime.now(timezone.utc).isoformat()
+            phase_records.append(_phase_record("live_counts", time.monotonic() - _phase_t0, "ok"))
         except Exception as exc:
+            if isinstance(exc, sqlite3.OperationalError) and "interrupt" in str(exc).lower():
+                # A count interrupted mid-scan by the progress handler is
+                # the same comparable failure as the between-table budget
+                # raise; the records have only ever carried TimeoutError
+                # for a live-counts overrun, so keep that exact surface.
+                exc = TimeoutError("live_count_budget")
             out["errors"].append("live_count:" + type(exc).__name__)
+            phase_records.append(_phase_record("live_counts", time.monotonic() - _phase_t0, "error", exc))
         finally:
             if lconn is not None:
+                _close_t0 = time.monotonic()
                 try:
                     lconn.close()
                 except Exception:
                     pass
+                _teardown_s += time.monotonic() - _close_t0
+    else:
+        phase_records.append(_phase_record("live_counts", 0.0, "skipped",
+                                           message="budget_exhausted_before_live_counts"))
     out["exact_live"] = live_ok
-    conn = None
-    try:
-        conn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
-        # LIMIT materialized before tombstone/zone filtering bounds row work.
-        rows = conn.execute("SELECT * FROM (SELECT id,writer,session_id,project,turn_index,"
-            "substr(user_prompt,1,80) AS up,substr(assistant_response,1,80) AS ar,status,"
-            "created_at,zone,deleted_at,source_path,source_type,source_line_start,source_line_end "
-            "FROM raw_turns ORDER BY id DESC LIMIT 100) WHERE COALESCE(deleted_at,'')=''").fetchall()
-        out["recent_raw_turns"] = [dict(row) for row in rows]
-        # A point whose raw turn is tombstoned is dead lineage: the scan route drops it
-        # (rt.deleted_at), so the snapshot must not list a point that a scan would not.
-        rows = conn.execute("SELECT * FROM (SELECT dp.id,dp.raw_turn_id,dp.subject,"
-            "substr(dp.point,1,60) AS point,dp.confidence,dp.verify_status,dp.rag_indexed,"
-            "dp.deleted_at,rt.deleted_at AS raw_deleted_at,rt.writer,rt.session_id,rt.project,"
-            "rt.zone,rt.source_path,rt.source_type,rt.source_line_start,rt.source_line_end "
-            "FROM distilled_points dp LEFT JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
-            "ORDER BY dp.id DESC LIMIT 100) WHERE COALESCE(deleted_at,'')='' "
-            "AND COALESCE(raw_deleted_at,'')=''").fetchall()
-        out["recent_distilled"] = [{k: row[k] for k in row.keys() if k != "raw_deleted_at"} for row in rows]
-        rows = conn.execute("SELECT name FROM zones ORDER BY name LIMIT 100").fetchall()
-        names = {str(row[0]) for row in rows}
-        try:
-            if time.monotonic() >= deadline:
-                out["distill_coverage"] = _empty_distill_coverage("coverage_scan_timeout")
+    _phase_t0 = time.monotonic()
+    if coverage_cache is not None:
+        cache = coverage_cache()
+        if cache is None:
+            phase_records.append(_phase_record("coverage", time.monotonic() - _phase_t0, "degraded",
+                                               message="coverage_cache_empty"))
+            phase_records.append(_phase_record("zones", 0.0, "degraded",
+                                               message="zone_cache_empty"))
+        else:
+            cache_age_s = time.monotonic() - cache["computed_mono"]
+            out["distill_coverage"] = cache["coverage"]
+            out["zones"] = cache["zones"]
+            if cache["coverage_exc"] is not None:
+                phase_records.append(_phase_record("coverage", time.monotonic() - _phase_t0, "error",
+                                                   cache["coverage_exc"], cache_age_s=cache_age_s))
+            elif cache["coverage_degraded_timeout"]:
+                phase_records.append(_phase_record("coverage", time.monotonic() - _phase_t0, "degraded",
+                                                   message="coverage_scan_timeout", cache_age_s=cache_age_s))
             else:
-                raw_ids = {row[0] for row in conn.execute(
-                    "SELECT id FROM raw_turns WHERE COALESCE(deleted_at,'')=''")}
-                point_raws = {row[0] for row in conn.execute(
-                    "SELECT DISTINCT raw_turn_id FROM distilled_points "
-                    "WHERE COALESCE(deleted_at,'')='' AND raw_turn_id IS NOT NULL")}
-                live = raw_ids
-                covered = live & point_raws
-                total = len(live)
-                distilled = len(covered)
-                out["distill_coverage"] = {
-                    "total_raw": total, "distilled": distilled,
-                    "pct": (round(100.0 * distilled / total, 2) if total else 0.0),
-                    "by_zone": {},
-                    "computed_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "status": "ok",
-                    "reason": "distinct_live_raw_lineage" if total else "no_live_raw",
-                    "exact_live": False,
-                }
-        except sqlite3.Error as exc:
-            msg = str(exc).lower()
-            reason = "coverage_scan_timeout" if "interrupt" in msg else "coverage_scan_error"
-            out["distill_coverage"] = _empty_distill_coverage(reason)
-        # Per-zone raw counts for the Zones page. They run after coverage, so a short
-        # budget costs these counts, never the distill metric.
-        zone_counts, subzones, counts_status = {}, {}, "ok"
+                phase_records.append(_phase_record("coverage", time.monotonic() - _phase_t0, "ok",
+                                                   cache_age_s=cache_age_s))
+            if cache["counts_status"] == "ok" and cache["zones_exc"] is None:
+                phase_records.append(_phase_record("zones", 0.0, "ok", cache_age_s=cache_age_s))
+            else:
+                phase_records.append(_phase_record("zones", 0.0, "degraded", cache["zones_exc"],
+                                                   message=None if cache["zones_exc"] is not None else cache["counts_status"],
+                                                   cache_age_s=cache_age_s))
+    elif any(entry["phase"] == "recent" and entry["outcome"] == "ok" for entry in phase_records):
+        # Standalone call (no publisher cache): compute the block inline on
+        # its own connection, as collect did before WI-1. A failed recent
+        # leaves the block unattempted (its records backfill not_reached),
+        # exactly as the pre-WI-1 span behaved.
         try:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("zone_counts_budget")
-            for zone, total, alive in conn.execute(
-                    "SELECT zone, COUNT(*), SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END) "
-                    "FROM raw_turns GROUP BY zone"):
-                zone_counts[str(zone or "unknown")] = (int(total or 0), int(alive or 0))
-        except (sqlite3.Error, TimeoutError) as exc:
-            zone_counts = {}
-            counts_status = ("unknown_budget" if isinstance(exc, TimeoutError)
-                             or "interrupt" in str(exc).lower() else "unknown_error")
-        if counts_status == "ok":
-            try:
-                for zone, sub in conn.execute(
-                        "SELECT zone, subzone FROM zone_index WHERE COALESCE(subzone,'')!='' "
-                        "GROUP BY zone, subzone LIMIT 1000"):
-                    subzones.setdefault(str(zone), []).append(str(sub))
-            except sqlite3.Error:
-                subzones = {}  # subzone tags are optional; the counts stand without them
-        known = counts_status == "ok"
-        out["zones"] = [{"name": name,
-                         "raw_turns_alive": zone_counts.get(name, (0, 0))[1] if known else None,
-                         "raw_turns_total": zone_counts.get(name, (0, 0))[0] if known else None,
-                         "description": "", "subzones": subzones.get(name, []), "auto_update": False,
-                         "counts_status": counts_status} for name in sorted(names)[:100]]
-    except (sqlite3.Error, OSError) as exc:
-        out["errors"].append("recent:" + type(exc).__name__)
-    finally:
-        if conn is not None:
-            conn.close()
+            res = _coverage_zones_compute(database, deadline)
+        except Exception as exc:
+            phase_records.append(_phase_record("zones", time.monotonic() - _phase_t0, "error", exc))
+            _finish_collect_record(metrics_path, phase_records, time.monotonic() - started, out["errors"],
+                                   _teardown_s)
+            raise
+        _teardown_s += res["close_s"]
+        out["distill_coverage"] = res["coverage"]
+        out["zones"] = res["zones"]
+        if res["connect_exc"] is not None or res["names_exc"] is not None:
+            _exc = res["connect_exc"] if res["connect_exc"] is not None else res["names_exc"]
+            out["errors"].append("recent:" + type(_exc).__name__)
+            phase_records.append(_phase_record("zones", res["durations"]["names"], "error", _exc))
+        else:
+            if res["coverage_degraded_timeout"]:
+                phase_records.append(_phase_record("coverage", res["durations"]["coverage"], "degraded",
+                                                   message="coverage_scan_timeout"))
+            elif res["coverage_exc"] is not None:
+                phase_records.append(_phase_record("coverage", res["durations"]["coverage"], "error",
+                                                   res["coverage_exc"]))
+            else:
+                phase_records.append(_phase_record("coverage", res["durations"]["coverage"], "ok"))
+            if res["counts_status"] == "ok" and res["zones_exc"] is None:
+                phase_records.append(_phase_record("zones", res["durations"]["names"] + res["durations"]["zones"], "ok"))
+            else:
+                phase_records.append(_phase_record("zones", res["durations"]["names"] + res["durations"]["zones"],
+                                                   "degraded", res["zones_exc"],
+                                                   message=None if res["zones_exc"] is not None else res["counts_status"]))
     out["duration_s"] = time.monotonic() - started
+    _finish_collect_record(metrics_path, phase_records, out["duration_s"], out["errors"], _teardown_s)
     if len(json.dumps(out).encode()) > MAX_BYTES:
         raise ValueError("dashboard_snapshot_oversized")
     return out
@@ -172,6 +411,9 @@ class Publisher:
         self._last_good: dict[str, Any] | None = None
         self._refresh_lock = threading.Lock()
         self._refresh_dirty = False
+        self._coverage_cache = None
+        self._coverage_lock = threading.Lock()
+        self._coverage_last_error = None
 
     def refresh(self):
         # Dirty-flag protocol (fix 3): the flag is set BEFORE the lock is
@@ -190,7 +432,20 @@ class Publisher:
                 self._refresh_dirty = False
                 started_mono = time.monotonic()
                 try:
-                    value = collect(self.database, self.metrics_path)
+                    # Pass the coverage cache only when the collect in
+                    # place accepts it: tests substitute collect with
+                    # two-positional stubs, which must keep being called
+                    # exactly as before WI-1.
+                    try:
+                        _cparams = inspect.signature(collect).parameters
+                        _pass_cache = ("coverage_cache" in _cparams or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in _cparams.values()))
+                    except (TypeError, ValueError):
+                        _pass_cache = False
+                    if _pass_cache:
+                        value = collect(self.database, self.metrics_path, coverage_cache=self._coverage_cache_read)
+                    else:
+                        value = collect(self.database, self.metrics_path)
                     value = self._merge_last_good(value)
                 except Exception as exc:
                     # The iteration ends with the previous snapshot retained;
@@ -268,12 +523,55 @@ class Publisher:
             self._thread = threading.Thread(target=self._run, name="dashboard-publisher", daemon=True)
             self._thread.start()
 
+    def _coverage_cache_read(self):
+        """Zero-arg cache view handed to collect() (SP-3.2 WI-1): the side
+        computation's latest result dict, or None before the first fill.
+        The dict is replaced wholesale per fill and never mutated in
+        place, so readers can hold it without a lock."""
+        return self._coverage_cache
+
+    def _refresh_coverage_cache(self):
+        """TTL side computation (SP-3.2 WI-1): recompute the coverage +
+        zone-counts block off the collect clock, at most once per
+        COVERAGE_CACHE_TTL_S, single-flight. Invoked from _run's body
+        after refresh() returns -- never inside refresh()/collect() -- so
+        a slow computation delays only the loop's next cycle, never a
+        collect. A failed attempt keeps the previous cache
+        (stale-while-revalidate) and is remembered on _coverage_last_error."""
+        cache = self._coverage_cache
+        if cache is not None and time.monotonic() - cache["computed_mono"] < COVERAGE_CACHE_TTL_S:
+            return
+        if not self._coverage_lock.acquire(blocking=False):
+            return
+        try:
+            cache = self._coverage_cache
+            if cache is not None and time.monotonic() - cache["computed_mono"] < COVERAGE_CACHE_TTL_S:
+                return
+            try:
+                res = _coverage_zones_compute(self.database)
+                if res["connect_exc"] is not None or res["names_exc"] is not None:
+                    # The block never started: a non-result must not pose as
+                    # a fresh cache fill -- keep the previous cache.
+                    self._coverage_last_error = (res["connect_exc"]
+                                                 if res["connect_exc"] is not None else res["names_exc"])
+                else:
+                    self._coverage_cache = res
+                    self._coverage_last_error = None
+            except Exception as exc:
+                self._coverage_last_error = exc
+        finally:
+            self._coverage_lock.release()
+
     def _run(self):
         while not self._stop.is_set():
             try:
                 self.refresh()
             except Exception:
                 pass  # retain last-known timestamp; readers mark it stale
+            try:
+                self._refresh_coverage_cache()
+            except Exception:
+                pass  # a failed side computation keeps the previous cache
             self._stop.wait(self.interval)
 
     def close(self):

@@ -160,7 +160,7 @@ def test_runner_ack_only_after_singleton_admission(monkeypatch, tmp_path, busy):
     calls = []
     monkeypatch.setattr(control, "acknowledge_runner", lambda home: calls.append(home))
     ns = {"acquire_singleton_lock": lambda *a, **k: None if busy else object(),
-          "HOME": tmp_path, "json": json}
+          "HOME": tmp_path, "json": json, "_emit_result": lambda encoded: None}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), str(source), "exec"), ns)
     result = ns["main"]()
     assert result == (3 if busy else None)

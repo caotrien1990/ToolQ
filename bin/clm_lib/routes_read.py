@@ -3373,6 +3373,14 @@ def _load_state_io():
         _sp.loader.exec_module(_sm)
         _STATE_IO_MOD = _sm
         return _sm
+def _read_qnight_state(path, *, required=False):
+    """Status observers share DELETE so heartbeat publication stays atomic."""
+    value = _load_state_io().read_json(path)
+    if required and value is None:
+        raise ValueError("QNIGHT_STATE_UNAVAILABLE: " + str(path))
+    return value
+
+
 def _qgen_heartbeat(led) -> dict:
     """api/cli generation heartbeat: markers + :8090 gateway health probe."""
     import time as _t
@@ -4129,6 +4137,8 @@ def handle_ops_progress(body: dict[str, Any]) -> dict[str, Any]:
     led = HOME / "qsleep" / "ledger"
     def rj(name):
         try:
+            if name == "qnight_state.json":
+                return _read_qnight_state(led / name)
             return json.loads((led / name).read_text(encoding="utf-8"))
         except Exception:
             return None
@@ -4256,7 +4266,7 @@ def handle_ops_diagnose(body: dict[str, Any]) -> dict[str, Any]:
     # --- 2. QNight state ---
     qnight: dict[str, Any] = {"file": str(led / "qnight_state.json")}
     try:
-        qn_raw = json.loads((led / "qnight_state.json").read_text(encoding="utf-8"))
+        qn_raw = _read_qnight_state(led / "qnight_state.json", required=True)
         qnight["running"] = qn_raw.get("running", False)
         qnight["current"] = qn_raw.get("current")
         qnight["pid"] = qn_raw.get("pid")
@@ -4344,7 +4354,7 @@ def handle_ops_diagnose(body: dict[str, Any]) -> dict[str, Any]:
     stale: dict[str, Any] = {}
     # Check qnight PID
     try:
-        qn_raw = json.loads((led / "qnight_state.json").read_text(encoding="utf-8"))
+        qn_raw = _read_qnight_state(led / "qnight_state.json", required=True)
         qnight_pid = qn_raw.get("pid")
         if qnight_pid:
             alive = True
@@ -4399,6 +4409,8 @@ def handle_qjobs_status(body):
     led = HOME / "qsleep" / "ledger"
     def rj(name):
         try:
+            if name == "qnight_state.json":
+                return _read_qnight_state(led / name)
             return json.loads((led / name).read_text(encoding="utf-8"))
         except Exception:
             return None

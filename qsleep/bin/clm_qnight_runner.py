@@ -697,7 +697,7 @@ def _prior_attempts(path, raw_ids, reason, kind=None):
     return count, first_failed
 
 
-def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None):
+def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None, *, context=None):
     """WS2 2026-08-06: bounded retry / quarantine.
     - recoverable: append nhu cu, cooldown 86400, khong cap so lan.
     - invalid (json_corrupt v.v.): dem attempt xuyen run; sau MAX_INVALID_ATTEMPTS
@@ -707,6 +707,7 @@ def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None):
     ``kind`` is the producer's type-based verdict; the reason text only decides
     when the producer gave none (FIX_TOOLQ_1809 #44)."""
     try:
+        context = context if isinstance(context, dict) else {}
         kind = _retry_kind(reason, kind)
         prior, first_failed = _prior_attempts(path, raw_ids, reason, kind=kind)
         attempt = prior + 1
@@ -720,6 +721,14 @@ def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None):
             "attempt_count": attempt,
             "kind": kind,
             "next_retry_at": now + cooldown_sec,
+            # Prospective producer evidence only: historical time windows cannot
+            # prove which endpoint failed. Group retries and HTTP retries differ.
+            "run_id": _RUN_ID,
+            "attempt_id": context.get("attempt_id"),
+            "stage": context.get("stage") or "qsleep.cluster",
+            "endpoint": context.get("endpoint"),
+            "request_id": context.get("request_id"),
+            "request_attempt": context.get("request_attempt"),
         }
         if kind == "invalid" and attempt >= MAX_INVALID_ATTEMPTS:
             rec["quarantined"] = 1
@@ -729,8 +738,8 @@ def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None):
             rec["next_retry_at"] = now + 10 * 365 * 86400
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError("FAILED_GROUP_LEDGER_WRITE: " + str(path)) from exc
 
 
 _RUN_ID = None
@@ -739,11 +748,169 @@ _RUN_ID = None
 _STATE_LOCK = threading.RLock()
 _RUNNER_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
+# Only publication contention is recoverable. The journal is a durable fallback,
+# not a replacement for the authoritative failure/quarantine ledger.
+_STATE_PENDING = None
+_STATE_RECOVERY_CHECKED = False
+_STATE_PUBLICATION = {}
+
+
+def _state_error_record(exc, step):
+    from state_io import utc_now
+    return {"timestamp": utc_now(), "step": getattr(exc, "state_io_step", step),
+            "operation": step, "path": getattr(exc, "state_io_path", str(STATE)),
+            "run_id": _RUN_ID, "winerror": getattr(exc, "winerror", None),
+            "error": err_type_and_tail(exc, 500)}
+
+
+def _state_revision(state):
+    return hashlib.sha256(json.dumps(state, sort_keys=True,
+                                    ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _runner_state():
+    """Recover the last unpublished snapshot, never silently resume stale progress."""
+    global _STATE_PENDING, _STATE_RECOVERY_CHECKED, _STATE_PUBLICATION
+    if _STATE_PENDING is not None:
+        return json.loads(json.dumps(_STATE_PENDING))
+    published = read_json(STATE) or {}
+    if _STATE_RECOVERY_CHECKED:
+        return published
+    journal = STATE.with_suffix(".write_events.jsonl")
+    last = None
+    try:
+        from state_io import _open_json_reader
+        with _open_json_reader(journal) as source:
+            # History is append-only evidence; recovery reads only the last record.
+            source.seek(0, os.SEEK_END)
+            pos = source.tell()
+            chunks = []
+            while pos:
+                size = min(pos, 65536)
+                pos -= size
+                source.seek(pos)
+                chunk = source.read(size)
+                if not chunks:
+                    chunk = chunk.rstrip(b"\r\n")
+                    if not chunk:
+                        continue
+                split = chunk.rfind(b"\n")
+                if split >= 0:
+                    chunks.append(chunk[split + 1:])
+                    break
+                chunks.append(chunk)
+            if chunks:
+                last = json.loads(b"".join(reversed(chunks)))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("STATE_RECOVERY_JOURNAL_INVALID: " + str(journal)) from exc
+    if last is not None:
+        if (not isinstance(last, dict) or last.get("event") != "state_write_deferred"
+                or not isinstance(last.get("snapshot"), dict) or not last.get("event_id")):
+            raise RuntimeError("STATE_RECOVERY_JOURNAL_INVALID: " + str(journal))
+        marker = published.get("state_publication") or {}
+        if marker.get("event_id") != last["event_id"]:
+            # A crash before publication is recoverable only while the published
+            # base is unchanged. An external conflicting write is not ours to erase.
+            if _state_revision(published) != last.get("base_revision"):
+                raise RuntimeError("STATE_RECOVERY_CONFLICT: " + str(journal))
+            _STATE_PENDING = last["snapshot"]
+            _STATE_PUBLICATION = dict(_STATE_PENDING["state_publication"])
+            print("qnight_state_recovered: " + json.dumps({
+                "event_id": last["event_id"], "path": str(journal),
+                "run_id": _STATE_PENDING.get("run_id")}), file=sys.stderr, flush=True)
+        else:
+            _STATE_PUBLICATION = dict(marker)
+    _STATE_RECOVERY_CHECKED = True
+    return json.loads(json.dumps(_STATE_PENDING)) if _STATE_PENDING is not None else published
+
+
+def _publish_state(state):
+    """Bounded sharing retries; persist an exact snapshot before containing a loss."""
+    global _STATE_PENDING, _STATE_PUBLICATION
+    if _STATE_PUBLICATION:
+        state["state_publication"] = dict(_STATE_PUBLICATION, pending=False)
+    event = None
+    for attempt in range(3):
+        try:
+            atomic_write_json(STATE, state)
+            _STATE_PENDING = None
+            if _STATE_PUBLICATION:
+                _STATE_PUBLICATION = dict(state["state_publication"])
+            return True
+        except OSError as exc:
+            # ERROR_ACCESS_DENIED can be a real ACL failure, not a sharing veto.
+            if getattr(exc, "winerror", None) not in (32, 33):
+                raise
+            if attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            event = _state_error_record(exc, "state_publish")
+    assert event is not None  # Successful publication returned inside the loop.
+    event_id = os.urandom(16).hex()
+    journal = STATE.with_suffix(".write_events.jsonl")
+    publication = {"pending": True, "failures": int(_STATE_PUBLICATION.get("failures", 0)) + 1,
+                   "event_id": event_id, "journal": str(journal)}
+    state["state_publication"] = publication
+    event.update(event="state_write_deferred", event_id=event_id,
+                 base_revision=_state_revision(read_json(STATE) or {}), snapshot=state)
+    try:
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with open(journal, "a", encoding="utf-8", newline="\n") as target:
+            target.write(json.dumps(event, ensure_ascii=False) + "\n")
+            target.flush()
+            os.fsync(target.fileno())
+    except OSError as exc:
+        raise RuntimeError("STATE_RECOVERY_JOURNAL_FAILED: " + str(journal)) from exc
+    _STATE_PENDING = json.loads(json.dumps(state))
+    _STATE_PUBLICATION = publication
+    diagnostic = {key: value for key, value in event.items() if key != "snapshot"}
+    print("qnight_state_write_deferred: " + json.dumps(diagnostic),
+          file=sys.stderr, flush=True)
+    return False
+
+
+def _emit_result(encoded):
+    """A per-invocation result record survives bounded stdout capture and stderr noise."""
+    summary = json.loads(encoded)
+    if _STATE_PUBLICATION:
+        summary["state_publication"] = dict(_STATE_PUBLICATION)
+    token = os.environ.get("QNIGHT_PASS_TOKEN", "")
+    if not token:
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+        return
+    if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+        raise ValueError("QNIGHT_PASS_TOKEN_INVALID")
+    path = STATE.parent / "qnight_pass_results" / (token + ".json")
+    from state_io import utc_now
+    record = {"token": token, "run_id": _RUN_ID, "pid": os.getpid(),
+              "timestamp": utc_now(), "summary": summary}
+    # This file is unique to the invocation, so no progress poll can veto replacing it.
+    compact = {key: value for key, value in summary.items() if key != "results"}
+    compact["results_omitted"] = "results" in summary
+    try:
+        atomic_write_json(path, record)
+        compact["result_record"] = str(path)
+    except OSError as exc:
+        compact["result_record_error"] = err_type_and_tail(exc, 300)
+        print("qnight_result_record_failed: " +
+              json.dumps(_state_error_record(exc, "pass_result_publish")),
+              file=sys.stderr, flush=True)
+    if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) > 12000:
+        compact = {"ok": summary.get("ok"), "summary_oversize": True,
+                   "failed_at": str(summary.get("failed_at") or "")[:256],
+                   "error": str(summary.get("error") or "")[:512],
+                   "result_record": compact.get("result_record"),
+                   "result_record_error": compact.get("result_record_error"),
+                   "state_publication": summary.get("state_publication")}
+    print(json.dumps(compact, ensure_ascii=False), flush=True)
+
 
 def _heartbeat_once():
     """Refresh this runner's liveness only; never progress or watchdog deadlines."""
     with _STATE_LOCK:
-        state = read_json(STATE) or {}
+        state = _runner_state()
         worker = state.get("current_worker")
         if (not _RUN_ID or not state.get("running") or state.get("status") != "running"
                 or state.get("run_id") != _RUN_ID or not isinstance(worker, dict)
@@ -753,6 +920,8 @@ def _heartbeat_once():
         state["heartbeat_at"] = stamp
         state["heartbeat_kind"] = "runner_liveness"
         state["current_worker"] = {**worker, "heartbeat_at": stamp}
+        if _STATE_PENDING is not None:
+            return _publish_state(state)
         atomic_write_json(STATE, state)
         return True
 
@@ -774,8 +943,9 @@ class _RunnerHeartbeat:
                     reported = False
                 except Exception as exc:
                     if not reported:
-                        print("qnight_heartbeat_write_failed: %s" %
-                              err_type_and_tail(exc, 240), file=sys.stderr, flush=True)
+                        print("qnight_heartbeat_write_failed: " +
+                              json.dumps(_state_error_record(exc, "heartbeat_publish")),
+                              file=sys.stderr, flush=True)
                         reported = True
         self.thread = threading.Thread(target=beat, name="qnight-runner-heartbeat", daemon=True)
         self.thread.start()
@@ -795,7 +965,7 @@ def _state(d):
 
 def _write_state(d):
     global _RUN_ID
-    previous = read_json(STATE) or {}
+    previous = _runner_state()
     _RUN_ID = d.get("run_id") or _RUN_ID or previous.get("run_id") or new_run_id("qnight")
     running = bool(d.get("running"))
     if d.get("failed") or d.get("error"):
@@ -875,7 +1045,7 @@ def _write_state(d):
         }
         merged["current_worker"] = None
         merged["running"] = False
-    atomic_write_json(STATE, merged)
+    _publish_state(merged)
 
 
 def _carry_results(previous):
@@ -1860,13 +2030,17 @@ def _drain_published_queues(qroot):
     paused, error); error is None when both calls answered ok.
     """
     from clm_lib.qnight_apply_pause import pause_distill
-    review_ingest = {}
+    import uuid
+    client_key = "ck_" + uuid.uuid4().hex
+    # Keep the intent handle before POST: lost bytes never authorize a resend.
+    review_ingest = {"client_key": client_key, "retryable": False, "poll_required": True,
+                     "outcome_url": "/review_ingest/outcome?client_key=" + client_key}
     redistill_apply = {}
     stage = "review_ingest"
     try:
         review_ingest = json.loads(_ka_post(
             "http://127.0.0.1:8082/review_ingest",
-            json.dumps({"queue_dir": str(qroot / "queue")}).encode(),
+            json.dumps({"queue_dir": str(qroot / "queue"), "client_key": client_key}).encode(),
             120,
         ).decode())
         if _review_ingest_deferred(review_ingest):
@@ -1981,6 +2155,9 @@ def run_qsleep_loop(max_clusters):
             paused = True
             break
         tried += 1
+        attempt_id = os.urandom(16).hex()
+        env["QSLEEP_WORKFLOW_RUN_ID"] = str(_RUN_ID or "")
+        env["QSLEEP_ATTEMPT_ID"] = attempt_id
         env["QSLEEP_RAW_IDS"] = ",".join(str(x) for x in g)
         label = "redistill %s raw " % group.get("zone", "UNZONED") + ",".join(str(x) for x in g[:3])
         cmd = [PY, str(ctrl / "kick_qsleep.py"), label, str(qroot),
@@ -1994,6 +2171,10 @@ def run_qsleep_loop(max_clusters):
         except Exception as e:
             res = {"error": err_type_and_tail(e, 100), "error_name": type(e).__name__}
             code, stdout, stderr = None, "", ""
+        child_context = res.get("provenance")
+        provenance = dict(child_context) if isinstance(child_context, dict) else {}
+        # The launcher owns workflow/attempt identity; never trust a child's copy.
+        provenance["attempt_id"] = attempt_id
         rec = {"raw_ids": g, "zone": group.get("zone"), "result": "unknown",
                "cluster_id": res.get("cluster_id")}
         # kick names the retry class from the fault TYPE; the reason text is
@@ -2006,7 +2187,7 @@ def run_qsleep_loop(max_clusters):
             skipped += 1
             rec["result"] = "skipped"
             rec["reason"] = "no_approved_candidates"
-            _defer_group(failed_path, g, rec["reason"])
+            _defer_group(failed_path, g, rec["reason"], context=provenance)
         elif res.get("published"):
             # The queue exists and review_ingest completes it from the DB, so
             # charging the group would retry or quarantine landed work.
@@ -2034,12 +2215,12 @@ def run_qsleep_loop(max_clusters):
             errors += 1
             rec["result"] = "error"
             rec["error"] = res.get("error")
-            _defer_group(failed_path, g, res.get("error"), kind=retry_kind)
+            _defer_group(failed_path, g, res.get("error"), kind=retry_kind, context=provenance)
         else:
             skipped += 1
             rec["result"] = "skipped"
             rec["reason"] = res.get("skipped") or res.get("bail") or res.get("rejected") or res.get("raw")
-            _defer_group(failed_path, g, rec["reason"], kind=retry_kind)
+            _defer_group(failed_path, g, rec["reason"], kind=retry_kind, context=provenance)
         if code is not None:
             rec["exit_code"] = code
             rec["stdout_tail"] = (stdout or "")[-240:]
@@ -2188,7 +2369,7 @@ def main():
                                       reclaim_tree=True)
     if run_lock is None:
         result = {"ok": False, "error": "qnight_already_running"}
-        print(json.dumps(result))
+        _emit_result(json.dumps(result))
         return 3
     acknowledge_runner(HOME)
     ap = argparse.ArgumentParser()
@@ -2210,13 +2391,13 @@ def main():
     if qpause_requested():
         _state({"running": False, "paused": True, "done": [], "stopped_before": "gpu_mode",
                 "started": time.time(), "updated": time.time()})
-        print(json.dumps({"ok": True, "paused": True, "done": [], "stopped_before": "gpu_mode"}))
+        _emit_result(json.dumps({"ok": True, "paused": True, "done": [], "stopped_before": "gpu_mode"}))
         return
     if interactive_deferred:
         result = dict(interactive_deferred, done=[], deferred_phases=["gpu_mode"])
         _state(dict(result, running=False, partial=True, failed=False,
                     current="gpu_mode", updated=time.time()))
-        print(json.dumps(result))
+        _emit_result(json.dumps(result))
         return 75
 
     jobs = [
@@ -2252,7 +2433,7 @@ def main():
             "started": time.time(),
             "updated": time.time(),
         })
-        print(json.dumps({
+        _emit_result(json.dumps({
             "ok": True,
             "paused": True,
             "done": [],
@@ -2263,7 +2444,7 @@ def main():
     _mode_err = str(_mode_result.get("detail") or _mode_result.get("state"))
     if not _mode_ok:
         loading = _mode_result.get("state") == "loading"
-        prior = apply_derived(read_json(STATE) or {})
+        prior = apply_derived(_runner_state())
         resume_done = (list(prior.get("done") or []) if prior.get("run_id")
                        and prior.get("status") in ("running", "paused", "failed", "partial") else [])
         result = {
@@ -2280,14 +2461,15 @@ def main():
                     current="gpu_mode", error=result.get("error"),
                     failed_at=result.get("failed_at"), paused=False,
                     finished=False, updated=time.time()))
-        print(json.dumps(result))
+        _emit_result(json.dumps(result))
         return 75 if loading else 2
     # RC-A 2026-09-03: p5 BEFORE qsleep. Old order put p5 last; QSLEEP_MAX=500
     # + thousands of distill_raw let qsleep eat the 21600s pass so p5 got 0.
     # Embeddings of THIS pass miss qsleep-new points (next pass picks them up).
     seq = list(jobs) + [("maintenance", None)] + [("p5_embed", None)] + ([] if args.skip_qsleep else [("qsleep", None)])
     started = time.time()
-    previous = apply_derived(read_json(STATE) or {})
+    started_mono = time.monotonic()
+    previous = apply_derived(_runner_state())
     # leftover-P1: copy leftover results only when THIS run_id is still live.
     # A new run_id (or stale_abandoned prior) must not mix p4_purge_apply / p5_embed
     # leftovers into the new pass. last_result keeps the prior snapshot via _state.
@@ -2366,7 +2548,7 @@ def main():
         if qpause_requested():
             _state({"running": False, "paused": True, "done": done, "stopped_before": name,
                     "started": started, "updated": time.time()})
-            print(json.dumps({"ok": True, "paused": True, "done": done}))
+            _emit_result(json.dumps({"ok": True, "paused": True, "done": done}))
             return
         _state({"running": True, "current": name, "done": done, "started": started, "updated": time.time()})
         if interactive_deferred:
@@ -2405,7 +2587,7 @@ def main():
             # timeout=21600s (clm_qnight_resident.py: _run_capture_tree(..., 21600)).
             # Tru 600s de con cho lo commit cuoi + ghi state kip.
             _pass_cap = min(float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or QNIGHT_PASS_TIMEOUT_SEC), QNIGHT_PASS_TIMEOUT_SEC)
-            _left = _pass_cap - (time.time() - started) - 600
+            _left = _pass_cap - (time.monotonic() - started_mono) - 600
             results[name] = _embed_pending(str(HOME / "librarian.db"), budget_sec=_left)
         else:
             run_cmd = list(cmd)  # type: ignore[arg-type]
@@ -2423,7 +2605,7 @@ def main():
             # Sua theo dung khuon Fix-N (dong 1655-1662): thoi luong mot phase la
             # PHAN CON LAI cua pass chia cho so phase con lai, khong phai hang so.
             _pass_cap = min(float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or QNIGHT_PASS_TIMEOUT_SEC), QNIGHT_PASS_TIMEOUT_SEC)
-            _left = _pass_cap - (time.time() - started) - 600
+            _left = _pass_cap - (time.monotonic() - started_mono) - 600
             _remaining_phases = max(1, len([n for n, _ in seq if n not in done]))
             _phase_cap = int(max(600.0, _left / _remaining_phases))
             # Announce priority BEFORE JOB_RUNNING polling, not only at apply.
@@ -2435,7 +2617,7 @@ def main():
                     lambda st: _state({"running": True, "current": name, "retry": st.get("retry"),
                                         "waiting_for_writer": st.get("waiting_for_writer"),
                                         "done": done, "results": results, "started": started, "updated": time.time()}),
-                    hard_cap_sec=_phase_cap, budget_left_cb=lambda: _pass_cap - (time.time() - started) - 600
+                    hard_cap_sec=_phase_cap, budget_left_cb=lambda: _pass_cap - (time.monotonic() - started_mono) - 600
                 )
             results[name] = _normalize_phase_result(result)
             if retries:
@@ -2446,7 +2628,7 @@ def main():
         if phase_result.get("paused"):
             _state({"running": False, "paused": True, "stopped_before": name,
                     "done": done, "results": results, "started": started, "updated": time.time()})
-            print(json.dumps({"ok": True, "paused": True, "done": done,
+            _emit_result(json.dumps({"ok": True, "paused": True, "done": done,
                               "stopped_before": name}, ensure_ascii=False))
             return
         # Any structured writer/phase DEFERRAL keeps the phase pending: it must not
@@ -2495,7 +2677,7 @@ def main():
             if qpause_requested():
                 _state({"running": False, "paused": True, "stopped_before": name + "_apply",
                         "done": done, "results": results, "started": started, "updated": time.time()})
-                print(json.dumps({"ok": True, "paused": True, "done": done,
+                _emit_result(json.dumps({"ok": True, "paused": True, "done": done,
                                   "stopped_before": name + "_apply"}, ensure_ascii=False))
                 return
             _ct = {"p1_metadata": "metadata_enrich", "p2_dedup": "dedup_merge",
@@ -2570,7 +2752,7 @@ def main():
                 "failed_phases": failed_phases, "partial_phases": partial_phases,
                 "done": done, "results": results,
                 "started": started, "updated": time.time()})
-        print(json.dumps({"ok": False, "failed_at": failed_at,
+        _emit_result(json.dumps({"ok": False, "failed_at": failed_at,
                           "failed_phases": failed_phases,
                           "partial_phases": partial_phases, "done": done,
                           "results": results}, ensure_ascii=False))
@@ -2579,7 +2761,7 @@ def main():
         _state({"running": False, "partial": True, "incomplete": True,
                 "deferred_phases": deferred_phases, "partial_phases": partial_phases,
                 "done": done, "results": results, "started": started, "updated": time.time()})
-        print(json.dumps({"ok": True, "incomplete": True, "drained": False,
+        _emit_result(json.dumps({"ok": True, "incomplete": True, "drained": False,
                           "deferred_phases": deferred_phases, "partial_phases": partial_phases,
                           "done": done, "results": results}, ensure_ascii=False))
         # EX_TEMPFAIL also keeps older residents from running post-dedup.
@@ -2587,7 +2769,7 @@ def main():
     _state({"running": False, "finished": True, "done": done, "results": results,
             "partial_phases": partial_phases,
             "started": started, "updated": time.time()})
-    print(json.dumps({"ok": True, "done": done, "partial_phases": partial_phases,
+    _emit_result(json.dumps({"ok": True, "done": done, "partial_phases": partial_phases,
                       "results": results}, ensure_ascii=False))
     return 0
 
@@ -2600,11 +2782,16 @@ if __name__ == "__main__":
             raise
         except BaseException as exc:
             try:
-                _previous = read_json(STATE) or {}
+                _previous = _runner_state()
                 _failed_at = _previous.get('failed_at') or _previous.get('current') or 'top_level'
-                _state({'running': False, 'failed': True, 'failed_at': _failed_at,
-                        'top_level_exception': err_type_and_tail(exc, 500),
-                        'error': _previous.get('error') or err_type_and_tail(exc, 500),
-                        'updated': time.time()})
+                _failure = {'running': False, 'failed': True, 'ok': False,
+                            'failed_at': _failed_at,
+                            'top_level_exception': err_type_and_tail(exc, 500),
+                            'error': err_type_and_tail(exc, 500), 'updated': time.time()}
+                try:
+                    _state(_failure)
+                finally:
+                    # A failed rescue write must not hide the original exception.
+                    _emit_result(json.dumps(_failure, ensure_ascii=False))
             finally:
                 raise

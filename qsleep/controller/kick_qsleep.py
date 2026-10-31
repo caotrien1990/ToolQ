@@ -35,6 +35,7 @@ import queue_builder
 import qwake
 from lease_manager import LeaseManager
 from _http_deadline import transient_transport_kind
+from qsleep_attempt_trace import attempt_scope  # noqa: E402
 
 
 def _lease_ttl_sec() -> int:
@@ -63,6 +64,7 @@ def _processed_entries(path: Path):
         return
 
 
+@attempt_scope
 def run_one_cluster(
     query: str,
     qsleep_root: str,
@@ -177,10 +179,15 @@ def run_one_cluster(
         # receipt, so it must be allowed to revisit the same cluster id.
         processed_path = Path(ledger_dir) / "processed_clusters.jsonl"
         explicit_raw_retry = bool(os.environ.get("QSLEEP_RAW_IDS", "").strip())
-        if not explicit_raw_retry:
-            for entry in _processed_entries(processed_path):
-                if entry.get("cluster_id") == cluster_id:
-                    return _finish({"skipped": "already_processed"})
+        # One streamed receipt view under the cluster owner lock. Keep only the
+        # two decisions needed here, not the whole history or a cross-run cache.
+        idempotency_key = "%s:%s" % (scope["run_id"], cluster_id)
+        already_processed = already_published = False
+        for entry in _processed_entries(processed_path):
+            already_processed |= entry.get("cluster_id") == cluster_id
+            already_published |= entry.get("idempotency_key") == idempotency_key
+            if already_processed and not explicit_raw_retry:
+                return _finish({"skipped": "already_processed"})
 
         assert cluster_id is not None  # set from scope above
         # A canonical queue WITH its receipt is this cluster's verdict already:
@@ -188,9 +195,7 @@ def run_one_cluster(
         # can only collide. Charge that verdict without re-running the model.
         # No receipt is the ST05d crash repair, which must still run. QNight
         # lands published queues before it selects groups (FIX_TOOLQ_1809 #44).
-        if queue_builder._canonical_queue_path(queue_dir, cluster_id).exists() and any(
-                entry.get("cluster_id") == cluster_id
-                for entry in _processed_entries(processed_path)):
+        if queue_builder._canonical_queue_path(queue_dir, cluster_id).exists() and already_processed:
             return _finish({"skipped": "queue_already_published", "cluster_id": cluster_id,
                             "retry_kind": "invalid"})
 
@@ -318,12 +323,6 @@ def run_one_cluster(
             return _finish({"error": "queue_publish_failed", "ok": False,
                             "retry_kind": "recoverable" if env_fault else "invalid"})
 
-        idempotency_key = "%s:%s" % (scope["run_id"], cluster_id)
-        already_published = False
-        for entry in _processed_entries(processed_path):
-            if entry.get("idempotency_key") == idempotency_key:
-                already_published = True
-                break
         if not already_published:
             processed_entry = {
                 "cluster_id": cluster_id,

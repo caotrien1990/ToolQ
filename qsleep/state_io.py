@@ -27,6 +27,93 @@ def new_run_id(prefix: str) -> str:
     return "%s-%s-%s" % (prefix, time.strftime("%Y%m%dT%H%M%S"), uuid.uuid4().hex[:8])
 
 
+def _open_json_reader(path: Path):
+    """Read a snapshot without denying replacement of the published name."""
+    if os.name != "nt":
+        return path.open("rb")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    # Ordinary Python open omits FILE_SHARE_DELETE. Heartbeat writers and status
+    # observers run concurrently, so every observer must allow atomic replacement.
+    handle = create(str(path), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _tag_state_error(exc: OSError, step: str, target: Path) -> OSError:
+    """Keep the native error code/type, but distinguish open from rename failure."""
+    setattr(exc, "state_io_step", step)
+    setattr(exc, "state_io_path", str(target))
+    setattr(exc, "state_io_at", utc_now())
+    exc.filename = str(target)
+    exc.strerror = f"{getattr(exc, 'state_io_at')} step={step}: {exc.strerror or exc}"
+    return exc
+
+
+def _replace_json(tmp: Path, target: Path) -> None:
+    """Atomically replace the name, retaining snapshots held by Windows readers."""
+    if os.name != "nt":
+        os.replace(tmp, target)
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("RootDirectory", wintypes.HANDLE),
+                    ("FileNameLength", wintypes.DWORD), ("FileName", wintypes.WCHAR * 1)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    rename = kernel.SetFileInformationByHandle
+    rename.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    rename.restype = wintypes.BOOL
+    name = str(target.absolute()).encode("utf-16-le", errors="surrogatepass")
+    size = max(ctypes.sizeof(RenameInfo), RenameInfo.FileName.offset + len(name) + 2)
+    buffer = ctypes.create_string_buffer(size)  # Include a UTF-16 NUL beyond counted bytes.
+    info = RenameInfo.from_buffer(buffer)
+    # REPLACE_IF_EXISTS | POSIX_SEMANTICS: one name switch even while old handles
+    # remain open. ReplaceFileW exposes a transient missing/sharing window.
+    info.Flags = 0x1 | 0x2
+    info.RootDirectory = None
+    info.FileNameLength = len(name)
+    ctypes.memmove(ctypes.addressof(buffer) + RenameInfo.FileName.offset, name, len(name))
+    handle = create(str(tmp), 0x00010000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)  # DELETE access
+    if handle == ctypes.c_void_p(-1).value:
+        exc = ctypes.WinError(ctypes.get_last_error())
+        raise _tag_state_error(exc, "open_replace_source", target)
+    try:
+        if not rename(handle, 22, buffer, size):  # FileRenameInfoEx (Windows 10+)
+            exc = ctypes.WinError(ctypes.get_last_error())
+            raise _tag_state_error(exc, "replace_target", target)
+    finally:
+        close(handle)
+
 def atomic_write_json(path: Path | str, data: Dict[str, Any]) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -37,7 +124,7 @@ def atomic_write_json(path: Path | str, data: Dict[str, Any]) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, target)
+        _replace_json(tmp, target)
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -47,12 +134,11 @@ def atomic_write_json(path: Path | str, data: Dict[str, Any]) -> None:
 
 def read_json(path: Path | str) -> Optional[Dict[str, Any]]:
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        with _open_json_reader(Path(path)) as reader:
+            value = json.loads(reader.read().decode("utf-8"))
         return value if isinstance(value, dict) else None
     except (OSError, json.JSONDecodeError, UnicodeError):
         return None
-
-
 def state_envelope(run_id: str, phase: str, status: str, **fields: Any) -> Dict[str, Any]:
     now = utc_now()
     state: Dict[str, Any] = {

@@ -8,7 +8,6 @@ after all write statements finish; scheduling locks are only launch hints.
 from __future__ import annotations
 
 import errno
-import json
 import logging
 import math
 import os
@@ -20,7 +19,7 @@ import weakref
 from pathlib import Path
 from contextlib import contextmanager
 from contextvars import ContextVar
-
+from . import writer_telemetry
 _WRITER_DEADLINE: ContextVar[float | None] = ContextVar("writer_deadline", default=None)
 
 
@@ -70,6 +69,26 @@ class WriterBusy(sqlite3.OperationalError):
 
     sqlite_errorcode = sqlite3.SQLITE_BUSY
     sqlite_errorname = "SQLITE_BUSY"
+
+
+def _check_interactive_gate(path: Path, deadline: float) -> None:
+    """Treat a Windows sharing conflict as admission contention, before any SQL."""
+    from . import interactive_hold as gate
+    while True:
+        try:
+            data = gate._read(path)
+            break
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise  # ACL, corruption and other I/O failures stay loud.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WriterBusy("INTERACTIVE_GATE_BUSY") from exc
+            time.sleep(min(.01, remaining))
+            if time.monotonic() >= deadline:
+                raise WriterBusy("INTERACTIVE_GATE_BUSY") from exc
+    if time.time() < gate._expiry(data.get("until")):
+        raise WriterBusy("INTERACTIVE_READER_ACTIVE")
 
 
 class QNightApplyActive(WriterBusy):
@@ -250,6 +269,7 @@ class WriterConnection(sqlite3.Connection):
         self._wait_ms = 0.
         self._sqlite_ms = 0.
         self._closed = False
+        self._trace: writer_telemetry.TransactionTrace | None = None
         sqlite3.Connection.set_authorizer(self, self._authorize)
 
     def _check_thread(self):
@@ -285,24 +305,9 @@ class WriterConnection(sqlite3.Connection):
         return sqlite3.SQLITE_DENY
 
     def _metric(self, event: str, **values):
-        if self._database is None:
-            return
-        try:
-            folder = self._database.parent / "logs" / "writer_transactions"
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / (str(os.getpid()) + ".jsonl")
-            # One bounded file per process. Diagnostics never include SQL/parameters.
-            payload = dict(event=event, writer=self._writer, pid=os.getpid(),
-                           thread=threading.get_ident(), claim=self._claim, ts=time.time(),
-                           admission_wait_ms=round(self._wait_ms, 3),
-                           sqlite_ms=round(self._sqlite_ms, 3), **values)
-            with _THREADS_LOCK:
-                if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
-                    os.replace(path, path.with_suffix(".jsonl.1"))
-                with path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(payload, ensure_ascii=True) + "\n")
-        except OSError:
-            _LOG.warning("writer_admission_metric_failed")
+        if self._trace is not None:
+            self._trace.record(event, admission_wait_ms=round(self._wait_ms, 3),
+                               sqlite_ms=round(self._sqlite_ms, 3), **values)
 
     def _acquire(self, deadline):
         if self._owned:
@@ -311,42 +316,48 @@ class WriterConnection(sqlite3.Connection):
         slot = _Slot(self._database) if self._database is not None else None
         self._claim = "transaction:" + uuid.uuid4().hex
         self._sqlite_ms = 0.
+        self._wait_ms = 0.
+        self._trace = writer_telemetry.begin(self._database, self._writer, self._claim,
+                                             start, deadline, self._timeout)
+        acquired = None
         try:
             _check_distill_apply_pause(self._database, self._writer)
             if slot is not None:
-                from . import interactive_hold as gate
                 assert self._database is not None
                 path = gate_path(self._database)
-                # The JSON is atomically replaced. Readers retain this same OS
-                # slot, then a SQLite fence for old/unregistered processes.
-                # Check before waiting (fast defer) and after ownership (race).
-                if time.time() < gate._expiry(gate._read(path).get("until")):
-                    raise WriterBusy("INTERACTIVE_READER_ACTIVE")
+                # Gate-sharing waits consume this statement's admission budget.
+                _check_interactive_gate(path, deadline)
                 slot.acquire(deadline)
+                acquired = time.monotonic()
                 _check_distill_apply_pause(self._database, self._writer)
-                if time.time() < gate._expiry(gate._read(path).get("until")):
-                    raise WriterBusy("INTERACTIVE_READER_ACTIVE")
+                _check_interactive_gate(path, deadline)
             self._slot = slot
             self._owned = True
-            self._start = time.monotonic()
+            self._start = acquired if acquired is not None else time.monotonic()
             self._wait_ms = (self._start - start) * 1000
-            self._metric("admitted")
-        except BaseException:
+            self._metric("admitted", slot_acquired_mono=self._start)
+        except BaseException as exc:
             if slot is not None and slot.fd is not None:
                 slot.release()
-            self._wait_ms = (time.monotonic() - start) * 1000
-            self._metric("deferred")
+            now = time.monotonic()
+            self._wait_ms = (now - start) * 1000
+            self._metric("deferred" if isinstance(exc, Exception) else "cancelled",
+                         reason=writer_telemetry.reason_for(exc),
+                         hold_ms=round((now - acquired) * 1000, 3) if acquired is not None else 0.)
             raise
 
     def _release(self, reason):
         if not self._owned:
             return
-        self._metric("released", outcome=reason,
-                     hold_ms=round((time.monotonic() - self._start) * 1000, 3))
-        self._owned = False
+        # Physical exclusion ends before observation I/O. Charge through unlock,
+        # including admission-event I/O and SQLite commit/finalization.
         if self._slot is not None:
             self._slot.release()
             self._slot = None
+        released = time.monotonic()
+        self._owned = False
+        self._metric("released", now=released, outcome=reason,
+                     hold_ms=round((released - self._start) * 1000, 3))
 
     def _release_if_done(self, reason):
         if not self._closed and not self.in_transaction and not self._pending:
@@ -394,6 +405,8 @@ class WriterConnection(sqlite3.Connection):
             finally:
                 if self._owned:
                     self._sqlite_ms += (time.monotonic() - start) * 1000
+                    if self._trace is not None:
+                        self._trace.progress()
             if cursor is not None:
                 cursor._pending_write = bool(self._owned and self._statement_write and cursor.description is not None)
                 if cursor._pending_write:
@@ -523,7 +536,16 @@ def connect_writer(database, timeout=60., *, writer="writer", uri=False, **kwarg
         resolved = Path(raw).resolve()
     else:
         resolved = None if str(database) == ":memory:" else Path(database).resolve()
-    _check_distill_apply_pause(resolved, str(writer))
+    try:
+        _check_distill_apply_pause(resolved, str(writer))
+    except BaseException as exc:
+        now = time.monotonic()
+        trace = writer_telemetry.begin(resolved, str(writer), "transaction:" + uuid.uuid4().hex,
+                                       now, now + timeout, timeout)
+        if trace is not None:
+            trace.record("deferred" if isinstance(exc, Exception) else "cancelled",
+                         reason=writer_telemetry.reason_for(exc), attempt_stage="connection_precheck")
+        raise
     if kwargs.pop("check_same_thread", True) is not True:
         raise ValueError("writer connections must be request/thread private")
     # Enforce public thread ownership in Python, allowing GC alone to close

@@ -54,8 +54,8 @@ def interactive_gate_active(gate_path=INTERACTIVE_GATE):
     return _interactive_hold().active(Path(gate_path))
 
 
-def wait_interactive_hold(max_wait=0.0, gate_path=INTERACTIVE_GATE):
-    """Cho hold het. Khong ghi qnight_pause.json. max_wait<=0 = khong tran."""
+def wait_interactive_hold(max_wait, gate_path=INTERACTIVE_GATE):
+    """Wait for a hold; callers must explicitly choose a bound (0 = park)."""
     return _interactive_hold().wait_clear(path=Path(gate_path), max_wait=max_wait)
 
 
@@ -659,13 +659,18 @@ class QNightJob:
         # trong (0, now+5]; so sanh khoang nay da loai ca NaN va +/-inf. Sai bat
         # ky dieu kien nao = None = hanh vi Fix-AAB cu (dem tu vong lap).
         self._spawned_at = None
+        self._spawned_mono = None
         if self._max_sec:
             try:
                 _sp = float(os.environ.get("QNIGHT_PHASE_SPAWNED_AT") or 0)
             except (TypeError, ValueError, OverflowError):
                 _sp = 0.0
-            if 0 < _sp <= time.time() + 5:
+            wall_received = time.time()
+            if 0 < _sp <= wall_received + 5:
                 self._spawned_at = _sp
+                # Epoch is the cross-process handoff only. Translate once so
+                # later clock corrections cannot extend/consume the phase cap.
+                self._spawned_mono = time.monotonic() - max(0.0, wall_received - _sp)
         self._cap_started = None
         self._reset_stale_terminal_state()
 
@@ -738,12 +743,8 @@ class QNightJob:
         tho). Doc tu env QNIGHT_PHASE_MAX_SEC do runner truyen xuong; 0 hoac
         khong set = khong gioi han, nen goi tay khong doi hanh vi.
         """
-        if not self._max_sec:
-            return False
-        _t0 = getattr(self, "_cap_started", None)
-        if not _t0:
-            return False
-        return (time.time() - _t0) > self._max_sec
+        from _qnight_budget import cap_spent
+        return cap_spent(self)
 
     def heartbeat(self, **extra):
         """Nhip tim GIUA cluster (Fix-A 2026-08-20).
@@ -895,6 +896,7 @@ class QNightJob:
             self.log("%s yield after claim: %s" % (self.job, _racer))
             raise QNightYielded(_racer)
         started = time.time()
+        started_mono = time.monotonic()
         # Fix-AAB 2026-08-23: moc thoi gian cua cap. Dat o day (khong phai
         # __init__) vi build_clusters() cua caller co the mat hang chuc giay
         # truoc khi QNightJob duoc tao/chay; cap dem tu luc THAT SU vao vong lap.
@@ -906,8 +908,8 @@ class QNightJob:
         # truyen moc spawn (_spawned_at), cap dem tu CHINH moc do, nen phase tu
         # dung SACH truoc watchdog bat ke phan truoc vong lap cham bao lau. Chay
         # tay (khong co env) giu nguyen hanh vi Fix-AAB.
-        _spawned = getattr(self, "_spawned_at", None)
-        self._cap_started = min(started, _spawned) if _spawned else started
+        _spawned = getattr(self, "_spawned_mono", None)
+        self._cap_started = min(started_mono, _spawned) if _spawned is not None else started_mono
         done = processed_set(self.job, self.processed_path) if track_processed else set()
         from clm_lib.writer_admission import connect_writer
         conn = connect_writer(self.db, timeout=60, writer="qnight." + self.job)
@@ -1077,10 +1079,10 @@ class QNightJob:
                            "finished": finished})
         # Fix-MQ charges the cap from SPAWN, so the loop time alone read "cap=1
         # (4.2s)" and hid the pre-loop minutes the stop was for: log both clocks.
-        _now = time.time()
+        _now = time.monotonic()
         self.log("%s DONE: clusters=%d candidates=%d paused=%d cap=%d lease_busy=%d failed=%d final=%s (%.1fs, cap_clock=%.1fs)"
                  % (self.job, i, len(self.final_items), paused, cap_hit, lease_busy,
-                    len(failed_clusters), final_path.name, _now - started,
+                    len(failed_clusters), final_path.name, _now - started_mono,
                     _now - self._cap_started))
         result = {"ok": lease_busy == 0 and not failed_clusters and not deferred, "job": self.job,
                   "clusters": i,

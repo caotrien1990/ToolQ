@@ -345,7 +345,8 @@ def _summary_diagnostics(summary):
         return ""
     parts = []
     for key in ("failed_at", "stopped_before", "failed_phases", "partial_phases",
-                "deferred_phases", "incomplete", "error_name", "error", "detail"):
+                "deferred_phases", "incomplete", "error_name", "error", "detail",
+                "state_publication", "result_record_error", "summary_oversize"):
         value = summary.get(key)
         if value is None or value is False or value == "" or value == [] or value == {}:
             continue
@@ -386,46 +387,54 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
     env = dict(os.environ)
     env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
     env["QSLEEP_DISTILL_BACKEND"] = "local"
-    # Capture only bounded tails while preserving the runner return code.
-    _pass_id = time.strftime("%Y%m%dT%H%M%S")
-    _t0 = time.time()
+    # One invocation token binds the result record; timestamps/run_id may be reused.
+    token = os.urandom(16).hex()
+    env["QNIGHT_PASS_TOKEN"] = token
+    _pass_id = time.strftime("%Y%m%dT%H%M%S") + "-" + token[:8]
+    _t0 = time.monotonic()
     code, out, err, run_error = _run_capture_tree(
         cmd, timeout=QNIGHT_PASS_TIMEOUT_SEC, env=env, cwd=str(RUNNER.parent)
     )
-    _elapsed = time.time() - _t0
-    # Parse the runner summary ONCE, before branching. The runner prints its
-    # diagnostics (failed_at, failed_phases, partial_phases) BEFORE a `results` blob
-    # that can run to tens of KB, so a blind [-1200:] tail of raw stdout shows the end
-    # of `results` and never the phase that failed -- measured 2026-09-23 on three
-    # consecutive rc=1 passes, where the log named no phase at all. The raw tail now
-    # survives only as the fallback for a pass that produced no parsable summary.
-    summary = _pass_summary(out)
+    _elapsed = time.monotonic() - _t0
+    # A token-bound result wins over capture tails. Never infer a phase from stderr.
+    from qsleep.state_io import read_json
+    record = read_json(STATE.parent / "qnight_pass_results" / (token + ".json"))
+    if (isinstance(record, dict) and record.get("token") == token
+            and isinstance(record.get("summary"), dict)):
+        summary = record["summary"]
+        source = "pass_record"
+    else:
+        summary = _pass_summary(out)
+        source = "stdout" if summary else "unavailable"
     _diag = _summary_diagnostics(summary)
+    _evidence = (_diag or "cause=unknown stdout_tail=" + repr(out[-500:])
+                 + " stderr_tail=" + repr(err[-500:]))
+    _evidence += " summary_source=" + source
     if run_error:
         _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs %s"
-             % (_pass_id, run_error, code, _elapsed,
-                _diag or "err=" + (err or out).strip()[-1200:]))
+             % (_pass_id, run_error, code, _elapsed, _evidence))
         return False
     if code in (0, 75):
+        if (summary.get("state_publication") or {}).get("pending"):
+            _log("qnight pass %s RESULT=deferred_state_publication rc=%s elapsed=%.1fs %s"
+                 % (_pass_id, code, _elapsed, _evidence))
+            return None
         if code == 75 and not summary:
-            # stdout is a bounded tail: losing the summary cannot turn the
-            # runner\'s explicit TEMPFAIL into a hard failure/backoff escalation.
             _log("qnight pass %s RESULT=deferred_summary_unavailable rc=75 elapsed=%.1fs %s"
-                 % (_pass_id, _elapsed, (err or out).strip()[-400:]))
+                 % (_pass_id, _elapsed, _evidence))
             return None
         if (summary.get("incomplete") is True
                 and isinstance(summary.get("deferred_phases"), list)
                 and summary["deferred_phases"]):
             _log("qnight pass %s RESULT=deferred_writer rc=%s elapsed=%.1fs %s"
-                 % (_pass_id, code, _elapsed, _diag))
+                 % (_pass_id, code, _elapsed, _evidence))
             return None
         if code == 0:
             _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs %s"
-                 % (_pass_id, _elapsed, _diag or "out=" + out.strip()[-400:]))
+                 % (_pass_id, _elapsed, _evidence))
             return True
     _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs %s"
-         % (_pass_id, code, _elapsed,
-            _diag or "out=" + (err or out).strip()[-1200:]))
+         % (_pass_id, code, _elapsed, _evidence))
     return False
 
 

@@ -31,7 +31,7 @@ def call_budget(job, per_call):
     started = getattr(job, "_cap_started", None)
     if not max_sec or started is None:
         return per_call, False
-    remaining = max_sec - (time.time() - started)
+    remaining = max_sec - (time.monotonic() - started)
     if not math.isfinite(remaining) or remaining <= 0:
         return None, True
     if remaining < per_call:
@@ -43,7 +43,7 @@ def cap_spent(job):
     """True once the pass cap clock has reached ``_max_sec`` (False for an uncapped job)."""
     max_sec = getattr(job, "_max_sec", 0)
     started = getattr(job, "_cap_started", None)
-    return bool(max_sec) and started is not None and time.time() - started >= max_sec
+    return bool(max_sec) and started is not None and time.monotonic() - started >= max_sec
 
 
 def is_timeout(exc):
