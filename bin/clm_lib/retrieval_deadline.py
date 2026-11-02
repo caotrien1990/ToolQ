@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from datetime import datetime, timezone
 import functools
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -320,6 +323,256 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False, sn
     return result
 
 
+_QUERY_RECORDS_OFF = os.environ.get("CLM_SP33_QUERY_RECORDS") == "0"
+
+
+class _QueryTraceSampler:
+    """SP-3.3 sampled /query trace persistence (see SP-3.3-record R2).
+
+    State lives in memory in the API process and is rebuilt lazily from
+    the tail of the stream on the first /query call after a start, so a
+    recycle loses nothing: every trace record carries {tally, k,
+    recorded}, the first record of a day is preceded (same append) by a
+    header locking the day's k, and a {kind:"tally"} checkpoint line is
+    appended every 25th non-sampled call.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.initialized = False
+        self.date: str | None = None
+        self.tally = 0
+        self.k = 1
+        self.recorded = 0
+        self.cap_hit = False
+        self.header_written = False
+        self.epoch = 0.0
+        self.last_write_ms = 0.0
+        self._path: Path | None = None
+        self._prior_total = 0
+        self._prior_exact = True
+        self._recovered = False
+        self._mid_corrupt = False
+
+    # -- recovery ------------------------------------------------------
+    def _recover(self, cap: int) -> None:
+        """Rebuild today's state + yesterday's total from the stream tail.
+
+        Reads at most the last 8 MB, in 64 KB chunks from the end.
+        A torn final line is ignored; a corrupt line in the middle sets
+        _mid_corrupt so the next header can carry a recovered_note.
+        """
+        self._prior_total = 0
+        self._prior_exact = True
+        self._recovered = False
+        self._mid_corrupt = False
+        path = self._path
+        if path is None:
+            return
+        try:
+            if not path.exists():
+                return
+            size = path.stat().st_size
+            chunks: list[bytes] = []
+            remaining = min(size, 8 * 1024 * 1024)
+            with open(path, "rb") as fh:
+                fh.seek(size - remaining)
+                while remaining > 0:
+                    chunk = fh.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            raw = b"".join(chunks)
+            if size > len(raw):
+                nl = raw.find(b"\n")
+                raw = raw[nl + 1:] if nl >= 0 else b""
+        except Exception:
+            return
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        nonempty = [i for i, line in enumerate(lines) if line.strip()]
+        last_idx = nonempty[-1] if nonempty else -1
+        records: list[dict] = []
+        for i, line in enumerate(lines):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                obj = json.loads(text)
+            except Exception:
+                if i == last_idx:
+                    continue  # torn tail line from a crashed append
+                self._mid_corrupt = True
+                continue
+            if isinstance(obj, dict):
+                records.append(obj)
+        if not records:
+            return
+        self._recovered = True
+        today = self.date
+        last_tally_by_date: dict[str, int] = {}
+        cap_by_date: dict[str, bool] = {}
+        today_any = False
+        today_tally: int | None = None
+        today_recorded: int | None = None
+        today_k_header: int | None = None
+        today_k_trace: int | None = None
+        today_cap = False
+        for rec in records:
+            day = rec.get("date")
+            if not isinstance(day, str):
+                continue
+            kind = rec.get("kind")
+            tally = rec.get("tally")
+            if isinstance(tally, int) and not isinstance(tally, bool):
+                last_tally_by_date[day] = tally
+            else:
+                tally = None
+            if kind == "trace" and rec.get("cap_hit") is True:
+                cap_by_date[day] = True
+            if day != today:
+                continue
+            today_any = True
+            if kind == "header":
+                self.header_written = True
+                if isinstance(rec.get("k"), int):
+                    today_k_header = rec["k"]
+            if kind in ("trace", "tally"):
+                if tally is not None:
+                    today_tally = tally
+                if isinstance(rec.get("recorded"), int):
+                    today_recorded = rec["recorded"]
+                if isinstance(rec.get("k"), int):
+                    today_k_trace = rec["k"]
+            if kind == "trace" and rec.get("cap_hit") is True:
+                today_cap = True
+        prev_days = [d for d in last_tally_by_date if today is not None and d < today]
+        if prev_days:
+            prev = max(prev_days)
+            self._prior_total = last_tally_by_date[prev]
+            self._prior_exact = not cap_by_date.get(prev, False)
+        if today_any:
+            self.tally = today_tally or 0
+            self.recorded = today_recorded or 0
+            self.k = today_k_header or today_k_trace or 1
+            self.cap_hit = self.recorded >= cap or today_cap
+        else:
+            self.k = max(1, math.ceil(self._prior_total / cap))
+
+    # -- main entry ----------------------------------------------------
+    def note_call(self, result, elapsed_ms, db_path) -> None:
+        try:
+            if _QUERY_RECORDS_OFF:
+                return
+            if not isinstance(result, dict):
+                result = {}
+            with self._lock:
+                self._note_locked(result, elapsed_ms, db_path)
+        except Exception:
+            pass
+
+    def _note_locked(self, result, elapsed_ms, db_path) -> None:
+        from clm_lib.stage_records import (
+            CAP_DAILY,
+            MAX_RECORD_BYTES,
+            append_line,
+            append_lines,
+            ledger_dir,
+            reduce_trace,
+        )
+
+        if self._path is None:
+            base = os.path.dirname(db_path) if db_path else None
+            directory = ledger_dir(base)
+            if directory is None:
+                return
+            self._path = directory / "query_trace_records.jsonl"
+        today = datetime.now(timezone.utc).date().isoformat()
+        if not self.initialized:
+            self.date = today
+            self._recover(CAP_DAILY)
+            self.initialized = True
+            self.epoch = time.time()
+        elif self.date != today:
+            # Live rollover: yesterday's tally seeds today's stride.
+            self._prior_total = self.tally
+            self._prior_exact = not self.cap_hit
+            self.tally = 0
+            self.recorded = 0
+            self.cap_hit = False
+            self.header_written = False
+            self._mid_corrupt = False
+            self.k = max(1, math.ceil(self._prior_total / CAP_DAILY))
+            self.date = today
+        self.tally += 1
+        sampled = ((self.tally - 1) % self.k == 0) and self.recorded < CAP_DAILY
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if sampled:
+            trace = result.get("retrieval_trace")
+            trace = trace if isinstance(trace, dict) else {}
+            query = result.get("query")
+            hits = result.get("hits")
+            record = {
+                "kind": "trace",
+                "date": today,
+                "ts_utc": now_iso,
+                "tally": self.tally,
+                "k": self.k,
+                "recorded": self.recorded + 1,
+                "cap_hit": (self.recorded + 1) >= CAP_DAILY,
+                "epoch": self.epoch,
+                "elapsed_ms": elapsed_ms,
+                "ok": result.get("ok"),
+                "result": result.get("result"),
+                "partial": bool(result.get("partial") or result.get("degraded")),
+                "hits": len(hits) if isinstance(hits, list) else 0,
+                "query_sha256": (
+                    hashlib.sha256(query.encode("utf-8")).hexdigest()
+                    if isinstance(query, str) else None
+                ),
+                "sampler_write_ms": self.last_write_ms,
+                "retrieval_trace": trace,
+            }
+            if len(json.dumps(record, ensure_ascii=False).encode("utf-8")) > MAX_RECORD_BYTES:
+                record["retrieval_trace"] = reduce_trace(trace)
+                record["truncated"] = True
+            started = time.perf_counter()
+            if not self.header_written:
+                header = {
+                    "kind": "header",
+                    "date": today,
+                    "ts_utc": now_iso,
+                    "k": self.k,
+                    "cap": CAP_DAILY,
+                    "prior_day_total": self._prior_total,
+                    "prior_day_total_exact": self._prior_exact,
+                    "recovered": self._recovered,
+                    "epoch": self.epoch,
+                }
+                if self._mid_corrupt:
+                    header["recovered_note"] = "mid_corrupt_lines"
+                written = append_lines(self._path, [header, record])
+            else:
+                written = append_line(self._path, record)
+            self.last_write_ms = round((time.perf_counter() - started) * 1000, 3)
+            if written:
+                self.recorded += 1
+                self.header_written = True
+                if self.recorded >= CAP_DAILY:
+                    self.cap_hit = True
+        elif self.tally % 25 == 0:
+            append_line(self._path, {
+                "kind": "tally",
+                "date": today,
+                "ts_utc": now_iso,
+                "tally": self.tally,
+                "k": self.k,
+                "recorded": self.recorded,
+            })
+
+
+_QUERY_TRACE_SAMPLER = _QueryTraceSampler()
+
 def bounded_route(fn, routes_path):
     @functools.wraps(fn)
     def bounded(body):
@@ -339,5 +592,10 @@ def bounded_route(fn, routes_path):
         result["elapsed_ms"] = round((time.monotonic() - start) * 1000)
         from clm_lib.retrieval_health import record
         record(result, elapsed_ms=result["elapsed_ms"], budget_s=budget)
+        if fn.__name__ == "handle_query":
+            try:
+                _QUERY_TRACE_SAMPLER.note_call(result, elapsed_ms=result["elapsed_ms"], db_path=fn.__globals__.get("DB_PATH"))
+            except Exception:
+                pass
         return result
     return bounded

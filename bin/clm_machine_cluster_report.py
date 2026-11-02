@@ -455,6 +455,46 @@ def default_cluster_id(raw_ids: list[int], query: str | None) -> str:
     return f"raw-{visible}-{digest}"
 
 
+
+_SP33_CLUSTER_OFF = os.environ.get("CLM_SP33_CLUSTER_RECORDS") == "0"
+
+
+def _emit_cluster_stage_record(report, conn) -> None:
+    try:
+        if _SP33_CLUSTER_OFF:
+            return
+        _db_file = ""
+        try:
+            _rows = conn.execute("PRAGMA database_list").fetchall()
+            _db_file = str(_rows[0][2]) if _rows else ""
+        except Exception:
+            return
+        _override = os.environ.get("CLM_SP33_LEDGER_DIR") or ""
+        if _override:
+            _ledger = _override
+        elif _db_file:
+            _ledger = os.path.join(os.path.dirname(_db_file), "qsleep", "ledger")
+        else:
+            return
+        os.makedirs(_ledger, exist_ok=True)
+        _stage = dict(report.get("stage_ms") or {})
+        _record = {
+            "kind": "machine_cluster_stage",
+            "ts_utc": utc_now(),
+            "cluster_id": report.get("cluster_id"),
+            "raw_ids": report.get("raw_ids"),
+            "raw_count": len(report.get("raw_ids") or []),
+            "build_ms": report.get("build_ms"),
+            "stage_ms": _stage,
+            "variant": "early_schema" if set(_stage) == {"schema", "selection", "validate"} else "full",
+            "source": "builder",
+        }
+        with open(os.path.join(_ledger, "cluster_stage_records.jsonl"), "a", encoding="utf-8") as _fh:
+            _fh.write(json.dumps(_record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def build_report(
     conn: sqlite3.Connection,
     *,
@@ -516,6 +556,7 @@ def build_report(
         mark_stage("validate")
         report["stage_ms"] = stage_ms
         report["build_ms"] = round((last_stage - started) * 1000, 3)
+        _emit_cluster_stage_record(report, conn)
         return report
 
     raw = raw_rows(conn, raw_ids)
@@ -551,6 +592,7 @@ def build_report(
     mark_stage("validate")
     report["stage_ms"] = stage_ms
     report["build_ms"] = round((last_stage - started) * 1000, 3)
+    _emit_cluster_stage_record(report, conn)
     return report
 
 
