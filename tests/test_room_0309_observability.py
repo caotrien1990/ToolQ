@@ -24,6 +24,9 @@ def test_missing_snapshot_does_not_create_db_or_fake_zero(tmp_path):
 
 @pytest.mark.parametrize("stamp,stale", [
     ("2026-09-13T00:00:00+00:00", False),
+    ("2026-09-12T23:40:00+00:00", False),  # 1200s old: one producer cadence (~20m), fresh
+    ("2026-09-12T23:30:00+00:00", False),  # 1800s old: 1.5 cadences, boundary stays fresh
+    ("2026-09-12T23:20:00+00:00", True),   # 2400s old: producer missed its rhythm, stale
     ("2026-09-12T00:00:00+00:00", True),
     ("2026-09-14T00:00:00+00:00", True),
     ("2026-09-13T00:00:00", True),

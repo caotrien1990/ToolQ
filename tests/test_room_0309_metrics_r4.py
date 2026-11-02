@@ -29,6 +29,17 @@ def test_missing_is_unknown():
     assert metrics.collect_watchdog()["attempted_count"] is None
 
 
+def test_review_counts_match_diagnostics_shape():
+    with sqlite3.connect(":memory:") as conn:
+        assert metrics.collect_review(conn) == {}
+        conn.execute("CREATE TABLE review_queue(id INTEGER PRIMARY KEY, status TEXT)")
+        conn.executemany("INSERT INTO review_queue(status) VALUES(?)",
+                         [("applied",), ("applied",), ("rejected",), ("auto_rejected",)])
+        result = metrics.collect_review(conn)
+    assert result["counts"] == {"applied": 2, "rejected": 1, "auto_rejected": 1}
+    assert result["accepted_only"] == {"status": "applied", "count": 2}
+
+
 def test_validator_reports_unknown_without_crashing(tmp_path):
     validator_spec = importlib.util.spec_from_file_location("metrics_validator", SOURCE/"scripts/validate_metrics.py")
     assert validator_spec and validator_spec.loader

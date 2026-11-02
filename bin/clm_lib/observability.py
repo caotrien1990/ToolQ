@@ -12,6 +12,13 @@ from typing import Any
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
 
+# The scheduled-readonly producer (scripts/metrics_snapshot.py, invoked by the
+# distill runner) publishes metrics.json on a ~20-minute cadence. "Stale" must
+# mean the producer missed its rhythm, not that the snapshot is minutes old:
+# 1.5 cadences of grace keeps a healthy artifact fresh, while a dead producer
+# (past ~2.5 cadences) is always flagged.
+STALE_AFTER_SECONDS = 1800
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -50,7 +57,7 @@ def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
             raise ValueError("METRICS_ARTIFACT_SCHEMA")
         stamp = data.get("ts_utc")
         age = stamp_age_seconds(stamp, now)
-        result.update(generated_at=stamp, age_seconds=age, stale=age is None or age < 0 or age > 300,
+        result.update(generated_at=stamp, age_seconds=age, stale=age is None or age < 0 or age > STALE_AFTER_SECONDS,
                       run_id=data.get("run_id"), measurement_contract=data.get("measurement_contract"))
         result["counts"] = {name: number((data["db"].get(name) or {}).get("rowcount"))
                             for name in ("raw_turns", "distilled_points", "rag_chunks")}

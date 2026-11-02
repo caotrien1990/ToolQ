@@ -313,6 +313,24 @@ def collect_orphans(conn):
     return orphans
 
 
+def collect_review(conn):
+    """Review queue outcomes, in the maintenance_diagnostics shape.
+
+    A missing table or a failed count stays absent ({}), never a fake zero:
+    observability maps a missing review block to unknown, not to 0 applied.
+    """
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(review_queue)")}
+        if "status" not in columns:
+            return {}
+        counts = {str(row[0]): int(row[1]) for row in conn.execute(
+            "SELECT status,COUNT(*) FROM review_queue GROUP BY status")}
+    except sqlite3.Error:
+        return {}
+    return {"counts": counts,
+            "accepted_only": {"status": "applied", "count": counts.get("applied", 0)}}
+
+
 def collect_context(conn=None):
     """Read actual epochs. A MAX(id) watermark cannot represent updates/deletes."""
     state = _safe_json(LEDGER_DIR / "qnight_state.json") or {}
@@ -489,6 +507,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         quality = collect_quality(conn)
         dimensions = collect_dimensions(conn)
         orphan = collect_orphans(conn)
+        review = collect_review(conn)
         context = collect_context(conn)
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
@@ -510,6 +529,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
                    "disk_sha256": health.get("source_sha256_disk"),
                    "loaded_hash_source": "/health.runtime_source_sha256" if probe_runtime else None},
         "db": database, "coverage": coverage, "quality": quality, "orphan": orphan,
+        "review": review,
         **dimensions,
         "context": context, "lock": collect_lock(lock_samples, instrumented_writers),
         "latency": {name: {"samples_count": 0, "p50": None, "p95": None, "p99": None}

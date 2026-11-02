@@ -3591,14 +3591,15 @@ function initDiag(){
 
 /* ═════════════════ P4 OBSERVE-ONLY (coverage / distill / trace / provenance) ═════════════════ */
 function _p4num(v){return (typeof v==='number'&&isFinite(v))?v:null}
-function _p4pct(ratio){const n=_p4num(ratio);return n==null?'—':(n*100).toFixed(1)+'%'}
+function _p4pct(ratio){const n=_p4num(ratio);if(n==null)return '—';if(n>=1)return '100%';const p=n*100;const s=p>99.9?p.toFixed(2):p.toFixed(1);return (parseFloat(s)>=100?'99.99':s)+'%'}
 function _p4n(v){const n=_p4num(v);return n==null?'—':String(n)}
 function _p4s(v){return (v==null||v==='')?'—':String(v)}
 function _p4degraded(d){const reasons=Array.isArray(d.degraded)?d.degraded:[];const contract=d.measurement_contract==null?"unknown":JSON.stringify(d.measurement_contract);return '<div class="sub">degraded: '+(reasons.length?reasons.map(x=>esc(typeof x==='string'?x:JSON.stringify(x))).join(' · '):'—')+' · stale: '+(typeof d.stale==='boolean'?String(d.stale):'unknown')+' · measurement_contract: '+esc(contract)+'</div>'}
 function _p4CacheKey(page,ctx){ctx=ctx||{};const policy=ctx.retrieval_policy_version??ctx.observation_policy_version;
   if([ctx.zone,policy,ctx.corpus_epoch,ctx.vector_index_epoch].some(v=>v==null||v===''))return null;
   return 'toolq.cache.observe.v2:'+JSON.stringify([String(page).normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase(),ctx.zone,policy,ctx.corpus_epoch,ctx.vector_index_epoch])}
-function _p4stale(ts){if(!ts)return ' · thời điểm: unknown';const d=new Date(ts),age=Date.now()-d.getTime();return !Number.isFinite(age)?' · thời điểm: invalid':' · '+esc(d.toISOString())+' · '+(age<0?'clock skew':age>300000?'stale · ':'')+ago(d)}
+/* _p4stale: ngưỡng stale client 1800000 ms = STALE_AFTER_SECONDS (1800s, bin/clm_lib/observability.py) — khớp nhịp publish metrics ~20–30 phút */
+function _p4stale(ts){if(!ts)return ' · thời điểm: unknown';const d=new Date(ts),age=Date.now()-d.getTime();return !Number.isFinite(age)?' · thời điểm: invalid':' · '+esc(d.toISOString())+' · '+(age<0?'clock skew':age>1800000?'stale · ':'')+ago(d)}
 async function loadCoverage(){
   const box=$('#covBody');if(!box)return;const request=++_coverageRequest;box.innerHTML='<div class="sub">đang tải snapshot quan sát + /ops_progress…</div>';
   try{
@@ -3681,12 +3682,14 @@ async function loadDistill(){
       +'<table class="tbl" style="margin-top:10px"><thead><tr><th>funnel</th><th>n/d</th><th>ratio</th><th>status</th></tr></thead><tbody>'
       +row('raw→distilled',cov.raw_to_distilled)+row('distilled→rag',cov.distilled_to_rag)+row('rag→vector',cov.rag_to_vector)+row('point verify status (không phải faithfulness)',cov.point_verify_status)
       +'</tbody></table>'
+      +'<div class="sub">ghi chú: mẫu số của point verify = toàn bộ điểm trong kho, gồm cả điểm đã xoá mềm (tombstone).</div>'
       +'<div class="cm" style="margin:12px 0 6px">review apply rate</div>'
       +'<table class="tbl"><tbody><tr><td>accepted (applied)</td><td style="text-align:right">'+_p4n((r.accepted_only||{}).count)+'</td></tr>'
       +Object.entries(r.counts||{}).map(([k,v])=>'<tr><td>'+esc(k)+'</td><td style="text-align:right">'+_p4n(v)+'</td></tr>').join('')
       +'</tbody></table>'
       +'<table class="tbl"><thead><tr><th>quality (metadata coverage ≠ correctness)</th><th>n/d</th><th>ratio</th><th>status</th></tr></thead><tbody>'
-      +row('suspect verify_status',(diag.quality||{}).suspect_ratio)+row('encoding known',(diag.quality||{}).encoding)+row('language known',(diag.quality||{}).language)+'</tbody></table>';
+      +row('suspect verify_status',(diag.quality||{}).suspect_ratio)+row('encoding known',(diag.quality||{}).encoding)+row('language known',(diag.quality||{}).language)+'</tbody></table>'
+      +'<div class="sub">ghi chú: mẫu số của bảng quality chỉ tính điểm đang sống (chưa xoá mềm) — khác mẫu số point verify ở funnel trên.</div>';
     if(cached){const b=document.createElement('button');b.textContent='Thử lại';b.style.cssText='margin-top:8px;background:var(--acc,#5b8cff);color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer';b.onclick=()=>{_diagSharedAt=0;loadDistill()};box.appendChild(b);}
   }catch(e){if(request!==_distillRequest)return;box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(TQ.api.err(e))+'</div>'}
 }
