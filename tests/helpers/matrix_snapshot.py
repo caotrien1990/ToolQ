@@ -43,7 +43,8 @@ def db(tmp_path, mod):
             CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, deleted_at TEXT);
             CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, raw_turn_id INTEGER, deleted_at TEXT);
             CREATE TABLE vector_chunks_semantic(
-                chunk_id INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chunk_id INTEGER NOT NULL,
                 point_id INTEGER,
                 model_version TEXT,
                 embedding BLOB,
@@ -67,8 +68,11 @@ def seed(connection, mod, row_id, vector):
     connection.execute("INSERT INTO distilled_points(id) VALUES (?)", (row_id,))
     connection.execute("INSERT INTO rag_chunks(id,raw_turn_id) VALUES (?,?)", (row_id, row_id))
     connection.execute(
-        "INSERT INTO vector_chunks_semantic VALUES (?,?,?,?,NULL)",
+        "INSERT INTO vector_chunks_semantic"
+        " (id, chunk_id, point_id, model_version, embedding, deleted_at)"
+        " VALUES (?,?,?,?,?,NULL)",
         (
+            row_id,
             row_id,
             row_id,
             mod.MODEL_VERSION,

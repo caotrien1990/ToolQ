@@ -52,8 +52,8 @@ def test_cold_admission_stops_counting_once_rejection_is_proven(monkeypatch):
     monkeypatch.setenv("CLM_SEM_COLD_READ_MIB_PER_SEC", "32")
     monkeypatch.setattr(sem, "DIM", 1024)
     with sqlite3.connect(":memory:") as conn:
-        conn.execute("CREATE TABLE vector_chunks_semantic(model_version)")
-        conn.executemany("INSERT INTO vector_chunks_semantic VALUES(?)", [("m",)] * 5000)
+        conn.execute("CREATE TABLE vector_chunks_semantic(model_version, deleted_at TEXT)")
+        conn.executemany("INSERT INTO vector_chunks_semantic VALUES(?,NULL)", [("m",)] * 5000)
         # A full COUNT needs >500 VM instructions. A rejection at 6.001s
         # needs only a handful of matching rows, regardless of corpus size.
         conn.set_progress_handler(lambda: 1, 500)
@@ -68,8 +68,8 @@ def test_cold_admission_preserves_small_corpus_and_model_filter(monkeypatch, row
     monkeypatch.setattr(sem.time, "monotonic", lambda: 100.0)
     monkeypatch.setenv("CLM_SEM_COLD_READ_MIB_PER_SEC", "32")
     with sqlite3.connect(":memory:") as conn:
-        conn.execute("CREATE TABLE vector_chunks_semantic(model_version)")
-        conn.executemany("INSERT INTO vector_chunks_semantic VALUES(?)", [("other",)] * 20 + [("m",)] * rows)
+        conn.execute("CREATE TABLE vector_chunks_semantic(model_version, deleted_at TEXT)")
+        conn.executemany("INSERT INTO vector_chunks_semantic VALUES(?,NULL)", [("other",)] * 20 + [("m",)] * rows)
         sem._guard_cold_semantic_read(conn, "m", 120.0)
 
 
