@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from clm_lib.observability import stamp_age_seconds
+from clm_lib.store import _CACHE_SIZE, _retrieve_busy_timeout_ms
 
 MAX_BYTES = 1048576
 TABLES = ("raw_turns", "distilled_points", "rag_chunks", "vector_chunks")
@@ -108,7 +109,9 @@ def _coverage_zones_compute(database, deadline=None):
     conn = None
     try:
         conn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
+        conn.execute("PRAGMA busy_timeout=%d" % _retrieve_busy_timeout_ms())
         conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA cache_size=%d" % _CACHE_SIZE)
         if deadline is not None:
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
         _t0 = time.monotonic()
@@ -251,7 +254,9 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
         try:
             conn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=%d" % _retrieve_busy_timeout_ms())
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA cache_size=%d" % _CACHE_SIZE)
             conn.set_progress_handler(lambda: int(time.monotonic() >= recent_deadline), 100)
             # LIMIT materialized before tombstone/zone filtering bounds row work.
             rows = conn.execute("SELECT * FROM (SELECT id,writer,session_id,project,turn_index,"
@@ -291,7 +296,9 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
         lconn = None
         try:
             lconn = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=.05)
+            lconn.execute("PRAGMA busy_timeout=%d" % _retrieve_busy_timeout_ms())
             lconn.execute("PRAGMA query_only=ON")
+            lconn.execute("PRAGMA cache_size=%d" % _CACHE_SIZE)
             lconn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
             # Interruptibility (SP-3.2, R7(i) item): WHERE id IS NOT NULL --
             # id is the INTEGER PRIMARY KEY of every TABLES member
