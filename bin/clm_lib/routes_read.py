@@ -2496,6 +2496,36 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
     limit = clamp_int(body.get("limit"), 3000, 5, 3000)
     raw_budget = max(1, limit // 3)
     dp_budget_target = max(1, limit // 3)
+    _g3d_marks: dict[str, float] = {}
+    _g3d_last = [start]
+    def _g3d_mark(name: str) -> None:
+        _now = time.perf_counter()
+        _g3d_marks[name] = round((_now - _g3d_last[0]) * 1000, 3)
+        _g3d_last[0] = _now
+    def _g3d_emit(result: dict[str, Any], outcome: str) -> None:
+        try:
+            import hashlib
+            from datetime import datetime, timezone
+            from clm_lib.stage_records import emit_graph_record
+            _base = os.path.dirname(DB_PATH) if "DB_PATH" in globals() else str(HOME)
+            _stages = dict(_g3d_marks)
+            if outcome == "ok":
+                _stages.setdefault("expand_dp", 0.0)
+                _stages.setdefault("expand_rc", 0.0)
+            emit_graph_record(_base, {
+                "kind": "graph3d_stage",
+                "ts_utc": datetime.now(timezone.utc).isoformat(),
+                "outcome": outcome,
+                "zone": zone or None,
+                "query_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest() if query else None,
+                "limit": limit,
+                "counts": result.get("counts"),
+                "stage_ms": _stages,
+                "elapsed_ms": result.get("elapsed_ms"),
+                "error_name": result.get("error_name"),
+            })
+        except Exception:
+            pass
 
     def _snip(s: Any, n: int) -> str:
         return _graph_label_snip(s, n)
@@ -2520,6 +2550,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
             from clm_lib.schema import servable_point_sql
             _point_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")}
             _servable_dp = servable_point_sql(_point_cols)
+            _g3d_mark("setup")
             raw_rows = []
             if query:
                 match = '"' + query.replace('"', '""') + '"'
@@ -2542,11 +2573,15 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
             if query and not raw_rows:
                 max_raw = conn.execute(
                     "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
-                return {"ok": True, "nodes": [], "links": [],
+                result = {"ok": True, "nodes": [], "links": [],
                         "counts": {"raw": 0, "dp": 0, "rc": 0},
                         "max_raw_id": int(max_raw), "zone": zone or None,
                         "query": query, "reason": "no_match",
                         "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+                _g3d_mark("seed")
+                _g3d_mark("finalize")
+                _g3d_emit(result, "no_match")
+                return result
             if not raw_rows:
                 # default view: PREFER turns that already have distilled
                 # knowledge — a graph of structure, not a star of raw backlog
@@ -2566,37 +2601,42 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                             base + "AND zone=? ORDER BY id DESC LIMIT ?",
                             [zone, raw_budget]).fetchall()
                 else:
-                    # all-zone view: fair per-zone slice so the OLDEST zone (small
-                    # ids) is never starved by newer zones under a global id-DESC
-                    # LIMIT (Anh 13-07: 'render all zone thi mat 1 zone'). Each zone
-                    # keeps its newest `per` distilled turns; `limit` is the total
-                    # node budget spread across the zones that exist.
-                    nz = conn.execute(
-                        "SELECT COUNT(DISTINCT COALESCE(zone,'')) FROM raw_turns "
-                        "WHERE COALESCE(deleted_at,'')=''").fetchone()[0] or 1
-                    per = max(1, (raw_budget + nz - 1) // nz)
-                    fair = (
-                        "SELECT id, writer, session_id, zone, source_type, snip FROM ("
-                        "SELECT id, writer, session_id, zone, source_type, "
-                        "substr(COALESCE(user_prompt,''),1,240) AS snip, "
-                        "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
-                        "ORDER BY EXISTS(SELECT 1 FROM distilled_points dp "
-                        "WHERE dp.raw_turn_id=rt.id AND COALESCE(dp.deleted_at,'')='' "
-                        + _servable_dp + ") DESC, id DESC) AS rn FROM raw_turns rt "
-                        "WHERE COALESCE(deleted_at,'')='' " +
-                        ") WHERE rn<=? ORDER BY id DESC")
-                    raw_rows = conn.execute(fair, [per]).fetchall()
-                    if not raw_rows:  # nothing distilled yet -> recent raws per zone
-                        fair2 = (
-                            "SELECT id, writer, session_id, zone, source_type, snip FROM ("
-                            "SELECT id, writer, session_id, zone, source_type, "
-                            "substr(COALESCE(user_prompt,''),1,240) AS snip, "
-                            "ROW_NUMBER() OVER (PARTITION BY COALESCE(zone,'') "
-                            "ORDER BY id DESC) AS rn FROM raw_turns rt "
-                            "WHERE COALESCE(deleted_at,'')='' "
-                            ") WHERE rn<=? ORDER BY id DESC")
-                        raw_rows = conn.execute(fair2, [per]).fetchall()
+                    # Enumerate zone keys through the zone index, then bound each
+                    # ranked slice BEFORE reading prompt bodies. A window over
+                    # all raw rows sorts/hydrates history even for limit=500.
+                    zones = []
+                    for (z,) in conn.execute("SELECT DISTINCT zone FROM raw_turns"):
+                        if not z and "" in zones:
+                            continue
+                        scope = "(zone IS NULL OR zone='')" if not z else "zone=?"
+                        args = [] if not z else [z]
+                        if conn.execute("SELECT 1 FROM raw_turns WHERE " + scope
+                                        + " AND COALESCE(deleted_at,'')='' LIMIT 1",
+                                        args).fetchone():
+                            zones.append(z or "")
+                    per = max(1, (raw_budget + len(zones) - 1) // max(1, len(zones)))
+                    for z in zones:
+                        scope = "(zone IS NULL OR zone='')" if not z else "zone=?"
+                        args = [] if not z else [z]
+                        selected = conn.execute(
+                            "SELECT id FROM raw_turns rt WHERE " + scope
+                            + " AND COALESCE(deleted_at,'')='' " + dp_exists
+                            + "ORDER BY id DESC LIMIT ?", args + [per]).fetchall()
+                        ids = [int(row[0]) for row in selected]
+                        if len(ids) < per:
+                            exclusion = (" AND id NOT IN (" + ",".join("?" for _ in ids)
+                                         + ")") if ids else ""
+                            ids.extend(int(row[0]) for row in conn.execute(
+                                "SELECT id FROM raw_turns WHERE " + scope
+                                + " AND COALESCE(deleted_at,'')=''" + exclusion
+                                + " ORDER BY id DESC LIMIT ?", args + ids + [per - len(ids)]))
+                        if ids:
+                            raw_rows.extend(conn.execute(
+                                base + "AND id IN (" + ",".join("?" for _ in ids) + ")",
+                                ids).fetchall())
+                    raw_rows.sort(key=lambda row: row[0], reverse=True)
             raw_rows = _fair(raw_rows, lambda r: r[3] or '', raw_budget)
+            _g3d_mark("seed")
             nodes: list[dict[str, Any]] = []
             links: list[dict[str, Any]] = []
             raw_ids = [int(r[0]) for r in raw_rows]
@@ -2667,6 +2707,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                             links.append({"source": f"d{_a}", "target": f"d{_b}",
                                           "kind": "subject"})
                 dp_count = len(dp_ids)
+                _g3d_mark("expand_dp")
                 if dp_ids:
                     # (a) budget rc theo limit: rc_budget = limit - len(raw_ids) - len(dp_ids)
                     rc_budget = max(0, limit - len(raw_ids) - len(dp_ids))
@@ -2697,6 +2738,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                         links.append({"source": f"d{c[1]}", "target": f"c{c[0]}",
                                       "kind": "derive"})
                     rc_count = len(rc_rows)
+                    _g3d_mark("expand_rc")
             max_raw = conn.execute(
                 "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
             # (b) post-cut hàng rào tuyệt đối: nếu tổng nodes > limit, cắt theo
@@ -2709,18 +2751,24 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
             raw_count = sum(1 for n in nodes if n.get("group") == "raw")
             dp_count = sum(1 for n in nodes if n.get("group") == "dp")
             rc_count = sum(1 for n in nodes if n.get("group") == "rc")
-        return {"ok": True, "nodes": nodes, "links": links,
+        result = {"ok": True, "nodes": nodes, "links": links,
                 "counts": {"raw": raw_count, "dp": dp_count, "rc": rc_count},
                 "max_raw_id": int(max_raw), "zone": zone or None,
                 "query": query or None,
                 "limit": limit, "sampled": True,
                 "sampling": "balanced_raw_dp_rc_by_zone",
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        _g3d_mark("finalize")
+        _g3d_emit(result, "ok")
+        return result
     except Exception as exc:
         log_event(exception_event("graph3d_error", exc, agent_id=body.get("agent_id")))
-        return {"ok": False, "result": "error", "error": str(exc),
+        result = {"ok": False, "result": "error", "error": str(exc),
                 "error_name": type(exc).__name__,
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        _g3d_mark("finalize")
+        _g3d_emit(result, "error")
+        return result
 
 
 def _ask_fields(planned: dict[str, Any], result: str) -> dict[str, Any]:

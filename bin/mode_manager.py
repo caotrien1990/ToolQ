@@ -329,8 +329,8 @@ def kill_llama_checked(timeout: float = 8.0, *, expected_pid: int | None = None,
     except Exception as exc:
         return {"ok": False, "error_name": "TASKKILL_FAILED",
                 "error": err_type_and_tail(exc, 160), "service": current}
-    t0 = time.time()
-    while time.time() - t0 < timeout:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
         if not _llama_proc_alive(int(pid)):
             return {"ok": True, "result": "stopped", "stopped": True,
                     "pid": int(pid), "generation": generation}
@@ -378,17 +378,16 @@ def _job_running(*, cleanup_stale: bool) -> bool:
         for f in leases.iterdir():
             if f.suffix != ".lease":
                 continue
-            # a4 fix (Anh 13-07 root-cause #4): only a NON-expired lease counts as a
-            # running job. A lease whose ttl elapsed (leased_at+ttl < now) is a
-            # crashed/hung remnant; ignoring it lets set_mode / idle_watcher recover
-            # instead of dead-locking forever on one stuck .lease file.
+            # TTL is the legacy fallback. New leases also name PID + birth:
+            # a dead pass cannot block resident admission until its last TTL.
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-                leased_at = float(data.get("leased_at", 0.0))
-                ttl = float(data.get("ttl", 600))
+                expired = _lease_expired(data, now)
+            except (ValueError, TypeError, AttributeError):
+                continue  # Preserve legacy corrupt-record recovery in acquire().
             except Exception:
-                continue  # corrupt/unreadable -> treat as stale, do not block
-            if (now - leased_at) < ttl:
+                return True  # Unknown IO/probe failure cannot admit a second writer.
+            if not expired:
                 return True
     # Fix-ZS 2026-08-22 (root cause, khong chi don rac): truoc day dong nay chi la
     #     if (LEDGER / "bm25.running").exists(): return True
@@ -416,6 +415,22 @@ def _job_running(*, cleanup_stale: bool) -> bool:
                 pass
     return False
 
+
+_LEASE_EXPIRY = None
+
+
+def _lease_expired(data, now):
+    """One lease matcher for admission and fenced reclamation."""
+    global _LEASE_EXPIRY
+    if _LEASE_EXPIRY is None:
+        path = _INSTALL / "qsleep" / "ledger" / "lease_manager.py"
+        spec = spec_from_file_location("_mode_lease_manager", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load lease matcher: {path}")
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _LEASE_EXPIRY = module.lease_expired
+    return _LEASE_EXPIRY(data, now)
 
 def job_running_snapshot() -> bool:
     """Pure read for status/reporting paths; never deletes ledger markers."""
@@ -532,9 +547,9 @@ def set_mode(mode: str, source: str = "manual", wait_health: float = 60.0) -> di
 
     write_mode("low", source)
     start_llama_mode("low")
-    deadline = time.time() + max(0.0, wait_health)
+    deadline = time.monotonic() + max(0.0, wait_health)
     last = {"state": "down", "reason": "STARTED_HEALTH_PENDING"}
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         last = llama_status()
         current = str(last.get("state") or "unknown")
         if current == "ready":

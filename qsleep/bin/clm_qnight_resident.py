@@ -549,6 +549,7 @@ def cycle():
     if qsleep_active():
         return "paused(qsleep/qpause)"
     if mm and mm.job_running():
+        _log_job_wait()
         return "paused(job)"
     n_distill = distill_pending()
     resume_partial = resume_pending()
@@ -651,8 +652,11 @@ def _cycle_with_backoff():
     now = time.time()
     if state["next_retry_at"] > now:
         # Wall-clock rollback must not turn a bounded delay into a permanent pause.
+        retry_at = min(state["next_retry_at"], now + 3600)
         if state["next_retry_at"] > now + 3600:
-            save(state["failures"], now + 3600)
+            save(state["failures"], retry_at)
+        _log("deferred(backoff) failures=%d next_retry_at=%.3f next_poll_at=%.3f" %
+             (state["failures"], retry_at, now + POLL))
         return "deferred(backoff)"
 
     def failed():
@@ -674,6 +678,39 @@ def _cycle_with_backoff():
         save(state["failures"], state["next_retry_at"])
     # Admission deferral/pause is not success; retain the failure history.
     return result
+
+
+def _log_job_wait():
+    """Explain each blocked poll without treating a diagnostic read as authority."""
+    now = time.time()
+    blockers = []
+    try:
+        from qsleep.ledger.lease_manager import lease_expired
+        from qsleep.state_io import read_json
+        leases = LED / "cluster_leases"
+        if leases.is_dir():
+            for path in leases.glob("*.lease"):
+                # Diagnostics must not veto the heartbeat's atomic replacement
+                # on Windows: use the shared-delete reader, not Path.read_text.
+                data = read_json(path)
+                if not isinstance(data, dict):
+                    blockers.append({"lease": path.name, "probe_error": "unavailable"})
+                elif not lease_expired(data, now):
+                    blockers.append({"lease": path.name, "run_id": data.get("run_id"),
+                                     "pid": data.get("pid"),
+                                     "expires_at": float(data.get("leased_at", 0))
+                                     + float(data.get("ttl", 300))})
+                if len(blockers) >= 8:
+                    blockers.append({"more": True})
+                    break
+        for name in ("qsleep.lock", "bm25.running"):
+            path = LED / name
+            if path.exists():
+                blockers.append({"marker": name})
+    except (OSError, ValueError, TypeError, AttributeError, ImportError) as exc:
+        blockers.append({"probe_error": type(exc).__name__})
+    _log("paused(job) next_poll_at=%.3f blockers=%s" %
+         (now + POLL, json.dumps(blockers or [{"reason": "unknown_or_changed"}])))
 
 
 def main():

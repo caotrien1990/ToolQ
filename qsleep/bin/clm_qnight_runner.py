@@ -2501,35 +2501,15 @@ def main():
     # vinh vien -> other_job_running() van biet no chet (nho pid) nhung file
     # rac khong ai don. Doc key tu JOB_FLAGS = khong bao gio drift lan nua.
     _sweep_orphan_flags(LEDGER)
-    # A3b: don orphan leases trong cluster_leases.
-    # Fix-J 2026-08-20: moc cung 600s la sai. TTL nam TRONG file .lease (nay
-    # LEASE_TTL_SEC=1800) va heartbeat() gia han leased_at moi nhip, nen mot
-    # cluster dang chay 2100s van hop le. Doc TTL that trong file; chi coi la
-    # orphan khi leased_at + ttl da qua (cong bien 120s cho nhip heartbeat).
-    _leases_dir = os.path.join(str(LEDGER), "cluster_leases")
-    if os.path.isdir(_leases_dir):
-        for _lf in os.listdir(_leases_dir):
-            if not _lf.endswith(".lease"):
-                continue
-            _lp = os.path.join(_leases_dir, _lf)
-            try:
-                _ttl = 0.0
-                _at = 0.0
-                try:
-                    _d = json.loads(open(_lp, encoding="utf-8").read())
-                    _ttl = float(_d.get("ttl") or 0.0)
-                    _at = float(_d.get("leased_at") or 0.0)
-                except Exception:
-                    _ttl = 0.0
-                if _ttl > 0.0 and _at > 0.0:
-                    if time.time() - _at > (_ttl + 120):
-                        os.unlink(_lp)
-                    continue
-                # file hong / thieu field -> quay ve moc mtime cu
-                if time.time() - os.path.getmtime(_lp) > 600:
-                    os.unlink(_lp)
-            except Exception:
-                pass
+    # Reclaim only the observed owner under the lease manager's fence. New
+    # leases prove death by PID + birth; legacy leases still wait for their TTL.
+    # This shares the admission predicate and cannot unlink a renewed successor.
+    from qsleep.ledger.lease_manager import LeaseManager
+    _lease_manager = LeaseManager(str(LEDGER))
+    for _lease in _lease_manager.scan_expired_leases():
+        _cid, _rid = _lease.get("cluster_id"), _lease.get("run_id")
+        if _cid and _rid and _lease.get("status") not in {"corrupt", "io_error"}:
+            _lease_manager.rollback_pending(_cid, run_id=_rid, require_expired=True)
 
     # A3c: don qsleep_progress.json treo running:true cua mot run da chet.
     # Fix-K 2026-08-20: 'running' trong file nay do loop_orchestrator._update_meta suy

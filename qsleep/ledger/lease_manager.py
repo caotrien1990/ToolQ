@@ -68,13 +68,19 @@ class LeaseManager:
 
     def _lease_data(self, cluster_id: str, run_id: str,
                     ttl: int) -> Dict[str, Any]:
+        pid = os.getpid()
+        probe = _process_guard()._birth_probe()
+        now = time.time()
         return {
             "cluster_id": cluster_id,
             "status": "leased",
-            "leased_at": time.time(),
+            "leased_at": now,
             "ttl": ttl,
             "run_id": run_id,
             "worker": "comc",
+            "pid": pid,
+            "create_time": probe(pid) if probe is not None else None,
+            "owner_written_at": now,
         }
 
     def _create_lease_exclusive(self, cluster_id: str, run_id: str,
@@ -278,17 +284,8 @@ class LeaseManager:
 
     def _lease_still_expired(self, existing: Optional[Dict[str, Any]],
                              now: Optional[float] = None) -> bool:
-        """True when *existing* is past TTL. Missing/corrupt => treat expired."""
-        if existing is None:
-            return True
-        if now is None:
-            now = time.time()
-        try:
-            leased_at = float(existing.get("leased_at", 0.0) or 0.0)
-            ttl_val = float(existing.get("ttl", 300))
-        except (TypeError, ValueError):
-            return True
-        return not (math.isfinite(leased_at) and math.isfinite(ttl_val)) or (now - leased_at) >= ttl_val
+        """True after TTL expiry or proven death of the recorded owner."""
+        return lease_expired(existing, now)
 
     def _with_owner_fence(self, cluster_id: str, run_id: Optional[str],
                           action, require_expired: bool = False) -> bool:
@@ -458,6 +455,52 @@ class LeaseManager:
             return True  # Unknown is occupied; do not admit a competing writer.
         return data is not None and not self._lease_still_expired(data)
 
+
+_PROCESS_GUARD = None
+
+
+def _process_guard():
+    """Use the same PID/birth matcher as other QNight ownership guards.
+
+    Resolve CODE from this install, even when a file-path loader has only the
+    ledger directory on sys.path and CLAUDE_MEM_HOME names a separate data root.
+    """
+    global _PROCESS_GUARD
+    if _PROCESS_GUARD is None:
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / "bin" / "clm_lib" / "runlock.py"
+        spec = importlib.util.spec_from_file_location("_lease_runlock", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load lease owner matcher: {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _PROCESS_GUARD = module
+    return _PROCESS_GUARD
+
+
+def lease_expired(existing: Optional[Dict[str, Any]],
+                  now: Optional[float] = None) -> bool:
+    """TTL compatibility plus immediate reclaim of a PROVEN dead generation.
+
+    Unknown process probes do not shorten the TTL. Heartbeats renew leased_at,
+    but never change the original owner's birth/claim timestamp.
+    """
+    if existing is None:
+        return True
+    if now is None:
+        now = time.time()
+    try:
+        leased_at = float(existing.get("leased_at", 0.0) or 0.0)
+        ttl = float(existing.get("ttl", 300))
+    except (TypeError, ValueError):
+        return True
+    if not (math.isfinite(leased_at) and math.isfinite(ttl)) or now - leased_at >= ttl:
+        return True
+    pid = existing.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False  # Legacy lease: no ownership proof, retain TTL semantics.
+    return _process_guard().owner_state(
+        pid, existing.get("create_time"), existing.get("owner_written_at")) is False
 
 # ── self-test ──────────────────────────────────────────────────────────
 

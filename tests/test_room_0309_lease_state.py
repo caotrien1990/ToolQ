@@ -103,6 +103,15 @@ def test_envelope_identity_is_server_owned():
 
 
 def test_two_processes_cannot_both_win_lease_on_ntfs():
+    # F-1 rewrite for the identity-based lease contract: the original test
+    # let both racers exit immediately after acquire, so under load the
+    # second racer could check after the winner had already died and then
+    # win LEGITIMATELY (owner proven dead -> reclaimable before TTL). This
+    # version pins the real invariant with explicit synchronization: while
+    # the winner is demonstrably ALIVE a second process cannot win, and
+    # once the winner is dead a successor CAN reclaim inside the TTL.
+    import os
+    import time
     scratch = ROOT / ".orchestrator_cache" / "ntfs_lease_race"
     scratch.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="lease-ntfs-", dir=scratch))
@@ -118,37 +127,106 @@ def test_two_processes_cannot_both_win_lease_on_ntfs():
         pytest.skip("cannot query filesystem for %s" % (anchor,))
     if filesystem.value.upper() != "NTFS":
         pytest.skip("requires NTFS, got %s" % (filesystem.value,))
+    procs = []
     try:
         script = work / "racer.py"
         script.write_text(
-            "import sys\n"
+            "import os, sys, time\n"
             "sys.path.insert(0, r'%s')\n"
             "from lease_manager import LeaseManager\n"
-            "ok = LeaseManager(sys.argv[1]).acquire('cluster', sys.argv[2])\n"
-            "print('1' if ok else '0')\n" % (ROOT / "qsleep" / "ledger"),
+            "ledger, run_id, mode, workdir = sys.argv[1:5]\n"
+            "ok = LeaseManager(ledger).acquire('cluster', run_id)\n"
+            "print('1' if ok else '0', flush=True)\n"
+            "if ok and mode == 'hold':\n"
+            "    marker = os.path.join(workdir, 'held-' + run_id)\n"
+            "    with open(marker, 'w', encoding='utf-8') as fh:\n"
+            "        fh.write(str(os.getpid()))\n"
+            "    stop = os.path.join(workdir, 'stop')\n"
+            "    deadline = time.time() + 120\n"
+            "    while time.time() < deadline and not os.path.exists(stop):\n"
+            "        time.sleep(0.05)\n" % (ROOT / "qsleep" / "ledger"),
             encoding="utf-8",
         )
         ledger = work / "ledger"
-        procs = [
-            subprocess.Popen(
-                [sys.executable, str(script), str(ledger), "owner-%d" % i],
+        lease = ledger / "cluster_leases" / "cluster.lease"
+
+        def spawn(run_id, mode):
+            proc = subprocess.Popen(
+                [sys.executable, str(script), str(ledger), run_id, mode, str(work)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            for i in range(2)
-        ]
-        votes = []
-        for proc in procs:
-            out, err = proc.communicate(timeout=20)
-            assert proc.returncode == 0, err
-            votes.append(out.strip())
-        assert votes.count("1") == 1, votes
-        lease = ledger / "cluster_leases" / "cluster.lease"
+            procs.append(proc)
+            return proc
+
+        # Phase 1: winner acquires and STAYS ALIVE holding the lease. The
+        # parent only proceeds once the winner itself published the marker
+        # (proof the lease exists and names this live pid) -- no timing luck.
+        winner = spawn("owner-hold", "hold")
+        marker = work / "held-owner-hold"
+        deadline = time.time() + 30
+        while not marker.exists():
+            if winner.poll() is not None:
+                out, err = winner.communicate()
+                raise AssertionError(
+                    "holder exited early rc=%s out=%r err=%r" % (winner.returncode, out, err))
+            if time.time() > deadline:
+                raise AssertionError("holder never published its marker")
+            time.sleep(0.05)
+        # NOTE: sys.executable may be a venv shim that re-execs the real
+        # interpreter under a different pid, so Popen.pid is NOT the pid the
+        # lease names. Identity is checked marker-vs-payload instead: both
+        # are produced from inside the holder process itself.
+        holder_pid = int(marker.read_text(encoding="utf-8"))
         payload = json.loads(lease.read_text(encoding="utf-8"))
         assert payload["cluster_id"] == "cluster"
-        assert payload["run_id"] in {"owner-0", "owner-1"}
+        assert payload["run_id"] == "owner-hold"
+        assert payload["pid"] == holder_pid
+
+        # Phase 2: while the winner is alive, a second process MUST lose
+        # and MUST NOT disturb the live owner's lease.
+        loser = spawn("owner-loser", "try")
+        out, err = loser.communicate(timeout=30)
+        assert loser.returncode == 0, err
+        assert out.strip() == "0", out
+        assert winner.poll() is None, "winner must still be alive in phase 2"
+        payload = json.loads(lease.read_text(encoding="utf-8"))
+        assert payload["run_id"] == "owner-hold", payload
+
+        # Phase 3: winner dies WITHOUT releasing; a successor MUST reclaim
+        # inside the TTL window (proven-death reclaim, the new contract).
+        # Kill the whole tree: terminating only the launcher would orphan
+        # the real interpreter, which would keep the lease owner alive.
+        subprocess.run(
+            ["taskkill", "/PID", str(winner.pid), "/T", "/F"],
+            capture_output=True, text=True, timeout=30,
+        )
+        winner.wait(timeout=15)
+        successor = spawn("owner-next", "try")
+        out, err = successor.communicate(timeout=30)
+        assert successor.returncode == 0, err
+        assert out.strip() == "1", out
+        payload = json.loads(lease.read_text(encoding="utf-8"))
+        assert payload["cluster_id"] == "cluster"
+        assert payload["run_id"] == "owner-next"
         leftovers = list(ledger.rglob("*.tmp"))
         assert leftovers == []
     finally:
+        # Signal a still-holding winner to exit, then force-kill survivors:
+        # no orphaned racer processes whatever happened above.
+        try:
+            (work / "stop").write_text("stop", encoding="utf-8")
+        except OSError:
+            pass
+        for proc in procs:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    proc.wait(timeout=10)
         shutil.rmtree(work, ignore_errors=True)
