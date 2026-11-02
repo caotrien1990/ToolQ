@@ -1042,7 +1042,7 @@ html.rm *{animation:none!important;transition:none!important}
   </div>
   <div class="pnl pad rv" style="--i:2;margin-top:16px">
     <h3 style="margin-bottom:6px">Ghi chú điều phối</h3>
-    <div class="sub">council routing chọn worker theo benchmark; điểm <60 sẽ bị loại khỏi hội đồng. Lựa chọn backend lưu cục bộ và phản ánh vào chip trạng thái ở trang Hỏi Thủ thư.</div>
+    <div class="sub">council routing chọn worker theo benchmark; điểm <60 sẽ bị loại khỏi hội đồng. Lựa chọn backend lưu trên máy chủ và phản ánh vào chip trạng thái ở trang Hỏi Thủ thư.</div>
   </div>
 </section>
 
@@ -1883,7 +1883,7 @@ async function ask(q){
       const think=document.createElement('pre');think.className='cm';think.style.cssText='display:none;max-height:180px;overflow:auto;white-space:pre-wrap;margin:8px 0;padding:8px;border-left:2px solid var(--dim);font-size:12px';
       const ansP=document.createElement('p');ansP.textContent='';
       const srcBox=document.createElement('div');
-      const t0=performance.now();let gotAns=false,srcN=0;
+      const t0=performance.now();let gotAns=false,srcN=0,degObj=null;
       try{
         const resp=await fetch('/ask_stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p),signal:ctl.signal});
         if(!resp.ok||!resp.body)throw new Error('HTTP '+resp.status);
@@ -1895,11 +1895,11 @@ async function ask(q){
           let idx;while((idx=buf.indexOf(String.fromCharCode(10,10)))>=0){const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);
             let ev='message',data='';chunk.split(String.fromCharCode(10)).forEach(function(ln){if(ln.indexOf('event:')===0)ev=ln.slice(6).trim();else if(ln.indexOf('data:')===0)data+=ln.slice(5).trim()});
             if(!data)continue;let o;try{o=JSON.parse(data)}catch(_){continue}
-            if(ev==='sources'){srcN=(o.sources||[]).length;srcBox.innerHTML=srcZoneBlock(o.sources);}
+            if(ev==='sources'){srcN=dedupeSources(o.sources||[]).length;if(o.degraded||o.partial)degObj=o;srcBox.innerHTML=srcZoneBlock(o.sources);}
             else if(ev==='reasoning'){think.style.display='block';think.textContent+=o.t||'';think.scrollTop=think.scrollHeight;$('#chatStatus').innerHTML='<span class="typing"><i></i><i></i><i></i></span>&nbsp; đang suy nghĩ… '+Math.round((performance.now()-t0)/1000)+'s'}
             else if(ev==='answer'){if(!gotAns){gotAns=true;markDone(2);if(o.answer_kind==='reasoning_fallback')ansP.style.opacity='0.85'}ansP.textContent+=o.t||'';$('#chatScroll').scrollTop=1e9;$('#chatStatus').textContent=(o.answer_kind==='reasoning_fallback'?'chưa chốt (suy luận) · ':'')+'đang trả lời (local)… '+Math.round((performance.now()-t0)/1000)+'s'}
             else if(ev==='error'){ansP.innerHTML='<span style="color:var(--red)">✕ '+esc(o.error_name||'')+' — '+esc(o.error||'')+'</span>'+(o.hint?('<div class="cm">'+esc(o.hint)+'</div>'):'')}
-            else if(ev==='done'){sawDone=true;markDone(STEPS.length-1);if(o.result==='no_context'){ansP.textContent=o.note||'Không tìm thấy context liên quan.'}if(o.ok===false){$('#chatStatus').textContent='lỗi truy xuất';}else{$('#chatStatus').textContent='hoàn tất · '+srcN+' nguồn · LOCAL · '+(o.answer_kind==='reasoning_fallback'?'chưa chốt · ':'')+(o.elapsed_ms||Math.round(performance.now()-t0))+'ms'}}
+            else if(ev==='done'){sawDone=true;markDone(STEPS.length-1);box.insertAdjacentHTML('beforeend',degBadgeHtml((o.degraded||o.partial)?o:degObj));if(o.result==='no_context'){ansP.textContent=o.note||'Không tìm thấy context liên quan.'}if(o.ok===false){$('#chatStatus').textContent='lỗi truy xuất';}else{$('#chatStatus').textContent='hoàn tất · '+srcN+' nguồn · LOCAL · '+(o.answer_kind==='reasoning_fallback'?'chưa chốt · ':'')+(o.elapsed_ms||Math.round(performance.now()-t0))+'ms'}}
           }
         }
       }catch(e){ if(e&&e.name==='AbortError'){$('#chatStatus').textContent='đã dừng';if(!ansP.textContent)ansP.textContent='(đã dừng)';if(!box.parentNode){const pe=holder.querySelector('.pipe');if(pe)pe.outerHTML='';holder.appendChild(box);}} else { const pe=holder.querySelector('.pipe'); if(pe)pe.outerHTML=''; markDone(STEPS.length-1);ansP.innerHTML='<span style="color:var(--red)">✕ '+esc(TQ.api.err?TQ.api.err(e):e.message)+'</span>';if(!box.parentNode)holder.appendChild(box);$('#chatStatus').textContent='lỗi truy xuất';} }
@@ -1922,11 +1922,11 @@ async function ask(q){
       if(r.sources&&r.sources.length){
         body+=srcZoneBlock(r.sources);
       }
-      body+='<div class="cm" style="margin-top:8px">'+esc(r.model||'')+' · '+(r.elapsed_ms!=null?r.elapsed_ms+'ms':'')+(_fb?' · chưa chốt':'')+(_tr?' · cụt':'')+'</div>';
+      body+='<div class="cm" style="margin-top:8px">'+esc(r.model||'')+' · '+(r.elapsed_ms!=null?r.elapsed_ms+'ms':'')+(_fb?' · chưa chốt':'')+(_tr?' · cụt':'')+'</div>'+degBadgeHtml(r);
     }
     holder.querySelector('.pipe').outerHTML=body;
     $('#chatScroll').scrollTop=1e9;
-    $('#chatStatus').textContent='hoàn tất · '+((r.sources||[]).length)+' nguồn · '+(r.elapsed_ms||0)+'ms'+(r.answer_kind==='truncated'?' · cụt':'');
+    $('#chatStatus').textContent='hoàn tất · '+dedupeSources(r.sources||[]).length+' nguồn · '+(r.elapsed_ms||0)+'ms'+(r.answer_kind==='truncated'?' · cụt':'');
   }catch(e){
     if(e&&(e.error_name==='ABORTED'||e.name==='AbortError')){$('#chatStatus').textContent='đã dừng';const pe=holder.querySelector('.pipe');if(pe)pe.outerHTML='<p class="cm">(đã dừng)</p>';}
     else{ markDone(STEPS.length-1); const pe=holder.querySelector('.pipe'); if(pe)pe.outerHTML='<p style="color:var(--red)">✕ '+esc(TQ.api.err(e))+'</p>'+'<div class="cm" style="margin-top:8px">'+esc(e.hint||'kiểm tra backend trả lời (trang Backend) và dịch vụ model')+'</div>'; $('#chatStatus').textContent='lỗi truy xuất'; toast('Hỏi thất bại: '+TQ.api.err(e),'err'); }
@@ -1934,8 +1934,48 @@ async function ask(q){
 }
 
 /* KEYWORD / CLUSTER / UNDO */
+function srcDisplayRef(s){
+  if(!s)return '';
+  const ref=String(s.source_ref||s.source_path||('chunk '+(s.chunk_id||'')));
+  const lined=/:\d+\s*$/.test(ref);
+  const extra=(!lined&&s.source_line_start!=null&&String(s.source_line_start)!=='')?(':'+s.source_line_start):'';
+  const key=(ref+extra).trim();
+  return key==='chunk'?'':key;
+}
+function dedupeByRef(arr,refOf){
+  const out=[],pos={};
+  (arr||[]).forEach(it=>{
+    const k=refOf(it);
+    if(k&&Object.prototype.hasOwnProperty.call(pos,k)){
+      const i=pos[k];
+      const cs=out[i]&&out[i].score!=null?Number(out[i].score):-Infinity;
+      const ns=it&&it.score!=null?Number(it.score):-Infinity;
+      if(ns>cs)out[i]=it;
+    }else{
+      if(k)pos[k]=out.length;
+      out.push(it);
+    }
+  });
+  return out;
+}
+function dedupeSources(arr){return dedupeByRef(arr,srcDisplayRef)}
+function hitDisplayRef(h){
+  if(!h)return '';
+  const src=String(h.source_path||h.source_friendly||('chunk '+(h.chunk_id||h.id||'')));
+  const key=(src+(h.source_line_start?(':'+h.source_line_start):'')).trim();
+  return key==='chunk'?'':key;
+}
+function dedupeHits(arr){return dedupeByRef(arr,hitDisplayRef)}
+function degBadgeHtml(r){
+  if(!r||(!r.degraded&&!r.partial))return '';
+  const parts=[];
+  if(r.degraded)parts.push('kết quả suy giảm');
+  if(r.partial)parts.push('kết quả từng phần');
+  const reason=String(r.graph_degraded_reason||'').trim();
+  return '<span style="display:inline-block;margin-top:6px;padding:2px 8px;border:1px solid #8a6d1a;border-radius:999px;color:#e8b93e;font-size:11.5px">⚠ '+esc(parts.join(' · '))+(reason?' — '+esc(reason):'')+'</span>';
+}
 function srcZoneBlock(sources){
-  const arr=sources||[];
+  const arr=dedupeSources(sources);
   if(!arr.length)return '';
   const id='cit'+Math.random().toString(36).slice(2,8);
   const items=arr.map(s=>{
@@ -1998,12 +2038,12 @@ async function kwRun(pre){
     const z=$('#kwZone').value;if(z)body.zone=z
     const r=pre?await TQ.api.post('/pre_search',body,60000):await TQ.api.post('/query',body,60000)
     if(!r.ok)throw r
-    const hits=Array.isArray(r.hits)?r.hits:[]
+    const hits=dedupeHits(Array.isArray(r.hits)?r.hits:[])
     if(!hits.length){
-      out.innerHTML='<div class="sub">không khớp — kết quả: '+esc(r.result||'no')+(r.suggested_query?' · gợi ý: “'+esc(r.suggested_query)+'”':'')+'</div>'
+      out.innerHTML='<div class="sub">không khớp — kết quả: '+esc(r.result||'no')+(r.suggested_query?' · gợi ý: “'+esc(r.suggested_query)+'”':'')+'</div>'+degBadgeHtml(r)
       return
     }
-    out.innerHTML='<div class="cm" style="margin-bottom:8px">'+hits.length+' hit · result:'+esc(r.result||'hit')+' · '+(r.elapsed_ms||0)+'ms</div>'
+    out.innerHTML='<div class="cm" style="margin-bottom:8px">'+hits.length+' hit · result:'+esc(r.result||'hit')+' · '+(r.elapsed_ms||0)+'ms</div>'+degBadgeHtml(r)
       +hits.slice(0,20).map(kwCard).join('')
   }catch(e){out.innerHTML='<div style="color:var(--red)">✕ '+esc(TQ.api.err(e))+'</div>'}
 }
