@@ -2274,6 +2274,7 @@ function initRecent(){
 /* LAST_OPS = response /ops_progress cuối cùng (do startModelPoll lưu mỗi 6s).
    Nguồn số liệu "Chắt lọc kho" — thay cho công thức cũ tính từ /browse. */
 let LAST_OPS=null,LAST_OPS_AT=0,LAST_DISTILL=null,LAST_DISTILL_AT=0;
+let LAST_BROWSE_AUTO=0;
 function renderDistill(){
   const dNow=(LAST_OPS&&LAST_OPS.distill)||null;
   const dFresh=(dNow&&typeof dNow.pct==='number'&&isFinite(dNow.pct));
@@ -2320,7 +2321,7 @@ function renderOverview(){
        count taken from it is a FLOOR, never a total. When every row returned is from
        today the window is saturated: say 'at least'. */
     const ovT=$('#ovToday');if(ovT){let n=0,cap=false;try{const dy=new Date().toDateString();const rows=BROWSE.recent_raw_turns||[];n=rows.filter(t=>{const dd=new Date(t.created_at);return !isNaN(dd)&&dd.toDateString()===dy;}).length;cap=rows.length>0&&n===rows.length;}catch(_){}ovT.textContent=nf(n)+(cap?'+':'');ovT.title=cap?'at least '+nf(n)+': /browse returns only a capped recent window':'';}
-    const ageEl=$('#ovCountsAge');if(ageEl){const snap=BROWSE.snapshot||{};const live=!!BROWSE.counts_live;const a=(typeof snap.counts_age_s==='number')?snap.counts_age_s:null;ageEl.textContent=live?'':(a!=null?'(old '+ovAgeStr(a)+')':'(cached)');}
+    const ageEl=$('#ovCountsAge');if(ageEl){ageEl.textContent=ovCountsAgeText();}
   }else{
     setTxt('#ovPts',dash);setTxt('#ptsTop',dash);setTxt('#ovRaw',dash);setTxt('#ovRaw2',dash);setTxt('#ovToday',dash);setTxt('#ovCountsAge','');
   }
@@ -2333,8 +2334,33 @@ function renderOverview(){
     '<tr><td>'+esc(String(t.up||'#'+t.id).slice(0,72))
     +(t.source_path?'<div title="'+esc(t.source_path)+'" style="font-size:10px;color:var(--dim);margin-top:3px">'
       +esc(shortPath(t.source_path))+'</div>':'')
-    +'</td><td style="text-align:right;color:var(--dim);white-space:nowrap;vertical-align:top">'
+    +'</td><td data-ts="'+esc(t.created_at||'')+'" style="text-align:right;color:var(--dim);white-space:nowrap;vertical-align:top">'
     +ago(t.created_at)+'</td></tr>').join('')||'<tr><td style="color:var(--dim)">kho đang trống</td></tr>';
+}
+
+/* Tuổi counts của card điểm: tuổi snapshot phía server + thời gian đã trôi
+   phía client kể từ lần fetch /browse đó (BROWSE.ts). counts_live chỉ được
+   coi là "live" trong 75s sau fetch (nhịp nạp lại /browse là 60s); quá hạn
+   mà chưa nạp lại được thì hiện (old …) và tuổi cứ tăng — không im lặng. */
+function ovCountsAgeText(){
+  if(!(BROWSE&&BROWSE.ok))return '';
+  const snap=BROWSE.snapshot||{};
+  const a=(typeof snap.counts_age_s==='number')?snap.counts_age_s:null;
+  const el=(typeof BROWSE.ts==='number')?Math.max(0,(Date.now()-BROWSE.ts)/1000):0;
+  const tot=(a!=null)?a+el:null;
+  if(BROWSE.counts_live&&(tot==null||tot<75))return '';
+  return (tot!=null)?'(old '+ovAgeStr(tot)+')':'(cached)';
+}
+/* Vẽ lại 3 thứ phụ thuộc /browse trên Tổng quan theo nhịp poll ops 6s, từ
+   state đã có (không fetch): (1) #ovRaw2 ← TQ.pend — cùng nguồn với card
+   lượt thô nên hai số "chờ chắt lọc" không còn lệch nhau dai dẳng;
+   (2) nhãn tuổi counts; (3) nhãn "X trước" của panel Gần đây tính lại theo
+   đồng hồ hiện tại (trước đây chỉ tính một lần lúc loadBrowse vẽ). */
+function refreshOverviewFresh(){
+  if(!(BROWSE&&BROWSE.ok))return;
+  const ov2=$('#ovRaw2');if(ov2)ov2.textContent=(typeof TQ.pend==='number')?nf(TQ.pend):'—';
+  const ageEl=$('#ovCountsAge');if(ageEl)ageEl.textContent=ovCountsAgeText();
+  $$('#ovRecent td[data-ts]').forEach(td=>{td.textContent=ago(td.getAttribute('data-ts'));});
 }
 
 /* ═════════════════ NHẬP LIỆU — /ingest_path thật ═════════════════ */
@@ -2606,11 +2632,23 @@ function updateTps(r){
   const e=(r&&r.embed)||null;
   const rr=e&&e.reranker,bg=e&&e.bge,qw=e&&e.qwen;
   let v=null,lbl='live embed/rerank throughput';
-  if(rr&&typeof rr.pairs_per_s==='number'&&isFinite(rr.pairs_per_s)){v=rr.pairs_per_s;lbl='rerank pairs/s';}
-  else if(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s)){v=qw.tok_per_s;lbl='qwen tok/s';}
+  const rrN=(rr&&typeof rr.pairs_per_s==='number'&&isFinite(rr.pairs_per_s))?rr.pairs_per_s:null;
+  const qwN=(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s))?qw.tok_per_s:null;
+  const qwBusy=!!(qw&&qw.busy===true);
+  /* Ưu tiên nguồn ĐANG HOẠT ĐỘNG (rate > 0). Bản cũ lấy pairs_per_s hễ là số —
+     kể cả 0 khi rerank bị hoãn (WRITER_BUSY) — nên panel hiện 0.0 trong khi
+     Qwen đang chạy (audit Tab 1, 2026-11-02). Cả hai cùng chạy: giữ rerank
+     như cũ. Qwen bận nhưng backend chưa tính được tok/s (mẫu busy đầu/đổi
+     task nên tok_per_s null): giữ số đang hiện, không ghi đè bằng 0 của rerank. */
+  if(rrN!=null&&rrN>0){v=rrN;lbl='rerank pairs/s';}
+  else if(qwN!=null&&qwN>0){v=qwN;lbl='qwen tok/s';}
+  else if(qwBusy&&qwN==null){v=null;}
+  else if(rrN!=null){v=rrN;lbl='rerank pairs/s';}
+  else if(qwN!=null){v=qwN;lbl='qwen tok/s';}
   const el=$('#ovTps');
   if(el){
     if(v!=null){el.textContent=fmtRate(v);el.title=lbl;tpsPush(v);TPS_LAST=Date.now();}
+    else if(qwBusy){el.title='qwen busy — chưa có mẫu tok/s';}
     else{el.title='waiting for first live sample';}
   }
   const m=$('#mTps');
@@ -2790,6 +2828,15 @@ function startModelPoll(){
       try{updateTps(r);}catch(_){}
       dataStatus.textContent='Đã cập nhật '+new Date().toLocaleTimeString();
       renderDistill();
+      try{refreshOverviewFresh();}catch(_){}
+      /* Tự nạp lại /browse mỗi 60s khi đang ở Tổng quan: /browse là 2 full-scan
+         SQL trên ổ chậm (xem STAB-275) nên KHÔNG đi theo nhịp 6s của ops.
+         60s khớp nhịp dedupe snapshot nặng đã có trong trang (STAB-275b);
+         loadBrowse tự có inflight-guard + snapDecision giữ last-good. */
+      if(cur==='overview'&&BROWSE){
+        if(!LAST_BROWSE_AUTO)LAST_BROWSE_AUTO=Date.now();
+        else if(Date.now()-LAST_BROWSE_AUTO>=60000){LAST_BROWSE_AUTO=Date.now();loadBrowse();}
+      }
       /* Lazy P5: log co data HOAC p5.running (embed.running + PID song) */
       LOG_PHASE_LAZY.forEach(p=>{
         const arr=r[p.logKey];
