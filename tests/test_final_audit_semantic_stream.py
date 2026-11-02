@@ -13,8 +13,8 @@ def corpus(monkeypatch):
     CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, deleted_at TEXT);
     CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, deleted_at TEXT, qwen_verify_status TEXT);
     CREATE TABLE rag_chunks(id INTEGER PRIMARY KEY, point_id INTEGER, raw_turn_id INTEGER, deleted_at TEXT);
-    CREATE TABLE vector_chunks_semantic(chunk_id INTEGER, point_id INTEGER, embedding BLOB,
-                                        model_version TEXT, deleted_at TEXT);
+    CREATE TABLE vector_chunks_semantic(id INTEGER PRIMARY KEY, chunk_id INTEGER, point_id INTEGER,
+                                        embedding BLOB, model_version TEXT, deleted_at TEXT);
     """)
     for i in range(1, 1030):
         conn.execute("INSERT INTO raw_turns VALUES (?,NULL)", (i,))
@@ -22,7 +22,8 @@ def corpus(monkeypatch):
         conn.execute("INSERT INTO rag_chunks VALUES (?,?,?,NULL)", (i, i, i))
         vec = np.zeros(1024, dtype=np.float32)
         vec[0 if i % 2 else 1] = 1
-        conn.execute("INSERT INTO vector_chunks_semantic VALUES (?,?,?,'m',NULL)", (i, i, vec.tobytes()))
+        conn.execute("INSERT INTO vector_chunks_semantic(chunk_id,point_id,embedding,model_version,deleted_at) "
+                     "VALUES (?,?,?,'m',NULL)", (i, i, vec.tobytes()))
     conn.commit()
     monkeypatch.setattr(sem, "embed_text", lambda *a: np.eye(1, 1024, dtype=np.float32)[0])
     sem.invalidate_live_rows_cache()

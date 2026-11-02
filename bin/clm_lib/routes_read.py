@@ -2496,12 +2496,18 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
     limit = clamp_int(body.get("limit"), 3000, 5, 3000)
     raw_budget = max(1, limit // 3)
     dp_budget_target = max(1, limit // 3)
+    from clm_lib.graph_deadline import GraphDeadline, GraphTimeout
+    from clm_lib.retrieval_deadline import budget_seconds
+    _g3d_budget = GraphDeadline(budget_seconds(), clock=time.monotonic)
     _g3d_marks: dict[str, float] = {}
     _g3d_last = [start]
+    _g3d_active = ["admission"]
     def _g3d_mark(name: str) -> None:
         _now = time.perf_counter()
-        _g3d_marks[name] = round((_now - _g3d_last[0]) * 1000, 3)
+        _g3d_marks[name] = round(_g3d_marks.get(name, 0.) + (_now - _g3d_last[0]) * 1000, 3)
         _g3d_last[0] = _now
+        _g3d_active[0] = {"admission": "setup", "setup": "seed", "seed": "expand_dp",
+                          "expand_dp": "expand_rc", "expand_rc": "finalize"}.get(name, name)
     def _g3d_emit(result: dict[str, Any], outcome: str) -> None:
         try:
             import hashlib
@@ -2528,9 +2534,11 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
             pass
 
     def _snip(s: Any, n: int) -> str:
+        _g3d_budget.check()
         return _graph_label_snip(s, n)
 
     def _fair(rows, key, budget):
+        _g3d_budget.check()
         from collections import defaultdict, deque
         groups = defaultdict(deque)
         for row in rows:
@@ -2545,7 +2553,8 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                     break
         return result
     try:
-        with closing(connect_readonly()) as conn:
+        with _g3d_budget.connection(
+                connect_readonly, on_admitted=lambda: _g3d_mark("admission")) as conn:
             # F4 applies both to query seeds and to every expanded point.
             from clm_lib.schema import servable_point_sql
             _point_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(distilled_points)")}
@@ -2554,22 +2563,50 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
             raw_rows = []
             if query:
                 match = '"' + query.replace('"', '""') + '"'
-                sql = ("SELECT DISTINCT rt.id, rt.writer, rt.session_id, rt.zone, rt.source_type, "
-                       "substr(COALESCE(rt.user_prompt,''),1,240) "
-                       "FROM rag_chunks_fts f JOIN rag_chunks rc ON rc.id=f.rowid "
-                       "JOIN raw_turns rt ON rt.id=rc.raw_turn_id "
-                       "LEFT JOIN distilled_points dp ON dp.raw_turn_id = rt.id AND dp.id = rc.point_id "
-                       "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' "
-                       "AND COALESCE(rc.deleted_at,'')='' "
-                       "AND (dp.id IS NULL OR COALESCE(dp.deleted_at,'')='') "
-                       + _servable_dp + " ")
-                params: list[Any] = [match]
-                if zone:
-                    sql += "AND rt.zone=? "
-                    params.append(zone)
-                sql += "ORDER BY rt.id DESC LIMIT ?"
-                params.append(raw_budget)
-                raw_rows = conn.execute(sql, params).fetchall()
+                # Choose a join plan, never a truncated candidate window. Rare
+                # matches start at FTS; broad matches probe recent raw IDs using
+                # indexed chunks against a materialized set of ALL matching IDs.
+                # This avoids re-running a global posting scan for each raw row.
+                # Compare posting work with the scoped raw population, not a
+                # fixed small cutoff: a medium/old term must not scan all raw history.
+                population = conn.execute(
+                    "SELECT COUNT(*) FROM raw_turns" + (" WHERE zone=?" if zone else ""),
+                    [zone] if zone else []).fetchone()[0]
+                pivot = max(1024, int(population))
+                broad = len(conn.execute(
+                    "SELECT rowid FROM rag_chunks_fts WHERE rag_chunks_fts MATCH ? LIMIT ?",
+                    [match, pivot + 1]).fetchall()) > pivot
+                scope = "AND rt.zone=? " if zone else ""
+                params: list[Any] = [match] + ([zone] if zone else []) + [raw_budget]
+                live_chunk = ("AND COALESCE(rc.deleted_at,'')='' "
+                              "AND (dp.id IS NULL OR COALESCE(dp.deleted_at,'')='') "
+                              + _servable_dp + " ")
+                if broad:
+                    seed = ("SELECT rt.id FROM raw_turns rt "
+                            "WHERE COALESCE(rt.deleted_at,'')='' " + scope
+                            + "AND EXISTS(SELECT 1 FROM rag_chunks rc "
+                            "CROSS JOIN hits f ON f.rowid=rc.id "
+                            "LEFT JOIN distilled_points dp ON dp.id=rc.point_id "
+                            "AND dp.raw_turn_id=rt.id "
+                            "WHERE rc.raw_turn_id=rt.id " + live_chunk
+                            + ") ORDER BY rt.id DESC LIMIT ?")
+                    prefix = ("WITH hits AS MATERIALIZED (SELECT rowid FROM rag_chunks_fts "
+                              "WHERE rag_chunks_fts MATCH ?), ")
+                else:
+                    seed = ("SELECT DISTINCT rt.id FROM rag_chunks_fts f "
+                            "JOIN rag_chunks rc ON rc.id=f.rowid "
+                            "JOIN raw_turns rt ON rt.id=rc.raw_turn_id "
+                            "LEFT JOIN distilled_points dp ON dp.raw_turn_id=rt.id "
+                            "AND dp.id=rc.point_id "
+                            "WHERE rag_chunks_fts MATCH ? AND COALESCE(rt.deleted_at,'')='' "
+                            + live_chunk + scope + "ORDER BY rt.id DESC LIMIT ?")
+                    prefix = "WITH "
+                raw_rows = conn.execute(
+                    prefix + "seed AS MATERIALIZED (" + seed + ") "
+                    "SELECT rt.id, rt.writer, rt.session_id, rt.zone, rt.source_type, "
+                    "substr(COALESCE(rt.user_prompt,''),1,240) "
+                    "FROM seed JOIN raw_turns rt ON rt.id=seed.id ORDER BY rt.id DESC",
+                    params).fetchall()
             if query and not raw_rows:
                 max_raw = conn.execute(
                     "SELECT COALESCE(MAX(id),0) FROM raw_turns").fetchone()[0]
@@ -2578,6 +2615,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
                         "max_raw_id": int(max_raw), "zone": zone or None,
                         "query": query, "reason": "no_match",
                         "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+                _g3d_budget.check()
                 _g3d_mark("seed")
                 _g3d_mark("finalize")
                 _g3d_emit(result, "no_match")
@@ -2751,6 +2789,7 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
             raw_count = sum(1 for n in nodes if n.get("group") == "raw")
             dp_count = sum(1 for n in nodes if n.get("group") == "dp")
             rc_count = sum(1 for n in nodes if n.get("group") == "rc")
+        _g3d_budget.check()
         result = {"ok": True, "nodes": nodes, "links": links,
                 "counts": {"raw": raw_count, "dp": dp_count, "rc": rc_count},
                 "max_raw_id": int(max_raw), "zone": zone or None,
@@ -2763,11 +2802,12 @@ def handle_graph3d(body: dict[str, Any]) -> dict[str, Any]:
         return result
     except Exception as exc:
         log_event(exception_event("graph3d_error", exc, agent_id=body.get("agent_id")))
-        result = {"ok": False, "result": "error", "error": str(exc),
-                "error_name": type(exc).__name__,
+        outcome = "timeout" if isinstance(exc, GraphTimeout) else "error"
+        result = {"ok": False, "result": outcome, "error": str(exc),
+                "error_name": exc.error_name if isinstance(exc, GraphTimeout) else type(exc).__name__,
                 "elapsed_ms": int((time.perf_counter() - start) * 1000)}
-        _g3d_mark("finalize")
-        _g3d_emit(result, "error")
+        _g3d_mark(_g3d_active[0])
+        _g3d_emit(result, outcome)
         return result
 
 

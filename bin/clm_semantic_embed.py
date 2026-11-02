@@ -43,6 +43,7 @@ def _require_numpy():
 DEFAULT_MODEL_URL = "http://127.0.0.1:8089/v1/embeddings"
 
 _EMBED_STATS_LOCK = threading.Lock()
+_EMBED_STARTED_MONO = time.monotonic()
 _EMBED_STATS = {"requests": 0, "segments": 0, "errors": 0, "latency_ms_total": 0.0,
                 "started_at": time.time(), "last_at": None}
 
@@ -63,7 +64,7 @@ def embed_stats_snapshot() -> dict[str, Any]:
         snap = dict(_EMBED_STATS)
     ok = snap["requests"] - snap["errors"]
     snap["avg_latency_ms"] = (snap["latency_ms_total"] / ok) if ok > 0 else None
-    snap["uptime_s"] = time.time() - snap["started_at"]
+    snap["uptime_s"] = time.monotonic() - _EMBED_STARTED_MONO
     return snap
 MODEL_VERSION = "bge-m3-q8"
 DIM = 1024
@@ -145,13 +146,11 @@ def _exec_busy(conn: sqlite3.Connection, sql: str, params: object = ()) -> sqlit
     raise RuntimeError("unreachable")
 
 
-def _yield_if_interactive_hold() -> None:
-    try:
-        from clm_lib.interactive_hold import active, wait_clear
-        if active():
-            wait_clear(max_wait=1.0)
-    except Exception:
-        pass
+def _yield_if_interactive_hold() -> float:
+    from clm_lib.interactive_hold import wait_clear
+    # Central wait tracing survives callers that only need the yield side effect.
+    # An unreadable gate is an error, never permission to carry on silently.
+    return wait_clear(max_wait=1.0)
 
 
 def _park_if_interactive_hold(conn: sqlite3.Connection, stats: dict[str, object], apply: bool) -> bool:
@@ -1234,7 +1233,8 @@ def _guard_cold_semantic_read(conn, model_version: str, deadline: float) -> None
     row_limit = max(1, int(max(0., remaining - 6.) * read_mibs * 1024 * 1024
                            / (DIM * 4)) + 1)
     count = int(_exec_busy(conn, "SELECT COUNT(*) FROM (SELECT 1 FROM vector_chunks_semantic "
-                          "WHERE model_version = ? LIMIT ?)", (model_version, row_limit)).fetchone()[0])
+                          "WHERE model_version = ? AND deleted_at IS NULL LIMIT ?)",
+                          (model_version, row_limit)).fetchone()[0])
     # Reserve the existing 6s minimum for model I/O, normalization and scoring.
     estimate = count * DIM * 4 / (read_mibs * 1024 * 1024) + 6.
     remaining = deadline - time.monotonic()
@@ -1326,6 +1326,9 @@ def _live_semantic_cursor(conn: sqlite3.Connection, model_version: str, *,
         params += (limit,)
     elif after_id is not None:
         raise ValueError("semantic page cursor requires a limit")
+    else:
+        # Streaming tie-breaks follow SQL order, just like keyset snapshot pages.
+        page = " ORDER BY vcs.id"
     return _exec_busy(conn, f"""
         SELECT vcs.chunk_id, vcs.point_id, vcs.embedding{extra}
         FROM vector_chunks_semantic vcs
