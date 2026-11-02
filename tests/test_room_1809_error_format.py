@@ -159,8 +159,8 @@ _B15_EXPECTED_CALLS = (
     ("qsleep/bin/clm_qnight_runner.py", "_embed_pending", 160, 1),
     ("qsleep/bin/clm_qnight_runner.py", "_run_capture_tree", 160, 1),
     ("qsleep/bin/clm_qnight_runner.py", "_run_with_watchdog", 160, 1),
+    ("qsleep/bin/clm_qnight_runner.py", "_state_error_record", 500, 1),
     ("qsleep/bin/clm_qnight_runner.py", "_write_state", 240, 1),
-    ("qsleep/bin/clm_qnight_runner.py", "beat", 240, 1),
     ("qsleep/bin/clm_qnight_runner.py", "main", 120, 2),
     ("qsleep/bin/clm_qtask_dedup.py", "process", 200, 1),
     ("qsleep/bin/clm_qtask_rerank.py", "candidates", 240, 1),
@@ -199,3 +199,25 @@ def test_b15_exception_headcuts_use_shared_formatter():
             for node in ast.walk(scope)
         )
         assert actual >= minimum, (rel, function, budget, actual, minimum)
+
+
+def test_b15_heartbeat_routes_through_state_error_record():
+    """P-D replaced beat's inline err_type_and_tail(exc, 240) with
+    _state_error_record(exc, "heartbeat_publish"); the shared-formatter call
+    inside _state_error_record is inventoried in _B15_EXPECTED_CALLS."""
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / "qsleep/bin/clm_qnight_runner.py").read_text(encoding="utf-8-sig"),
+                     filename="qsleep/bin/clm_qnight_runner.py")
+    beats = [node for node in ast.walk(tree) if isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "beat"]
+    assert len(beats) == 1
+    routed = sum(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_state_error_record"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == "heartbeat_publish"
+        for node in ast.walk(beats[0])
+    )
+    assert routed >= 1

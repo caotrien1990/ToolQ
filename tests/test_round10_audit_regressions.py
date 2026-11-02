@@ -166,7 +166,7 @@ def test_runner_lock_uses_same_bound_as_resident(monkeypatch, tmp_path):
                and any(isinstance(t, ast.Name) and t.id == "ap" for t in n.targets))
     fn.body = fn.body[:end]
     calls = []
-    ns = {"HOME": tmp_path, "json": json,
+    ns = {"HOME": tmp_path, "json": json, "_emit_result": lambda *a, **k: None,
           "acquire_singleton_lock": lambda *a, **k: calls.append(k)}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "<main>", "exec"), ns)
     assert ns["main"]() == 3
