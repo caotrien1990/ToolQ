@@ -69,13 +69,13 @@ try:
         RUN_MAX_SEC = 300.0
 except (TypeError, ValueError, OverflowError):
     RUN_MAX_SEC = 300.0
-_RUN_T0 = time.time()
+_RUN_T0 = time.monotonic()
 _VISION_FAILURES = 0
 
 
 def _budget_exhausted() -> bool:
     """True khi run nay da tieu het RUN_MAX_SEC. 0/am = tat tran (test, backfill)."""
-    return RUN_MAX_SEC > 0 and (time.time() - _RUN_T0) >= RUN_MAX_SEC
+    return RUN_MAX_SEC > 0 and (time.monotonic() - _RUN_T0) >= RUN_MAX_SEC
 
 
 # PDF vision-augment (2026-08-18): a page WITH a text layer still loses all its
@@ -458,7 +458,7 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -
         }
         req = _ur.Request(VISION_URL, data=json.dumps(payload).encode("utf-8"),
                           headers={"Content-Type": "application/json"}, method="POST")
-        timeout = min(300.0, max(0.001, RUN_MAX_SEC - (time.time() - _RUN_T0))) if RUN_MAX_SEC > 0 else 300.0
+        timeout = min(300.0, max(0.001, RUN_MAX_SEC - (time.monotonic() - _RUN_T0))) if RUN_MAX_SEC > 0 else 300.0
         try:
             with _ur.urlopen(req, timeout=timeout) as response:
                 raw = response.read(4 * 1024 * 1024 + 1)
@@ -940,7 +940,7 @@ def ingest_file(
     from clm_lib.ingest_content_policy import operational_file_reason
     reason = operational_file_reason(path, content or "")
     if reason:
-        print(f"[folder_watcher] skip {reason}: {path}", file=sys.stderr)
+        _report_policy_skip(reason, path)
         return 0
     from clm_lib.ingest_content_policy import is_operational_heartbeat_source, strip_operational_heartbeats
     heartbeat_content = None
@@ -953,7 +953,7 @@ def ingest_file(
         heartbeat_content = strip_operational_heartbeats(
             path, content, writer=writer, subject=detect_subject(content))
         if heartbeat_content != content and not heartbeat_content.strip():
-            print(f"[folder_watcher] skip operational_heartbeat: {path}", file=sys.stderr)
+            _report_policy_skip("operational_heartbeat", path)
             return 0
     from clm_lib.input_contract import contract_enabled
     if contract_enabled():
@@ -968,15 +968,11 @@ def ingest_file(
         content = _read_file(path)
     if content is None:
         return 0
-    reason = operational_file_reason(path, content)
+    from clm_lib.file_snapshot import prepare_file_snapshot
+    content, redacted, reason = prepare_file_snapshot(path, content, writer)
     if reason:
-        print(f"[folder_watcher] skip {reason}: {path}", file=sys.stderr)
+        _report_policy_skip(reason, path)
         return 0
-    if heartbeat_content is not None:
-        content = heartbeat_content
-    # Redact the complete snapshot before chunk boundaries or digests can expose it.
-    from clm_librarian_capture import redact
-    content, redacted = redact(content)
     # D1 ingress policy: gate raw code-dumps (feature-flagged). Existing rows
     # are left untouched — we only refuse NEW inserts for this content digest.
     reject_reason = _code_dump_filter_reason(writer, path, content)
@@ -1751,6 +1747,11 @@ def replace_file_atomic(
     from clm_lib.input_contract import contract_enabled
     if contract_enabled():
         return ingest_file(conn, path, zone, subzone, project, content=content)
+    from clm_lib.file_snapshot import prepare_file_snapshot
+    content, redacted, reason = prepare_file_snapshot(path, content)
+    if reason:
+        _report_policy_skip(reason, path)
+        return 0
     from clm_lib.routes_write import _retire_stale_file_chunks
     conn.execute("SAVEPOINT folder_watcher_replace")
     try:
@@ -1796,8 +1797,8 @@ def replace_file_atomic(
                 rid = live[psha].pop(0)[0]
                 keep_ids.add(rid)
                 conn.execute(
-                    "UPDATE raw_turns SET turn_index=?, source_line_start=?, source_line_end=? WHERE id=?",
-                    (idx, ls, le, rid),
+                    "UPDATE raw_turns SET turn_index=?, source_line_start=?, source_line_end=?, redacted=? WHERE id=?",
+                    (idx, ls, le, redacted, rid),
                 )
                 try:
                     conn.execute(
@@ -1816,9 +1817,9 @@ def replace_file_atomic(
                 "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"
                 "user_timestamp,assistant_timestamp,user_prompt,assistant_response,prompt_sha256,"
                 "response_sha256,content_hash,redacted,status,created_at,zone,source_type) "
-                "SELECT ?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, 0, 'captured', ?, ?, ? "
+                "SELECT ?,?,?,?,?,?, '', '', ?, ?, NULL, ?, '', ?, '', ?, ?, 'captured', ?, ?, ? "
                 "WHERE NOT EXISTS (SELECT 1 FROM raw_turns WHERE content_hash=?)",
-                ("A", session_id, project, path, ls, le, idx, ts, chunk, psha, ch, ts, zone, "file", ch),
+                ("A", session_id, project, path, ls, le, idx, ts, chunk, psha, ch, redacted, ts, zone, "file", ch),
             )
             row_id = cur.lastrowid if cur.rowcount > 0 else None
             row_changed = row_id is not None
@@ -1831,10 +1832,10 @@ def replace_file_atomic(
                     conn.execute(
                         "UPDATE raw_turns SET session_id=?, project=?, source_path=?, "
                         "source_line_start=?, source_line_end=?, turn_index=?, user_timestamp=?, "
-                        "user_prompt=?, prompt_sha256=?, status='captured', created_at=?, zone=?, "
+                        "user_prompt=?, prompt_sha256=?, redacted=?, status='captured', created_at=?, zone=?, "
                         "source_type='file', deleted_at=NULL, deleted_by=NULL, deleted_reason=NULL "
                         "WHERE id=?",
-                        (session_id, project, path, ls, le, idx, ts, chunk, psha, ts, zone, row_id),
+                        (session_id, project, path, ls, le, idx, ts, chunk, psha, redacted, ts, zone, row_id),
                     )
                     revive_derived(conn, row_id)
                     row_changed = True
@@ -2138,7 +2139,8 @@ def _process_contract_file(conn: sqlite3.Connection, db_path: Path, path: str,
     return input_pipeline.run_job(conn, job["job_id"], consume)
 
 
-def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None) -> dict:
+def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None,
+                 *, slice_deadline: float | None = None, resume_paths: set[str] | None = None) -> dict:
     """Process one watched_folders row. Returns stats."""
     path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
     stats = {"path": path, "zone": zone, "inserted": 0, "deleted": 0, "ttl_purged": 0,
@@ -2151,6 +2153,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
              "guard_skipped_empty": 0, "guard_skipped_fresh_mtime": 0,
              "guard_skipped_changed_during_read": 0,
              "guard_skipped_undecodable": 0,
+             "inventory_complete": False, "processing_complete": False,
              "errors": []}
 
     from clm_lib.ingest_paths import IngestPathError, open_directory_contained
@@ -2225,6 +2228,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         stats["filtered_kept"] = 0
         stats["filtered_seen"] = len(filtered_files)
         stats["errors"].extend(scan_errors)
+        stats["inventory_complete"] = not scan_errors
         if any("inventory budget exhausted" in error for error in scan_errors):
             stats["budget_exhausted"] = True
             return stats  # finally closes the connection; partial inventory proves no absence.
@@ -2250,13 +2254,13 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             nonlocal _batch
             _batch += 1
             if _batch >= 8 and not dry_run:
-                folder_db.commit()
+                _commit_file_batch(folder_db)
                 _batch = 0
 
         def _flush():
             nonlocal _batch
             if _batch and not dry_run:
-                folder_db.commit()
+                _commit_file_batch(folder_db)
                 _batch = 0
 
         # Compare complete decoded content with all live chunks in deterministic
@@ -2268,43 +2272,28 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # giua chu ky co the lam nua folder skip nua folder khong.
         _sig_on = _source_signature_enabled()
         sig_state = get_source_signatures(folder_db, zone=zone) if _sig_on else {}
-        for fp, (fp_mtime, fp_size) in current_files.items():
-            # Fix-AAD 2026-08-23 (Bug #12): TRAN THOI GIAN CHO CA RUN.
-            # Do live 01:16 ngay 23/08: watcher pid 51432 giu
-            # q_runlock_folder_watcher.lock 88 phut lien tuc. No KHONG treo -
-            # no dang vision-describe PNG qua :8088 (llama-server dot 99s
-            # CPU/25s, --parallel 1) voi ~165 s/anh; 53 anh brand_manual da vao
-            # DB trong khoang do. Nhung suot 88 phut ay MOI phase qtask cua
-            # qnight deu skip voi "job_running:folder_watcher(pid=51432)"
-            # (runlock_writer_running trong clm_qnight_common.py:239 coi pid con
-            # song = busy VINH VIEN, dung theo Fix-W). Ket qua: p1..p4 khong bao
-            # gio chay.
-            #
-            # KHONG duoc fix bang cach cho runlock_writer_running mot tran: lam
-            # vay la tai tao dung bug Fix-W da chua (bm25 chen ngang watcher ->
-            # "database is locked" + 36-74s/item vi tranh slot :8088 duy nhat).
-            # Ben giu lock qua lau moi la ben phai nha. Watcher chay lai sau 10
-            # phut nen no la ben nhuong - dung nguyen ly Fix-O.
-            #
-            # The default slice is shorter than the 10-minute schedule, leaving
-            # a writer window for distill/vector. Resume skips committed inputs.
-            if _budget_exhausted():
-                stats["errors"].append(
-                    "run budget %ds het sau %ds - con %d file, tiep o cycle sau"
-                    % (int(RUN_MAX_SEC), int(time.time() - _RUN_T0),
-                       len(current_files) - list(current_files).index(fp)))
-                stats["budget_exhausted"] = True
-                break
-            # Fix-AAK 2026-08-23 (Bug 4): voi anh/PDF, quyet dinh TRUOC KHI ton
-            # mot giay GPU nao - xem chu thich day du tai VISION_EXT. Chu ky
-            # khop -> bo qua han (khong goi _read_file, do la cho tiet kiem
-            # that su). Chua co chu ky nhung da co row -> adopt mot lan.
-            #
-            # _sig_on phai gate CA HAI nhanh. Ban dau toi chi gate
-            # get_source_signatures(), nen khi tat flag thi sig_state = {} lam
-            # MOI anh da co row roi vao nhanh adopt -> continue: tat flag lai
-            # thanh bo qua vinh vien, tuc fail-CLOSED, nguoc han thiet ke. Test
-            # C bat duoc ("OFF: decode tang +0" thay vi +2).
+        from clm_lib.watcher_scan import (
+            TextRotation, record_verified_text, text_signature_enabled, text_signatures,
+        )
+        _text_on = text_signature_enabled() and not contract_on and not dry_run and resume_paths is None
+        text_sigs = text_signatures(folder_db, zone) if _text_on else {}
+        rotation = None
+        if _text_on:
+            try:
+                rotation = TextRotation(folder_db, path, zone, {
+                    fp: sig for fp, sig in current_files.items()
+                    if os.path.splitext(fp)[1].lower() not in VISION_EXT
+                })
+            except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                # This is an acceleration cache, not ingest's source of truth.
+                folder_db.rollback()
+                _text_on = False
+                stats["text_cache_fallback"] = f"{type(exc).__name__}: {exc}"
+                _append_watcher_log(f"text cache fallback: {exc}", db_path)
+        stats["text_skipped_unchanged"] = 0
+        stats["text_quarantined"] = []
+        stats["text_verify_slice"] = len(rotation.selected) if rotation else 0
+        def _visit_file(fp, fp_mtime, fp_size):
             _ext = os.path.splitext(fp)[1].lower()
             if contract_on and not dry_run:
                 _flush()
@@ -2316,12 +2305,12 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     stats["errors"].append(f"input job owned by another worker: {result['job_id']}")
                 else:
                     stats["errors"].append(f"input {result['state']}: {fp}: {result.get('error')}")
-                continue
+                return
             if _sig_on and _ext in VISION_EXT:
                 _sig = sig_state.get(fp)
                 if fp in db_state and _source_unchanged(_sig, fp_size, fp_mtime):
                     stats["vision_skipped_unchanged"] += 1
-                    continue
+                    return
                 if _sig is None and fp in db_state:
                     if not dry_run:
                         record_source_signature(
@@ -2330,7 +2319,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                         )
                         _tick()
                     stats["vision_adopted"] += 1
-                    continue
+                    return
             # Release the writer lock before the (possibly minute-long) vision
             # decode inside _read_file, so no other writer is starved meanwhile.
             _flush()
@@ -2342,48 +2331,144 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             if _skip is not None:
                 _counter, _detail = _skip
                 stats[_counter] += 1
-                continue
+                return
+            if _text_on and _ext not in VISION_EXT and fp in db_state:
+                signature = text_sigs.get(fp)
+                if (signature and signature[2] == db_state[fp]
+                        and _source_unchanged(signature[:2], fp_size, fp_mtime)
+                        and fp not in (rotation.selected if rotation else ())):
+                    # Containment proof is from the opened handle, never the path string.
+                    from clm_lib.ingest_paths import open_contained
+                    with open_contained(fp) as source:
+                        stat = os.fstat(source.fileno())
+                    if not _source_unchanged((stat.st_size, stat.st_mtime), fp_size, fp_mtime):
+                        stats["guard_skipped_changed_during_read"] += 1
+                        return
+                    stats["text_skipped_unchanged"] += 1
+                    return
             _undecodable: list = []
             content = _read_file(fp, on_skip=_undecodable.append)
             if _undecodable:
                 stats["guard_skipped_undecodable"] += 1
-                continue
+                return
             if content is None:
-                stats["errors"].append(f"read error; kept existing rows: {fp}")
-                continue
+                raise OSError(f"read error; kept existing rows: {fp}")
             if _file_changed_during_read(fp, fp_mtime, fp_size):
                 stats["guard_skipped_changed_during_read"] += 1
-                continue
+                return
             # D1 ingress: count code-dump rejects even when dry_run (visibility).
             reject_reason = _code_dump_filter_reason("A", fp, content)
             if reject_reason is not None:
                 stats["code_dump_rejected"] += 1
+            from clm_lib.file_snapshot import prepare_file_snapshot
+            persisted, _redacted, policy_skip = prepare_file_snapshot(fp, content)
+            if policy_skip:
+                _report_policy_skip(policy_skip, fp)
+                return
             db_digest = db_state.get(fp)
-            content_digest = _content_digest(content)
-            if db_digest is None:
-                if not dry_run:
-                    stats["inserted"] += ingest_file(
-                        folder_db, fp, zone, subzone, project, content=content
+            content_digest = _content_digest(persisted)
+            if dry_run:
+                return
+            # BEGIN keeps RELEASE from committing the savepoint implicitly.
+            # Only this file rolls back on a partial multi-chunk insert failure.
+            if not folder_db.in_transaction:
+                folder_db.execute("BEGIN")
+            folder_db.execute("SAVEPOINT watcher_file")
+            inserted_before = stats["inserted"]
+            try:
+                if db_digest is None:
+                    if not dry_run:
+                        stats["inserted"] += ingest_file(
+                            folder_db, fp, zone, subzone, project, content=content
+                        )
+                        if _sig_on and _ext in VISION_EXT:
+                            record_source_signature(folder_db, fp, zone, fp_size,
+                                                    fp_mtime, content_digest)
+                elif db_digest != content_digest and not dry_run:
+                    stats["inserted"] += replace_file_atomic(
+                        folder_db, fp, zone, subzone, project, content
                     )
                     if _sig_on and _ext in VISION_EXT:
                         record_source_signature(folder_db, fp, zone, fp_size,
                                                 fp_mtime, content_digest)
-                    _tick()
-            elif db_digest != content_digest and not dry_run:
-                stats["inserted"] += replace_file_atomic(
-                    folder_db, fp, zone, subzone, project, content
-                )
-                if _sig_on and _ext in VISION_EXT:
+                elif _sig_on and _ext in VISION_EXT and not dry_run:
+                    # Fix-AAK: digest trung (rat hiem voi vision non-deterministic,
+                    # nhung co the xay ra voi PDF co lop text that). Van phai ghi
+                    # chu ky, neu khong cycle sau lai decode lai tu dau.
                     record_source_signature(folder_db, fp, zone, fp_size,
                                             fp_mtime, content_digest)
-                _tick()
-            elif _sig_on and _ext in VISION_EXT and not dry_run:
-                # Fix-AAK: digest trung (rat hiem voi vision non-deterministic,
-                # nhung co the xay ra voi PDF co lop text that). Van phai ghi
-                # chu ky, neu khong cycle sau lai decode lai tu dau.
-                record_source_signature(folder_db, fp, zone, fp_size,
-                                        fp_mtime, content_digest)
-                _tick()
+                if _text_on and _ext not in VISION_EXT:
+                    record_verified_text(folder_db, fp, zone, fp_size, fp_mtime, content_digest)
+            except Exception:
+                stats["inserted"] = inserted_before
+                folder_db.execute("ROLLBACK TO SAVEPOINT watcher_file")
+                folder_db.execute("RELEASE SAVEPOINT watcher_file")
+                raise
+            else:
+                folder_db.execute("RELEASE SAVEPOINT watcher_file")
+            _tick()
+
+        failures = 0
+        stats["file_errors"] = 0
+        stats["processing_complete"] = True
+        ordered_paths = list(dict.fromkeys(
+            [fp for fp in (rotation.selected if rotation else []) if fp in current_files]
+            + list(current_files)))
+        if resume_paths is not None:
+            ordered_paths = [fp for fp in ordered_paths if fp in resume_paths]
+        completed = set(rotation.selected if rotation else []) - set(current_files)
+        for index, fp in enumerate(ordered_paths):
+            if index and slice_deadline is not None and time.monotonic() >= slice_deadline:
+                stats["slice_exhausted"] = True
+                stats["processing_complete"] = False
+                stats["_remaining_paths"] = ordered_paths[index:]
+                break
+            fp_mtime, fp_size = current_files[fp]
+            if _budget_exhausted():
+                stats["errors"].append(
+                    "run budget %ds het sau %ds - con %d file, tiep o cycle sau"
+                    % (int(RUN_MAX_SEC), int(time.monotonic() - _RUN_T0),
+                       len(current_files) - index))
+                stats["budget_exhausted"] = True
+                stats["processing_complete"] = False
+                break
+            verifying = rotation is not None and fp in rotation.selected
+            if rotation and fp in rotation.quarantined:
+                stats["text_quarantined"].append(fp)
+                stats["file_errors"] += 1
+                stats["processing_complete"] = False
+                stats["errors"].append(f"repeated interrupted read quarantined: {fp}")
+                completed.add(fp)
+                continue
+            if verifying and rotation is not None:
+                _flush()
+                rotation.begin_file(fp, (fp_mtime, fp_size))
+            try:
+                _visit_file(fp, fp_mtime, fp_size)
+            except _WatcherCommitError:
+                stats["commit_failed"] = True
+                stats["processing_complete"] = False
+                raise
+            except Exception as exc:
+                failures += 1
+                stats["file_errors"] += 1
+                detail = f"file error {fp}: {type(exc).__name__}: {exc}"
+                stats["errors"].append(detail)
+                stats["processing_complete"] = False
+                _append_watcher_log(detail, db_path)
+            else:
+                failures = 0
+            if verifying and rotation is not None:
+                _flush()
+                rotation.end_file()
+            completed.add(fp)
+            if failures >= 3:
+                stats["errors"].append("stopped folder after 3 consecutive file errors")
+                break
+        _flush()
+        if rotation:
+            rotation.finish(completed)
+            _commit_file_batch(folder_db)
 
         # Detect removals only after a complete inventory. A partial scan keeps
         # every prior row and fails loud for operator follow-up.
@@ -2463,13 +2548,17 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             folder_db.commit()
     except Exception as e:
         folder_db.rollback()
+        stats["processing_complete"] = False
+        stats["folder_failed"] = True
+        if isinstance(e, _WatcherCommitError):
+            stats["commit_failed"] = True
         stats["errors"].append(str(e))
+        _append_watcher_log(f"folder error {path}: {type(e).__name__}: {e}", db_path)
     finally:
         try:
             folder_db.close()
         except Exception:
             pass
-    return stats
     return stats
 
 
@@ -2501,6 +2590,7 @@ def main() -> int:
     parser.add_argument("--repair-limit", type=int, default=1000)
     parser.add_argument("--zone", default="")
     args = parser.parse_args()
+    _POLICY_SKIPS.clear()
 
     # Fix-7 (2026-08-20): purge phai chay duoc KHI scan dang bi chiem.
     # Lock "folder_watcher" bao ve viec quet filesystem + ingest. Purge chi doc DB
@@ -2688,32 +2778,25 @@ def main() -> int:
         print(json.dumps({"tool_surface_doc": "skip", "error": err_type_and_tail(_tsd_exc, 120)}))
 
     rows = conn.execute(
-        "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders"
+        "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders "
+        "ORDER BY last_scanned_at ASC NULLS LAST, path ASC"
     ).fetchall()
 
-    results = []
-    total_inserted = 0
-    total_deleted = 0
-    total_ttl = 0
-    total_filtered_kept = 0    # Fix-AAE (Bug #13)
+    from clm_lib.watcher_scan import run_folder_slices
     main_db_path = Path(args.db)
-    for row in rows:
-        # Fix-AAD 2026-08-23 (Bug #12): het budget thi dung GIUA cac folder, khong
-        # bo do giua mot folder (ingest_file da commit theo lo 8 nen khong mat gi).
-        if _budget_exhausted():
-            results.append({"path": row[0], "zone": row[2], "inserted": 0,
-                            "deleted": 0, "ttl_purged": 0,
-                            "errors": ["run budget %ds het - hoan sang cycle sau"
-                                       % int(RUN_MAX_SEC)]})
-            continue
-        r = watch_folder(conn, row, args.dry_run, main_db_path=main_db_path)
-        results.append(r)
-        total_inserted += r["inserted"]
-        total_deleted += r["deleted"]
-        total_ttl += r["ttl_purged"]
-        # Fix-AAE: so file duoc GIU lai vi bi policy loai (khong phai bi xoa khoi
-        # dia). >0 lien tuc o cung mot folder = co file vuot cap can chu y.
-        total_filtered_kept += int(r.get("filtered_kept") or 0)
+
+    def remaining():
+        return max(0.0, RUN_MAX_SEC - (time.monotonic() - _RUN_T0)) if RUN_MAX_SEC > 0 else float("inf")
+
+    def process(row, deadline, pending):
+        return watch_folder(conn, row, args.dry_run, main_db_path=main_db_path,
+                            slice_deadline=deadline, resume_paths=pending)
+
+    results = run_folder_slices(rows, process, remaining, time.monotonic)
+    total_inserted = sum(r["inserted"] for r in results)
+    total_deleted = sum(r["deleted"] for r in results)
+    total_ttl = sum(r["ttl_purged"] for r in results)
+    total_filtered_kept = sum(int(r.get("filtered_kept") or 0) for r in results)
 
     if not _budget_exhausted():
         auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
@@ -2737,7 +2820,7 @@ def main() -> int:
     conn.close()
 
     print(json.dumps({
-        "ok": True,
+        "ok": not any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results),
         "watched_folders": len(rows),
         "dry_run": args.dry_run,
         "total_inserted": total_inserted,
@@ -2745,13 +2828,73 @@ def main() -> int:
         "total_ttl_purged": total_ttl,
         "total_filtered_kept": total_filtered_kept,
         "run_budget_sec": int(RUN_MAX_SEC),
-        "run_elapsed_sec": int(time.time() - _RUN_T0),
+        "run_elapsed_sec": int(time.monotonic() - _RUN_T0),
         "budget_exhausted": bool(_budget_exhausted()),
+        "policy_skips": dict(_POLICY_SKIPS),
         "auto_zones": auto_zone_stats,
         "details": results,
     }, indent=2))
-    return 0
+    return 1 if any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results) else 0
+
+
+# Diagnostics are separate from subprocess stderr: policy deferral and pypdf
+# recovery warnings must not terminate a scheduled scan in PowerShell 5.1.
+_WATCHER_LOG: Path | None = None
+_POLICY_SKIPS: dict[str, int] = {}
+_KNOWN_POLICY_SKIPS = frozenset({
+    "operational_source", "operational_event_stream", "operational_heartbeat",
+})
+
+
+class _WatcherCommitError(RuntimeError):
+    """The current batch could not commit; continuing would hide storage failure."""
+
+
+def _commit_file_batch(conn):
+    try:
+        conn.commit()
+    except Exception:
+        try:
+            conn.commit()
+        except Exception as exc:
+            raise _WatcherCommitError(f"commit failed after one retry: {exc}") from exc
+
+
+def _append_watcher_log(detail: str, db_path: Path | None = None) -> None:
+    log_path = _WATCHER_LOG or (Path(db_path or MAIN_DB).parent / "bin" / "clm_folder_watcher.log")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"at": utc_now(), "event": "file_error",
+                                     "detail": detail}, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        # A broken log must not kill the scan; keep the failure visible in stdout.
+        print(json.dumps({"event": "watcher_log_error", "error": str(exc), "detail": detail}))
+
+
+def _report_policy_skip(reason: str, path: str) -> None:
+    if reason not in _KNOWN_POLICY_SKIPS:
+        raise ValueError(f"unknown watcher skip reason: {reason}")
+    _POLICY_SKIPS[reason] = _POLICY_SKIPS.get(reason, 0) + 1
+    print(json.dumps({"event": "folder_watcher_skip", "reason": reason, "path": path}))
+
+
+def _configure_pdf_logging() -> None:
+    import logging
+    logger = logging.getLogger("pypdf")
+    for handler in list(logger.handlers):
+        if getattr(handler, "_watcher_pdf_log", False):
+            logger.removeHandler(handler)
+            handler.close()
+    handler = logging.FileHandler(_WATCHER_LOG or (_HERE / "clm_folder_watcher.log"),
+                                  encoding="utf-8", delay=True)
+    setattr(handler, "_watcher_pdf_log", True)
+    handler.setFormatter(logging.Formatter("%(asctime)s pypdf %(levelname)s: %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False
 
 
 if __name__ == "__main__":
+    _configure_pdf_logging()
     sys.exit(main())

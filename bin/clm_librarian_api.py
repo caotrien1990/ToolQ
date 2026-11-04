@@ -1154,7 +1154,7 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
     vector_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(vector_chunks)").fetchall()}
     qwen_filter_where = servable_point_sql(dp_cols)
     vector_deleted_filter = "AND v.deleted_at IS NULL" if "deleted_at" in vector_cols else ""
-    rows = conn.execute(
+    cursor = conn.execute(
         f"""
         SELECT r.id, r.raw_turn_id, r.writer, r.project, r.subject, r.subtopic,
                r.chunk_text, r.source_path, r.source_line_start,
@@ -1176,17 +1176,30 @@ def fts_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str
         LIMIT ?
         """,
         (match_query, _fts_rank_config(weighted), top_k),
-    ).fetchall()
+    )
+    from clm_lib.retrieval_deadline import ChannelPartial, _CHANNEL_DEADLINE
     hits = []
-    for row in rows:
-        score = lexical_score(important_terms, row)
-        if score > 0:
-            hit = row_to_hit(row, score, source="fts")
-            if weighted:
-                # P4 hunt BUG-1: only weighted mode adds bm25_rank so the
-                # flag-off hit shape stays identical to the locked baseline.
-                hit["bm25_rank"] = round(float(row["rank"]), 4)
-            hits.append(hit)
+    try:
+        while True:
+            deadline = _CHANNEL_DEADLINE.get()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ChannelPartial(hits)
+            row = cursor.fetchone()
+            if row is None:
+                break
+            score = lexical_score(important_terms, row)
+            if score > 0:
+                hit = row_to_hit(row, score, source="fts")
+                if weighted:
+                    hit["bm25_rank"] = round(float(row["rank"]), 4)
+                hits.append(hit)
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                and _CHANNEL_DEADLINE.get() is not None):
+            raise ChannelPartial(hits) from exc
+        raise
+    finally:
+        cursor.close()
     return hits
 
 
@@ -1255,6 +1268,13 @@ def lexical_score(terms: list[str], row: sqlite3.Row) -> float:
 
 
 def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[str, Any]]:
+    from clm_lib.retrieval_deadline import ChannelPartial, _CHANNEL_DEADLINE
+    best: list[tuple[float, int, sqlite3.Row]] = []
+
+    def ranked_hits():
+        return [row_to_hit(row, score, source="vector")
+                for score, _order, row in sorted(best, key=lambda item: item[:2], reverse=True)]
+
     try:
         import heapq
         ensure_bin_path()
@@ -1269,7 +1289,6 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
         qvec = lv.embed(query)
         qarray = np.asarray(qvec, dtype=np.float64) if np is not None else None
         query_angry = lv.detect_mood(query) == "angry"
-        best: list[tuple[float, int, sqlite3.Row]] = []
         seen_chunks: set[int] = set()
         sequence = 0
         # F4: filter the full live chain before scoring; never LIMIT the input
@@ -1285,9 +1304,9 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
                        r.subject, r.subtopic, r.chunk_text, r.source_path, r.source_line_start,
                        ? AS vector_namespace
                 FROM {table} v
-                JOIN rag_chunks r ON r.id = v.chunk_id
-                JOIN distilled_points dp ON dp.id = r.point_id
-                JOIN raw_turns rt ON rt.id = r.raw_turn_id
+                CROSS JOIN rag_chunks r ON r.id = v.chunk_id
+                CROSS JOIN distilled_points dp ON dp.id = r.point_id
+                CROSS JOIN raw_turns rt ON rt.id = r.raw_turn_id
                 WHERE v.model = ?
                   {legacy_delete_filter}
                   AND r.deleted_at IS NULL
@@ -1299,7 +1318,13 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
                 ("qwen_v2" if namespace_rank == 0 else "legacy", model),
             )
             try:
-                while batch := cursor.fetchmany(1024):
+                while True:
+                    deadline = _CHANNEL_DEADLINE.get()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise ChannelPartial(ranked_hits())
+                    batch = cursor.fetchmany(1024)
+                    if not batch:
+                        break
                     rows = []
                     for row in batch:
                         chunk_id = int(row["id"])
@@ -1333,11 +1358,16 @@ def vector_query(conn: sqlite3.Connection, query: str, top_k: int) -> list[dict[
                                 heapq.heapreplace(best, item)
             finally:
                 cursor.close()
-        return add_zone_metadata(conn, [
-            row_to_hit(row, score, source="vector")
-            for score, _order, row in sorted(best, key=lambda item: item[:2], reverse=True)
-        ])
+        return add_zone_metadata(conn, ranked_hits())
+    except ChannelPartial:
+        raise
     except Exception as exc:
+        if (isinstance(exc, sqlite3.OperationalError)
+                and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+                and _CHANNEL_DEADLINE.get() is not None):
+            # Already-scored rows passed the full live/F4 chain. Scope/enrichment
+            # still runs in the caller; never begin more SQL after interruption.
+            raise ChannelPartial(ranked_hits()) from exc
         log_event({"kind": "vector_query_error", "error": str(exc)})
         return []
 

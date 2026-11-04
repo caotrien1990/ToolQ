@@ -163,11 +163,14 @@ def run_channel_bounded(conn: Any, leftover: float, stage_key: str, fn, *args, e
 
     worker = threading.Thread(target=_watchdog, name=f"hyb-{stage_key}", daemon=True)
     worker.start()
-    from clm_lib.retrieval_deadline import _CHANNEL_DEADLINE, _WORKER_DEADLINE
+    from clm_lib.retrieval_deadline import ChannelPartial, _CHANNEL_DEADLINE, _WORKER_DEADLINE
     limits = [time.monotonic() + leftover, _CHANNEL_DEADLINE.get(), _WORKER_DEADLINE]
     deadline_token = _CHANNEL_DEADLINE.set(min(value for value in limits if value is not None))
     try:
         value = fn(*args)
+    except ChannelPartial as exc:
+        value = exc.value
+        timed_out.set()
     except Exception:
         if not timed_out.is_set():
             raise
@@ -512,8 +515,13 @@ def _hybrid_retrieve(
     def _run_channel_bounded(stage_key: str, fn, *args):
         from clm_lib.retrieval_deadline import checkpoint
         leftover = _retrieval_left()
-        # Retain the measured lexical cap, inside the shared retrieval slice.
+        # The small hash corpus must not consume the entire shared slice on
+        # slow I/O. Keep independent semantic work and all rerank reserves.
         quota = min(4.0, leftover * 0.4) if stage_key.endswith(".fts") else leftover
+        if stage_key.endswith(".hash_vector"):
+            # Never manufacture a sub-admission quota when the shared slice
+            # can still afford the channel's 150ms minimum.
+            quota = min(leftover, 4.0, max(0.15, leftover * 0.4))
         events = trace.setdefault("deadline_events", [])
         checkpoint(stage_key, trace)
         event_start = len(events)

@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "model": "toolq-v15",
+  "files": {
+    "rl_common": {
+      "path": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/DATA/.MODELS/hf-hub/models--convaiinnovations--laya/snapshots/1c5edc17a7acd8701df6fc341c0d179f1c62c982/rl_common.py",
+      "sha256": "8d83611d480c971d640a7b7d3aa2f2219c5e8455e9cc2329fd073681bd8be23e"
+    },
+    "agent_config": {
+      "path": "laya/heads/toolq_v9/rl_agent_config.json",
+      "sha256": "ee7a28eeb4b150e816caadc1e3941e4270cbdfbd3ea54755ca3d429bd783eb39"
+    },
+    "encoder_config": {
+      "path": "laya/heads/toolq_v9/encoder/config.json",
+      "sha256": "adee8aaa2ca241072fe97b26d2de1bea3f11e8b4a0875dbdbd9933b3a5938f8c"
+    },
+    "tokenizer": {
+      "path": "laya/heads/toolq_v9/tokenizer/tokenizer.json",
+      "sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f"
+    },
+    "tokenizer_config": {
+      "path": "laya/heads/toolq_v9/tokenizer/tokenizer_config.json",
+      "sha256": "babcecba0d1f4fbdc4ed104d1b2e7cc4c429d114fc2998086224a8b98ec40ce9"
+    },
+    "checkpoint": {
+      "path": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/49. CUA/laya_toolq_v15_ckpt/model.safetensors",
+      "sha256": "9ecd6fbe1652d781da7c019322e29ff6f3b1808307257f98e7ca308d1e0f17b2"
+    },
+    "judge_brief": {
+      "path": "D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/41. CLAUDELTNAI/LAYA_V15_INGEST_20261102/ARTIFACTS/judge_brief_v14.md",
+      "sha256": "18ac47bf2a6284329fcfdb712e7216d863c6ff3830dafd4dfb54daf681ef7885"
+    }
+  },
+  "section_a_sha256": "56dcc06dbfb6c4a0b9c6935b548dd66a9f6a6f61a780aec69d3590e65c914980",
+  "modal_ins": "Đánh giá xem nội dung này có đáng lưu không.",
+  "max_len": 1024,
+  "head_max_len": 256,
+  "pad_id": 0,
+  "max_tokens": 8192,
+  "max_seqs": 64,
+  "activation": "offline-verification-only",
+  "class_labels": [
+    "SAVE",
+    "DECLINE"
+  ]
+}

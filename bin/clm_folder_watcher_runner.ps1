@@ -7,6 +7,11 @@ $MemHome = if ($env:CLAUDE_MEM_HOME) { $env:CLAUDE_MEM_HOME } else { Split-Path 
 $DB = Join-Path $MemHome "librarian.db"
 $LOG = "$BIN\\clm_folder_watcher.log"
 
+# Scheduled policy is explicit; operator-provided values remain authoritative.
+if ([string]::IsNullOrWhiteSpace($env:CLM_WATCHER_RUN_MAX_SEC)) { $env:CLM_WATCHER_RUN_MAX_SEC = "540" }
+if ([string]::IsNullOrWhiteSpace($env:CLM_WATCHER_YIELD_MAX_SEC)) { $env:CLM_WATCHER_YIELD_MAX_SEC = "1800" }
+if ([string]::IsNullOrWhiteSpace($env:CLM_INPUT_CONTRACT)) { $env:CLM_INPUT_CONTRACT = "0" }
+
 # Fix-H 2026-08-20: GHI LOG KHONG DUOC PHEP GIET WATCHER.
 # Su co that: tu 09:38 den 11:30 (2 tieng, 11 lan schedule) watcher KHONG chay lan
 # nao. Log chi co '[09:38:02] folder_watcher start' roi im. Nguyen nhan: mot tien
@@ -41,10 +46,29 @@ Write-Log "[$ts] folder_watcher start"
 # Watcher chay trong try RIENG: loi ghi log o tren khong con lan xuong day nua.
 $code = 0
 try {
-    $output = & $PY "$BIN\\clm_folder_watcher.py" --db "$DB" 2>&1
-    $code = $LASTEXITCODE
+    # PowerShell 5.1 wraps native stderr in ErrorRecord. Collect it without
+    # terminating the pipeline, then classify it AFTER observing the child exit.
+    $savedPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = & $PY "$BIN\\clm_folder_watcher.py" --db "$DB" 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedPreference
+    }
     Write-Log ($output | Out-String)
-    Write-Log "[$ts] folder_watcher done OK"
+    $stderrRecords = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+    if ($code -ne 0) {
+        Write-Log "[$ts] folder_watcher ERROR: child exit=$code stderr_records=$($stderrRecords.Count)"
+    } elseif ($stderrRecords.Count -gt 0) {
+        throw "unexpected stderr: $($stderrRecords.Count) record(s); child exit=0"
+    } elseif (($output | Out-String) -match '"(yielded|skipped_overlap)"\s*:\s*true') {
+        Write-Log "[$ts] folder_watcher DEFERRED (see structured reason above)"
+    } elseif (($output | Out-String) -match '"(inventory_complete|processing_complete)"\s*:\s*false') {
+        Write-Log "[$ts] folder_watcher PARTIAL (see inventory/processing details)"
+    } else {
+        Write-Log "[$ts] folder_watcher done OK"
+    }
 } catch {
     $code = 1
     Write-Log "[$ts] folder_watcher ERROR: $_"

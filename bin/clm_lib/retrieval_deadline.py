@@ -24,6 +24,13 @@ _CHECKPOINT = None
 _CHANNEL_DEADLINE: ContextVar[float | None] = ContextVar("retrieval_channel_deadline", default=None)
 
 
+class ChannelPartial(Exception):
+    """A channel exhausted its allowance after producing verified candidates."""
+    def __init__(self, value):
+        super().__init__("channel deadline reached with partial evidence")
+        self.value = value
+
+
 DEFAULT_QUERY_BUDGET_SECONDS = 40.0
 
 

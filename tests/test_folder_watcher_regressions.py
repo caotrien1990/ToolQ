@@ -392,7 +392,10 @@ def test_mid_replacement_failure_keeps_old_rows_and_rolls_back_outer_transaction
     result = watch(watcher, conn, db_path, root)
     monkeypatch.setattr(watcher, "soft_delete_subtree", original_retire)
 
-    assert result["errors"] == ["injected replacement failure"]
+    # File-local rollback preserves old rows and now identifies the failed source.
+    assert len(result["errors"]) == 1
+    assert result["errors"][0].endswith("RuntimeError: injected replacement failure")
+    assert result["file_errors"] == 1
     assert [(row["id"], row["user_prompt"]) for row in live_rows(conn, path)] == before
     assert conn.execute(
         "SELECT COUNT(*) FROM raw_turns WHERE source_path=? AND deleted_at IS NOT NULL",
