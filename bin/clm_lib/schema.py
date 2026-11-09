@@ -11,13 +11,17 @@ from typing import Iterable
 # o tang dong + partial unique index tren dong live. Xem
 # migrate_commit_tree_schema() o cuoi file: buoc di tru chay tu ensure_schema,
 # version-gated theo hinh bang zone_index hien tai va idempotent.
+# Commit-tree Pha 1 goi 2 (2026-11-09): bump 2026110901 -> 2026110902 - them
+# bang ingest_root_stop (co dung-theo-root cho cua so promote Q8). Xem
+# migrate_root_stop_schema(): CREATE TABLE IF NOT EXISTS idempotent, chay
+# tu ensure_schema ngay sau migrate_commit_tree_schema.
 # Fix-AAK 2026-08-23: bump tu 2026081102 -> them bang source_signature.
 # BAT BUOC phai bump: clm_librarian_api._ensure_review_table() return SOM (khong
 # chay ensure_schema) khi max(version) FROM schema_versions >= SCHEMA_VERSION,
 # nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
 # ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
 # mot nua he thong.
-SCHEMA_VERSION = 2026110901
+SCHEMA_VERSION = 2026110902
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -175,6 +179,7 @@ COMMIT_TREE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS ingest_pins(root TEXT NOT NULL, pin_commit TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'shadow', created_at TEXT NOT NULL, zone TEXT, proposed_by TEXT, approved_by TEXT, pinned_at TEXT, approved_at TEXT, promoted_at TEXT, prev_hash TEXT, PRIMARY KEY(root, pin_commit), CHECK(state IN ('active', 'shadow', 'retired')));
 CREATE TABLE IF NOT EXISTS ingest_pin_batches(batch_id TEXT PRIMARY KEY, root TEXT NOT NULL, pin_commit TEXT, kind TEXT NOT NULL, created_at TEXT NOT NULL, parent_batch_id TEXT, note TEXT, started_at TEXT, ended_at TEXT, row_count INTEGER, raw_id_lo INTEGER, raw_id_hi INTEGER, shadow_raw_id_lo INTEGER, shadow_raw_id_hi INTEGER, attached_count INTEGER, converted_count INTEGER, retired_count INTEGER, adopted_count INTEGER, quarantine_cleared_count INTEGER, phase TEXT, discharged_at TEXT, CHECK(kind IN ('shadow', 'promote', 'rollback', 'retire')));
 CREATE TABLE IF NOT EXISTS ingest_pin_exclusions(root TEXT NOT NULL, pin_commit TEXT NOT NULL, path_prefix TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, reason TEXT, approved_by TEXT, PRIMARY KEY(root, pin_commit, path_prefix), CHECK(kind IN ('self-gen', 'staging-artifact', 'runtime-output', 'generated-log', 'other-approved')));
+CREATE TABLE IF NOT EXISTS ingest_root_stop(root_path TEXT PRIMARY KEY, stopped INTEGER, reason TEXT, updated_at TEXT);
 """
 
 # Commit-tree Pha 1 (2026-11-09): zone_index rebuild sang khoa thay the.
@@ -327,6 +332,25 @@ def migrate_commit_tree_schema(conn: sqlite3.Connection) -> dict[str, object]:
     return stats
 
 
+ROOT_STOP_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS ingest_root_stop(root_path TEXT PRIMARY KEY, stopped INTEGER, reason TEXT, updated_at TEXT);
+"""
+
+
+def migrate_root_stop_schema(conn: sqlite3.Connection) -> dict[str, object]:
+    """Commit-tree Pha 1 goi 2 (2026-11-09): bang co dung-theo-root.
+
+    Dung DUNG mau di tru idempotent cua migrate_commit_tree_schema:
+    CREATE TABLE IF NOT EXISTS thuan tuy, chay lai bao nhieu lan cung
+    la no-op va khong cham du lieu da co. Bang phuc vu cua so promote
+    Q8 (TRACE-T2 buoc (7)-(8)): watcher bo qua toan bo vong quet cua
+    root dang stopped. Xem clm_lib/commit_tree.is_root_stopped /
+    set_root_stop.
+    """
+    conn.executescript(ROOT_STOP_TABLE_SQL)
+    return {"root_stop_table": True}
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(TABLE_SQL)
@@ -340,6 +364,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     # cac cot moi cua zone_index (batch_id, deleted_at) va cac bang
     # ingest_pin*; tren DB cu, zone_index van o hinh cu cho toi buoc nay.
     migrate_commit_tree_schema(conn)
+    migrate_root_stop_schema(conn)
     conn.executescript(INDEX_SQL)
     from clm_lib.semantic_epoch import ensure_epoch
     ensure_epoch(conn)
