@@ -1,6 +1,8 @@
 """WHY: invalid wake signals and busy embeddings cannot stall an otherwise usable lane."""
 import ast
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -160,13 +162,20 @@ def test_qnight_live_hung_reclaim_matches_pass_deadline_and_owner(monkeypatch, t
 
 def test_runner_lock_uses_same_bound_as_resident(monkeypatch, tmp_path):
     from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC
+    monkeypatch.setenv("QNIGHT_PASS_ID", "round10-a5-test-run")
     tree = ast.parse((ROOT / "qsleep/bin/clm_qnight_runner.py").read_text(encoding="utf-8-sig"))
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
     end = next(i for i, n in enumerate(fn.body) if isinstance(n, ast.Assign)
                and any(isinstance(t, ast.Name) and t.id == "ap" for t in n.targets))
     fn.body = fn.body[:end]
     calls = []
+    # main() prologue (runner) resolves these globals from the exec namespace:
+    # os (Frame env + QNIGHT_PASS_ID lookup) and time (Frame clocks).
+    # Third prologue name: new_run_id (runner:2615, from state_io) -- bypassed
+    # via the QNIGHT_PASS_ID env set above, because state_io lives in qsleep/
+    # and is not importable from this test context (plan fallback route).
     ns = {"HOME": tmp_path, "json": json, "_emit_result": lambda *a, **k: None,
+          "os": os, "time": time,
           "acquire_singleton_lock": lambda *a, **k: calls.append(k)}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "<main>", "exec"), ns)
     assert ns["main"]() == 3
