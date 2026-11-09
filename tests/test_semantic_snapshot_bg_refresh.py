@@ -1426,3 +1426,1013 @@ def test_f1_arm_event_payload_carries_source_and_effective_params(
     assert payload2["budget_u_per_hour"] == 3
     assert payload2["load_sec"] == 66.0
     assert payload2["enabled"] is True
+
+# =====================================================================
+# Sprint 3 — Health + monitor (RC-4): D9 health surface + D11 table.
+# T6 (health part only — the flag/latch *behaviour* of T6 was Sprint 2),
+# T8, T9, T10, T12, T14. The D11 decision table is encoded below as
+# data (_D11_ROWS + _D11_CASES) and applied to built payloads — the
+# monitor prompt (MONITOR_PROMPT_D11.md) is the operational copy of
+# the same table. All time movement goes through the FakeClock seam
+# (R10); no real sleeps.
+# =====================================================================
+from clm_lib import interactive_hold, routes_write
+
+_D9_BG_KEYS = {
+    "enabled", "armed", "alive", "last_tick_age_s", "state",
+    "state_since_s", "disabled_reason", "latched", "latched_source",
+    "latch_error", "latch_raw", "latch_transitions_last_hour",
+    "not_current_for_s", "last_attempt_age_s",
+    "consecutive_revision_aborts", "attempts_last_hour_p",
+    "attempts_last_hour_u", "recovery_probe_available",
+    "next_budget_release_s", "ledger_persistence",
+    "ledger_last_drop_reason", "unconfirmed_publishes_last_hour",
+    "probe_errors", "last_probe_age_s", "probe_blind_for_s",
+    "contract_check", "contract_check_age_s", "waiting_contract_via",
+    "contract_wait_for_s", "paused_observed", "config",
+}
+_D9_CONFIG_KEYS = {
+    "tick_s", "quiet_s", "max_wait_s", "budget_p_per_hour",
+    "budget_u_per_hour", "load_sec", "latch_path",
+}
+_D9_STATES = {
+    "unarmed", "disabled", "latched", "idle_current", "waiting_quiet",
+    "building", "retry_wait", "quiet_churn", "capped",
+    "waiting_contract", "probe_blind", "stopped",
+}
+# D11 row 0 closed catalog at the semantic_snapshot level (the monitor
+# reads last_semantic_error from the capability payload; readiness()
+# carries the same value under "last_error" — the payload builder
+# below exposes it under the D11 name as well).
+_D11_SEM_KEYS = {
+    "status", "current", "failures", "contract_present",
+    "last_semantic_error", "db_revision", "ready_revision",
+    "build_attempts", "loads",
+}
+
+
+class _AllocM(_Alloc):
+    """Ready allocation with the model attribute readiness() reads."""
+
+    def __init__(self, token, model="m"):
+        super().__init__(token)
+        self.model = model
+
+
+def _wire_ready(manager, token, model="m"):
+    manager.ready = _AllocM(token, model)
+
+
+def _readiness(manager, monkeypatch, token):
+    monkeypatch.setattr(ss, "read_token", lambda conn: token)
+    return manager.readiness(None, "m")
+
+
+def _health_payload(manager, monkeypatch, token):
+    """Monitor-facing payload: the readiness dict as semantic_snapshot,
+    with last_semantic_error exposed under its D11 catalog name."""
+    state = _readiness(manager, monkeypatch, token)
+    sem = dict(state)
+    sem["last_semantic_error"] = sem["last_error"]
+    return {"semantic_snapshot": sem, "retrieval": {"samples": 0}}
+
+
+# ------------------------------------------------------- D11 harness
+def _gt(value, threshold):
+    return value is not None and value > threshold
+
+
+def _ge(value, threshold):
+    return value is not None and value >= threshold
+
+
+def _d11_row0(payload, obs):
+    sem = payload.get("semantic_snapshot")
+    if not isinstance(sem, dict):
+        return "BAO"
+    if sem.get("status") == "disabled":
+        return None  # row 1 owns the globally-disabled payload
+    bg = sem.get("bg_refresh")
+    if not isinstance(bg, dict):
+        return "BAO"
+    if any(key not in bg for key in _D9_BG_KEYS):
+        return "BAO"
+    config = bg.get("config")
+    if not isinstance(config, dict):
+        return "BAO"
+    if any(key not in config for key in _D9_CONFIG_KEYS):
+        return "BAO"
+    if any(key not in sem for key in _D11_SEM_KEYS):
+        return "BAO"
+    return None
+
+
+def _d11_row1(payload, obs):
+    sem = payload["semantic_snapshot"]
+    return "SILENT" if sem.get("status") == "disabled" else None
+
+
+def _d11_row2(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    return "BAO" if bg.get("disabled_reason") == "path_unresolved" else None
+
+
+def _d11_row3(payload, obs):
+    sem = payload["semantic_snapshot"]
+    return "SILENT" if sem.get("current") is True else None
+
+
+def _d11_row4(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    return None if bg.get("state") in _D9_STATES else "BAO"
+
+
+def _d11_row5(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    if bg.get("state") != "unarmed":
+        return None
+    if (bg.get("armed") is False
+            and int(obs.get("samples_ticks", 0)) >= 2
+            and float(obs.get("samples_span_s", 0.0)) >= 300.0):
+        return "BAO"  # arm roi: queries seen across >=2 monitor ticks
+    return "SILENT"
+
+
+def _d11_row6(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    return "BAO" if bg.get("state") == "stopped" else None
+
+
+def _d11_row7(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    tick_s = float(bg["config"]["tick_s"])
+    return "BAO" if _gt(bg.get("last_tick_age_s"), 8.0 * tick_s) else None
+
+
+def _d11_row8(payload, obs):
+    sem = payload["semantic_snapshot"]
+    if sem.get("status") not in ("checking", "loading"):
+        return None
+    load_sec = float(sem["bg_refresh"]["config"]["load_sec"])
+    duration = obs.get("building_duration_s")
+    return "BAO" if _gt(duration, load_sec + 120.0) else None
+
+
+def _d11_row9(payload, obs):
+    sem = payload["semantic_snapshot"]
+    return "BAO" if int(sem.get("failures") or 0) >= 3 else None
+
+
+def _d11_row10(payload, obs):
+    sem = payload["semantic_snapshot"]
+    bg = sem["bg_refresh"]
+    if bg.get("ledger_persistence") != "persisted" \
+            and sem.get("current") is False:
+        return "BAO"
+    return None
+
+
+def _d11_row11(payload, obs):
+    sem = payload["semantic_snapshot"]
+    bg = sem["bg_refresh"]
+    if sem.get("contract_present") is True:
+        return None  # fresh field wins: the loop exits next tick (F2-06)
+    wait = bg.get("contract_wait_for_s")
+    if wait is None:
+        return None
+    if bg.get("waiting_contract_via") == "probe_discriminator" \
+            and wait >= 300.0:
+        return "BAO"
+    return "BAO" if wait > 1800.0 else None
+
+
+def _d11_row12(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    if _ge(bg.get("probe_blind_for_s"), 300.0) \
+            and bg.get("contract_check") != "absent":
+        return "BAO"
+    return None
+
+
+def _d11_row13(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    if bg.get("state") == "disabled" or bg.get("latched") is True:
+        duration = float(obs.get("park_duration_s", 0.0))
+        return "BAO" if duration > 1800.0 else "SILENT"
+    return None
+
+
+def _d11_row14(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    return "BAO" if _gt(bg.get("not_current_for_s"), 1800.0) else None
+
+
+def _d11_row15(payload, obs):
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    if not _gt(bg.get("not_current_for_s"), 900.0):
+        return None
+    if bg.get("state") not in ("waiting_quiet", "retry_wait"):
+        return None
+    tick_s = float(bg["config"]["tick_s"])
+    age = bg.get("last_attempt_age_s")
+    return "BAO" if age is None or age > 300.0 + 4.0 * tick_s else None
+
+
+def _d11_row16(payload, obs):
+    return "SILENT"
+
+
+# The table itself, as data: rows apply in order; the first row whose
+# check returns a verdict owns the conclusion (a vetoed/excluded row
+# falls through to the rows below — G3-06).
+_D11_ROWS = [
+    (0, _d11_row0), (1, _d11_row1), (2, _d11_row2), (3, _d11_row3),
+    (4, _d11_row4), (5, _d11_row5), (6, _d11_row6), (7, _d11_row7),
+    (8, _d11_row8), (9, _d11_row9), (10, _d11_row10), (11, _d11_row11),
+    (12, _d11_row12), (13, _d11_row13), (14, _d11_row14),
+    (15, _d11_row15), (16, _d11_row16),
+]
+
+
+def _d11(payload, obs=None):
+    obs = obs or {}
+    for row_no, check in _D11_ROWS:
+        verdict = check(payload, obs)
+        if verdict is not None:
+            return row_no, verdict
+    return 16, "SILENT"  # unreachable: row 16 always concludes
+
+
+def _mk_payload():
+    """A complete, benign, not-current monitor payload (row 16)."""
+    return {
+        "semantic_snapshot": {
+            "status": "ready", "current": False, "failures": 0,
+            "contract_present": True,
+            "last_semantic_error": "snapshot_stale",
+            "last_error": "snapshot_stale",
+            "db_revision": 9, "ready_revision": 7,
+            "build_attempts": 3, "loads": 2,
+            "revision_aborts": 0, "retry_after_s": 0.0, "rows": 10,
+            "last_build": {},
+            "bg_refresh": {
+                "enabled": True, "armed": True, "alive": True,
+                "last_tick_age_s": 5.0, "state": "waiting_quiet",
+                "state_since_s": 30.0, "disabled_reason": "none",
+                "latched": False, "latched_source": "none",
+                "latch_error": None, "latch_raw": "absent",
+                "latch_transitions_last_hour": 0,
+                "not_current_for_s": 100.0, "last_attempt_age_s": 40.0,
+                "consecutive_revision_aborts": 0,
+                "attempts_last_hour_p": 1, "attempts_last_hour_u": 0,
+                "recovery_probe_available": True,
+                "next_budget_release_s": None,
+                "ledger_persistence": "persisted",
+                "ledger_last_drop_reason": "none",
+                "unconfirmed_publishes_last_hour": 0,
+                "probe_errors": 0, "last_probe_age_s": 5.0,
+                "probe_blind_for_s": None, "contract_check": "not_run",
+                "contract_check_age_s": None,
+                "waiting_contract_via": "none",
+                "contract_wait_for_s": None, "paused_observed": False,
+                "config": {
+                    "tick_s": 15.0, "quiet_s": 120.0,
+                    "max_wait_s": 900.0, "budget_p_per_hour": 12,
+                    "budget_u_per_hour": 3, "load_sec": 600.0,
+                    "latch_path": "C:\\ledger\\sem_snapshot_bg_disabled.json",
+                },
+            },
+        },
+        "retrieval": {"samples": 0},
+    }
+
+
+def _bg_of(payload):
+    return payload["semantic_snapshot"]["bg_refresh"]
+
+
+# ------------------------------------------------------------ T6 (health)
+def test_t6h_unarmed_block_complete_with_d9_nulls(monkeypatch):
+    for var in ("CLM_SEM_SNAPSHOT_BG_TICK_SEC",
+                "CLM_SEM_SNAPSHOT_BG_QUIET_SEC",
+                "CLM_SEM_SNAPSHOT_BG_MAX_WAIT_SEC",
+                "CLM_SEM_SNAPSHOT_LOAD_SEC",
+                "CLM_SEM_SNAPSHOT_BG_REFRESH_ENABLED"):
+        monkeypatch.delenv(var, raising=False)
+    manager = ss.SnapshotManager()
+    _wire_ready(manager, ("path", 1, 2, 3, 4, "ident", 5))
+    manager.build_attempts = 4
+    manager.loads = 2
+    state = _readiness(manager, monkeypatch,
+                       ("path", 1, 2, 3, 4, "ident", 7))
+    # semantic_snapshot level (D9, outside the block)
+    assert state["build_attempts"] == 4
+    assert state["loads"] == 2
+    assert state["db_revision"] == 7       # token[-1] of the DB token
+    assert state["ready_revision"] == 5    # token[-1] of the ready token
+    assert state["current"] is False
+    assert state["contract_present"] is True
+    bg = state["bg_refresh"]
+    assert set(bg) == _D9_BG_KEYS          # closed key set, nothing extra
+    assert set(bg["config"]) == _D9_CONFIG_KEYS
+    assert bg["enabled"] is True
+    assert bg["armed"] is False
+    assert bg["alive"] is False
+    assert bg["last_tick_age_s"] is None   # null, not absent (D9)
+    assert bg["state"] == "unarmed"
+    assert bg["state"] in _D9_STATES
+    assert bg["state_since_s"] is None
+    assert bg["disabled_reason"] == "none"
+    assert bg["latched"] is False
+    assert bg["latched_source"] == "none"
+    assert bg["latch_error"] is None
+    assert bg["latch_raw"] == "absent"
+    assert bg["latch_transitions_last_hour"] == 0
+    assert bg["not_current_for_s"] is None
+    assert bg["last_attempt_age_s"] is None
+    assert bg["consecutive_revision_aborts"] == 0
+    assert bg["attempts_last_hour_p"] == 0
+    assert bg["attempts_last_hour_u"] == 0
+    assert bg["recovery_probe_available"] is True
+    assert bg["next_budget_release_s"] is None
+    assert bg["ledger_persistence"] == "persisted"
+    assert bg["ledger_last_drop_reason"] == "none"
+    assert bg["unconfirmed_publishes_last_hour"] == 0
+    assert bg["probe_errors"] == 0
+    assert bg["last_probe_age_s"] is None
+    assert bg["probe_blind_for_s"] is None
+    assert bg["contract_check"] == "not_run"
+    assert bg["contract_check_age_s"] is None
+    assert bg["waiting_contract_via"] == "none"
+    assert bg["contract_wait_for_s"] is None
+    assert bg["paused_observed"] is False
+    assert bg["config"]["tick_s"] == 15.0
+    assert bg["config"]["quiet_s"] == 120.0
+    assert bg["config"]["max_wait_s"] == 900.0
+    assert bg["config"]["budget_p_per_hour"] == 12
+    assert bg["config"]["budget_u_per_hour"] == 3
+    assert bg["config"]["load_sec"] == 600.0
+    assert bg["config"]["latch_path"] is None
+    # the unarmed payload passes the D11 closed catalog (row 0) and is
+    # SILENT at row 5 while the monitor has seen no queries
+    payload = _health_payload(manager, monkeypatch,
+                              ("path", 1, 2, 3, 4, "ident", 7))
+    assert _d11(payload) == (5, "SILENT")
+
+
+def test_t6h_revision_fields_follow_token_presence(monkeypatch):
+    manager = ss.SnapshotManager()
+    _wire_ready(manager, ("db", 5))
+    state = _readiness(manager, monkeypatch, None)
+    assert state["contract_present"] is False
+    assert state["db_revision"] is None    # no token -> null, key present
+    assert state["ready_revision"] == 5
+    assert state["current"] is False
+    manager.ready = None
+    state = _readiness(manager, monkeypatch, ("db", 9))
+    assert state["db_revision"] == 9
+    assert state["ready_revision"] is None
+    assert state["rows"] is None
+
+
+def test_t6h_armed_block_matches_loop_state_snapshot(
+        tmp_path, clock, monkeypatch):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env)
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    state = _readiness(manager, monkeypatch, env.token)
+    bg = state["bg_refresh"]
+    assert bg == loop.state_snapshot()
+    assert set(bg) == _D9_BG_KEYS
+    assert bg["armed"] is True
+    assert bg["state"] == "idle_current"
+    assert bg["config"]["latch_path"] == str(loop.latch_path)
+    assert state["current"] is True
+    assert state["db_revision"] == 1
+    assert state["ready_revision"] == 1
+    _step(loop, clock)
+    bg = _readiness(manager, monkeypatch, env.token)["bg_refresh"]
+    assert bg["alive"] is True
+    assert bg["last_tick_age_s"] == 0.0
+    clock.advance(3.0 * loop.tick_s)       # alive boundary: <= 3 x tick_s
+    bg = _readiness(manager, monkeypatch, env.token)["bg_refresh"]
+    assert bg["alive"] is True
+    clock.advance(0.5)
+    bg = _readiness(manager, monkeypatch, env.token)["bg_refresh"]
+    assert bg["alive"] is False
+    assert bg["last_tick_age_s"] > 3.0 * loop.tick_s
+
+
+def test_t6h_latched_disabled_and_unresolved_surface_in_health(
+        tmp_path, clock, monkeypatch):
+    # latched: the block carries state + the dedicated latch fields
+    env = _Env()
+    loop, manager = _make_loop(tmp_path / "latched", clock, env)
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    _latch_path(loop).write_text("{}", encoding="utf-8")
+    _step(loop, clock)
+    bg = _readiness(manager, monkeypatch, env.token)["bg_refresh"]
+    assert bg["state"] == "latched"
+    assert bg["latched"] is True
+    assert bg["latched_source"] == "file"
+    assert bg["latch_raw"] == "file"
+    assert bg["enabled"] is True
+    # bg flag: state disabled with its reason, enabled False
+    env2 = _Env()
+    loop2, manager2 = _make_loop(tmp_path / "flagged", clock, env2)
+    _wire_ready(manager2, env2.token)
+    manager2.bg_loop = loop2
+    monkeypatch.setenv("CLM_SEM_SNAPSHOT_BG_REFRESH_ENABLED", "0")
+    _step(loop2, clock)
+    bg2 = _readiness(manager2, monkeypatch, env2.token)["bg_refresh"]
+    assert bg2["state"] == "disabled"
+    assert bg2["disabled_reason"] == "bg_flag"
+    assert bg2["enabled"] is False
+    monkeypatch.delenv("CLM_SEM_SNAPSHOT_BG_REFRESH_ENABLED")
+    # path unresolved: D11 row 2 fires even on a current snapshot
+    monkeypatch.delenv("CLAUDE_MEM_HOME", raising=False)
+    monkeypatch.setattr(ss, "_resolve_ledger_dir",
+                        lambda: (None, "unresolved"))
+    manager3 = ss.SnapshotManager()
+    _wire_ready(manager3, ("db", 1))
+    loop3 = ss.BgRefreshLoop(manager3, clock=clock, db_path="fake.db",
+                             model="m", pid=4242,
+                             probe=lambda: ("db", 1),
+                             gate_active=lambda: False,
+                             contract_check=lambda: True)
+    loop3.arm(start_thread=False)
+    manager3.bg_loop = loop3
+    payload = _health_payload(manager3, monkeypatch, ("db", 1))
+    bg3 = payload["semantic_snapshot"]["bg_refresh"]
+    assert bg3["state"] == "disabled"
+    assert bg3["disabled_reason"] == "path_unresolved"
+    assert payload["semantic_snapshot"]["current"] is True
+    assert _d11(payload) == (2, "BAO")     # row 2 sits above row 3
+
+
+def test_t6h_readiness_is_a_pure_read(tmp_path, clock, monkeypatch):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env)
+    loop._spawn_build = _stub(loop, env, manager, "publish")
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    env.token = ("db", 2)
+    _step_until(loop, clock, lambda: len(env.spawns) == 1, 10)
+    _steps(loop, clock, 2)
+    ledger = Path(tmp_path) / "ledger"
+    files_before = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in ledger.iterdir() if p.is_file()}
+    counters_before = (manager.build_attempts, manager.loads,
+                       manager.failures, manager.revision_aborts)
+    thread_before = manager.thread
+    first = _readiness(manager, monkeypatch, env.token)
+    second = _readiness(manager, monkeypatch, env.token)
+    third = _readiness(manager, monkeypatch, env.token)
+    assert first == second == third        # frozen clock: identical reads
+    assert first["bg_refresh"]["state"] == "idle_current"
+    assert (manager.build_attempts, manager.loads, manager.failures,
+            manager.revision_aborts) == counters_before
+    assert manager.thread is thread_before  # no build spawned by reading
+    assert len(env.spawns) == 1
+    files_after = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in ledger.iterdir() if p.is_file()}
+    assert files_after == files_before     # no segment written or removed
+
+
+# ------------------------------------------------------------ T8
+def test_t8_loop_never_changes_manager_key_or_offers_another_key(
+        tmp_path, clock, monkeypatch):
+    env = _Env()
+    manager = ss.SnapshotManager()
+    desired = ("fake.db", "m")
+    manager.desired = desired
+    _wire_ready(manager, env.token)
+    loop = ss.BgRefreshLoop(
+        manager, clock=clock, ledger_dir=Path(tmp_path) / "ledger",
+        pid=4242, tick_s=5.0, quiet_s=20.0, max_wait_s=100.0,
+        load_sec=60.0, probe=lambda: None if env.blind else env.token,
+        gate_active=lambda: env.gate,
+        contract_check=lambda: env.contract_result)
+    (Path(tmp_path) / "ledger").mkdir(parents=True, exist_ok=True)
+    loop.arm(start_thread=False)
+    # the loop adopted the manager's own key at arm time (D2/D8)
+    assert loop.db_path == "fake.db"
+    assert loop.model == "m"
+    loop._spawn_build = _stub(loop, env, manager, "publish")
+    # churn + latch + blind phases: the key must never move
+    env.token = ("db", 2)
+    _steps(loop, clock, 6)
+    _latch_path(loop).write_text("{}", encoding="utf-8")
+    _steps(loop, clock, 3)
+    _latch_path(loop).unlink()
+    env.blind = True
+    _steps(loop, clock, 3)
+    env.blind = False
+    _steps(loop, clock, 3)
+    assert manager.desired is desired
+    assert loop.db_path == "fake.db"
+    assert loop.model == "m"
+    assert env.spawns  # the loop did build during the phases above
+    assert all(token[0] == "db" for token in env.spawns)
+    del loop._spawn_build  # part A stubbed the seam; restore the real one
+    # the real spawn seam offers exactly the manager's key, nothing else
+    calls = []
+    gate = threading.Event()
+    thread = threading.Thread(target=gate.wait)
+
+    class _FakeLease:
+        def close(self):
+            pass
+
+    def fake_offer(db_path, model):
+        calls.append((db_path, model))
+        manager.thread = thread
+        if not thread.is_alive():
+            thread.start()
+        return _FakeLease()
+
+    monkeypatch.setattr(manager, "offer", fake_offer)
+    manager.thread = None
+    try:
+        assert loop._spawn_build() is True
+    finally:
+        gate.set()
+        if thread.is_alive():
+            thread.join(timeout=5)
+        manager.thread = None
+    assert calls == [("fake.db", "m")]
+    assert manager.desired is desired
+
+
+# ------------------------------------------------------------ T9
+def test_t9_probe_blind_when_contract_present_and_d11_row12(
+        tmp_path, clock, monkeypatch):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env, max_wait=100000.0)
+    loop._spawn_build = _stub(loop, env, manager, "publish")
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    env.token = ("db", 2)
+    _step(loop, clock)                     # episode opens
+    _step(loop, clock)
+    assert loop.not_current_for_s == 5.0
+    env.blind = True                       # write lock held: probe -> None
+    env.contract_result = True             # discriminator: contract present
+    _step(loop, clock)
+    assert loop.contract_check == "present"
+    assert loop.state == "probe_blind"     # not waiting_contract (D3/T9)
+    frozen = loop.not_current_for_s
+    _steps(loop, clock, 3)
+    assert loop.not_current_for_s == frozen  # quiet does not accumulate
+    assert _step_until(
+        loop, clock,
+        lambda: (loop.state_snapshot()["probe_blind_for_s"] or 0) >= 300.0,
+        90)
+    snap = loop.state_snapshot()
+    assert snap["probe_blind_for_s"] >= 300.0
+    assert snap["probe_errors"] >= 1
+    assert snap["last_probe_age_s"] is not None
+    assert snap["contract_check"] == "present"
+    payload = _health_payload(manager, monkeypatch, ("db", 2))
+    assert _d11(payload) == (12, "BAO")    # blind >= 300s: row 12 (D11)
+    env.blind = False                      # lock released
+    ticks = 0
+    while len(env.spawns) < 1 and ticks < 5:
+        _step(loop, clock)
+        ticks += 1
+    assert len(env.spawns) == 1            # D4 gate, no 300s wait
+    _steps(loop, clock, 2)
+    assert loop.state == "idle_current"
+
+
+# ------------------------------------------------------------ T10
+def test_t10a_contract_absent_via_probe_discriminator(
+        tmp_path, clock, monkeypatch):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env, max_wait=100000.0)
+    loop._spawn_build = _stub(loop, env, manager, "publish")
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    _step(loop, clock)                     # one healthy tick
+    assert loop.state == "idle_current"
+    env.token = ("db", 2)
+    env.blind = True                       # contract gone: token unreadable
+    env.contract_result = False            # discriminator: absent
+    _step(loop, clock)
+    assert loop.contract_check == "absent"
+    assert loop.waiting_contract_via == "probe_discriminator"
+    assert env.spawns == []                # no build was needed (D8 path 2)
+    # D9 priority: probe_blind shadows waiting_contract on the state
+    # label; the contract episode is carried by the dedicated fields
+    assert loop.state == "probe_blind"
+    assert _step_until(
+        loop, clock,
+        lambda: (loop.state_snapshot()["contract_wait_for_s"] or 0) >= 300.0,
+        100)
+    payload = _health_payload(manager, monkeypatch, None)
+    assert payload["semantic_snapshot"]["contract_present"] is False
+    assert _d11(payload) == (11, "BAO")    # discriminator + >=300s: row 11
+    vetoed = _health_payload(manager, monkeypatch, ("db", 2))
+    assert vetoed["semantic_snapshot"]["contract_present"] is True
+    row, _verdict = _d11(vetoed)
+    assert row != 11                       # fresh field vetoes row 11
+    env.blind = False                      # contract returns
+    env.contract_result = True
+    _step(loop, clock)
+    snap = loop.state_snapshot()
+    assert snap["waiting_contract_via"] == "none"
+    assert snap["contract_wait_for_s"] is None
+    assert _step_until(loop, clock, lambda: len(env.spawns) == 1, 10)
+    _steps(loop, clock, 2)
+    assert loop.state == "idle_current"    # self-heals
+
+
+def test_t10b_contract_lost_at_build_verdict(
+        tmp_path, clock, monkeypatch):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env, max_wait=100000.0)
+    loop._spawn_build = _stub(loop, env, manager, "schema")
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    env.token = ("db", 2)
+    assert _step_until(loop, clock, lambda: len(env.spawns) == 1, 10)
+    # the build verdict is schema_unavailable; from here the contract
+    # is really gone, so the probe can no longer read a token either
+    env.blind = True
+    env.contract_result = False
+    _step(loop, clock)                     # verdict processed this tick
+    snap = loop.state_snapshot()
+    assert snap["waiting_contract_via"] == "build_verdict"  # D8 path 1
+    assert snap["contract_wait_for_s"] is not None
+    assert snap["contract_check"] == "absent"
+    first_wait = snap["contract_wait_for_s"]
+    payload = _health_payload(manager, monkeypatch, None)
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    assert bg["waiting_contract_via"] == "build_verdict"
+    _steps(loop, clock, 10)
+    snap = loop.state_snapshot()
+    assert snap["contract_wait_for_s"] > first_wait  # keeps counting (D8)
+    assert len(env.spawns) == 1            # 300s retry rhythm: no new build
+    env.blind = False                      # contract returns
+    env.contract_result = True
+    loop._spawn_build = _stub(loop, env, manager, "publish")
+    _step(loop, clock)
+    assert loop.state_snapshot()["waiting_contract_via"] == "none"
+    assert _step_until(loop, clock, lambda: len(env.spawns) == 2, 90)
+    _steps(loop, clock, 2)
+    assert loop.state == "idle_current"    # self-heals
+
+
+# ------------------------------------------------------------ T12
+def test_t12_latch_dir_matches_qnight_pause_dir(tmp_path, clock,
+                                                monkeypatch):
+    monkeypatch.setattr(routes_write, "HOME", str(tmp_path / "home"),
+                        raising=False)
+    pause_path = routes_write._qnight_pause_path()
+    resolved, source = ss._resolve_ledger_dir()
+    assert source == "routes_write_globals"
+    assert resolved == pause_path.parent
+    manager = ss.SnapshotManager()
+    _wire_ready(manager, ("db", 1))
+    loop = ss.BgRefreshLoop(manager, clock=clock, db_path="fake.db",
+                            model="m", pid=4242,
+                            probe=lambda: ("db", 1),
+                            contract_check=lambda: True)
+    # no gate_active injected: the gate is read through the real
+    # interactive_hold.active() (D12/D13)
+    assert loop._gate_active() == interactive_hold.active()
+    assert isinstance(loop._gate_active(), bool)
+    loop.arm(start_thread=False)
+    assert loop.ledger_dir == pause_path.parent
+    assert loop.latch_path is not None
+    assert loop.latch_path.parent == pause_path.parent
+    assert loop.latch_path.name == "sem_snapshot_bg_disabled.json"
+    manager.bg_loop = loop
+    bg = _readiness(manager, monkeypatch, ("db", 1))["bg_refresh"]
+    assert bg["config"]["latch_path"] == str(loop.latch_path)
+
+
+# ------------------------------------------------------------ T14
+def _d11_case(name, mut, obs, row, verdict):
+    return {"name": name, "mut": mut, "obs": obs, "row": row,
+            "verdict": verdict}
+
+
+def _set_bg(payload, **values):
+    _bg_of(payload).update(values)
+
+
+def _set_sem(payload, **values):
+    payload["semantic_snapshot"].update(values)
+
+
+def _drop_bg_key(payload, key):
+    del _bg_of(payload)[key]
+
+
+def _drop_config_key(payload, key):
+    del _bg_of(payload)["config"][key]
+
+
+def _drop_sem_key(payload, key):
+    del payload["semantic_snapshot"][key]
+
+
+def _drop_bg(payload):
+    del payload["semantic_snapshot"]["bg_refresh"]
+
+
+_D11_CASES = [
+    _d11_case("row0-no-semantic-snapshot",
+              lambda p: p.pop("semantic_snapshot"), {}, 0, "BAO"),
+    _d11_case("row0-bg-missing", _drop_bg, {}, 0, "BAO"),
+    _d11_case("row0-bg-key-missing",
+              lambda p: _drop_bg_key(p, "probe_errors"), {}, 0, "BAO"),
+    _d11_case("row0-config-key-missing",
+              lambda p: _drop_config_key(p, "latch_path"), {}, 0, "BAO"),
+    _d11_case("row0-sem-key-missing",
+              lambda p: _drop_sem_key(p, "db_revision"), {}, 0, "BAO"),
+    _d11_case("row0-bg-missing-but-disabled",
+              lambda p: (_drop_bg(p), _set_sem(p, status="disabled")),
+              {}, 1, "SILENT"),
+    _d11_case("row1-disabled", lambda p: _set_sem(p, status="disabled"),
+              {}, 1, "SILENT"),
+    _d11_case("row2-path-unresolved-beats-current",
+              lambda p: (_set_bg(p, disabled_reason="path_unresolved"),
+                         _set_sem(p, current=True)), {}, 2, "BAO"),
+    _d11_case("row3-current", lambda p: _set_sem(p, current=True),
+              {}, 3, "SILENT"),
+    _d11_case("row4-unknown-state", lambda p: _set_bg(p, state="bogus"),
+              {}, 4, "BAO"),
+    _d11_case("row5-unarmed-no-queries",
+              lambda p: _set_bg(p, state="unarmed", armed=False,
+                                last_tick_age_s=None),
+              {"samples_ticks": 0, "samples_span_s": 0.0}, 5, "SILENT"),
+    _d11_case("row5-unarmed-one-tick-of-queries",
+              lambda p: _set_bg(p, state="unarmed", armed=False,
+                                last_tick_age_s=None),
+              {"samples_ticks": 1, "samples_span_s": 400.0}, 5, "SILENT"),
+    _d11_case("row5-arm-dropped",
+              lambda p: _set_bg(p, state="unarmed", armed=False,
+                                last_tick_age_s=None),
+              {"samples_ticks": 2, "samples_span_s": 400.0}, 5, "BAO"),
+    _d11_case("row6-stopped", lambda p: _set_bg(p, state="stopped"),
+              {}, 6, "BAO"),
+    _d11_case("row7-loop-not-ticking",
+              lambda p: _set_bg(p, last_tick_age_s=121.0), {}, 7, "BAO"),
+    _d11_case("row7-boundary-is-not-dead",
+              lambda p: _set_bg(p, last_tick_age_s=120.0), {}, 16, "SILENT"),
+    _d11_case("row8-build-stuck",
+              lambda p: _set_sem(p, status="checking"),
+              {"building_duration_s": 721.0}, 8, "BAO"),
+    _d11_case("row8-build-within-deadline",
+              lambda p: _set_sem(p, status="loading"),
+              {"building_duration_s": 720.0}, 16, "SILENT"),
+    _d11_case("row9-circuit-open-beats-latch",
+              lambda p: (_set_sem(p, failures=3), _set_bg(p, latched=True)),
+              {"park_duration_s": 99999.0}, 9, "BAO"),
+    _d11_case("row10-ledger-not-persisted",
+              lambda p: _set_bg(p, ledger_persistence="reset_corrupt",
+                                ledger_last_drop_reason="corrupt"),
+              {}, 10, "BAO"),
+    _d11_case("row10-memory-only",
+              lambda p: _set_bg(p, ledger_persistence="memory_only"),
+              {}, 10, "BAO"),
+    _d11_case("row11-discriminator-300s",
+              lambda p: (_set_bg(p, waiting_contract_via="probe_discriminator",
+                                 contract_wait_for_s=300.0,
+                                 contract_check="absent"),
+                         _set_sem(p, contract_present=False)),
+              {}, 11, "BAO"),
+    _d11_case("row11-any-via-over-1800s",
+              lambda p: (_set_bg(p, waiting_contract_via="build_verdict",
+                                 contract_wait_for_s=1801.0),
+                         _set_sem(p, contract_present=False)),
+              {}, 11, "BAO"),
+    _d11_case("row11-build-verdict-300s-is-not-enough",
+              lambda p: (_set_bg(p, waiting_contract_via="build_verdict",
+                                 contract_wait_for_s=300.0),
+                         _set_sem(p, contract_present=False)),
+              {}, 16, "SILENT"),
+    _d11_case("row11-vetoed-by-fresh-contract-field",
+              lambda p: (_set_bg(p, waiting_contract_via="probe_discriminator",
+                                 contract_wait_for_s=400.0,
+                                 contract_check="absent"),
+                         _set_sem(p, contract_present=True)),
+              {}, 16, "SILENT"),
+    _d11_case("row12-probe-blind-300s",
+              lambda p: _set_bg(p, probe_blind_for_s=300.0,
+                                contract_check="present"),
+              {}, 12, "BAO"),
+    _d11_case("row12-absent-belongs-to-row11",
+              lambda p: (_set_bg(p, probe_blind_for_s=400.0,
+                                 contract_check="absent"),
+                         _set_sem(p, contract_present=False)),
+              {}, 16, "SILENT"),
+    _d11_case("row13-latched-too-long",
+              lambda p: _set_bg(p, latched=True),
+              {"park_duration_s": 1801.0}, 13, "BAO"),
+    _d11_case("row13-latched-within-plan",
+              lambda p: _set_bg(p, latched=True),
+              {"park_duration_s": 1800.0}, 13, "SILENT"),
+    _d11_case("row13-disabled-too-long",
+              lambda p: _set_bg(p, state="disabled",
+                                disabled_reason="bg_flag"),
+              {"park_duration_s": 1801.0}, 13, "BAO"),
+    _d11_case("row14-not-current-over-1800s",
+              lambda p: _set_bg(p, not_current_for_s=1801.0), {}, 14, "BAO"),
+    _d11_case("row15-no-recent-attempt-null-age",
+              lambda p: _set_bg(p, not_current_for_s=901.0,
+                                last_attempt_age_s=None),
+              {}, 15, "BAO"),
+    _d11_case("row15-no-recent-attempt-stale-age",
+              lambda p: _set_bg(p, not_current_for_s=901.0,
+                                last_attempt_age_s=361.0),
+              {}, 15, "BAO"),
+    _d11_case("row15-recent-attempt-is-fine",
+              lambda p: _set_bg(p, not_current_for_s=901.0,
+                                last_attempt_age_s=360.0),
+              {}, 16, "SILENT"),
+    _d11_case("row15-only-quiet-states-owe-attempts",
+              lambda p: _set_bg(p, not_current_for_s=901.0,
+                                last_attempt_age_s=None, state="capped"),
+              {}, 16, "SILENT"),
+    _d11_case("row16-benign-not-current", lambda p: None, {}, 16, "SILENT"),
+]
+
+
+@pytest.mark.parametrize("case", _D11_CASES,
+                         ids=[case["name"] for case in _D11_CASES])
+def test_t14_d11_decision_table(case):
+    payload = _mk_payload()
+    case["mut"](payload)
+    assert _d11(payload, case["obs"]) == (case["row"], case["verdict"])
+
+
+def _pair_loop(tmp_path, clock):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env)
+    return loop, manager
+
+
+def test_t14_priority_pairs_surface_through_health(
+        tmp_path, clock, monkeypatch):
+    # building + latched: building wins the label (D9 priority), the
+    # latch stays visible on its own field, and D11 row 13 is measured
+    # from the latched field — the building label cannot mask it.
+    env = _Env()
+    loop, manager = _make_loop(tmp_path / "building", clock, env)
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    _latch_path(loop).write_text("{}", encoding="utf-8")
+    _step(loop, clock)
+    assert loop.state == "latched"
+    manager.thread = threading.Thread(target=lambda: None)
+    _step(loop, clock)
+    assert loop.state == "building"
+    payload = _health_payload(manager, monkeypatch, ("db", 9))
+    bg = payload["semantic_snapshot"]["bg_refresh"]
+    assert bg["state"] == "building"
+    assert bg["latched"] is True
+    assert bg["latched_source"] == "file"
+    assert _d11(payload, {"park_duration_s": 1900.0}) == (13, "BAO")
+    assert _d11(payload, {"park_duration_s": 60.0}) == (13, "SILENT")
+    manager.thread = None
+    # capped + probe_blind: capped wins the label, row 12 still fires
+    # from the probe_blind_for_s field (fall-through past the label).
+    loop2, manager2 = _pair_loop(tmp_path / "capped", clock)
+    _wire_ready(manager2, env.token)
+    manager2.bg_loop = loop2
+    loop2._capped_now = True
+    loop2._blind_now = True
+    loop2._probe_blind_accum = 400.0
+    loop2._compute_state(clock.mono)
+    assert loop2.state == "capped"
+    payload2 = _health_payload(manager2, monkeypatch, ("db", 9))
+    bg2 = payload2["semantic_snapshot"]["bg_refresh"]
+    assert bg2["state"] == "capped"
+    assert bg2["probe_blind_for_s"] == 400.0
+    assert _d11(payload2) == (12, "BAO")
+    # latched + probe_blind: latched wins the label, row 12 fires first
+    loop3, manager3 = _pair_loop(tmp_path / "latched_blind", clock)
+    _wire_ready(manager3, env.token)
+    manager3.bg_loop = loop3
+    loop3.latched = True
+    loop3.latched_source = "file"
+    loop3._blind_now = True
+    loop3._probe_blind_accum = 350.0
+    loop3._compute_state(clock.mono)
+    assert loop3.state == "latched"
+    payload3 = _health_payload(manager3, monkeypatch, ("db", 9))
+    assert _d11(payload3, {"park_duration_s": 10.0}) == (12, "BAO")
+
+
+def test_t14_state_priority_adjacent_pairs(tmp_path, clock):
+    # D9 closed priority order, exercised pairwise through
+    # _compute_state: stopped > building > disabled > latched >
+    # capped > probe_blind > waiting_contract > quiet_churn >
+    # retry_wait > waiting_quiet > idle_current > unarmed. "stopped"
+    # is a lifecycle state (close()/fatal tick), not a _compute_state
+    # condition, so it is asserted separately below; idle_current and
+    # waiting_quiet are the two faces of one condition (current or
+    # not), so they are asserted as singles.
+    def set_building(loop, manager):
+        manager.thread = threading.Thread(target=lambda: None)
+
+    def set_disabled(loop, manager):
+        loop.disabled_reason = "bg_flag"
+
+    def set_latched(loop, manager):
+        loop.latched = True
+
+    def set_capped(loop, manager):
+        loop._capped_now = True
+
+    def set_blind(loop, manager):
+        loop._blind_now = True
+
+    def set_contract(loop, manager):
+        loop._contract_episode = True
+
+    def set_churn(loop, manager):
+        loop._churn = True
+        loop._current_now = False
+
+    def set_retry(loop, manager):
+        loop._current_now = False
+        loop._retry_until_mono = clock.mono + 100.0
+
+    order = [
+        ("building", set_building), ("disabled", set_disabled),
+        ("latched", set_latched), ("capped", set_capped),
+        ("probe_blind", set_blind), ("waiting_contract", set_contract),
+        ("quiet_churn", set_churn), ("retry_wait", set_retry),
+    ]
+    for index in range(len(order) - 1):
+        higher, set_higher = order[index]
+        lower, set_lower = order[index + 1]
+        loop, manager = _pair_loop(tmp_path / f"pair{index}", clock)
+        set_lower(loop, manager)
+        set_higher(loop, manager)
+        loop._compute_state(clock.mono)
+        assert loop.state == higher, (higher, lower)
+    loop, _m = _pair_loop(tmp_path / "single_quiet", clock)
+    loop._current_now = False
+    loop._compute_state(clock.mono)
+    assert loop.state == "waiting_quiet"
+    loop, _m = _pair_loop(tmp_path / "single_idle", clock)
+    loop._current_now = True
+    loop._compute_state(clock.mono)
+    assert loop.state == "idle_current"
+    loop, _m = _pair_loop(tmp_path / "single_stopped", clock)
+    loop.close()
+    assert loop.state == "stopped"
+    manager = ss.SnapshotManager()
+    fresh = ss.BgRefreshLoop(manager, clock=clock, db_path="fake.db",
+                             model="m", pid=4242,
+                             probe=lambda: ("db", 1),
+                             gate_active=lambda: False,
+                             contract_check=lambda: True)
+    assert fresh.state == "unarmed"
+    assert fresh.state_snapshot()["state"] == "unarmed"
+
+
+def test_t14_park_unpark_freezes_not_current(tmp_path, clock, monkeypatch):
+    env = _Env()
+    loop, manager = _make_loop(tmp_path, clock, env, max_wait=100000.0)
+    loop._spawn_build = _stub(loop, env, manager, "publish")
+    _wire_ready(manager, env.token)
+    manager.bg_loop = loop
+    env.token = ("db", 2)                  # episode 1: one real attempt
+    assert _step_until(loop, clock, lambda: len(env.spawns) == 1, 10)
+    _steps(loop, clock, 2)
+    assert loop.state == "idle_current"
+    env.token = ("db", 3)                  # episode 2 opens
+    _step(loop, clock)
+    _step(loop, clock)
+    frozen = loop.state_snapshot()["not_current_for_s"]
+    assert frozen == 5.0
+    age_before = loop.state_snapshot()["last_attempt_age_s"]
+    assert age_before is not None
+    _latch_path(loop).write_text("{}", encoding="utf-8")
+    _step(loop, clock)
+    assert loop.state == "latched"
+    _steps(loop, clock, 400)               # ~2000s of park, fake clock
+    snap = loop.state_snapshot()
+    assert snap["not_current_for_s"] == frozen  # frozen, not wall-clock
+    assert snap["last_attempt_age_s"] > age_before + 1500.0
+    payload = _health_payload(manager, monkeypatch, ("db", 3))
+    # rows 14/15 must not fire from the episode's wall-clock age while
+    # parked; row 13 owns the park and is still within its window
+    assert _d11(payload, {"park_duration_s": 60.0}) == (13, "SILENT")
+    _latch_path(loop).unlink()
+    _step(loop, clock)
+    assert loop.latched is True            # exit needs 2 consistent ticks
+    _step(loop, clock)
+    assert loop.latched is False
+    assert _step_until(loop, clock, lambda: len(env.spawns) == 2, 6)
+    _steps(loop, clock, 2)
+    assert loop.state == "idle_current"
+    assert loop.state_snapshot()["not_current_for_s"] is None

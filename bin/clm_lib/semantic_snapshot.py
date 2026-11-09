@@ -94,6 +94,56 @@ class Lease:
             self.owner.release(allocation)
 
 
+def _unarmed_bg_refresh() -> dict:
+    """D9 health block for a manager whose loop has not armed yet (no
+    offer() served): every key present, age fields null, state
+    "unarmed"; config mirrors the loop constructor's effective
+    settings so the closed D11 row-0 catalog holds before arm too."""
+    return {
+        "enabled": os.environ.get(
+            "CLM_SEM_SNAPSHOT_BG_REFRESH_ENABLED", "1") != "0",
+        "armed": False,
+        "alive": False,
+        "last_tick_age_s": None,
+        "state": "unarmed",
+        "state_since_s": None,
+        "disabled_reason": "none",
+        "latched": False,
+        "latched_source": "none",
+        "latch_error": None,
+        "latch_raw": "absent",
+        "latch_transitions_last_hour": 0,
+        "not_current_for_s": None,
+        "last_attempt_age_s": None,
+        "consecutive_revision_aborts": 0,
+        "attempts_last_hour_p": 0,
+        "attempts_last_hour_u": 0,
+        "recovery_probe_available": True,
+        "next_budget_release_s": None,
+        "ledger_persistence": "persisted",
+        "ledger_last_drop_reason": "none",
+        "unconfirmed_publishes_last_hour": 0,
+        "probe_errors": 0,
+        "last_probe_age_s": None,
+        "probe_blind_for_s": None,
+        "contract_check": "not_run",
+        "contract_check_age_s": None,
+        "waiting_contract_via": "none",
+        "contract_wait_for_s": None,
+        "paused_observed": False,
+        "config": {
+            "tick_s": _setting("CLM_SEM_SNAPSHOT_BG_TICK_SEC", 15, 5, 100),
+            "quiet_s": _setting("CLM_SEM_SNAPSHOT_BG_QUIET_SEC", 120, 30, 900),
+            "max_wait_s": _setting("CLM_SEM_SNAPSHOT_BG_MAX_WAIT_SEC",
+                                   900, 300, 3600),
+            "budget_p_per_hour": _BG_P_CAP,
+            "budget_u_per_hour": _BG_U_CAP,
+            "load_sec": _setting("CLM_SEM_SNAPSHOT_LOAD_SEC", 600, 1, 1800),
+            "latch_path": None,
+        },
+    }
+
+
 class SnapshotManager:
     """Single-flight loader; steady-state corpus only, bounded retries under ingest."""
 
@@ -142,12 +192,23 @@ class SnapshotManager:
             current = bool(not self.stop.is_set() and token is not None
                            and self.ready is not None and self.ready.token == token
                            and self.ready.model == model)
-            return {"current": current, "status": self.status,
+            result = {"current": current, "status": self.status,
                     "contract_present": token is not None, "last_error": self.last_error,
                     "failures": self.failures, "revision_aborts": self.revision_aborts,
                     "retry_after_s": max(0., self.retry_after - time.monotonic()),
                     "rows": self.ready.count if self.ready is not None else None,
-                    "last_build": dict(self.last_build)}
+                    "last_build": dict(self.last_build),
+                    "build_attempts": self.build_attempts, "loads": self.loads,
+                    "db_revision": token[-1] if token is not None else None,
+                    "ready_revision": (self.ready.token[-1]
+                                       if self.ready is not None else None)}
+            loop = self.bg_loop
+        # D9: the loop is the only writer of its state fields; readiness
+        # only surfaces the block the loop maintains (state_snapshot),
+        # or the unarmed block when no offer() has armed a loop yet.
+        result["bg_refresh"] = (loop.state_snapshot() if loop is not None
+                                else _unarmed_bg_refresh())
+        return result
 
     def offer(self, db_path: str, model: str) -> Lease:
         if os.environ.get("CLM_SEM_SNAPSHOT_ENABLED", "1") != "1":
@@ -1201,6 +1262,11 @@ class BgRefreshLoop:
                 target=self._run, name="semantic-snapshot-bg-refresh",
                 daemon=True)
             self._thread.start()
+        if self.ledger_dir is None:
+            # D3(a): the park reason is part of the arm outcome, not
+            # something the first tick discovers later -- health reads
+            # disabled_reason from arm time on (D9 / D11 row 2).
+            self.disabled_reason = "path_unresolved"
         self._set_state("disabled" if self.ledger_dir is None else "idle_current")
 
     def close(self):
