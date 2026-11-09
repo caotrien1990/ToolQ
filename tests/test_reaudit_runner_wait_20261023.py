@@ -5,8 +5,21 @@ import pytest
 from test_qnight_runner_p5_regressions import runner, _prepare_runner_main
 
 
+_CAP = 2.0
+
+
+def _small_cap():
+    # Calibration seam for the deferral test below: shrink both wait metrics
+    # on the pass frame so the in-process wait is capped at _CAP seconds
+    # instead of the production 600s writer cap.
+    metrics = runner._PASS_FRAME.metrics
+    metrics["inprocess_wait_s"] = _CAP
+    metrics["writer_wait_s"] = _CAP
+
+
 def test_runner_defers_before_model_or_phase_when_reader_remains(monkeypatch, tmp_path, capsys):
     _prepare_runner_main(monkeypatch, tmp_path, {"ok": True})
+    monkeypatch.setattr(runner, "_calibrate_pass", _small_cap)
     monkeypatch.setattr(runner, "interactive_gate_active", lambda: True, raising=False)
     waits = []
     monkeypatch.setattr(runner, "wait_interactive_hold",
@@ -15,10 +28,19 @@ def test_runner_defers_before_model_or_phase_when_reader_remains(monkeypatch, tm
                         lambda *a, **kw: pytest.fail("model action while reader held"))
     assert runner.main() == 75
     payload = json.loads(capsys.readouterr().out)
-    assert payload["incomplete"] and payload["deferred_phases"]
+    assert payload["deferred"] is True
+    assert payload["deferred_phases"] == ["gpu_mode"]
     assert payload["done"] == []
-    assert waits == [{"max_wait": 1.0}]
-    assert payload["interactive_wait_seconds"] == 1.
+    assert payload["error_name"] == "WRITER_BUSY"
+    assert payload["reason"] == "INTERACTIVE_READER_ACTIVE"
+    assert payload["wait_seconds"] == pytest.approx(_CAP, abs=max(1.0, _CAP / 2))
+    events = runner._PASS_FRAME.wait_events
+    assert len(events) == 1
+    assert events[0]["lane"] == "inprocess"
+    assert events[0]["censored"] is True
+    assert events[0]["reason"] == "INTERACTIVE_READER_ACTIVE"
+    assert events[0]["seconds"] == pytest.approx(_CAP, abs=max(1.0, _CAP / 2))
+    assert waits == []
 
 
 def test_reader_arriving_between_phases_defers_without_running_them(monkeypatch, tmp_path, capsys):
