@@ -111,6 +111,15 @@ def test_resident_propagates_runner_failure_and_skips_post_dedup(monkeypatch):
     monkeypatch.setattr(resident, "resume_pending", lambda: False)
     monkeypatch.setattr(resident, "_PREFER_P5", False)
     monkeypatch.setattr(resident, "_recover_gen_circuit", lambda: None)
+    # Gates cycle() passes before the pass, in order: recovery
+    # (_recover_passes) -> interaction gate (interactive_gate_active) ->
+    # admission can_start. Pin the two gates Part B inserted ahead of the
+    # failure-propagation property: _recover_passes on the resident module
+    # (None = nothing to reconcile), and interactive_gate_active on
+    # clm_qnight_common -- cycle() imports it from that module at call time
+    # (resident:581), so pinning it on the resident module would not bind.
+    monkeypatch.setattr(resident, "_recover_passes", lambda: None)
+    monkeypatch.setattr("clm_qnight_common.interactive_gate_active", lambda: False)
     monkeypatch.setattr(resident, "run_qnight_low", lambda **_: False)
     monkeypatch.setattr(
         resident, "_run_post_dedup",
