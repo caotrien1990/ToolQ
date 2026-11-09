@@ -124,6 +124,7 @@ def test_deferred_main_never_applies_or_marks_phase_done(pending,monkeypatch,tmp
     monkeypatch.setattr(mod,"acquire_singleton_lock",lambda *a,**k:object())
     monkeypatch.setattr(mod,"qpause_requested",lambda:False)
     monkeypatch.setattr(mod,"wait_interactive_hold",lambda:None)
+    monkeypatch.setattr(mod,"_calibrate_pass",lambda:None)
     monkeypatch.setattr(mod,"_ensure_local_model_mode",lambda *a,**k:{"ok":True})
     monkeypatch.setattr(mod,"LEDGER",tmp_path/"ledger")
     monkeypatch.setattr(mod,"HOME",tmp_path)

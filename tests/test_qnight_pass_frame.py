@@ -99,9 +99,9 @@ def test_waiting_job_logs_cluster_owner_expiry_and_next_poll(resident, lease, tm
     lines = []
     monkeypatch.setattr(resident, "_log", lines.append)
     for _ in range(2):
-        assert resident.cycle() == "paused(job)"
+        assert resident.cycle() == "deferred(writer)"
     assert len(lines) == 2, "one explanation per blocked poll"
-    assert all(all(s in line for s in ("paused(job)", "cluster", "owner-pass",
+    assert all(all(s in line for s in ("deferred(writer) admission=job", "cluster", "owner-pass",
                                        "expires_at", "next_poll_at")) for line in lines)
 
 
@@ -114,7 +114,8 @@ def test_backoff_wait_is_visible_and_does_not_reset_retry(resident, tmp_path, mo
     lines = []
     monkeypatch.setattr(resident, "_log", lines.append)
     assert resident._cycle_with_backoff() == "deferred(backoff)"
-    assert json.loads(path.read_text()) == state
+    actual = json.loads(path.read_text())
+    assert {key: actual[key] for key in state} == state, "retry timing/history survives schema extension"
     assert lines and "next_retry_at" in lines[0] and "failures=4" in lines[0]
 
 

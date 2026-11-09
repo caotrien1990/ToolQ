@@ -215,7 +215,7 @@ def test_b21_preferences_lock_covers_read_modify_publish(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("fault", ["none", "ingest_false", "apply_false", "ingest_raise", "apply_raise", "decode", "pause"])
 def test_b21_drain_orders_mutations_and_keeps_tail(tmp_path, fault):
-    ns = namespace(RUNNER, ["_drain_published_queues", "_review_ingest_deferred", "_apply_result_deferred"], tmp_path)
+    ns = namespace(RUNNER, ["_drain_published_queues", "_admitted_post", "_wait_inprocess", "_review_ingest_deferred", "_apply_result_deferred"], tmp_path)
     calls = []
     def post(url, body, timeout):
         calls.append((url, json.loads(body), timeout))
@@ -227,9 +227,18 @@ def test_b21_drain_orders_mutations_and_keeps_tail(tmp_path, fault):
         if fault == "decode":
             return b"{"
         return b'{"ok":true}'
-    ns.update(_ka_post=post, qpause_requested=lambda: fault == "pause", _live_apply_generation=lambda: "generation-7")
+    ns.update(_PASS_FRAME=None, _ka_post=post, qpause_requested=lambda: fault == "pause", _live_apply_generation=lambda: "generation-7")
     review, apply, paused, error = ns["_drain_published_queues"](tmp_path)
-    assert calls[0] == ("http://127.0.0.1:8082/review_ingest", {"queue_dir": str(tmp_path / "queue")}, 120)
+    # P14 adds a client-known intent key before POST, including lost responses.
+    url, payload, timeout = calls[0]
+    client_key = payload["client_key"]
+    assert isinstance(client_key, str) and client_key.startswith("ck_")
+    assert len(client_key) == 35 and all(c in "0123456789abcdef" for c in client_key[3:])
+    assert (url, payload, timeout) == (
+        "http://127.0.0.1:8082/review_ingest",
+        {"queue_dir": str(tmp_path / "queue"), "client_key": client_key}, 120)
+    if fault in ("ingest_raise", "decode"):
+        assert review["client_key"] == client_key
     if fault in ("ingest_false", "ingest_raise", "decode", "pause"):
         assert len(calls) == 1
     else:
@@ -256,7 +265,7 @@ def test_b21_runner_uses_shared_drain_at_closing_boundary(tmp_path):
     def drain(qroot):
         calls.append(qroot)
         return {"ok": True}, {"ok": True}, False, None
-    ns.update(__file__=str(ROOT / RUNNER), _load_deferred_raw=lambda *_a: set(),
+    ns.update(_PASS_FRAME=None, __file__=str(ROOT / RUNNER), _load_deferred_raw=lambda *_a: set(),
               _load_processed_raw=lambda *_a: set(),
               _select_qsleep_groups=lambda *_a, **_k: dict(selected),
               _resolve_distill_env=lambda: ({}, "fake", "fake"),

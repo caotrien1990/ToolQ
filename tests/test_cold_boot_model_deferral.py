@@ -22,6 +22,7 @@ def test_model_gate_main_reports_typed_result(state, exit_code, error, prior_don
     monkeypatch.setattr(mod.argparse.ArgumentParser, "parse_args", lambda _: args)
     monkeypatch.setattr(mod, "acquire_singleton_lock", lambda *a, **k: object())
     monkeypatch.setattr(mod, "wait_interactive_hold", lambda: None)
+    monkeypatch.setattr(mod, "_calibrate_pass", lambda: None)
     monkeypatch.setattr(mod, "qpause_requested", lambda: False)
     monkeypatch.setattr(mod, "read_json", lambda _: {
         "run_id": "prior-pass", "status": "paused", "done": prior_done,

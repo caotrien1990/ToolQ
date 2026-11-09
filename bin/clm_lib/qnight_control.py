@@ -1,4 +1,7 @@
-"""Durable QNight wake requests and truthful, bounded launch acknowledgement."""
+"""Wake tokens interrupt resident polling. Pass state and ledgers govern resumption.
+
+Runner launch acknowledgement is a separate handshake tied to singleton ownership.
+"""
 from __future__ import annotations
 
 import json

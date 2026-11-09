@@ -19,7 +19,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "qsleep/bin/clm_qnight_resident.p
 def resident(monkeypatch, tmp_path):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8-sig"))
     selected = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                and n.name in {"_run_post_dedup", "cycle"}]
+                and n.name in {"_run_post_dedup", "_recover_passes", "_run_cycle_pass", "cycle"}]
     ns = {"__builtins__": __builtins__, "PY": sys.executable, "HOME": tmp_path,
           "RUNNER": tmp_path / "runner.py", "os": os, "json": json, "time": time}
     calls, logs = [], []
@@ -56,7 +56,7 @@ def resident(monkeypatch, tmp_path):
         resume_pending=lambda: False, has_work=lambda: False,
         _recover_gen_circuit=lambda: None, run_qnight_low=lambda **kw: True,
         p5_coverage_pending=lambda: False, embed_slot_busy=lambda: False,
-        _PREFER_P5=False)
+        _PREFER_P5=False, LED=tmp_path / "qsleep/ledger")
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), "exec"), ns)
     return ns, control, calls, logs
 

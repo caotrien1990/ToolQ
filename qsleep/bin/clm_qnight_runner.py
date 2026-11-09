@@ -139,6 +139,9 @@ from clm_qnight_common import LEDGER, HOME, qpause_requested, wait_interactive_h
 
 def _runner_interactive_checkpoint():
     """One bounded poll, then defer pending work instead of parking the pass."""
+    if _PASS_FRAME is not None:
+        phase = str(_runner_state().get("current") or "opening")
+        return _wait_inprocess(phase, probe=lambda: "INTERACTIVE_READER_ACTIVE" if interactive_gate_active() else None)
     if not interactive_gate_active():
         return None
     waited = float(wait_interactive_hold(max_wait=1.0) or 0.)
@@ -153,6 +156,7 @@ from clm_qnight_common import _flag_pid as _qc_flag_pid, _proc_alive as _qc_proc
 from clm_qnight_common import JOB_FLAGS as _QC_JOB_FLAGS, other_job_running as _qc_other_job_running
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bin"))
 from clm_lib.error_format import err_type_and_tail
+_PASS_FRAME = None
 from clm_lib.runlock import acquire_singleton_lock
 from state_io import atomic_write_json, new_run_id, read_json, state_envelope, apply_derived
 from _qbackend_shim import resolve_backend  # noqa: E402
@@ -461,7 +465,83 @@ def _writer_busy_reason(result):
     return reason if isinstance(reason, str) and reason.startswith("job_running:") else None
 
 
-def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, budget_left_cb=None):
+def _writer_wait_cap(lane):
+    if _PASS_FRAME is None:
+        return 300.
+    key = "writer_wait_s" if lane == "subprocess" else "inprocess_wait_s"
+    return float(_PASS_FRAME.metrics.get(key, _PASS_FRAME.metrics["writer_wait_s"]))
+
+
+def _record_writer_wait(phase, start, censored, reason, lane):
+    if _PASS_FRAME is None:
+        return
+    _PASS_FRAME.wait_events.append({"seconds": max(0., time.monotonic() - start),
+                                   "censored": censored, "phase": phase,
+                                   "reason": reason, "lane": lane})
+    _checkpoint_pass(_runner_state())
+
+
+def _writer_seconds_left(now):
+    if _PASS_FRAME is None:
+        return float("inf")
+    budget = _PASS_FRAME.budget
+    if _PASS_FRAME.close_started is None:
+        return budget.left(now)
+    closing_end = min(budget.origin + budget.soft + budget.reserve,
+                      _PASS_FRAME.close_started + budget.reserve)
+    return max(0., closing_end - now)
+
+
+def _wait_inprocess(phase, probe=None):
+    """Wait before admission, never replay a mutation whose result is unknown."""
+    if _PASS_FRAME is None:
+        return None
+    if probe is None:
+        def current_blocker():
+            if interactive_gate_active():
+                return "INTERACTIVE_READER_ACTIVE"
+            try:
+                return _qc_other_job_running("qnight", ledger=LEDGER,
+                                             lock_dir=LEDGER.parent.parent / "locks")
+            except Exception:
+                return "writer_probe_unknown"
+        probe = current_blocker
+    start = time.monotonic()
+    deadline = start + min(_writer_wait_cap("inprocess"), _writer_seconds_left(start))
+    reason = probe()
+    if not reason:
+        return None
+    while True:
+        if qpause_requested():
+            _record_writer_wait(phase, start, True, str(reason), "inprocess")
+            return {"ok": True, "paused": True, "incomplete": True}
+        left = min(deadline - time.monotonic(), _writer_seconds_left(time.monotonic()))
+        if left <= 0:
+            _record_writer_wait(phase, start, True, str(reason), "inprocess")
+            return {"ok": False, "deferred": True, "retryable": True, "incomplete": True,
+                    "drained": False, "error_name": "WRITER_BUSY", "reason": str(reason),
+                    "wait_seconds": max(0., time.monotonic() - start)}
+        time.sleep(min(5., left))
+        next_reason = probe()
+        if not next_reason and time.monotonic() < deadline:
+            _record_writer_wait(phase, start, False, str(reason), "inprocess")
+            return None
+        reason = next_reason or reason
+
+
+def _admitted_post(phase, url, body, timeout):
+    admission = _wait_inprocess(phase)
+    if admission:
+        return json.dumps({**admission, "failed": 0}).encode()
+    if _PASS_FRAME is not None:
+        timeout = min(timeout, _writer_seconds_left(time.monotonic()))
+        if timeout <= 0:
+            return json.dumps({"ok": False, "deferred": True, "incomplete": True,
+                               "failed": 0, "error_name": "WRITER_BUSY", "reason": "pass_budget_exhausted"}).encode()
+    return _ka_post(url, body, timeout)
+
+
+def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec: float = 14400., budget_left_cb=None):
     """Retry bounded writer admission separately from hardcap/model/SQLite errors."""
     stale_sec = _PHASE_STALE_SEC.get(name, _DEFAULT_STALE_SEC)
     attempts = []
@@ -495,11 +575,13 @@ def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, 
         busy = _writer_busy_reason(result)
         if busy:
             if busy_deadline is None:
-                busy_deadline = min(phase_deadline, time.monotonic() + 300.0)
+                busy_deadline = min(phase_deadline, time.monotonic() + _writer_wait_cap("subprocess"))
+            episode_start, episode_reason = time.monotonic(), busy
             while True:
                 if qpause_requested():
                     paused = {"ok": True, "paused": True, "incomplete": True,
                               "blocked_by": busy}
+                    _record_writer_wait(name, episode_start, True, episode_reason, "subprocess")
                     return paused, retries, attempts
                 remaining_wait = busy_deadline - time.monotonic()
                 reserve = remaining_phase()
@@ -508,6 +590,7 @@ def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, 
                                "incomplete": True, "drained": False,
                                "error_name": "WRITER_BUSY", "blocked_by": busy,
                                "reason": "writer_wait_budget_exhausted"}
+                    _record_writer_wait(name, episode_start, True, episode_reason, "subprocess")
                     attempts.append(pending)
                     return pending, retries, attempts
                 state_cb({"current": name, "waiting_for_writer": busy,
@@ -530,6 +613,7 @@ def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec=14400, 
                     continue
                 state_cb({"current": name, "waiting_for_writer": None,
                           "retry": "%s:writer#%d" % (name, retries + 1)})
+                _record_writer_wait(name, episode_start, False, episode_reason, "subprocess")
                 retries += 1
                 break
             continue
@@ -642,6 +726,28 @@ def _retry_kind(reason, kind=None):
     return kind if kind in _RETRY_KINDS else _classify_reason(reason)
 
 
+def _kick_timeout_entries(path):
+    """Count actual kicks per exact raw-id set. Other recoverable faults share attempt_count."""
+    counts = {}
+    try:
+        stream = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        return counts
+    with stream:
+        for line in stream:
+            try:
+                entry = json.loads(line)
+                reason = str(entry["reason"]).lower()
+                if "kick_timeout" not in reason or _classify_reason(reason) != "recoverable":
+                    continue
+                key = frozenset(int(i) for i in entry["raw_ids"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def _prior_attempts(path, raw_ids, reason, kind=None):
     """Dem so lan nhom raw_ids nay da fail voi CUNG loai reason (xuyen run).
     Dung de cap nhat attempt_count/last_failed_at thay vi append ban ghi moi moi 24h.
@@ -730,6 +836,11 @@ def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None, *, contex
             "request_id": context.get("request_id"),
             "request_attempt": context.get("request_attempt"),
         }
+        if "kick_timeout" in str(reason).lower() and _classify_reason(reason) == "recoverable":
+            kicks = _kick_timeout_entries(path).get(frozenset(int(i) for i in raw_ids), 0) + 1
+            rec["kick_timeout_count"] = kicks
+            if kicks >= 3:
+                rec["manual_review"] = "kick_timeout_limit"
         if kind == "invalid" and attempt >= MAX_INVALID_ATTEMPTS:
             rec["quarantined"] = 1
             # Push next_retry_at far out so neither the resident's deferred filter
@@ -871,9 +982,71 @@ def _publish_state(state):
     return False
 
 
+def _pass_record(summary, *, final):
+    """Same publication diagnostics and identity for checkpoints and final records."""
+    if _STATE_PUBLICATION:
+        summary = dict(summary, state_publication=dict(_STATE_PUBLICATION))
+    from state_io import utc_now
+    stamp = (datetime.fromtimestamp(_PASS_FRAME.epoch(time.monotonic()), timezone.utc).isoformat()
+             if _PASS_FRAME is not None else utc_now())
+    return {"token": os.environ.get("QNIGHT_PASS_TOKEN", ""), "run_id": _RUN_ID,
+            "pid": os.getpid(), "timestamp": stamp, "final": final,
+            "summary" if final else "evidence": summary}
+
+def _checkpoint_pass(state):
+    if _PASS_FRAME is None or _PASS_FRAME.sealed is not None:
+        return
+    token = os.environ.get("QNIGHT_PASS_TOKEN", "")
+    if not token:
+        return
+    if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
+        raise ValueError("QNIGHT_PASS_TOKEN_INVALID")
+    evidence = _PASS_FRAME.evidence(state)
+    atomic_write_json(STATE.parent / "qnight_pass_results" / (token + ".json"),
+                      _pass_record(evidence, final=False))
+
+
+def _seal_budget(phase, phase_result=None):
+    """Publish immutable budget outcome before any closing apply can be interrupted."""
+    if _PASS_FRAME is None or _PASS_FRAME.sealed is not None:
+        return
+    summary = dict(_runner_state())
+    summary.update(ok=not bool(summary.get("failed_phases")), incomplete=True,
+                   outcome="budget_exhausted", running=False, finished=False)
+    summary["done"] = list(summary.get("done") or [])
+    summary["results"] = dict(summary.get("results") or {})
+    existing = summary["results"].get(phase)
+    started = phase_result is not None or (isinstance(existing, dict) and not existing.get("carried_from_pass"))
+    summary["partial_phases"] = list(summary.get("partial_phases") or [])
+    if started:
+        if phase not in summary["done"]:
+            summary["done"].append(phase)
+        if not any(p.get("phase") == phase for p in summary["partial_phases"] if isinstance(p, dict)):
+            summary["partial_phases"].append({"phase": phase, "stopped_by_cap": True})
+    else:
+        summary["stopped_before"] = phase
+    if phase_result is not None:
+        summary["results"][phase] = phase_result
+    summary = _PASS_FRAME.evidence(summary)
+    from clm_lib.qnight_pass import classify
+    summary["outcome"] = classify({"final": True, "summary": summary}, 0)[0]
+    _emit_result(json.dumps(summary))
+    # Freeze only AFTER the result was successfully published (or no-token stdout).
+    _PASS_FRAME.close_started = time.monotonic()
+    _PASS_FRAME.sealed = summary
+
+
 def _emit_result(encoded):
     """A per-invocation result record survives bounded stdout capture and stderr noise."""
+    if _PASS_FRAME is not None and _PASS_FRAME.sealed is not None:
+        return
     summary = json.loads(encoded)
+    if _PASS_FRAME is not None:
+        prior = _runner_state()
+        for key in ("failed_phases", "error_name", "results"):
+            if key not in summary and prior.get("run_id") == _RUN_ID and key in prior:
+                summary[key] = prior[key]
+        summary = _PASS_FRAME.evidence(summary)
     if _STATE_PUBLICATION:
         summary["state_publication"] = dict(_STATE_PUBLICATION)
     token = os.environ.get("QNIGHT_PASS_TOKEN", "")
@@ -883,9 +1056,8 @@ def _emit_result(encoded):
     if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
         raise ValueError("QNIGHT_PASS_TOKEN_INVALID")
     path = STATE.parent / "qnight_pass_results" / (token + ".json")
-    from state_io import utc_now
-    record = {"token": token, "run_id": _RUN_ID, "pid": os.getpid(),
-              "timestamp": utc_now(), "summary": summary}
+    # Shared publisher uses the same envelope for checkpoints and final results.
+    record = _pass_record(summary, final=True)
     # This file is unique to the invocation, so no progress poll can veto replacing it.
     compact = {key: value for key, value in summary.items() if key != "results"}
     compact["results_omitted"] = "results" in summary
@@ -897,6 +1069,8 @@ def _emit_result(encoded):
         print("qnight_result_record_failed: " +
               json.dumps(_state_error_record(exc, "pass_result_publish")),
               file=sys.stderr, flush=True)
+        if summary.get("incomplete") and summary.get("outcome") in ("budget_exhausted", "stalled_unhealthy", "failed"):
+            raise
     if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) > 12000:
         compact = {"ok": summary.get("ok"), "summary_oversize": True,
                    "failed_at": str(summary.get("failed_at") or "")[:256],
@@ -982,13 +1156,16 @@ def _write_state(d):
         status = "stopped"
     phase = str(d.get("current") or d.get("failed_at") or d.get("stopped_before") or "idle")
     merged = dict(previous)
-    if running or d.get("finished"):
+    new_pass = previous.get("run_id") != _RUN_ID
+    if new_pass:
+        merged["results"] = _carry_results(previous)
+    if new_pass or running or d.get("finished"):
         # A resumed/completed run must not inherit terminal flags from an earlier stop.
         for key in ("failed", "failed_at", "error", "finished", "finished_at",
                     "paused", "stopped_before", "partial", "incomplete",
                     "top_level_exception", "error_name", "detail", "model_state", "deferred"):
             merged.pop(key, None)
-    if d.get("current") == "start" or d.get("finished"):
+    if new_pass or d.get("current") == "start" or d.get("finished"):
         # Failure diagnostics describe one pass. Keeping them across a resumed
         # partial pass makes the live UI blame an already-successful old phase.
         for key in ("last_failed", "failed_phases", "phase_error", "deferred_phases", "waiting_for_writer"):
@@ -1046,6 +1223,9 @@ def _write_state(d):
         merged["current_worker"] = None
         merged["running"] = False
     _publish_state(merged)
+    if _PASS_FRAME is not None:
+        _PASS_FRAME.observe(merged, time.monotonic())
+        _checkpoint_pass(merged)
 
 
 def _carry_results(previous):
@@ -1234,7 +1414,12 @@ def _embed_pending(db, budget_sec=None):
     if not embed_script.exists():
         return {"ok": False, "error": "clm_semantic_embed.py not found", "pending_total": 0}
     try:
-        budget = float(budget_sec) if budget_sec else 3600.0
+        admission = _wait_inprocess("p5_embed")
+        if admission:
+            return admission
+        budget = float(budget_sec) if budget_sec is not None else 3600.0
+        if _PASS_FRAME is not None:
+            budget = min(budget, _PASS_FRAME.budget.left(time.monotonic()))
     except (TypeError, ValueError):
         budget = 3600.0
     # Duoi 300s thi khong du chay mot lo commit (200 chunk ~290s) -> bo qua han,
@@ -1244,7 +1429,14 @@ def _embed_pending(db, budget_sec=None):
                 "errors": 0, "pending_total": -1, "remaining": -1,
                 "incomplete": True, "drained": False}
     try:
+        probe_started = time.monotonic()
         semantic_py = _semantic_python()
+        watchdog_budget = min(budget + 300, _PASS_FRAME.budget.left(time.monotonic())
+                              if _PASS_FRAME is not None else budget + 300)
+        budget = min(budget, watchdog_budget - 300.) if _PASS_FRAME is not None else budget
+        if budget < 1:
+            return {"ok": True, "skipped": "no_time_budget", "incomplete": True,
+                    "drained": False, "remaining": -1, "probe_seconds": time.monotonic() - probe_started}
         out = subprocess.run(
             [semantic_py, str(embed_script), "--db", db, "--index", "--apply",
              # Fix-N2 2026-08-21: tran nay phai KHONG BAO GIO chan truoc budget, neu
@@ -1264,7 +1456,7 @@ def _embed_pending(db, budget_sec=None):
             capture_output=True, text=True,
             # Luoi an toan: script tu dung o budget, nen den duoc moc nay tuc la no
             # treo that (model khong tra loi, DB khoa cung), khong phai "cham".
-            timeout=budget + 300,
+            timeout=watchdog_budget,
              # Fix-M: CLM_EMBED_TIMEOUT_SEC 8 -> 16 CHI cho tien trinh con nay.
              # KHONG sua default 8.0 trong clm_semantic_embed.py: mocs do dung chung
              # voi duong /query (deadline 12s) - nang len se pha /query. Comment goc
@@ -1961,6 +2153,8 @@ def _select_qsleep_groups(
     by_zone_deques = {zone: deque(items) for zone, items in by_zone.items()}
     group_size = max(1, min(50, int(group_size or 5)))
     max_groups = max(0, int(max_groups or 0))
+    review_groups = {ids for ids, count in _kick_timeout_entries(
+        Path(db_path).parent / "qsleep/ledger/qsleep_failed_groups.jsonl").items() if count >= 3}
     quota_default, quota_by_zone = _parse_zone_quota(zone_quota)
     groups = []
     # Track per-zone selected id sequence (debug/test surface).
@@ -1977,6 +2171,9 @@ def _select_qsleep_groups(
                     raw_items.append(by_zone_deques[zone].popleft())
                 if raw_items:
                     raw_ids = [item["id"] for item in raw_items]
+                    if frozenset(raw_ids) in review_groups:
+                        made_progress = True
+                        continue
                     top_score = _score_qsleep_row(
                         raw_items[0],
                         novelty=float(novelty_by_raw.get(raw_items[0]["id"], 1.0)),
@@ -2018,9 +2215,8 @@ def _select_qsleep_groups(
 
 def _review_ingest_deferred(result):
     return (isinstance(result, dict) and result.get("deferred") is True
-            and result.get("error_name") == "REVIEW_INGEST_DEADLINE"
+            and result.get("error_name") in ("REVIEW_INGEST_DEADLINE", "WRITER_BUSY")
             and not result.get("error_count"))
-
 
 def _drain_published_queues(qroot):
     """Land every published redistill queue: review_ingest, then apply_all.
@@ -2038,11 +2234,14 @@ def _drain_published_queues(qroot):
     redistill_apply = {}
     stage = "review_ingest"
     try:
-        review_ingest = json.loads(_ka_post(
+        review_ingest = json.loads(_admitted_post(
+            "review_ingest",
             "http://127.0.0.1:8082/review_ingest",
             json.dumps({"queue_dir": str(qroot / "queue"), "client_key": client_key}).encode(),
             120,
         ).decode())
+        if review_ingest.get("paused"):
+            return review_ingest, {"ok": True, "skipped": "paused"}, True, None
         if _review_ingest_deferred(review_ingest):
             review_ingest["stage"] = stage
             return review_ingest, {"ok": False, "skipped": "review_ingest_deferred"}, False, "review_ingest_deferred"
@@ -2053,11 +2252,14 @@ def _drain_published_queues(qroot):
             return review_ingest, {"ok": True, "skipped": "paused"}, True, None
         stage = "redistill_apply"
         with pause_distill(LEDGER):
-            redistill_apply = json.loads(_ka_post(
+            redistill_apply = json.loads(_admitted_post(
+                "redistill_apply",
                 "http://127.0.0.1:8082/qjobs/apply_all",
                 json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode(),
                 1800,
             ).decode())
+        if redistill_apply.get("paused"):
+            return review_ingest, redistill_apply, True, None
         if _apply_result_deferred(redistill_apply):
             redistill_apply["stage"] = stage
             return review_ingest, redistill_apply, False, "redistill_apply_deferred"
@@ -2121,6 +2323,12 @@ def run_qsleep_loop(max_clusters):
     groups = [] if (paused or drain_error) else selection["groups"]
     env, distill_backend, distill_model = _resolve_distill_env()
     env["QSLEEP_FORCE"] = "1"
+    timeout = int(env.get("QSLEEP_KICK_TIMEOUT_SEC", "7200"))
+    if timeout <= 0:
+        raise ValueError("QSLEEP_KICK_TIMEOUT_INVALID")
+    budget_stop = False
+    if _PASS_FRAME is not None:
+        _PASS_FRAME.begin_qsleep(time.monotonic(), timeout)
     try:
         from urllib.parse import urlsplit as _urlsplit
         _url = _urlsplit(env.get("QSLEEP_MODEL_URL", ""))
@@ -2147,12 +2355,17 @@ def run_qsleep_loop(max_clusters):
         g = group["raw_ids"]
         if len(processed) >= max_clusters or tried >= max_clusters:
             break
-        interactive_deferred = _runner_interactive_checkpoint()
+        interactive_deferred = (_wait_inprocess("qsleep") if _PASS_FRAME is not None
+                                else _runner_interactive_checkpoint())
         if interactive_deferred:
             not_attempted = "interactive_reader_active"
             break
         if qpause_requested():
             paused = True
+            break
+        if _PASS_FRAME is not None and not _PASS_FRAME.budget.admits(timeout, time.monotonic()):
+            budget_stop = True
+            not_attempted = "pass_budget_exhausted"
             break
         tried += 1
         attempt_id = os.urandom(16).hex()
@@ -2163,7 +2376,7 @@ def run_qsleep_loop(max_clusters):
         cmd = [PY, str(ctrl / "kick_qsleep.py"), label, str(qroot),
                str(qroot / "skills"), str(qroot / "queue")]
         try:
-            timeout = int(env.get("QSLEEP_KICK_TIMEOUT_SEC", "7200"))
+            # timeout is validated before admission; never shorten an audit cluster.
             code, stdout, stderr, run_error = _run_capture_tree(cmd, timeout, env=env)
             if run_error:
                 _cleanup_kick_timeout(qroot, g, run_error.split(":", 1)[0])
@@ -2226,8 +2439,19 @@ def run_qsleep_loop(max_clusters):
             rec["stdout_tail"] = (stdout or "")[-240:]
             rec["stderr_tail"] = (stderr or "")[-240:]
         detail.append(rec)
+        if _PASS_FRAME is not None:
+            if rec["result"] == "ok":
+                _PASS_FRAME.cluster_completed(time.monotonic())
+            snapshot = dict(_runner_state())
+            if errors:
+                snapshot["error_name"] = "QSLEEP_GROUP_FAILED"
+            _checkpoint_pass(snapshot)
         if rec["result"] in ("not_attempted", "deferred"):
             break
+    if budget_stop:
+        _seal_budget("qsleep", {"ok": errors == 0, "incomplete": True,
+                               "processed_clusters": processed, "errors": errors,
+                               "error_name": "QSLEEP_GROUP_FAILED" if errors else None})
     review_ingest = {}
     redistill_apply = {}
     if paused:
@@ -2360,7 +2584,35 @@ def _reset_stale_qsleep_progress(ledger):
         pass
 
 
+def _calibrate_pass():
+    """Refresh the actual served model before choosing this invocation's thresholds."""
+    global _LOCAL_MODEL_PROVENANCE
+    if _PASS_FRAME is None:
+        return
+    from clm_lib.qnight_history import from_ledger
+    from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC
+    prior = _json_dict(_pipeline_config_path("qsleep"))
+    _LOCAL_MODEL_PROVENANCE = None
+    config = _read_pipeline_config("qsleep", persist_migration=False)
+    def identity(value):
+        return (value.get("backend"), value.get("model"),
+                (value.get("model_fingerprint") or {}).get("sha256"))
+    if prior and identity(prior) != identity(config):
+        config["calibration_since"] = _PASS_FRAME.epoch(time.monotonic())
+    metrics = from_ledger(LEDGER, config)
+    _PASS_FRAME.metrics = metrics
+    _PASS_FRAME.budget.reserve = metrics["close_seconds"]
+    _PASS_FRAME.budget.soft = min(_PASS_FRAME.budget.soft,
+                                 max(0., QNIGHT_PASS_TIMEOUT_SEC - metrics["close_seconds"]))
+    if metrics.get("drift_alert"):
+        print("qnight_calibration_escalation: " + json.dumps(metrics), file=sys.stderr, flush=True)
+
+
 def main():
+    global _PASS_FRAME, _RUN_ID
+    from clm_lib.qnight_pass import Frame
+    _PASS_FRAME = Frame(os.environ, time.time(), time.monotonic())
+    _RUN_ID = os.environ.get("QNIGHT_PASS_ID") or os.environ.get("QNIGHT_PASS_TOKEN") or new_run_id("qnight")
     from clm_lib.qnight_apply_pause import pause_distill
     from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC, acknowledge_runner
     # Singleton recovery needs dead-owner proof; duration alone never authorizes
@@ -2371,6 +2623,14 @@ def main():
         result = {"ok": False, "error": "qnight_already_running"}
         _emit_result(json.dumps(result))
         return 3
+    previous = apply_derived(_runner_state())
+    from clm_lib.qnight_accounting import singleton_owner
+    _owner = singleton_owner(LEDGER)
+    _PASS_FRAME.owner_key = _owner.get("key") if _owner else None
+    # Bind the first token checkpoint before mode probes or global-state publication.
+    _checkpoint_pass({"current": "opening", "done": [], "results": {}, "failed_phases": [],
+                      "resumed_from": previous.get("run_id"), "started": _PASS_FRAME.spawn_epoch})
+    _calibrate_pass()
     acknowledge_runner(HOME)
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-qsleep", action="store_true")
@@ -2383,6 +2643,7 @@ def main():
     ap.add_argument("--gpu-mode", default="low", choices=["low"])
     ap.add_argument("--no-auto-apply", action="store_true")
     args = ap.parse_args()
+    _PASS_FRAME.p5_only = args.p5_only
 
     # C-A fix 12-07: check qpause TRUOC khi ensure GPU mode. Dong race:
     # resident spawn runner ngay truoc/luc user qpause -> ops_set_mode se
@@ -2467,17 +2728,14 @@ def main():
     # + thousands of distill_raw let qsleep eat the 21600s pass so p5 got 0.
     # Embeddings of THIS pass miss qsleep-new points (next pass picks them up).
     seq = list(jobs) + [("maintenance", None)] + [("p5_embed", None)] + ([] if args.skip_qsleep else [("qsleep", None)])
-    started = time.time()
-    started_mono = time.monotonic()
-    previous = apply_derived(_runner_state())
-    # leftover-P1: copy leftover results only when THIS run_id is still live.
-    # A new run_id (or stale_abandoned prior) must not mix p4_purge_apply / p5_embed
-    # leftovers into the new pass. last_result keeps the prior snapshot via _state.
-    global _RUN_ID
+    started = _PASS_FRAME.spawn_epoch
+    # previous was captured before publishing this invocation's opening checkpoint.
     prior_run = str(previous.get("run_id") or "").strip()
     resumable = bool(prior_run) and previous.get("status") in ("running", "paused", "failed", "partial")
-    _RUN_ID = prior_run if resumable else new_run_id("qnight")
-    done = [str(item) for item in previous.get("done", [])] if resumable else []
+    # New invocation identity is independent of inherited phase results.
+    reopen = {entry["phase"] for entry in previous.get("partial_phases") or []
+              if isinstance(entry, dict) and entry.get("stopped_by_cap")}
+    done = [str(item) for item in previous.get("done", []) if item not in reopen] if resumable else []
     results = _carry_results(previous) if resumable else {}
     failed_phases: list[str] = []
     deferred_phases: list[dict] = []
@@ -2485,7 +2743,7 @@ def main():
     # pass; ghi lai o day de bao cao that thay vi im lang. Xem dong ~1767.
     partial_phases: list[dict] = []
     _state({"running": True, "current": "start", "done": done, "results": results,
-            "started": previous.get("started") or started, "resumed": bool(done),
+            "started": started, "resumed": bool(done), "resumed_from": prior_run if resumable else None,
             "run_id": _RUN_ID, "updated": time.time()})
     # A3: don *.running orphan tu cycle truoc (SIGKILL bo qua try/finally).
     # Fix-I 2026-08-20: moc 'mtime > 1800s' MOT MINH la sai. p1_metadata chay
@@ -2530,7 +2788,11 @@ def main():
                     "started": started, "updated": time.time()})
             _emit_result(json.dumps({"ok": True, "paused": True, "done": done}))
             return
-        _state({"running": True, "current": name, "done": done, "started": started, "updated": time.time()})
+        if _PASS_FRAME.budget.left(time.monotonic()) <= 0:
+            _seal_budget(name)
+            break
+        _state({"running": True, "current": name, "done": done, "results": results,
+                "failed_phases": failed_phases, "started": started, "updated": time.time()})
         if interactive_deferred:
             results[name] = interactive_deferred
         elif name == "qsleep":
@@ -2566,8 +2828,7 @@ def main():
             # resident timeout cannot cut the tree mid-commit.
             # timeout=21600s (clm_qnight_resident.py: _run_capture_tree(..., 21600)).
             # Tru 600s de con cho lo commit cuoi + ghi state kip.
-            _pass_cap = min(float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or QNIGHT_PASS_TIMEOUT_SEC), QNIGHT_PASS_TIMEOUT_SEC)
-            _left = _pass_cap - (time.monotonic() - started_mono) - 600
+            _left = _PASS_FRAME.budget.left(time.monotonic())
             results[name] = _embed_pending(str(HOME / "librarian.db"), budget_sec=_left)
         else:
             run_cmd = list(cmd)  # type: ignore[arg-type]
@@ -2584,10 +2845,9 @@ def main():
             # (RESULT=kick_timeout rc=timeout elapsed=21601.8s) -> maintenance/p5 mat trang.
             # Sua theo dung khuon Fix-N (dong 1655-1662): thoi luong mot phase la
             # PHAN CON LAI cua pass chia cho so phase con lai, khong phai hang so.
-            _pass_cap = min(float(os.environ.get("QNIGHT_PASS_BUDGET_SEC") or QNIGHT_PASS_TIMEOUT_SEC), QNIGHT_PASS_TIMEOUT_SEC)
-            _left = _pass_cap - (time.monotonic() - started_mono) - 600
+            _left = _PASS_FRAME.budget.left(time.monotonic())
             _remaining_phases = max(1, len([n for n, _ in seq if n not in done]))
-            _phase_cap = int(max(600.0, _left / _remaining_phases))
+            _phase_cap = max(1.0, min(_left, max(600.0, _left / _remaining_phases)))
             # Announce priority BEFORE JOB_RUNNING polling, not only at apply.
             # Already-owned background transactions finish atomically; their next
             # admission defers so the process-lifetime launch guard can clear.
@@ -2597,7 +2857,7 @@ def main():
                     lambda st: _state({"running": True, "current": name, "retry": st.get("retry"),
                                         "waiting_for_writer": st.get("waiting_for_writer"),
                                         "done": done, "results": results, "started": started, "updated": time.time()}),
-                    hard_cap_sec=_phase_cap, budget_left_cb=lambda: _pass_cap - (time.monotonic() - started_mono) - 600
+                    hard_cap_sec=_phase_cap, budget_left_cb=lambda budget=_PASS_FRAME.budget: budget.left(time.monotonic())
                 )
             results[name] = _normalize_phase_result(result)
             if retries:
@@ -2665,8 +2925,14 @@ def main():
             try:
                 _b = json.dumps({"candidate_type": _ct, "limit": 5000, "generation": _live_apply_generation()}).encode("utf-8")
                 with pause_distill(LEDGER):
-                    _raw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
+                    _raw = _admitted_post(name + "_apply", "http://127.0.0.1:8082/qjobs/apply_all", _b, 600).decode("utf-8", "replace")
                 results[name + "_apply"] = _parse_apply_result(_raw)
+                if results[name + "_apply"].get("paused"):
+                    _state({"running": False, "paused": True, "stopped_before": name + "_apply",
+                            "done": done, "results": results, "started": started, "updated": time.time()})
+                    _emit_result(json.dumps({"ok": True, "paused": True, "done": done,
+                                            "results": results, "stopped_before": name + "_apply"}))
+                    return
                 if _apply_result_deferred(results[name + "_apply"]):
                     deferred_phases.append({"phase": name + "_apply",
                                             "reason": results[name + "_apply"].get("reason")})
@@ -2712,6 +2978,8 @@ def main():
     # Closed-loop self-adjudication of pending QSleep redistill candidates: Q reranks
     # each distilled candidate against its raw evidence and auto-approves the faithful,
     # grounded, confident ones into canonical (no human). Soft -- never fails the run.
+    if _PASS_FRAME is not None and _PASS_FRAME.budget.left(time.monotonic()) <= 0 and partial_phases:
+        _seal_budget(partial_phases[-1]["phase"])
     if not args.no_auto_apply and not deferred_phases:
         if qpause_requested():
             results["redistill_self_adjudicate"] = {"ok": True, "skipped": "paused"}
@@ -2719,13 +2987,18 @@ def main():
             try:
                 _rb = json.dumps({"candidate_type": "redistill_candidate", "limit": 5000, "generation": _live_apply_generation()}).encode("utf-8")
                 with pause_distill(LEDGER):
-                    _rraw = _ka_post("http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
+                    _rraw = _admitted_post("redistill_self_adjudicate", "http://127.0.0.1:8082/qjobs/apply_all", _rb, 900).decode("utf-8", "replace")
                 results["redistill_self_adjudicate"] = _parse_apply_result(_rraw)
                 if _apply_result_deferred(results["redistill_self_adjudicate"]):
                     deferred_phases.append({"phase": "redistill_self_adjudicate",
                                             "reason": results["redistill_self_adjudicate"].get("reason")})
             except Exception as _e:
                 results["redistill_self_adjudicate"] = "err: %s" % err_type_and_tail(_e, 120)
+    if _PASS_FRAME is not None and _PASS_FRAME.sealed is not None:
+        _state(dict(_PASS_FRAME.sealed, running=False, partial=True,
+                    closing_results=results, closing_deferred_phases=deferred_phases,
+                    closing_finished_at=time.time(), updated=time.time()))
+        return 1 if _PASS_FRAME.sealed.get("outcome") in ("failed", "stalled_unhealthy") else 0
     if failed_phases:
         failed_at = failed_phases[-1]
         _state({"running": False, "failed": True, "failed_at": failed_at,

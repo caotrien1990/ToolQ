@@ -369,11 +369,12 @@ def _summary_diagnostics(summary):
     return " ".join(parts)
 
 def run_qnight_low(with_qsleep=False, p5_only=False):
-    """Lowmode pass. with_qsleep=True -> kem QSleep distill raw moi (gioi han
-    QNIGHT_QSLEEP_MAX cum/pass de pass ngan, kip nha lease + check pause).
-    p5_only=True -> runner skips p1-p4 so a metadata backlog cannot eat the
-    21600s budget before p5_embed."""
+    """One pass, with one identity and spawn-time budget shared by both processes."""
+    global _LAST_PASS_ACCOUNT
     from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC
+    from clm_lib import qnight_accounting as qa
+    from qsleep.state_io import read_json
+    _LAST_PASS_ACCOUNT = None
     cmd = [PY, str(RUNNER), "--gpu-mode", "low"]
     if p5_only:
         cmd += ["--p5-only", "--skip-qsleep", "--qsleep-max", "0"]
@@ -387,55 +388,46 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
     env = dict(os.environ)
     env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
     env["QSLEEP_DISTILL_BACKEND"] = "local"
-    # One invocation token binds the result record; timestamps/run_id may be reused.
     token = os.urandom(16).hex()
-    env["QNIGHT_PASS_TOKEN"] = token
-    _pass_id = time.strftime("%Y%m%dT%H%M%S") + "-" + token[:8]
-    _t0 = time.monotonic()
+    pass_id = time.strftime("%Y%m%dT%H%M%S") + "-" + token[:8]
+    spawned_at = time.time()
+    start = time.monotonic()
+    env.update(QNIGHT_PASS_TOKEN=token, QNIGHT_PASS_ID=pass_id,
+               QNIGHT_PASS_SPAWNED_AT=str(spawned_at), QNIGHT_PASS_SPAWNED_MONO=str(start))
     code, out, err, run_error = _run_capture_tree(
-        cmd, timeout=QNIGHT_PASS_TIMEOUT_SEC, env=env, cwd=str(RUNNER.parent)
-    )
-    _elapsed = time.monotonic() - _t0
-    # A token-bound result wins over capture tails. Never infer a phase from stderr.
-    from qsleep.state_io import read_json
+        cmd, timeout=QNIGHT_PASS_TIMEOUT_SEC, env=env, cwd=str(RUNNER.parent))
+    elapsed = time.monotonic() - start
     record = read_json(STATE.parent / "qnight_pass_results" / (token + ".json"))
-    if (isinstance(record, dict) and record.get("token") == token
-            and isinstance(record.get("summary"), dict)):
-        summary = record["summary"]
+    valid = isinstance(record, dict) and record.get("token") == token
+    final = valid and record.get("final") is not False and isinstance(record.get("summary"), dict)
+    if final:
         source = "pass_record"
     else:
         summary = _pass_summary(out)
-        source = "stdout" if summary else "unavailable"
-    _diag = _summary_diagnostics(summary)
-    _evidence = (_diag or "cause=unknown stdout_tail=" + repr(out[-500:])
-                 + " stderr_tail=" + repr(err[-500:]))
-    _evidence += " summary_source=" + source
-    if run_error:
-        _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs %s"
-             % (_pass_id, run_error, code, _elapsed, _evidence))
+        if summary:
+            record = {"token": token, "run_id": pass_id, "summary": summary}
+            source = "stdout"
+        elif valid and record.get("final") is False:
+            source = "pass_checkpoint"
+        else:
+            record, source = {}, "unavailable"
+    summary = qa.result_body(record)
+    has_final = bool(record) and record.get("final") is not False and isinstance(record.get("summary"), dict)
+    # An unexpected nonzero exit with no final evidence is a crash, not a phase error.
+    killed = bool(run_error) or (code not in (0, 3, 75) and not has_final)
+    item = qa.account(LED, qa.load_book(LED), token, record, code, killed, spawned_at + elapsed,
+                      source=source, run_id=pass_id, since=spawned_at, stdout=out, stderr=err,
+                      snapshot=read_json(STATE), normal_post=not p5_only, run_error=run_error)
+    _LAST_PASS_ACCOUNT = item
+    diagnostic = _summary_diagnostics(summary) or (
+        "cause=unknown stdout_tail=" + repr(out[-500:]) + " stderr_tail=" + repr(err[-500:]))
+    _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs %s summary_source=%s cause=%s alarms=%s"
+         % (pass_id, item["outcome"], code, elapsed, diagnostic, source, item["cause"], item["alarms"]))
+    if item["outcome"] in ("failed", "stalled_unhealthy") or item["alarms"]:
         return False
-    if code in (0, 75):
-        if (summary.get("state_publication") or {}).get("pending"):
-            _log("qnight pass %s RESULT=deferred_state_publication rc=%s elapsed=%.1fs %s"
-                 % (_pass_id, code, _elapsed, _evidence))
-            return None
-        if code == 75 and not summary:
-            _log("qnight pass %s RESULT=deferred_summary_unavailable rc=75 elapsed=%.1fs %s"
-                 % (_pass_id, _elapsed, _evidence))
-            return None
-        if (summary.get("incomplete") is True
-                and isinstance(summary.get("deferred_phases"), list)
-                and summary["deferred_phases"]):
-            _log("qnight pass %s RESULT=deferred_writer rc=%s elapsed=%.1fs %s"
-                 % (_pass_id, code, _elapsed, _evidence))
-            return None
-        if code == 0:
-            _log("qnight pass %s RESULT=ok rc=0 elapsed=%.1fs %s"
-                 % (_pass_id, _elapsed, _evidence))
-            return True
-    _log("qnight pass %s RESULT=failed rc=%s elapsed=%.1fs %s"
-         % (_pass_id, code, _elapsed, _evidence))
-    return False
+    if item["pending"] or item["outcome"] != "completed":
+        return None
+    return True
 
 
 def _recover_gen_circuit():
@@ -535,10 +527,56 @@ def embed_slot_busy():
 
 _PREFER_P5 = False
 _LAST_RESUME_TOKEN = ""
+_LAST_PASS_ACCOUNT = None
+
+
+def _recover_passes():
+    """Reconcile before admission, including an orphan that exited after startup."""
+    from clm_lib import qnight_accounting as qa
+    book = qa.load_book(LED)
+    previous_debt = set(book["debt"])
+    qa.sweep(LED, book, _log)
+    new_pending = {token for token, debt in book["debt"].items()
+                   if token not in previous_debt and debt.get("pending")}
+    if qa.parked(LED, book, qa.singleton_owner(LED), time.time(), _log):
+        return "paused(orphan)"
+    if not qa.discharge(LED, book, _run_post_dedup, hold=new_pending):
+        return "failed"
+    return "deferred(state_publication)" if new_pending else None
+
+
+def _run_cycle_pass(*, with_qsleep=False, p5_only=False):
+    """Keep the legacy bool call contract; durable classification owns scheduling."""
+    global _LAST_PASS_ACCOUNT
+    from clm_lib import qnight_accounting as qa
+    _LAST_PASS_ACCOUNT = None
+    outcome = run_qnight_low(with_qsleep=with_qsleep, p5_only=p5_only)
+    item = _LAST_PASS_ACCOUNT
+    if item is None:
+        # No pass opened (pause), or an older runner adapter still returns bool.
+        if outcome is None:
+            return "deferred(writer)"
+        if not outcome or (not p5_only and not _run_post_dedup()):
+            return "failed"
+        return "ran_p5" if p5_only else "ran"
+    kind = item["outcome"]
+    if kind in ("failed", "stalled_unhealthy") or item["alarms"]:
+        return "failed"
+    if item["pending"]:
+        return "deferred(state_publication)"
+    if not qa.discharge(LED, qa.load_book(LED), _run_post_dedup):
+        return "failed"
+    if kind == "completed":
+        return "ran_p5" if p5_only else "ran"
+    # Healthy soft budget/interrupt/defer never clear or increase failure history.
+    return kind
 
 
 def cycle():
     global _PREFER_P5
+    recovery = _recover_passes()
+    if recovery is not None:
+        return recovery
     try:
         from clm_qnight_common import interactive_gate_active
         if interactive_gate_active():
@@ -550,7 +588,7 @@ def cycle():
         return "paused(qsleep/qpause)"
     if mm and mm.job_running():
         _log_job_wait()
-        return "paused(job)"
+        return "deferred(writer)"
     n_distill = distill_pending()
     resume_partial = resume_pending()
     enrich = has_work()
@@ -563,16 +601,7 @@ def cycle():
         _recover_gen_circuit()
         _log("work found (distill_raw=%d resume_partial=%d) -> qnight low pass"
              % (n_distill, int(resume_partial)))
-        outcome = run_qnight_low(with_qsleep=True)
-        if outcome is None:
-            _log("qnight writer admission deferred; skip post-dedup, retry next cycle")
-            return "deferred(writer)"
-        if not outcome:
-            _log("qnight low pass failed; skip post-dedup and preserve failure")
-            return "failed"
-        if not _run_post_dedup():
-            return "failed"
-        return "ran"
+        return _run_cycle_pass(with_qsleep=True)
     if p5_pending:
         # A blocked P5 lane consumes its turn too; its flag cannot pin scheduling.
         _PREFER_P5 = False
@@ -580,27 +609,12 @@ def cycle():
             _log("p5 gap but embed slot busy; donot second-writer")
             return "paused(embed)"
         _log("p5 coverage gap -> p5-only poll")
-        outcome = run_qnight_low(with_qsleep=False, p5_only=True)
-        if outcome is None:
-            return "deferred(writer)"
-        if not outcome:
-            _log("p5 poll failed; preserve failure")
-            return "failed"
-        return "ran_p5"
+        return _run_cycle_pass(p5_only=True)
     if enrich or resume_partial:
         _recover_gen_circuit()
         _log("work found (distill_raw=0 resume_partial=%d) -> qnight low pass"
              % int(resume_partial))
-        outcome = run_qnight_low(with_qsleep=bool(resume_partial))
-        if outcome is None:
-            _log("qnight writer admission deferred; skip post-dedup, retry next cycle")
-            return "deferred(writer)"
-        if not outcome:
-            _log("qnight low pass failed; skip post-dedup and preserve failure")
-            return "failed"
-        if not _run_post_dedup():
-            return "failed"
-        return "ran"
+        return _run_cycle_pass(with_qsleep=bool(resume_partial))
     return "idle"
 
 
@@ -615,13 +629,15 @@ def _release_lock():
 
 
 def _cycle_with_backoff():
-    """Pace failed passes before DB scans/spawns; the bound survives resident restarts."""
+    """Fold each pass into retry state exactly once, including recovered orphans."""
     global _LAST_RESUME_TOKEN, _PREFER_P5
     import math
     from clm_lib.qnight_control import resume_token
+    from clm_lib.qnight_accounting import load_book
+    from qsleep.state_io import atomic_write_json
     path = LED / "resident_retry.json"
     try:
-        state = json.loads(path.read_text(encoding="utf-8"))
+        state: dict = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         state = {"failures": 0, "next_retry_at": 0}
     if (not isinstance(state, dict) or type(state.get("failures")) is not int
@@ -629,54 +645,76 @@ def _cycle_with_backoff():
             or type(state.get("next_retry_at")) not in (int, float)
             or not math.isfinite(state["next_retry_at"]) or state["next_retry_at"] < 0):
         raise ValueError("RESIDENT_RETRY_STATE_INVALID")
+    consumed = state.setdefault("accounted_passes", [])
+    if not isinstance(consumed, list) or any(not isinstance(t, str) for t in consumed):
+        raise ValueError("RESIDENT_RETRY_ACCOUNTING_INVALID")
+    _PREFER_P5 = state.get("prefer_p5") is True
+
+    def save():
+        state["prefer_p5"] = _PREFER_P5
+        atomic_write_json(path, state)
+
+    def failed(stamp):
+        count = min(32, state["failures"] + 1)
+        delay = min(3600, POLL * 2 ** min(count, 6))
+        state.update(failures=count, next_retry_at=stamp + delay)
+        _log("failed pass #%d; retry after %ss" % (count, delay))
+
+    def fold():
+        added = []
+        for pass_token, item in load_book(LED)["applied"].items():
+            if pass_token in consumed:
+                continue
+            if item["outcome"] in ("failed", "stalled_unhealthy") or item["alarms"]:
+                failed(float(item["accounted_at"]))
+            elif item["outcome"] == "completed":
+                state.update(failures=0, next_retry_at=0)
+            consumed.append(pass_token)
+            added.append(item)
+        if added:
+            save()
+        return added
+
+    recovery = _recover_passes()
+    fold()
     try:
         token = resume_token(HOME)
     except (OSError, ValueError) as exc:
-        # Invalid wake is not authority to reset backoff, nor a reason to stop work.
         _log("wake signal unreadable: %s" % str(exc)[:120])
         token = state.get("resume_token", "")
         if not isinstance(token, str):
             token = ""
     _LAST_RESUME_TOKEN = token
-    _PREFER_P5 = state.get("prefer_p5") is True
     if token and token != state.get("resume_token", ""):
-        state["failures"], state["next_retry_at"] = 0, 0
-    def save(failures, next_retry):
-        LED.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"failures": failures, "next_retry_at": next_retry,
-                                   "resume_token": token, "prefer_p5": _PREFER_P5}),
-                       encoding="utf-8")
-        os.replace(tmp, path)
-
+        state["next_retry_at"] = 0
+    state["resume_token"] = token
+    save()
+    if recovery is not None:
+        if recovery == "failed":
+            failed(time.time())
+            save()
+        return recovery
     now = time.time()
     if state["next_retry_at"] > now:
-        # Wall-clock rollback must not turn a bounded delay into a permanent pause.
-        retry_at = min(state["next_retry_at"], now + 3600)
-        if state["next_retry_at"] > now + 3600:
-            save(state["failures"], retry_at)
+        state["next_retry_at"] = min(state["next_retry_at"], now + 3600)
+        save()
         _log("deferred(backoff) failures=%d next_retry_at=%.3f next_poll_at=%.3f" %
-             (state["failures"], retry_at, now + POLL))
+             (state["failures"], state["next_retry_at"], now + POLL))
         return "deferred(backoff)"
-
-    def failed():
-        count = min(32, state["failures"] + 1)
-        delay = min(3600, POLL * 2 ** min(count, 6))
-        save(count, time.time() + delay)
-        _log("failed pass #%d; retry after %ss" % (count, delay))
-
     try:
         result = cycle()
     except Exception:
-        failed()
+        added = fold()
+        if not any(i["outcome"] in ("failed", "stalled_unhealthy") or i["alarms"] for i in added):
+            failed(time.time())
+        save()
         raise
-    if result == "failed":
-        failed()
-    elif result in ("ran", "ran_p5", "idle"):
-        save(0, 0)
-    else:
-        save(state["failures"], state["next_retry_at"])
-    # Admission deferral/pause is not success; retain the failure history.
+    added = fold()
+    if result == "failed" and not any(i["outcome"] in ("failed", "stalled_unhealthy") or i["alarms"] for i in added):
+        failed(time.time())
+    elif not added and result in ("ran", "ran_p5", "idle"):
+        state.update(failures=0, next_retry_at=0)
+    save()
     return result
 
 
@@ -709,7 +747,7 @@ def _log_job_wait():
                 blockers.append({"marker": name})
     except (OSError, ValueError, TypeError, AttributeError, ImportError) as exc:
         blockers.append({"probe_error": type(exc).__name__})
-    _log("paused(job) next_poll_at=%.3f blockers=%s" %
+    _log("deferred(writer) admission=job next_poll_at=%.3f blockers=%s" %
          (now + POLL, json.dumps(blockers or [{"reason": "unknown_or_changed"}])))
 
 
@@ -727,7 +765,9 @@ def main():
     try:
         while True:
             try:
-                _cycle_with_backoff()
+                cycle_result = _cycle_with_backoff()
+                if cycle_result in ("budget_exhausted", "interrupted_progressing"):
+                    continue
             except Exception as e:
                 try:
                     from clm_lib.error_format import err_type_and_tail

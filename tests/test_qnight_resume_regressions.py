@@ -33,6 +33,14 @@ runner = _load("clm_qnight_runner", BIN / "clm_qnight_runner.py")
 resident = _load("test_qnight_resume_resident", BIN / "clm_qnight_resident.py")
 
 
+@pytest.fixture(autouse=True)
+def isolate_resident_accounting(monkeypatch, tmp_path):
+    monkeypatch.setattr(resident, "HOME", tmp_path)
+    monkeypatch.setattr(resident, "LED", tmp_path / "qsleep/ledger")
+    monkeypatch.setattr(resident, "STATE", resident.LED / "qnight_state.json")
+    monkeypatch.setattr(resident, "SESSION_PAUSE", resident.LED / "session_pause.json")
+
+
 @pytest.mark.parametrize(
     ("state", "expected"),
     [
@@ -235,7 +243,7 @@ def test_run_qnight_low_passes_p5_only_flag(monkeypatch):
 
     def fake_run(cmd, **_kw):
         seen.append(list(cmd))
-        return 0, "ok", "", None
+        return 0, json.dumps({"ok": True, "done": ["p5_embed"]}), "", None
 
     monkeypatch.setattr(resident, "_run_capture_tree", fake_run)
     assert resident.run_qnight_low(with_qsleep=False, p5_only=True) is True

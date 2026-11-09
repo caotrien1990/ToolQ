@@ -36,7 +36,7 @@ def test_resume_bypasses_backoff_once_not_forever(resident, tmp_path, monkeypatc
     assert resident._cycle_with_backoff() == "failed"
     assert len(calls) == 1
     state = json.loads(path.read_text())
-    assert state["failures"] == 1
+    assert state["failures"] == 15, "wake must preserve failures already accumulated"
     assert resident._cycle_with_backoff() == "deferred(backoff)"
     assert len(calls) == 1, "WHY: a wake request is consumed once, not a retry bypass switch"
 
@@ -160,7 +160,11 @@ def test_runner_ack_only_after_singleton_admission(monkeypatch, tmp_path, busy):
     calls = []
     monkeypatch.setattr(control, "acknowledge_runner", lambda home: calls.append(home))
     ns = {"acquire_singleton_lock": lambda *a, **k: None if busy else object(),
-          "HOME": tmp_path, "json": json, "_emit_result": lambda encoded: None}
+          "HOME": tmp_path, "LEDGER": tmp_path, "json": json, "_emit_result": lambda encoded: None,
+          "os": SimpleNamespace(environ={}), "time": __import__("time"),
+          "new_run_id": lambda _: "test-pass", "_runner_state": lambda: {},
+          "_calibrate_pass": lambda: None, "apply_derived": lambda x: x, "_checkpoint_pass": lambda _: None,
+          "_pipeline_config_path": lambda _: tmp_path / "config.json", "_json_dict": lambda _: {}}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), str(source), "exec"), ns)
     result = ns["main"]()
     assert result == (3 if busy else None)

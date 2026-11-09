@@ -126,12 +126,13 @@ def test_terminal_pending_state_cannot_be_revived_by_heartbeat(runner, monkeypat
 def resident(monkeypatch, tmp_path, runner):
     mod = load("fix2_resident", "qsleep/bin/clm_qnight_resident.py")
     monkeypatch.setattr(mod, "STATE", runner.STATE)
+    monkeypatch.setattr(mod, "LED", runner.STATE.parent)
+    monkeypatch.setattr(mod, "HOME", tmp_path)
     monkeypatch.setattr(mod, "session_pause_active", lambda _: False)
     monkeypatch.setattr(mod, "require_local", lambda _: None)
     logs = []
     monkeypatch.setattr(mod, "_log", logs.append)
     return mod, logs
-
 
 def test_pass_record_beats_truncated_stdout_and_heartbeat_stderr(resident, runner, monkeypatch):
     mod, logs = resident
@@ -173,7 +174,8 @@ def test_pending_state_publication_defers_resident_without_failure_inference(res
     monkeypatch.setattr(mod, "_run_capture_tree", lambda *a, **k: (0, json.dumps({
         "ok": True, "state_publication": {"pending": True, "failures": 1}}), "", None))
     assert mod.run_qnight_low() is None
-    assert "RESULT=deferred_state_publication" in logs[-1]
+    assert "RESULT=completed" in logs[-1] and "state_publication=" in logs[-1]
+    assert "pending" in logs[-1], "pending defers post work, not the pass classification"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="real Windows DELETE-sharing veto")

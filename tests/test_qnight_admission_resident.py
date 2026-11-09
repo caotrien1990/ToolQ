@@ -12,19 +12,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def resident(monkeypatch):
+def resident(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(ROOT / "qsleep/bin"))
     spec = importlib.util.spec_from_file_location("admission_resident", ROOT / "qsleep/bin/clm_qnight_resident.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "HOME", tmp_path)
+    monkeypatch.setattr(mod, "LED", tmp_path / "qsleep/ledger")
+    monkeypatch.setattr(mod, "STATE", mod.LED / "qnight_state.json")
+    monkeypatch.setattr(mod, "SESSION_PAUSE", mod.LED / "session_pause.json")
     monkeypatch.setattr(mod, "require_local", lambda _: None)
     monkeypatch.setattr(mod, "_log", lambda _: None)
     return mod
 
-
 @pytest.mark.parametrize("code,payload,expected", [
     (75, {"ok": True, "incomplete": True, "deferred_phases": ["p1_metadata"]}, None),
-    (0, {"ok": True, "incomplete": True, "deferred_phases": ["p2_dedup"]}, None),
+    (0, {"ok": True, "incomplete": True, "deferred_phases": ["p2_dedup"]}, True),
     (75, {"ok": True}, False),
     (75, {"incomplete": True, "deferred_phases": "invalid"}, False),
     (1, {"error": "MODEL_REQUEST_FAILURES"}, False),
