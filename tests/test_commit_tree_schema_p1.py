@@ -65,7 +65,7 @@ def _legacy_conn() -> sqlite3.Connection:
 
 
 def test_schema_version_bumped():
-    assert SCHEMA_VERSION == 2026110901
+    assert SCHEMA_VERSION == 2026110902
     assert SCHEMA_VERSION > 2026101901
 
 
