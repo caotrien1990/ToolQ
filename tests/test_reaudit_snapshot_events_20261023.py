@@ -21,7 +21,7 @@ def test_build_emits_persistent_start_and_ready_without_probe_spam(corpus):
         manager.offer(path, MODEL).close()
         _wait(manager)
         records = events(path)
-        assert [r["event"] for r in records] == ["build_started", "ready"]
+        assert [r["event"] for r in records] == ["bg_refresh_armed", "build_started", "ready"]
         assert records[-1]["rows"] == 1 and records[-1]["elapsed_ms"] >= 0
         manager.retry_after = 0
         manager.offer(path, MODEL).close()
