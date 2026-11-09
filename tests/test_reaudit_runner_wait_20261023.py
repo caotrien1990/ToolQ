@@ -45,6 +45,7 @@ def test_runner_defers_before_model_or_phase_when_reader_remains(monkeypatch, tm
 
 def test_reader_arriving_between_phases_defers_without_running_them(monkeypatch, tmp_path, capsys):
     _prepare_runner_main(monkeypatch, tmp_path, {"ok": True})
+    monkeypatch.setattr(runner, "_calibrate_pass", _small_cap)
     probes = [False]
     monkeypatch.setattr(runner, "interactive_gate_active",
                         lambda: probes.pop() if probes else True, raising=False)
