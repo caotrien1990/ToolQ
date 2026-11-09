@@ -1947,33 +1947,59 @@ def replace_file_atomic(
             where += " AND zone=?"
             params.append(zone)
         live = {}
-        for rid, psha, tidx in conn.execute(
-            "SELECT id, prompt_sha256, turn_index FROM raw_turns WHERE " + where, params
+        for rid, psha, tidx, rls, rle, rred in conn.execute(
+            "SELECT id, prompt_sha256, turn_index, source_line_start, "
+            "source_line_end, redacted FROM raw_turns WHERE " + where, params
         ).fetchall():
-            live.setdefault(psha, []).append((int(rid), tidx))
+            live.setdefault(psha, []).append((int(rid), tidx, rls, rle, rred))
         # Retire only after the complete replacement has been assembled.
         keep_ids = set()
         inserted = 0
         # 2) Duyet chunk moi theo thu tu.
         for (psha, _ordinal), (chunk, ls, le, idx) in new_by_sha.items():
             if live.get(psha):
-                # Chunk noi dung khong doi -> giu row + distilled; chi cap nhat vi tri.
-                rid = live[psha].pop(0)[0]
-                keep_ids.add(rid)
-                conn.execute(
-                    "UPDATE raw_turns SET turn_index=?, source_line_start=?, source_line_end=?, redacted=? WHERE id=?",
-                    (idx, ls, le, redacted, rid),
-                )
-                try:
+                # C5 (section 6 item 6): turn_index + line span are ROW-level,
+                # but a row may carry live zone_index lines of several tracks
+                # (Q1 attach model). Reuse a candidate in place only when this
+                # replace cannot move another track: the row holds no live
+                # line outside this track, or its stored position already
+                # equals the target (the UPDATE is then value-identical). A
+                # shared row at a different position is left untouched; the
+                # chunk falls through to the insert branch. That branch
+                # resolves identity by (sha, idx): it mints this track's own
+                # row, except when the shared row already sits at this
+                # chunk's target turn_index -- then the identity lookup
+                # returns that row and it is simply kept, which is sound
+                # because its stored turn_index already equals the target,
+                # so neither track's reconstruction order moves and the row
+                # is never UPDATE-written from here. The retire step below
+                # drops only this track's line from a shared row that was
+                # not kept (S7 law), so it survives for the other track.
+                chosen = None
+                for cand_pos, cand in enumerate(live[psha]):
+                    if (cand[1], cand[2], cand[3], cand[4]) == (idx, ls, le, redacted) or not _has_live_line_outside_track(
+                        conn, cand[0], zone, subzone
+                    ):
+                        chosen = cand_pos
+                        break
+                if chosen is not None:
+                    # Chunk noi dung khong doi -> giu row + distilled; chi cap nhat vi tri.
+                    rid = live[psha].pop(chosen)[0]
+                    keep_ids.add(rid)
                     conn.execute(
-                        "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL "
-                        "DO UPDATE SET ingested_at=excluded.ingested_at",
-                        (rid, zone, subzone, ts),
+                        "UPDATE raw_turns SET turn_index=?, source_line_start=?, source_line_end=?, redacted=? WHERE id=?",
+                        (idx, ls, le, redacted, rid),
                     )
-                except sqlite3.OperationalError:
-                    pass
-                continue
+                    try:
+                        conn.execute(
+                            "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL "
+                            "DO UPDATE SET ingested_at=excluded.ingested_at",
+                            (rid, zone, subzone, ts),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+                    continue
             # 3) Chunk moi that su -> insert (co the revive neu tung ton tai va bi xoa).
             ch = _watch_file_identity(conn, "A", path, psha, idx, zone, keep_ids)
             cur = conn.execute(
