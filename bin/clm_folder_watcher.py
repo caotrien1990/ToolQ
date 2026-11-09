@@ -1052,9 +1052,23 @@ def ingest_file(
     subzone,
     project: str,
     writer="A",
-    content: str | None = None,
+    content: str | bytes | bytearray | None = None,
 ) -> int:
     """Insert or revive file chunks. Flagged contract queues durable jobs instead."""
+    # Blob-entry guards (plan Q3.4, parity with the disk path): explicit
+    # content gets the same empty / undecodable skips the disk path applies
+    # in _visit_file -- empty means length 0, exactly as _guard_skip_reason
+    # checks size 0 (whitespace-only content is NOT empty), and raw bytes
+    # go through _decode_text_bytes first. Undecodable bytes and empty
+    # content skip cleanly (return 0, no row) instead of raising TypeError
+    # in operational_file_reason or inserting an empty raw_turn.
+    if isinstance(content, (bytes, bytearray)):
+        decoded_content = _decode_text_bytes(bytes(content))
+        if decoded_content is None:
+            return 0
+        content = decoded_content
+    if content is not None and len(content) == 0:
+        return 0
     from clm_lib.ingest_content_policy import operational_file_reason
     reason = operational_file_reason(path, content or "")
     if reason:
@@ -2361,6 +2375,37 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             folder_db.commit()  # schema_versions INSERT must not lock the inventory/vision pass
         else:
             folder_db.execute("PRAGMA query_only=ON")
+
+        # Commit-tree Pha 1, package 2 (Q8 promote window, PLAN:158): the
+        # per-root stop flag is the narrowest possible gate -- checked
+        # ONCE here, after the folder DB is open and before ANY scan
+        # work, so a stopped root skips its whole round (no ingest, no
+        # removal-detect, no TTL) while every other root scans as
+        # before. Fail-closed on read error (F-2 fix, G3b pkg2): if
+        # is_root_stopped raises (any query error other than a missing
+        # table, which it maps to False itself), the root is treated
+        # as STOPPED for this round and the error is logged, so a
+        # broken stop-flag read can never silently reopen the promote
+        # window. Skipping one round only defers the next scan.
+        _stop_check_error = None
+        try:
+            from clm_lib.commit_tree import is_root_stopped
+            _root_stopped = is_root_stopped(folder_db, path)
+        except Exception as exc:
+            _root_stopped = True
+            _stop_check_error = exc
+        if _root_stopped:
+            stats["root_stopped"] = True
+            if _stop_check_error is not None:
+                stats["root_stop_check_error"] = (
+                    f"{type(_stop_check_error).__name__}: {_stop_check_error}")
+                _append_watcher_log(
+                    f"root stop check failed; scan skipped (fail-closed): "
+                    f"{path}: {type(_stop_check_error).__name__}: "
+                    f"{_stop_check_error}", db_path)
+            else:
+                _append_watcher_log(f"root stopped; scan skipped: {path}", db_path)
+            return stats
 
         project = os.path.basename(path)
         recursive_bool = bool(recursive)
