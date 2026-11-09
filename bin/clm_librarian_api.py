@@ -1998,11 +1998,13 @@ def add_zone_metadata(conn: sqlite3.Connection, hits: list[dict[str, Any]]) -> l
             hit["subzone"] = subzone
     return hits
 def _upsert_zone_index(conn: sqlite3.Connection, raw_turn_id: int, zone: str, subzone: str | None, ingested_at: str) -> None:
-    # Zone membership is additive; only this composite-key row may change.
+    # Zone membership is additive: (raw_turn_id, zone, subzone) is the live-row
+    # key (partial unique index, deleted_at IS NULL); a different subzone is a
+    # NEW membership row, never a reassignment of the existing row.
     conn.execute(
         "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
-        "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
-        "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
+        "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL DO UPDATE SET "
+        "ingested_at=excluded.ingested_at",
         (int(raw_turn_id), zone, subzone, ingested_at),
     )
 

@@ -5,13 +5,19 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable
 
+# Commit-tree Pha 1 (2026-11-09): bump 2026101901 -> 2026110901 - them bang
+# ingest_pins / ingest_pin_batches / ingest_pin_exclusions va rebuild
+# zone_index sang khoa thay the (id) + batch_id/retired_by_batch/deleted_at
+# o tang dong + partial unique index tren dong live. Xem
+# migrate_commit_tree_schema() o cuoi file: buoc di tru chay tu ensure_schema,
+# version-gated theo hinh bang zone_index hien tai va idempotent.
 # Fix-AAK 2026-08-23: bump tu 2026081102 -> them bang source_signature.
 # BAT BUOC phai bump: clm_librarian_api._ensure_review_table() return SOM (khong
 # chay ensure_schema) khi max(version) FROM schema_versions >= SCHEMA_VERSION,
 # nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
 # ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
 # mot nua he thong.
-SCHEMA_VERSION = 2026101901
+SCHEMA_VERSION = 2026110901
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -98,7 +104,7 @@ CREATE TABLE IF NOT EXISTS vector_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, c
 CREATE TABLE IF NOT EXISTS vector_chunks_v2(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model));
 CREATE TABLE IF NOT EXISTS vector_chunks_semantic(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER, embedding BLOB, dim INTEGER NOT NULL DEFAULT 0, model_version TEXT, model TEXT, vector_blob BLOB, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model_version));
 CREATE TABLE IF NOT EXISTS memory_tags(id INTEGER PRIMARY KEY AUTOINCREMENT, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, tag TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, UNIQUE(point_id, tag));
-CREATE TABLE IF NOT EXISTS zone_index(raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT, ingested_at TEXT NOT NULL, PRIMARY KEY(raw_turn_id, zone));
+CREATE TABLE IF NOT EXISTS zone_index(id INTEGER PRIMARY KEY, raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT, ingested_at TEXT NOT NULL, batch_id TEXT, retired_by_batch TEXT, deleted_at TEXT);
 CREATE TABLE IF NOT EXISTS zones(name TEXT PRIMARY KEY, description TEXT, subzones_json TEXT NOT NULL DEFAULT '[]', auto_update INTEGER NOT NULL DEFAULT 0, rank INTEGER NOT NULL DEFAULT 9, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS watched_folders(path TEXT PRIMARY KEY, db_path TEXT NOT NULL, zone TEXT NOT NULL, subzone TEXT, recursive INTEGER NOT NULL DEFAULT 1, auto_delete_after_hours INTEGER, added_at TEXT NOT NULL, last_scanned_at TEXT);
 CREATE TABLE IF NOT EXISTS rule_bridge_index(id INTEGER PRIMARY KEY AUTOINCREMENT, source_path TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, sha256 TEXT NOT NULL, mtime_epoch REAL NOT NULL, size INTEGER NOT NULL, indexed_at TEXT NOT NULL);
@@ -121,6 +127,12 @@ CREATE INDEX IF NOT EXISTS idx_vcs_chunk_model ON vector_chunks_semantic(chunk_i
 CREATE INDEX IF NOT EXISTS idx_vcs_live_model ON vector_chunks_semantic(model_version) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_zone_index_raw ON zone_index(raw_turn_id);
 CREATE INDEX IF NOT EXISTS idx_zone_index_zone_subzone ON zone_index(zone, subzone);
+CREATE INDEX IF NOT EXISTS idx_zone_index_subzone ON zone_index(subzone);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_zone_index_live_unique ON zone_index(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_zone_index_batch ON zone_index(batch_id);
+CREATE INDEX IF NOT EXISTS idx_ingest_pins_root_state ON ingest_pins(root, state);
+CREATE INDEX IF NOT EXISTS idx_ingest_pin_batches_root ON ingest_pin_batches(root, pin_commit, created_at);
+CREATE INDEX IF NOT EXISTS idx_ingest_pin_exclusions_root ON ingest_pin_exclusions(root, pin_commit);
 CREATE INDEX IF NOT EXISTS idx_watched_folders_zone ON watched_folders(zone);
 CREATE INDEX IF NOT EXISTS idx_rule_bridge_scope ON rule_bridge_index(scope);
 CREATE INDEX IF NOT EXISTS idx_filter_events_action ON filter_events(action);
@@ -159,6 +171,162 @@ COLUMNS = {
     # P7a 2026-09-28: vi sao run ket thuc (NULL = xong sach; repr loi; hoac mo coi).
     "distill_runs": {"error": "TEXT"},
 }
+COMMIT_TREE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS ingest_pins(root TEXT NOT NULL, pin_commit TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'shadow', created_at TEXT NOT NULL, zone TEXT, proposed_by TEXT, approved_by TEXT, pinned_at TEXT, approved_at TEXT, promoted_at TEXT, prev_hash TEXT, PRIMARY KEY(root, pin_commit), CHECK(state IN ('active', 'shadow', 'retired')));
+CREATE TABLE IF NOT EXISTS ingest_pin_batches(batch_id TEXT PRIMARY KEY, root TEXT NOT NULL, pin_commit TEXT, kind TEXT NOT NULL, created_at TEXT NOT NULL, parent_batch_id TEXT, note TEXT, started_at TEXT, ended_at TEXT, row_count INTEGER, raw_id_lo INTEGER, raw_id_hi INTEGER, shadow_raw_id_lo INTEGER, shadow_raw_id_hi INTEGER, attached_count INTEGER, converted_count INTEGER, retired_count INTEGER, adopted_count INTEGER, quarantine_cleared_count INTEGER, phase TEXT, discharged_at TEXT, CHECK(kind IN ('shadow', 'promote', 'rollback', 'retire')));
+CREATE TABLE IF NOT EXISTS ingest_pin_exclusions(root TEXT NOT NULL, pin_commit TEXT NOT NULL, path_prefix TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, reason TEXT, approved_by TEXT, PRIMARY KEY(root, pin_commit, path_prefix), CHECK(kind IN ('self-gen', 'staging-artifact', 'runtime-output', 'generated-log', 'other-approved')));
+"""
+
+# Commit-tree Pha 1 (2026-11-09): zone_index rebuild sang khoa thay the.
+# Bang cu: PRIMARY KEY(raw_turn_id, zone), khong co batch_id /
+# retired_by_batch / deleted_at o tang dong. Bang moi: id INTEGER PRIMARY
+# KEY lam khoa thay the, giu nguyen 4 cot cu, them 3 cot dau vet dot.
+# Partial unique index tren dong live nam o INDEX_SQL
+# (idx_zone_index_live_unique, WHERE deleted_at IS NULL).
+_ZONE_INDEX_NEW_COLUMNS = ("id", "raw_turn_id", "zone", "subzone", "ingested_at", "batch_id", "retired_by_batch", "deleted_at")
+
+
+def _zone_index_needs_rebuild(conn: sqlite3.Connection) -> bool:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='zone_index'"
+    ).fetchone()
+    if exists is None:
+        return False
+    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(zone_index)")}
+    return not set(_ZONE_INDEX_NEW_COLUMNS).issubset(cols)
+
+
+def rebuild_zone_index_commit_tree(conn: sqlite3.Connection, stamp: str | None = None) -> dict[str, int]:
+    """Rebuild zone_index cu sang hinh moi, giu TOAN BO dong (ke ca dong mo coi).
+
+    Nhom trung live theo (raw_turn_id, zone, subzone): dong ingested_at som
+    nhat giu live, cac dong con lai bi soft-delete ngay tai di tru
+    (deleted_at = stamp cua lan di tru). So dong trung duoc dem va tra ve
+    trong dict ket qua (duplicates_soft_deleted). Toan bo rebuild chay
+    trong mot SAVEPOINT: chi DROP bang cu sau khi verify so dong copy bang
+    so dong goc; loi o bat ky buoc nao thi rollback ve bang cu nguyen ven.
+    """
+    stamp = stamp or datetime.now(timezone.utc).isoformat()
+    old_rows = conn.execute(
+        "SELECT raw_turn_id, zone, subzone, ingested_at FROM zone_index "
+        "ORDER BY raw_turn_id, zone, COALESCE(subzone, ''), ingested_at, rowid"
+    ).fetchall()
+    total = len(old_rows)
+    seen: set[tuple] = set()
+    new_rows = []
+    duplicates = 0
+    for raw_turn_id, zone, subzone, ingested_at in old_rows:
+        key = (raw_turn_id, zone, subzone)
+        deleted_at = None
+        if key in seen:
+            deleted_at = stamp
+            duplicates += 1
+        else:
+            seen.add(key)
+        new_rows.append((raw_turn_id, zone, subzone, ingested_at, None, None, deleted_at))
+    conn.execute("SAVEPOINT zone_index_commit_tree_rebuild")
+    try:
+        conn.execute("DROP TABLE IF EXISTS zone_index_commit_tree_new")
+        conn.execute(
+            "CREATE TABLE zone_index_commit_tree_new(id INTEGER PRIMARY KEY, "
+            "raw_turn_id INTEGER NOT NULL, zone TEXT NOT NULL, subzone TEXT, "
+            "ingested_at TEXT NOT NULL, batch_id TEXT, retired_by_batch TEXT, deleted_at TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO zone_index_commit_tree_new(raw_turn_id, zone, subzone, ingested_at, batch_id, retired_by_batch, deleted_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            new_rows,
+        )
+        copied = int(conn.execute("SELECT COUNT(*) FROM zone_index_commit_tree_new").fetchone()[0])
+        if copied != total:
+            raise RuntimeError(f"zone_index rebuild copy mismatch: copied={copied} original={total}")
+        conn.execute("DROP TABLE zone_index")
+        conn.execute("ALTER TABLE zone_index_commit_tree_new RENAME TO zone_index")
+        conn.execute("RELEASE SAVEPOINT zone_index_commit_tree_rebuild")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT zone_index_commit_tree_rebuild")
+        conn.execute("RELEASE SAVEPOINT zone_index_commit_tree_rebuild")
+        raise
+    return {"rows_copied": total, "duplicates_soft_deleted": duplicates}
+
+
+_ZONE_INDEX_LIVE_UNIQUE_SQL = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_zone_index_live_unique "
+    "ON zone_index(raw_turn_id, zone, COALESCE(subzone, '')) "
+    "WHERE deleted_at IS NULL"
+)
+
+
+def _upgrade_zone_index_live_unique(conn: sqlite3.Connection, stamp: str | None = None) -> dict[str, object]:
+    """F-1 PA-3: upgrade a 1A plain live-unique index to the COALESCE form.
+
+    Only for DBs already migrated to the new zone_index shape whose
+    idx_zone_index_live_unique still keys the plain subzone column (its
+    sqlite_master definition has no COALESCE). Live rows colliding
+    under the COALESCE key (NULL and '' are one key) are deduped first
+    with the 1A disposition: the earliest ingested_at stays live, the
+    later duplicates are soft-deleted (deleted_at = stamp). The old
+    index is then dropped and recreated in expression form.
+    Idempotent: a definition already containing COALESCE is a no-op,
+    and so is a missing index (INDEX_SQL in ensure_schema creates it
+    in the new form; the legacy-shape rebuild path drops it with the
+    old table and likewise goes through INDEX_SQL).
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_zone_index_live_unique'"
+    ).fetchone()
+    if row is None or row[0] is None:
+        return {"index_upgraded": False, "index_duplicates_soft_deleted": 0}
+    if "COALESCE" in str(row[0]).upper():
+        return {"index_upgraded": False, "index_duplicates_soft_deleted": 0}
+    stamp = stamp or datetime.now(timezone.utc).isoformat()
+    rows = conn.execute(
+        "SELECT id, raw_turn_id, zone, COALESCE(subzone, '') FROM zone_index "
+        "WHERE deleted_at IS NULL "
+        "ORDER BY raw_turn_id, zone, COALESCE(subzone, ''), ingested_at, id"
+    ).fetchall()
+    seen: set[tuple] = set()
+    dup_ids = []
+    for row_id, raw_turn_id, zone, key_subzone in rows:
+        key = (raw_turn_id, zone, key_subzone)
+        if key in seen:
+            dup_ids.append(row_id)
+        else:
+            seen.add(key)
+    if dup_ids:
+        conn.executemany(
+            "UPDATE zone_index SET deleted_at=? WHERE id=?",
+            [(stamp, row_id) for row_id in dup_ids],
+        )
+    conn.execute("DROP INDEX idx_zone_index_live_unique")
+    conn.execute(_ZONE_INDEX_LIVE_UNIQUE_SQL)
+    return {"index_upgraded": True, "index_duplicates_soft_deleted": len(dup_ids)}
+
+
+def migrate_commit_tree_schema(conn: sqlite3.Connection) -> dict[str, object]:
+    """Buoc di tru version-gated + idempotent cua Commit-tree Pha 1.
+
+    Tao 3 bang ingest_pin* neu chua co (CREATE TABLE IF NOT EXISTS) va
+    rebuild zone_index CHI KHI bang dang o hinh cu (thieu cot cua hinh
+    moi). Chay lai lan hai la no-op: bang da o hinh moi thi khong rebuild,
+    so dong va deleted_at giu nguyen.
+
+    F-1 PA-3: DB da di tru ban 1A goc (index thuong, khong COALESCE)
+    duoc nang cap index tai cho qua _upgrade_zone_index_live_unique;
+    DB hinh cu di duong rebuild o tren, khong qua buoc nang cap nay.
+    """
+    conn.executescript(COMMIT_TREE_TABLE_SQL)
+    stats: dict[str, object] = {"rebuilt": False, "rows_copied": 0, "duplicates_soft_deleted": 0,
+                                "index_upgraded": False, "index_duplicates_soft_deleted": 0}
+    if _zone_index_needs_rebuild(conn):
+        result = rebuild_zone_index_commit_tree(conn)
+        stats.update(result)
+        stats["rebuilt"] = True
+    else:
+        stats.update(_upgrade_zone_index_live_unique(conn))
+    return stats
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(TABLE_SQL)
@@ -168,6 +336,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         for column, definition in definitions.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE {quote_ident(table)} ADD COLUMN {quote_ident(column)} {definition}")
+    # Commit-tree Pha 1: di tru phai chay TRUOC INDEX_SQL vi INDEX_SQL dung
+    # cac cot moi cua zone_index (batch_id, deleted_at) va cac bang
+    # ingest_pin*; tren DB cu, zone_index van o hinh cu cho toi buoc nay.
+    migrate_commit_tree_schema(conn)
     conn.executescript(INDEX_SQL)
     from clm_lib.semantic_epoch import ensure_epoch
     ensure_epoch(conn)
@@ -276,7 +448,6 @@ def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | 
         except Exception:
             pass
     return counts
-
 
 
 
