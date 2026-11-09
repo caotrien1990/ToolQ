@@ -1964,7 +1964,14 @@ def requested_subzones(body: dict[str, Any], zones: list[str] | None = None) -> 
 
 
 def _zone_index_available(conn: sqlite3.Connection) -> bool:
-    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    except (AttributeError, sqlite3.Error):
+        # Availability probe: an endpoint that cannot answer at all (a stub
+        # conn without .execute, or a DB erroring on the master read) counts
+        # as "not available"; callers degrade to the pre-track serving law
+        # for that request instead of failing it outright.
+        return False
     return "zone_index" in tables
 
 
