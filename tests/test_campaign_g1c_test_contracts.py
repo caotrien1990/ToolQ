@@ -146,7 +146,7 @@ def test_pause_contract_rejects_unguarded_mutation(monkeypatch, position):
         _DropPauseRecheck().visit(drain)
     elif position == "inline":
         # A mutation POST written straight into the pass, bypassing the helper.
-        post = next(n for n in ast.walk(drain) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_ka_post")
+        post = next(n for n in ast.walk(drain) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_admitted_post")
         function.body.insert(0, ast.Expr(value=copy.deepcopy(post)))
     elif position != "unchanged":
         call = next(n for n in ast.walk(function) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_drain_published_queues")
@@ -162,7 +162,15 @@ def test_pause_contract_rejects_unguarded_mutation(monkeypatch, position):
         # Positive control: the unparse route alone must not trip the contract.
         namespace["test_ds08_pause_skips_mutate_posts"]()
         return
-    with pytest.raises(AssertionError):
+    # Each mutation must trip its own ds08 assert, not just any failure:
+    # the raise has to carry that variant's assert message.
+    expected_messages = {
+        "inline": "mutation call outside _drain_published_queues",
+        "recheck": "must recheck pause before apply_all",
+        "paused": "paused branch must not drain",
+        "outside": "drain call outside the pause gate",
+    }
+    with pytest.raises(AssertionError, match=expected_messages[position]):
         namespace["test_ds08_pause_skips_mutate_posts"]()
 
 

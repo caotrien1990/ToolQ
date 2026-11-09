@@ -48,11 +48,20 @@ def test_ds08_pause_skips_mutate_posts():
                 if not (
                     isinstance(call, ast.Call)
                     and isinstance(call.func, ast.Name)
-                    and call.func.id == "_ka_post"
+                    and call.func.id in ("_ka_post", "_admitted_post")
                     and call.args
                 ):
                     continue
-                endpoint = call.args[0]
+                # _ka_post(url, body, timeout); _admitted_post(phase, url,
+                # body, timeout). Part B routed the drain POSTs through the
+                # admission wrapper, so the contract covers both call shapes
+                # and takes the URL from each shape's own position.
+                if call.func.id == "_ka_post":
+                    endpoint = call.args[0]
+                elif len(call.args) > 1:
+                    endpoint = call.args[1]
+                else:
+                    continue
                 if not isinstance(endpoint, ast.Constant) or not isinstance(endpoint.value, str):
                     continue
                 for route in mutating_routes:
