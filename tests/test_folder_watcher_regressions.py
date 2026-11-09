@@ -95,6 +95,14 @@ def create_db(path: Path) -> sqlite3.Connection:
         """
     )
     conn.commit()
+    # Pha 1 order (S2_DECISION section 5 C1): production migrates the
+    # schema BEFORE any ingest. This fixture used to hand out the OLD
+    # zone_index shape and let tests ingest against it, which the new
+    # writers (upsert target (raw_turn_id, zone, subzone) WHERE
+    # deleted_at IS NULL) cannot write to. Run the same migration
+    # production runs before the connection is handed out.
+    load_watcher().ensure_schema(conn)
+    conn.commit()
     return conn
 
 

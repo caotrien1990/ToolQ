@@ -158,7 +158,7 @@ def test_watcher_ttl_keeps_policy_filtered_sources(watcher_case, monkeypatch):
         return iter(())
     seen = []
     monkeypatch.setattr(watcher, "walk_files", walk)
-    monkeypatch.setattr(watcher, "apply_ttl", lambda c, z, p, t, present: seen.append(present) or 0)
+    monkeypatch.setattr(watcher, "apply_ttl", lambda c, z, p, t, present, subzone=None: seen.append(present) or 0)
     row = (*row[:5], 24, *row[6:])
     result = watcher.watch_folder(conn, row, False, main_db_path=db)
     assert result["errors"] == []

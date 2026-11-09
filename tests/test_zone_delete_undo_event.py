@@ -29,7 +29,7 @@ def test_zone_delete_event_roundtrip_restores_lineage_and_scope(env):
         conn.execute("UPDATE zones SET description='custom',subzones_json='[\"sub\"]',rank=4,auto_update=1")
         conn.execute("UPDATE zone_index SET subzone='sub',ingested_at='original'")
         conn.execute("INSERT INTO zones(name,created_at) VALUES('Z5','other')")
-        conn.execute("INSERT INTO zone_index VALUES(?,'Z5','shared','old')", (ids[0],))
+        conn.execute("INSERT INTO zone_index(raw_turn_id,zone,subzone,ingested_at) VALUES(?,'Z5','shared','old')", (ids[0],))
         conn.execute("INSERT INTO watched_folders VALUES('fixture-folder','fixture-db','Z4','sub',0,24,'old','scan')")
         # Match the source-derived FTS tags; the generic fixture omits empty JSON arrays.
         conn.execute("UPDATE rag_chunks_fts SET tags='[] []'")
@@ -68,7 +68,7 @@ def test_undo_conflict_does_not_overwrite_new_state(env, conflict):
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("INSERT INTO watched_folders VALUES('fixture-folder','fixture-db','Z4',NULL,1,NULL,'old',NULL)")
         conn.execute("INSERT INTO zones(name,created_at) VALUES('Z5','other')")
-        conn.execute("INSERT INTO zone_index VALUES(?,'Z5',NULL,'old')", (ids[0],))
+        conn.execute("INSERT INTO zone_index(raw_turn_id,zone,subzone,ingested_at) VALUES(?,'Z5',NULL,'old')", (ids[0],))
     deleted = mod.handle_zone_delete({"name": "Z4", "purge_data": True})
     assert deleted.get("event_id"), deleted
     with closing(sqlite3.connect(db)) as conn, conn:
@@ -159,10 +159,10 @@ def test_zone_undo_respects_low_sqlite_parameter_limit(env):
     with closing(sqlite3.connect(db)) as conn, conn:
         for n in range(100):
             conn.execute("INSERT INTO zones(name,created_at) VALUES(?,'old')", (f"EXTRA{n}",))
-            conn.execute("INSERT INTO zone_index VALUES(?,?,NULL,'old')", (ids[0], f"EXTRA{n}"))
+            conn.execute("INSERT INTO zone_index(raw_turn_id,zone,subzone,ingested_at) VALUES(?,?,NULL,'old')", (ids[0], f"EXTRA{n}"))
     deleted = mod.handle_zone_delete({"name": "Z4", "purge_data": True})
     assert deleted["ok"], deleted
     result = mod.handle_filter_undo({"event_id": deleted["event_id"]})
     assert result["ok"], result
-    assert inspect(db, "SELECT count(*) FROM zone_index") == [(101,)]
+    assert inspect(db, "SELECT count(*) FROM zone_index WHERE deleted_at IS NULL") == [(101,)]
     assert inspect(db, "SELECT rowid FROM rag_chunks_fts WHERE rag_chunks_fts MATCH 'chunk'") == [(ids[2],)]

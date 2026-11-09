@@ -31,7 +31,7 @@ def env():
 
 def memberships(conn, rid):
     return conn.execute(
-        "SELECT zone, subzone FROM zone_index WHERE raw_turn_id=? ORDER BY zone", (rid,)
+        "SELECT zone, subzone FROM zone_index WHERE raw_turn_id=? ORDER BY zone, subzone", (rid,)
     ).fetchall()
 
 
@@ -41,9 +41,11 @@ def test_api_preserves_siblings_and_updates_only_target(env):
     api._upsert_zone_index(conn, 1, "Z2", "second", "t2")
     api._upsert_zone_index(conn, 1, "Z2", None, "t3")
     api._upsert_zone_index(conn, 2, "Z3", "other", "t4")
-    assert memberships(conn, 1) == [("Z1", "first"), ("Z2", None)]
+    assert memberships(conn, 1) == [("Z1", "first"), ("Z2", None), ("Z2", "second")]
     assert memberships(conn, 2) == [("Z3", "other")]
     assert conn.execute("SELECT ingested_at FROM zone_index WHERE raw_turn_id=1 AND zone='Z1'").fetchone() == ("t1",)
+    assert conn.execute("SELECT ingested_at FROM zone_index WHERE raw_turn_id=1 AND zone='Z2' AND subzone='second'").fetchone() == ("t2",)
+    assert conn.execute("SELECT ingested_at FROM zone_index WHERE raw_turn_id=1 AND zone='Z2' AND subzone IS NULL").fetchone() == ("t3",)
     hits = [{"id": 10, "raw_turn_id": 1}]
     for zone in ("Z1", "Z2"):
         assert api.filter_hits_by_zone(conn, hits, [zone]) == hits
@@ -70,9 +72,9 @@ def test_watcher_duplicate_adds_zone_without_redistilling(env, method):
     api._upsert_zone_index(conn, rid, "Z2", "second", "old")
     write = getattr(watcher, method)
     assert write(conn, path, "Z1", "updated", "fixture", content=content) == 0
-    assert memberships(conn, rid) == [("Z1", "updated"), ("Z2", "second")]
+    assert memberships(conn, rid) == [("Z1", "first"), ("Z1", "updated"), ("Z2", "second")]
     assert write(conn, path, "Z1", None, "fixture", content=content) == 0
-    assert memberships(conn, rid) == [("Z1", None), ("Z2", "second")]
+    assert memberships(conn, rid) == [("Z1", None), ("Z1", "first"), ("Z1", "updated"), ("Z2", "second")]
     assert conn.execute("SELECT id FROM raw_turns").fetchall() == [(rid,)]
 
 
