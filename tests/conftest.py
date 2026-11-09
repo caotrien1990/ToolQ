@@ -93,6 +93,9 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "allow_live_db: explicit opt-out from the production SQLite guard"
     )
+    config.addinivalue_line(
+        "markers", "allow_live_job_probe: test's subject is the qnight runner live job probe; do not stub it"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -187,3 +190,42 @@ def _no_live_db_connect(request):
             pytest.fail(
                 request.node.nodeid + " reached production librarian DB: " + ", ".join(hits)
             )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_qnight_runner_state(request, monkeypatch):
+    """Keep one test's qnight pass frame and job probe from leaking into the next.
+
+    clm_qnight_runner.main() stores its pass frame in the module global
+    _PASS_FRAME and never clears it, and the suite shares long-lived runner
+    module copies, so a frame left behind by a main() test arms the production
+    admission wait (_wait_inprocess) for every later drain in the process.
+    That wait's default probe reads the LIVE qsleep ledger, so a leaked frame
+    makes an unrelated drain stall for the full writer cap whenever a real
+    pass is running. Reset the frame on every loaded runner copy for the
+    duration of each test, and default both probe channels to "no blocker"
+    on those same copies: a test whose subject is the wait stubs them
+    explicitly, and a test whose subject is the probe itself opts out with
+    @pytest.mark.allow_live_job_probe.
+    """
+    copies = []
+    for module in list(sys.modules.values()):
+        module_file = getattr(module, "__file__", None)
+        if not module_file or Path(module_file).name != "clm_qnight_runner.py":
+            continue
+        if hasattr(module, "_PASS_FRAME"):
+            copies.append(module)
+    saved = [(module, module._PASS_FRAME) for module in copies]
+    for module in copies:
+        module._PASS_FRAME = None
+    if request.node.get_closest_marker("allow_live_job_probe") is None:
+        for module in copies:
+            monkeypatch.setattr(module, "_qc_other_job_running",
+                                lambda *a, **k: None, raising=False)
+            monkeypatch.setattr(module, "interactive_gate_active",
+                                lambda: False, raising=False)
+    try:
+        yield
+    finally:
+        for module, frame in saved:
+            module._PASS_FRAME = frame
