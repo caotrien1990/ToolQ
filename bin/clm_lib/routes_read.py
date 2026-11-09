@@ -354,6 +354,7 @@ def _scoped_candidate_limit(
     top_k: int,
     zones: list[str],
     subzones: list[str] | None,
+    track_scope: dict[str, Any] | None = None,
 ) -> int:
     """Return an exact candidate bound before applying a zone filter.
 
@@ -371,6 +372,11 @@ def _scoped_candidate_limit(
     # P2-#7: scoped uses the same cap as unscoped. Zone starve is handled
     # by filtering fused hits before the rerank-pool cut (P2-#1).
     if _env_flag("CLM_CAND_DEPTH", False):
+        base_k = min(200, base_k * 2)
+    # SQ-2 oversampling: a track-scoped request is filtered AFTER candidate
+    # generation, so widen its pool through this same seam (hard cap 200)
+    # to keep the served page from starving.
+    if track_scope and (track_scope.get("tracks") or track_scope.get("corpus_view")):
         base_k = min(200, base_k * 2)
     return base_k
 
@@ -441,6 +447,150 @@ class _RerankDisabled(Exception):
     """
 
 
+def _track_api_fn(name: str):
+    """Resolve a serving-resolver function from the api module.
+
+    routes_read late-binds api globals via _bind_api_globals (the
+    filter_hits_by_zone precedent), so the resolver normally already sits
+    in this module's globals; fall back to the active api module so direct
+    callers of _hybrid_retrieve work too.
+    """
+    fn = globals().get(name)
+    if callable(fn):
+        return fn
+    try:
+        return getattr(_active_api_module(), name)
+    except Exception:
+        return None
+
+
+def _track_scope_active(scope: dict[str, Any] | None) -> bool:
+    return bool(scope and (scope.get("tracks") or scope.get("corpus_view")))
+
+
+def _track_resolve(
+    conn: Any, raw_ids: list[int], scope: dict[str, Any] | None,
+) -> dict[int, str | None]:
+    """raw_id -> serving track (None = not served) via the api resolver."""
+    fn = _track_api_fn("resolve_serving_tracks")
+    if fn is None:
+        # Resolver unavailable (routes module loaded without the api
+        # module): default requests keep today's behaviour, but an
+        # explicit track scope fails loud instead of serving wrongly.
+        if _track_scope_active(scope):
+            raise RuntimeError("track resolver unavailable for explicit track scope")
+        return {int(r): "main" for r in raw_ids}
+    return fn(
+        conn, list(raw_ids),
+        tracks=(scope or {}).get("tracks") or [],
+        corpus_view=(scope or {}).get("corpus_view"),
+    )
+
+
+def _track_filter_hits(
+    conn: Any, hits: list[dict[str, Any]], scope: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Eligibility filter (SQ-2): keep hits whose raw is served in scope."""
+    if not hits:
+        return hits
+    raw_ids = sorted({int(h.get("raw_turn_id") or 0) for h in hits if h.get("raw_turn_id")})
+    if not raw_ids:
+        return hits
+    serving = _track_resolve(conn, raw_ids, scope)
+    return [
+        h for h in hits
+        if not h.get("raw_turn_id")
+        or serving.get(int(h.get("raw_turn_id") or 0)) is not None
+    ]
+
+
+def _track_draft_ids(
+    conn: Any, hits: list[dict[str, Any]], scope: dict[str, Any] | None,
+) -> set[int]:
+    """Raw ids in this hit list whose SERVING track is draft."""
+    raw_ids = sorted({int(h.get("raw_turn_id") or 0) for h in hits if h.get("raw_turn_id")})
+    if not raw_ids:
+        return set()
+    serving = _track_resolve(conn, raw_ids, scope)
+    return {rid for rid, track in serving.items() if track == "draft"}
+
+
+def _hit_source_path(hit: dict[str, Any]) -> str:
+    path = hit.get("source_path")
+    if path:
+        return str(path)
+    ref = str(hit.get("source_ref") or "")
+    return ref.rsplit(":", 1)[0] if ":" in ref else ref
+
+
+def _cap_draft_hits(
+    hits: list[dict[str, Any]], draft_raw_ids: set[int], cap: int,
+) -> list[dict[str, Any]]:
+    """Keep at most `cap` draft hits; the excess drops from the tail."""
+    if cap < 0:
+        return hits
+    kept: list[dict[str, Any]] = []
+    draft_kept = 0
+    for hit in hits:
+        if int(hit.get("raw_turn_id") or 0) in draft_raw_ids:
+            if draft_kept >= cap:
+                continue
+            draft_kept += 1
+        kept.append(hit)
+    return kept
+
+
+def _demote_draft_after_main(
+    hits: list[dict[str, Any]], draft_raw_ids: set[int],
+) -> list[dict[str, Any]]:
+    """Draft hits rank after the main hit of the same source_path (SQ-2).
+
+    Stable: a draft that already follows its main version keeps its place;
+    a draft ranked before it is moved to just after that main hit.
+    """
+    main_paths = {
+        _hit_source_path(h) for h in hits
+        if int(h.get("raw_turn_id") or 0) not in draft_raw_ids
+    }
+    out: list[dict[str, Any]] = []
+    pending: dict[str, list[dict[str, Any]]] = {}
+    seen_main: set[str] = set()
+    for hit in hits:
+        rid = int(hit.get("raw_turn_id") or 0)
+        path = _hit_source_path(hit)
+        if rid in draft_raw_ids and path and path in main_paths and path not in seen_main:
+            pending.setdefault(path, []).append(hit)
+            continue
+        out.append(hit)
+        if rid not in draft_raw_ids and path:
+            seen_main.add(path)
+            if path in pending:
+                out.extend(pending.pop(path))
+    for path in list(pending):
+        out.extend(pending.pop(path))
+    return out
+
+
+def _track_final_page(
+    conn: Any,
+    hits: list[dict[str, Any]],
+    top_k: int,
+    scope: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Final-page track rules (SQ-2): demote draft after the same-path
+    main hit, then cap draft at floor(top_k/3) with no backfill. A bench
+    corpus_view disables both rules (it measures; it does not serve)."""
+    if not hits or not scope or scope.get("corpus_view"):
+        return hits
+    if "draft" not in (scope.get("tracks") or []):
+        return hits
+    draft_ids = _track_draft_ids(conn, hits, scope)
+    if not draft_ids:
+        return hits
+    hits = _demote_draft_after_main(hits, draft_ids)
+    return _cap_draft_hits(hits, draft_ids, int(top_k) // 3)
+
+
 def _hybrid_retrieve(
     conn: Any,
     query: str,
@@ -449,6 +599,7 @@ def _hybrid_retrieve(
     subzones: list[str] | None,
     candidate_k: int,
     trace: dict[str, Any] | None = None,
+    track_scope: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Shared hybrid-retrieval core for /query and /pre_search.
 
@@ -496,10 +647,15 @@ def _hybrid_retrieve(
     safe_partial_hits = []
 
     def _partial(lists):
-        return safe_partial_hits or partial_hits(
+        # SQ-2 rider: degraded returns receive the SAME track eligibility
+        # as the fused path -- a timeout must never leak quarantine/draft
+        # hits. (safe_partial_hits already passed it via _checkpoint_fts.)
+        if safe_partial_hits:
+            return safe_partial_hits
+        return _track_filter_hits(conn, partial_hits(
             lists, top_k, zones=zones, subzones=subzones,
             class_filter=_env_flag("CODE_MEMORY_FILTER_ENABLED", False),
-        )
+        ), track_scope)
 
     def _retrieval_left() -> float:
         # Every retrieval channel/checkpoint shares the same slice. Time spent
@@ -612,7 +768,8 @@ def _hybrid_retrieve(
                 verified, _ = _run_channel_bounded(
                     stage_key + ".checkpoint",
                     lambda: _checkpoint_fts(
-                        conn, channel_hits, zones, subzones, top_k, stage_key, trace, query=query,
+                        conn, channel_hits, zones, subzones, top_k, stage_key, trace,
+                        query=query, track_scope=track_scope,
                     ),
                 )
                 if verified:
@@ -724,6 +881,27 @@ def _hybrid_retrieve(
         if branch_name == "raw":
             raw_branch_s = time.perf_counter() - branch_start
 
+    # SQ-2 eligibility at the candidate-list level: every channel list is
+    # filtered by the same resolver BEFORE fusion, so the legacy pool
+    # backfill and every degraded return below can never reintroduce a raw
+    # the fused path would drop.
+    if hit_lists:
+        _union_ids = sorted({
+            int(h.get("raw_turn_id") or 0)
+            for _l in hit_lists for h in _l if h.get("raw_turn_id")
+        })
+        if _union_ids:
+            _serving = _track_resolve(conn, _union_ids, track_scope)
+            hit_lists = [
+                [h for h in _l
+                 if not h.get("raw_turn_id")
+                 or _serving.get(int(h.get("raw_turn_id") or 0)) is not None]
+                for _l in hit_lists
+            ]
+            trace["track_scope"] = {
+                "tracks": list((track_scope or {}).get("tracks") or []),
+                "corpus_view": (track_scope or {}).get("corpus_view"),
+            }
     if _post_exhausted("rrf"):
         return _partial(hit_lists)
     try:
@@ -785,6 +963,13 @@ def _hybrid_retrieve(
         if _pool_mode not in ("rrf", "legacy"):
             _pool_mode = "rrf"
         trace["pool_mode"] = _pool_mode
+        # SQ-2 pool-layer cap: with a draft opt-in, at most floor(pool/3)
+        # draft hits may enter the rerank pool. corpus_view disables caps
+        # (it measures; it does not serve).
+        if track_scope and not track_scope.get("corpus_view") and "draft" in (track_scope.get("tracks") or []):
+            _pool_draft_ids = _track_draft_ids(conn, hits, track_scope)
+            if _pool_draft_ids:
+                hits = _cap_draft_hits(hits, _pool_draft_ids, _RERANK_TOPN // 3)
         # Build the legacy rerank pool without sparse candidates.  Keeping this
         # channel order isolated makes CLM_SPARSE=0 byte-for-byte equivalent in
         # membership and ordering to the pre-reservation production behavior.
@@ -914,6 +1099,25 @@ def _hybrid_retrieve(
                 }
         if not _cand:
             _cand = hits[:_RERANK_TOPN]
+        # SQ-2 pool-layer cap, F-A closure: the fuse-list cap above cannot
+        # see drafts that enter via the legacy baseline pool (legacy mode
+        # builds _cand straight from the uncapped channel lists) or via
+        # rrf-mode backfill from that same baseline pool. Re-apply the
+        # pool cap on the FINAL pool, after every mode has built it and
+        # after the empty-pool fallback. Denominator: the ACTUAL pool
+        # size at this point, len(_cand) before capping -- the fuse cap
+        # uses the configured bound _RERANK_TOPN; when the pool is full
+        # the two are equal, and for a short pool len(_cand) is the
+        # denominator that keeps drafts at <= 1/3 of the pool the
+        # reranker really sees. _cap_draft_hits keeps the earliest
+        # drafts in current pool order and drops the excess from the
+        # tail; main hits are untouched and there is no backfill here.
+        # corpus_view disables the cap (it measures; it does not serve),
+        # and without a draft opt-in nothing changes.
+        if track_scope and not track_scope.get("corpus_view") and "draft" in (track_scope.get("tracks") or []):
+            _cand_draft_ids = _track_draft_ids(conn, _cand, track_scope)
+            if _cand_draft_ids:
+                _cand = _cap_draft_hits(_cand, _cand_draft_ids, len(_cand) // 3)
         if trace["bench"] is not None:
             trace["bench"]["rerank_input"] = [
                 _bid for h in _cand if (_bid := _bench_hit_id(h)) is not None
@@ -1247,8 +1451,9 @@ def _hybrid_retrieve(
                         ),
                     }
         if _post_exhausted("finalize"):
-            return hits[:top_k]
+            return _track_final_page(conn, hits[:top_k], top_k, track_scope)
         hits = _finalize_hit_ranking(hits, query, top_k)
+        hits = _track_final_page(conn, hits, top_k, track_scope)
         if "sparse_admission" in trace:
             trace["sparse_admission"]["sparse_in_final_top_k"] = sum(
                 1 for _h in hits if int(_h["id"]) in _sparse_ids
@@ -2084,6 +2289,49 @@ def _parse_search_scope(body: dict[str, Any], max_top_k: int):
     zones = requested_zones(body)
     subzones = requested_subzones(body, zones)
     return top_k, zones, subzones
+
+def _parse_track_scope(body: dict[str, Any]) -> dict[str, Any]:
+    """Parse the Phase 1 serving track scope: `tracks` + `corpus_view`.
+
+    `tracks` is a token list, NOT subzone values (the subzone validator
+    rejects '+', clm_librarian_api.py normalize_subzone). Phase 1 honours
+    only "draft"; any other value is an explicit error, never silently
+    ignored -- candidate/quarantine are never served via this parameter.
+    `corpus_view` selects a bench universe (SQ-4) that reuses the same
+    eligibility machine with caps and demotion disabled; candidate_only
+    demands the root + pin of the shadow it measures.
+    """
+    raw_tracks = body.get("tracks")
+    tracks: list[str] = []
+    if raw_tracks is not None:
+        values = raw_tracks if isinstance(raw_tracks, (list, tuple, set)) else [raw_tracks]
+        for value in values:
+            text = str(value or "").strip().lower()
+            if not text:
+                continue
+            if text != "draft":
+                raise ValueError(
+                    f"invalid track for Phase 1 serving: {text}; only 'draft' may be opted in "
+                    "(candidate/quarantine are never served via tracks)"
+                )
+            if text not in tracks:
+                tracks.append(text)
+    corpus_view = str(body.get("corpus_view") or "").strip().lower() or None
+    if corpus_view is not None and corpus_view not in (
+        "with_legacy", "pinned_only", "candidate_only", "with_draft",
+    ):
+        raise ValueError(
+            f"invalid corpus_view: {corpus_view}; expected one of "
+            "with_legacy, pinned_only, candidate_only, with_draft"
+        )
+    if corpus_view == "candidate_only":
+        root = body.get("root") or body.get("root_path")
+        pin = body.get("pin") or body.get("pin_commit") or body.get("commit")
+        if not root or not pin:
+            raise ValueError(
+                "corpus_view=candidate_only requires root and pin (the shadow it measures)"
+            )
+    return {"tracks": tracks, "corpus_view": corpus_view}
 def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
     # Retrieval-only. No LLM / enable_thinking / max_tokens. Interactive class
     # (admission + InteractiveHold) matches Ask; if a future hop generates,
@@ -2099,6 +2347,16 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             "result": "error",
             "reason": str(exc),
             "error_name": "InvalidSubzone",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    try:
+        track_scope = _parse_track_scope(body)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error_name": "InvalidTrackScope",
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
     raw_query = query_text(body, allow_action=True)
@@ -2147,11 +2405,13 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             "deadline_events": [],
         }
         with closing(connect_readonly()) as conn:
-            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones, track_scope)
             retrieval_trace["candidate_k"] = candidate_k
             if query_is_latest_responses(query):
                 retrieval_trace["mode"] = "latest_responses"
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+                hits = _track_filter_hits(conn, hits, track_scope)
+                hits = _track_final_page(conn, hits, top_k, track_scope)
             elif body.get("fts_only") and callable(globals().get("fts_query")):
                 # Cheap fallback: 4s cap so FTS cannot add a second hybrid wall.
                 retrieval_trace["mode"] = "fts_only"
@@ -2169,13 +2429,16 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
                     retrieval_trace["fts_deadline"] = _fts_deadline
                 if (zones or subzones) and hits:
                     hits = filter_hits_by_zone(conn, hits, zones, subzones)
+                # SQ-2 rider: fts_only is a degraded path and receives the
+                # same track eligibility as the fused path.
+                hits = _track_filter_hits(conn, hits, track_scope)
                 if hits:
-                    hits = hits[:top_k]
+                    hits = _track_final_page(conn, hits[:top_k], top_k, track_scope)
                 retrieval_trace.setdefault("stage_ms", {})["fts_only"] = round(
                     (time.perf_counter() - _t_fts) * 1000, 3)
             else:
                 hits = _hybrid_retrieve(
-                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
+                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace, track_scope,
                 )
             from clm_lib.retrieval_post_budget import exhausted, skipped_graph
             from clm_lib.retrieval_deadline import checkpoint
@@ -2271,8 +2534,19 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
     try:
+        track_scope = _parse_track_scope(body)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "query": query,
+            "reason": str(exc),
+            "error_name": "InvalidTrackScope",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
+    try:
         with closing(connect_readonly()) as conn:
-            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones)
+            candidate_k = _scoped_candidate_limit(conn, top_k, zones, subzones, track_scope)
             retrieval_trace: dict[str, Any] = {
                 "candidate_k": candidate_k,
                 "final_top_k": top_k,
@@ -2282,10 +2556,12 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             }
             if query_is_latest_responses(query):
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
+                hits = _track_filter_hits(conn, hits, track_scope)
+                hits = _track_final_page(conn, hits, top_k, track_scope)
                 retrieval_trace["mode"] = "latest_responses"
             else:
                 hits = _hybrid_retrieve(
-                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace
+                    conn, query, top_k, zones, subzones, candidate_k, retrieval_trace, track_scope,
                 )
             from clm_lib.retrieval_post_budget import exhausted, skipped_graph
             from clm_lib.retrieval_deadline import checkpoint
@@ -3293,15 +3569,22 @@ def _browse_scan(body: dict[str, Any], budget_s: float) -> dict[str, Any]:
         raw_zone_expr = (
             "COALESCE(NULLIF(TRIM(zone), ''), 'Z3')" if "zone" in raw_cols else "'Z3'"
         )
+        zi_live = ""
         if _zone_index_available(conn):
+            # SQ-1 (R5/R6): only LIVE zone_index lines may label a browse row.
+            zi_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(zone_index)").fetchall()}
+            if "deleted_at" in zi_cols:
+                zi_live = " AND zi.deleted_at IS NULL"
             zone_expr = (
-                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id "
+                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id"
+                + zi_live + " "
                 "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
                 "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1), "
                 + raw_zone_expr + ") AS zone"
             )
             subzone_expr = (
-                "(SELECT zi.subzone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id "
+                "(SELECT zi.subzone FROM zone_index zi WHERE zi.raw_turn_id=raw_turns.id"
+                + zi_live + " "
                 "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
                 "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1) AS subzone"
             )
@@ -3347,7 +3630,8 @@ def _browse_scan(body: dict[str, Any], budget_s: float) -> dict[str, Any]:
 
         if _zone_index_available(conn):
             dist_zone_expr = (
-                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=dp.raw_turn_id "
+                "COALESCE((SELECT zi.zone FROM zone_index zi WHERE zi.raw_turn_id=dp.raw_turn_id"
+                + zi_live + " "
                 "ORDER BY COALESCE((SELECT z.rank FROM zones z WHERE z.name=zi.zone), 9), "
                 "COALESCE(zi.subzone,''), zi.ingested_at LIMIT 1), "
                 "COALESCE(NULLIF(TRIM(rt.zone),''),'Z3')) AS zone"
@@ -4647,12 +4931,16 @@ def _filter_retrieval_classes(conn, hits, query, *, strict=False):
                   "kept_legacy": kept_legacy, "legacy_compat": legacy_on}
 
 
-def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace, *, query=""):
+def _checkpoint_fts(conn, hits, zones, subzones, top_k, stage, trace, *, query="", track_scope=None):
     from clm_lib import retrieval_deadline as wall
     started = time.perf_counter()
     safe = []
     try:
         safe = filter_hits_by_zone(conn, hits, zones, subzones)
+        if track_scope is not None:
+            # SQ-2 rider: the checkpoint is a degraded path -- it receives
+            # the same track eligibility as the fused path.
+            safe = _track_filter_hits(conn, safe, track_scope)
         if _env_flag("CODE_MEMORY_FILTER_ENABLED", False):
             safe, policy = _filter_retrieval_classes(conn, safe, query, strict=True)
             trace["checkpoint_class_filter"] = policy

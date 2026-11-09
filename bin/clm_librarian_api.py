@@ -1969,23 +1969,312 @@ def _zone_index_available(conn: sqlite3.Connection) -> bool:
 
 
 
+# ---------------------------------------------------------------------------
+# Phase 1 serving track resolver (SERVING_DECISIONS SQ-1/SQ-2, 2026-11-09).
+#
+# Track convention, verified against the landed pkg 1/2 code (not invented
+# here): a zone_index line's subzone is the FULL form "<base>+<track>", where
+# <base> is the root's own subzone from watched_folders (e.g. "code",
+# "skills") and <track> is one of legacy|draft|pin-candidate|quarantine --
+# see tests/test_commit_tree_s2_mechanism_p1.py (TRACK_A="code",
+# TRACK_B="code+pin-candidate") and watcher.ensure_track_membership, which
+# stores the subzone verbatim. A subzone without a known "+track" suffix
+# (NULL included; writer-name subzones of session rows included) is a MAIN
+# line. "Live" = zone_index.deleted_at IS NULL, guarded by column presence
+# exactly like watcher._track_live_predicate (a pre-S1 database has no
+# deleted_at column and therefore no dead lines).
+TRACK_MAIN = "main"
+TRACK_LEGACY = "legacy"
+TRACK_DRAFT = "draft"
+TRACK_PIN_CANDIDATE = "pin-candidate"
+TRACK_QUARANTINE = "quarantine"
+_TRACK_SUFFIXES = (TRACK_LEGACY, TRACK_DRAFT, TRACK_PIN_CANDIDATE, TRACK_QUARANTINE)
+_TRACK_PRIORITY = {
+    TRACK_MAIN: 0,
+    TRACK_LEGACY: 1,
+    TRACK_DRAFT: 2,
+    TRACK_PIN_CANDIDATE: 3,
+    TRACK_QUARANTINE: 4,
+}
+ALL_SERVING_TRACKS = frozenset(_TRACK_PRIORITY)
+DEFAULT_SERVED_TRACKS = frozenset({TRACK_MAIN, TRACK_LEGACY})
+CORPUS_VIEWS = ("with_legacy", "pinned_only", "candidate_only", "with_draft")
+
+
+def split_track(subzone: Any) -> tuple[str | None, str]:
+    """Split a zone_index subzone into (base, track) per the convention above."""
+    text = clean_space(subzone or "")
+    if not text:
+        return None, TRACK_MAIN
+    if "+" in text:
+        base, _, suffix = text.rpartition("+")
+        if suffix in _TRACK_SUFFIXES:
+            return (base or None), suffix
+    return text, TRACK_MAIN
+
+
+def _table_columns_set(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _zone_index_live_sql(conn: sqlite3.Connection, alias: str = "") -> str:
+    """Guarded live predicate for zone_index (watcher._track_live_predicate)."""
+    if "deleted_at" in _table_columns_set(conn, "zone_index"):
+        return f" AND {alias}.deleted_at IS NULL" if alias else " AND deleted_at IS NULL"
+    return ""
+
+
+def _watched_roots(conn: sqlite3.Connection) -> list[tuple[str, str | None]]:
+    """(path, base_subzone) pairs from watched_folders, longest path first."""
+    cols = _table_columns_set(conn, "watched_folders")
+    if not {"path", "subzone"}.issubset(cols):
+        return []
+    try:
+        rows = conn.execute("SELECT path, subzone FROM watched_folders").fetchall()
+    except sqlite3.Error:
+        return []
+    roots = [(str(r[0]), (str(r[1]) if r[1] else None)) for r in rows if r[0]]
+    roots.sort(key=lambda item: len(item[0]), reverse=True)
+    return roots
+
+
+def _fold_path(value: Any) -> str:
+    return str(value or "").replace("/", "\\").rstrip("\\").casefold()
+
+
+def _path_under_root(source_path: Any, root_path: Any) -> bool:
+    folded = _fold_path(source_path)
+    root = _fold_path(root_path)
+    return bool(root) and (folded == root or folded.startswith(root + "\\"))
+
+
+def _root_base_for_path(roots: list[tuple[str, str | None]], source_path: Any) -> str | None:
+    for root_path, base in roots:
+        if _path_under_root(source_path, root_path):
+            return base
+    return None
+
+
+def resolve_zone_lines(
+    conn: sqlite3.Connection,
+    raw_ids: list[int],
+    zone_order: list[str] | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Resolve zone_index lines for raw ids under the SQ-1 winner law.
+
+    Returns {raw_id: {"has_lines": bool, "lines": [live line dicts, best
+    first]}}. Only LIVE lines are listed; has_lines reports any line at all
+    (live or dead), so callers can tell "never indexed" (raw_turns.zone
+    fallback allowed) from "every line retired" (never served, no fallback).
+    Winner law: track priority main > legacy > draft > pin-candidate >
+    quarantine; within main, a line whose base is the root's own subzone
+    beats a foreign base and a named subzone beats NULL; then the request's
+    zone rank; then ingested_at DESC; then line id DESC.
+    """
+    out: dict[int, dict[str, Any]] = {
+        int(r): {"has_lines": False, "lines": []} for r in raw_ids
+    }
+    ids = sorted(out)
+    if not ids or not _zone_index_available(conn):
+        return out
+    raw_paths: dict[int, Any] = {}
+    if "source_path" in _table_columns_set(conn, "raw_turns"):
+        ph = ",".join("?" * len(ids))
+        for row in conn.execute(
+            f"SELECT id, source_path FROM raw_turns WHERE id IN ({ph})", ids
+        ).fetchall():
+            raw_paths[int(row[0])] = row[1]
+    roots = _watched_roots(conn)
+    zone_rank = {str(z): i for i, z in enumerate(zone_order or [])}
+    has_deleted = "deleted_at" in _table_columns_set(conn, "zone_index")
+    ph = ",".join("?" * len(ids))
+    deleted_col = ", deleted_at" if has_deleted else ""
+    for row in conn.execute(
+        f"SELECT rowid, raw_turn_id, zone, subzone, ingested_at{deleted_col} "
+        f"FROM zone_index WHERE raw_turn_id IN ({ph})",
+        ids,
+    ).fetchall():
+        entry = out.get(int(row[1]))
+        if entry is None:
+            continue
+        entry["has_lines"] = True
+        if has_deleted and row[5] is not None:
+            continue
+        base, track = split_track(row[3])
+        root_base = _root_base_for_path(roots, raw_paths.get(int(row[1])))
+        base_mismatch = 1 if (root_base is not None and base is not None and base != root_base) else 0
+        entry["lines"].append({
+            "zone": row[2],
+            "subzone": row[3],
+            "base": base,
+            "track": track,
+            "ingested_at": row[4],
+            "id": int(row[0]),
+            "_prio": (
+                _TRACK_PRIORITY[track],
+                base_mismatch,
+                0 if row[3] else 1,
+                zone_rank.get(str(row[2] or ""), len(zone_rank)),
+            ),
+        })
+    for entry in out.values():
+        lines = entry["lines"]
+        lines.sort(key=lambda ln: (str(ln["ingested_at"] or ""), int(ln["id"])), reverse=True)
+        lines.sort(key=lambda ln: ln["_prio"])
+        for ln in lines:
+            ln.pop("_prio", None)
+    return out
+
+
+def serving_track_of(entry: dict[str, Any], allowed: frozenset[str]) -> str | None:
+    """First (winning) track of a resolved raw inside an allowed-track set."""
+    for line in entry.get("lines") or []:
+        if line["track"] in allowed:
+            return str(line["track"])
+    return None
+
+
+def allowed_tracks_for(tracks: Any = None, corpus_view: str | None = None) -> frozenset[str]:
+    """Allowed track set of a serving context (SQ-2 / SQ-4)."""
+    if corpus_view == "candidate_only":
+        return frozenset({TRACK_PIN_CANDIDATE})
+    if corpus_view == "pinned_only":
+        return frozenset({TRACK_MAIN})
+    if corpus_view == "with_draft":
+        return frozenset({TRACK_MAIN, TRACK_LEGACY, TRACK_DRAFT})
+    if corpus_view == "with_legacy":
+        return frozenset({TRACK_MAIN, TRACK_LEGACY})
+    allowed = set(DEFAULT_SERVED_TRACKS)
+    for track in tracks or []:
+        if track == TRACK_DRAFT:
+            allowed.add(TRACK_DRAFT)
+    return frozenset(allowed)
+
+
+def _active_pin_roots(conn: sqlite3.Connection) -> list[str]:
+    """Roots with an active pin, read straight from ingest_pins (SQ-4).
+
+    Chosen over commit_tree.active_pin (per-root) because the pinned_only
+    universe needs every active root at once; the column names are the real
+    DDL ones (root, state) verified in bin/clm_lib/schema.py.
+    """
+    cols = _table_columns_set(conn, "ingest_pins")
+    if not {"root", "state"}.issubset(cols):
+        return []
+    try:
+        return [str(r[0]) for r in conn.execute(
+            "SELECT root FROM ingest_pins WHERE state='active'").fetchall() if r[0]]
+    except sqlite3.Error:
+        return []
+
+
+def resolve_serving_tracks(
+    conn: sqlite3.Connection,
+    raw_ids: list[int],
+    *,
+    tracks: Any = None,
+    corpus_view: str | None = None,
+    zone_order: list[str] | None = None,
+) -> dict[int, str | None]:
+    """Map raw_id -> serving track in the request context (None = not served).
+
+    Law (SQ-1/SQ-2): a raw with live lines is served iff one live line's
+    track is allowed in this context; its serving track is the winner law's
+    first allowed line. A raw that was never indexed (no line at all) keeps
+    the pre-track fallback and counts as MAIN -- except in the bench
+    universes pinned_only/candidate_only, which are defined over lines and
+    pins and exclude line-less raws by definition. A raw whose lines all
+    died is never served. pinned_only additionally requires the raw's
+    source_path to sit under a root holding an active ingest_pins row; with
+    no active pin the universe is empty by definition.
+    """
+    ids = sorted({int(r) for r in raw_ids if r})
+    result: dict[int, str | None] = {rid: None for rid in ids}
+    if not ids:
+        return result
+    if not _zone_index_available(conn):
+        if corpus_view in ("pinned_only", "candidate_only"):
+            return result
+        return {rid: TRACK_MAIN for rid in ids}
+    allowed = allowed_tracks_for(tracks, corpus_view)
+    resolved = resolve_zone_lines(conn, ids, zone_order)
+    pin_roots: list[str] = []
+    raw_paths: dict[int, Any] = {}
+    if corpus_view == "pinned_only":
+        pin_roots = _active_pin_roots(conn)
+        if not pin_roots:
+            return result
+        if "source_path" in _table_columns_set(conn, "raw_turns"):
+            ph = ",".join("?" * len(ids))
+            for row in conn.execute(
+                f"SELECT id, source_path FROM raw_turns WHERE id IN ({ph})", ids
+            ).fetchall():
+                raw_paths[int(row[0])] = row[1]
+    for rid in ids:
+        entry = resolved.get(rid) or {"has_lines": False, "lines": []}
+        if not entry["has_lines"]:
+            if corpus_view not in ("pinned_only", "candidate_only") and TRACK_MAIN in allowed:
+                result[rid] = TRACK_MAIN
+            continue
+        track = serving_track_of(entry, allowed)
+        if track is not None and corpus_view == "pinned_only":
+            if not any(_path_under_root(raw_paths.get(rid), root) for root in pin_roots):
+                track = None
+        result[rid] = track
+    return result
+
+
+def filter_hits_by_track_scope(
+    conn: sqlite3.Connection,
+    hits: list[dict[str, Any]],
+    *,
+    tracks: Any = None,
+    corpus_view: str | None = None,
+    zone_order: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep the hits whose raw_turn is served in the track context (SQ-2).
+
+    Hits without a raw_turn_id are outside the zone/track universe (they
+    carry no membership line by construction) and pass through untouched;
+    the zone filter remains the fail-closed layer for scoped requests.
+    """
+    if not hits:
+        return hits
+    raw_ids = sorted({int(h.get("raw_turn_id") or 0) for h in hits if h.get("raw_turn_id")})
+    if not raw_ids:
+        return hits
+    serving = resolve_serving_tracks(
+        conn, raw_ids, tracks=tracks, corpus_view=corpus_view, zone_order=zone_order,
+    )
+    return [
+        h for h in hits
+        if not h.get("raw_turn_id") or serving.get(int(h.get("raw_turn_id") or 0)) is not None
+    ]
+
+
 def add_zone_metadata(conn: sqlite3.Connection, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     raw_ids = sorted({int(hit.get("raw_turn_id") or 0) for hit in hits if hit.get("raw_turn_id")})
     if not raw_ids:
         return hits
-    ph = ",".join("?" * len(raw_ids))
     metadata: dict[int, tuple[str | None, str | None]] = {}
+    indexed: set[int] = set()
     if _zone_index_available(conn):
-        for row in conn.execute(
-            f"SELECT raw_turn_id, zone, subzone FROM zone_index WHERE raw_turn_id IN ({ph})",
-            raw_ids,
-        ).fetchall():
-            raw_turn_id = int(row[0])
-            if raw_turn_id not in metadata:
-                metadata[raw_turn_id] = (row[1], row[2])
-    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_turns)").fetchall()}
+        # SQ-1: the label is the shared resolver's winner line (live lines
+        # only, track-priority law). A raw whose lines all retired is in
+        # `indexed` but receives no label and no raw_turns fallback.
+        resolved = resolve_zone_lines(conn, raw_ids)
+        for raw_turn_id, entry in resolved.items():
+            if entry["has_lines"]:
+                indexed.add(raw_turn_id)
+            lines = entry["lines"]
+            if lines:
+                metadata[raw_turn_id] = (lines[0]["zone"], lines[0]["subzone"])
+    cols = _table_columns_set(conn, "raw_turns")
     if "zone" in cols:
-        missing = [raw_id for raw_id in raw_ids if raw_id not in metadata or not metadata[raw_id][0]]
+        missing = [raw_id for raw_id in raw_ids if raw_id not in metadata and raw_id not in indexed]
         if missing:
             missing_ph = ",".join("?" * len(missing))
             for row in conn.execute(f"SELECT id, zone FROM raw_turns WHERE id IN ({missing_ph})", missing).fetchall():
@@ -2014,33 +2303,60 @@ def filter_hits_by_zone(
     hits: list[dict[str, Any]],
     zones: list[str],
     subzones: list[str] | None = None,
+    *,
+    tracks: list[str] | None = None,
+    corpus_view: str | None = None,
 ) -> list[dict[str, Any]]:
     subzones = subzones or []
-    if not (zones or subzones) or not hits:
+    if not hits:
+        return hits
+    if not (zones or subzones or tracks or corpus_view):
         return hits
     raw_ids = sorted({int(hit.get("raw_turn_id") or 0) for hit in hits if hit.get("raw_turn_id")})
     if not raw_ids:
         return []
     raw_ph = ",".join("?" * len(raw_ids))
     if _zone_index_available(conn):
-        params: list[Any] = list(raw_ids)
-        where = f"raw_turn_id IN ({raw_ph})"
-        if zones:
-            where += " AND zone IN (" + ",".join("?" * len(zones)) + ")"
-            params.extend(zones)
-        if subzones:
-            where += " AND subzone IN (" + ",".join("?" * len(subzones)) + ")"
-            params.extend(subzones)
-        allowed = {
-            int(r[0])
-            for r in conn.execute(f"SELECT raw_turn_id FROM zone_index WHERE {where}", params).fetchall()
-        }
+        if zones or subzones:
+            params: list[Any] = list(raw_ids)
+            where = f"raw_turn_id IN ({raw_ph})"
+            where += _zone_index_live_sql(conn)
+            if zones:
+                where += " AND zone IN (" + ",".join("?" * len(zones)) + ")"
+                params.extend(zones)
+            if subzones:
+                where += " AND subzone IN (" + ",".join("?" * len(subzones)) + ")"
+                params.extend(subzones)
+            allowed = {
+                int(r[0])
+                for r in conn.execute(f"SELECT raw_turn_id FROM zone_index WHERE {where}", params).fetchall()
+            }
+        else:
+            allowed = set(raw_ids)
+        # SQ-2 track law, applied only when the caller names a track
+        # context (tracks/corpus_view): a raw then passes only when a LIVE
+        # line of a track served in that context backs it. With no track
+        # context named, this filter stays the SQ-1 zone/subzone filter
+        # (live lines only) and the routes layer applies eligibility --
+        # several callers bind this function with its historical signature.
+        if tracks is not None or corpus_view is not None:
+            serving = resolve_serving_tracks(
+                conn, sorted(allowed), tracks=tracks, corpus_view=corpus_view,
+                zone_order=zones or None,
+            )
+            allowed = {raw_id for raw_id in allowed if serving.get(raw_id) is not None}
         return [hit for hit in hits if int(hit.get("raw_turn_id") or 0) in allowed]
 
+    if corpus_view in ("pinned_only", "candidate_only"):
+        # Bench universes are defined over zone_index lines/pins; a pre-track
+        # database has neither, so the universe is empty by definition.
+        return []
     if subzones:
         return []
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(raw_turns)").fetchall()}
     if "zone" not in cols:
+        return hits
+    if not zones:
         return hits
     zone_ph = ",".join("?" * len(zones))
     allowed = {
@@ -2073,6 +2389,8 @@ def raw_latest_responses_query(
         params.append(writer)
     if _zone_index_available(conn) and (zones or subzones):
         zi_parts: list[str] = ["zi.raw_turn_id = raw_turns.id"]
+        if "deleted_at" in _table_columns_set(conn, "zone_index"):
+            zi_parts.append("zi.deleted_at IS NULL")
         if zones:
             zi_parts.append("zi.zone IN (" + ",".join("?" * len(zones)) + ")")
             params.extend(zones)

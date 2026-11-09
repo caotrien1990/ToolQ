@@ -171,8 +171,13 @@ def _coverage_zones_compute(database, deadline=None):
                              or "interrupt" in str(exc).lower() else "unknown_error")
         if counts_status == "ok":
             try:
+                # SQ-1 (R7): only LIVE zone_index lines may advertise a
+                # subzone on the Zones page; the deleted_at predicate is
+                # guarded for pre-S1 schemas without that column.
+                zi_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(zone_index)")}
+                zi_live = " AND deleted_at IS NULL" if "deleted_at" in zi_cols else ""
                 for zone, sub in conn.execute(
-                        "SELECT zone, subzone FROM zone_index WHERE COALESCE(subzone,'')!='' "
+                        "SELECT zone, subzone FROM zone_index WHERE COALESCE(subzone,'')!=''" + zi_live + " "
                         "GROUP BY zone, subzone LIMIT 1000"):
                     subzones.setdefault(str(zone), []).append(str(sub))
             except sqlite3.Error as exc:
