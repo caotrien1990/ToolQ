@@ -1885,7 +1885,7 @@ def semantic_capability() -> dict[str, Any]:
         return {"semantic_ready": False, "semantic_available": True,
                 "last_semantic_error": f"{type(exc).__name__}: {exc}"}
     return {"semantic_ready": state["current"], "semantic_available": True,
-            "last_semantic_error": None if state["current"] else "snapshot_" + state["status"],
+            "last_semantic_error": None if state["current"] else ("snapshot_stale" if state["status"] == "ready" else "snapshot_" + state["status"]),
             "semantic_snapshot": state}
 
 
