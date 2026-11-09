@@ -1966,13 +1966,17 @@ def replace_file_atomic(
                 # equals the target (the UPDATE is then value-identical). A
                 # shared row at a different position is left untouched; the
                 # chunk falls through to the insert branch. That branch
-                # resolves identity by (sha, idx): it mints this track's own
-                # row, except when the shared row already sits at this
-                # chunk's target turn_index -- then the identity lookup
-                # returns that row and it is simply kept, which is sound
-                # because its stored turn_index already equals the target,
-                # so neither track's reconstruction order moves and the row
-                # is never UPDATE-written from here. The retire step below
+                # resolves identity by (sha, idx) and mints this track's
+                # own row, except when the identity resolves to a live row
+                # whose stored position already equals the target in full
+                # (turn_index and line span) -- then that row is simply
+                # kept, which is sound because neither track's
+                # reconstruction order moves and the row is never
+                # UPDATE-written from here. If the identity hash instead
+                # collides with a live row stored at a different position
+                # (e.g. minted at this idx and later moved), the insert
+                # branch forces a distinct identity -- see the F1
+                # pre-check there. The retire step below
                 # drops only this track's line from a shared row that was
                 # not kept (S7 law), so it survives for the other track.
                 chosen = None
@@ -2002,6 +2006,28 @@ def replace_file_atomic(
                     continue
             # 3) Chunk moi that su -> insert (co the revive neu tung ton tai va bi xoa).
             ch = _watch_file_identity(conn, "A", path, psha, idx, zone, keep_ids)
+            # C5/F1 (G3b round 1): the identity hash may collide with a LIVE
+            # row that was minted at this very idx but has since been moved
+            # elsewhere -- its content_hash still encodes idx. The INSERT
+            # below would be swallowed and the fallback would keep that row,
+            # pinning this chunk at the row's stored position and corrupting
+            # this track's reconstruction (silently, inserted=0). If the
+            # hash owner is live at a different stored position, force a
+            # distinct identity -- the owner's id joins used_ids, so the
+            # identity function's |moved: loop mints a new hash -- and give
+            # this track its own row at idx. A live owner already AT the
+            # target position stays a plain attach; a deleted owner still
+            # goes through the revive path below.
+            _owner = conn.execute(
+                "SELECT id, deleted_at, turn_index, source_line_start, source_line_end "
+                "FROM raw_turns WHERE content_hash=?", (ch,),
+            ).fetchone()
+            if (
+                _owner is not None
+                and _owner[1] is None
+                and (_owner[2], _owner[3], _owner[4]) != (idx, ls, le)
+            ):
+                ch = _watch_file_identity(conn, "A", path, psha, idx, zone, keep_ids | {_owner[0]})
             cur = conn.execute(
                 "INSERT OR IGNORE INTO raw_turns(writer,session_id,project,source_path,"
                 "source_line_start,source_line_end,source_user_id,source_assistant_id,turn_index,"

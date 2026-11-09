@@ -217,3 +217,56 @@ def test_repro_duplicate_chunk(sandbox):
     assert (row_a2["turn_index"], row_a2["source_line_start"], row_a2["source_line_end"]) == before, (
         "track B's replace rewrote track A's shared row position"
     )
+
+
+def test_repro_return_to_mint_index(sandbox):
+    """G3b round-1 F1 geometry (the first auditor's executed repro): X is
+    minted at index 0 for track A; an A-only replace moves the row in
+    place to index 2 (its content_hash still encodes index 0); track B
+    attaches at index 2; then B replaces so X must return to index 0 --
+    the exact index the shared row's identity hash encodes. The insert
+    branch must not silently keep the shared row at index 2."""
+    watcher, conn, folder = sandbox
+    src = folder / "shared.txt"
+    x = _lines_block("sharedx", 6, 190)
+    s = _lines_block("suffixblk", 6, 190)
+    x_chunk = x + "\n\n"
+    a = [_lines_block(f"ablock{i}", 6, 190) for i in range(8)]
+    b = [_lines_block(f"bblock{i}", 6, 190) for i in range(8)]
+    v1 = _text(x, *a, s)
+    _check_version(watcher, v1, x_chunk, 0)
+    _ingest(watcher, conn, src, v1, TRACK_A)
+    assert _digest(watcher, conn, folder, src, TRACK_A) == _sha(v1)
+    row_mint = _x_row(conn, src, TRACK_A, x_chunk)
+    # A-only replace: X moves 0 -> 2 in place (hash still encodes index 0).
+    v2 = _text(a[0], a[1], x, a[2], a[3], a[4], a[5], a[6], a[7], s)
+    _check_version(watcher, v2, x_chunk, 2)
+    _replace(watcher, conn, src, v2, TRACK_A)
+    assert _digest(watcher, conn, folder, src, TRACK_A) == _sha(v2)
+    row_a = _x_row(conn, src, TRACK_A, x_chunk)
+    assert row_a["id"] == row_mint["id"], (
+        "precondition: A's exclusive replace must move the minted row in place"
+    )
+    assert row_a["turn_index"] == 2
+    before = (row_a["turn_index"], row_a["source_line_start"], row_a["source_line_end"])
+    # B ingests its own version with X at index 2 and attaches to A's row.
+    v3 = _text(b[0], b[1], x, b[2], b[3], b[4], b[5], b[6], b[7], s)
+    _check_version(watcher, v3, x_chunk, 2)
+    _ingest(watcher, conn, src, v3, TRACK_B)
+    assert _digest(watcher, conn, folder, src, TRACK_B) == _sha(v3)
+    row_b = _x_row(conn, src, TRACK_B, x_chunk)
+    assert row_b["id"] == row_a["id"], "precondition: B must attach to A's row for X"
+    # B replaces so X returns to index 0 -- the shared row's mint index.
+    v4 = _text(x, *b, s)
+    _check_version(watcher, v4, x_chunk, 0)
+    _replace(watcher, conn, src, v4, TRACK_B)
+    assert _digest(watcher, conn, folder, src, TRACK_B) == _sha(v4), (
+        "track B's digest broke: X kept at the shared row's stored position "
+        "instead of returning to index 0"
+    )
+    assert _digest(watcher, conn, folder, src, TRACK_A) == _sha(v2)
+    row_a2 = _x_row(conn, src, TRACK_A, x_chunk)
+    assert (row_a2["turn_index"], row_a2["source_line_start"], row_a2["source_line_end"]) == before
+    row_b2 = _x_row(conn, src, TRACK_B, x_chunk)
+    assert row_b2["turn_index"] == 0
+    assert row_b2["id"] != row_a["id"], "B must own a distinct row for X at index 0"
