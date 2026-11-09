@@ -763,21 +763,16 @@ def _clear_yield_stamp(lock_dir: str) -> None:
         pass
 
 
-def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None) -> dict[str, str]:
-    """Return {source_path: digest} from all ordered live chunks."""
-    result = {}
-    params = []
-    where = "WHERE deleted_at IS NULL AND source_type='file'"
-    if zone:
-        where += " AND zone=?"
-        params.append(zone)
+def _build_file_state(rows, root: str | None = None) -> dict[str, str]:
+    """Build {source_path: digest} from ordered (source_path, chunk) rows.
+
+    Shared chunk-join extracted from get_db_file_state (S2 §4): applies the
+    resolved root-prefix filter, concatenates each source's chunks in row
+    order and digests the join with _content_digest. Pure refactor -- the
+    oracle's output is unchanged.
+    """
     root_path = str(Path(root).resolve()) if root else ""
     root_prefix = root_path + os.sep if root_path else ""
-    rows = conn.execute(
-        "SELECT source_path, user_prompt FROM raw_turns "
-        f"{where} ORDER BY source_path, turn_index, id",
-        params,
-    ).fetchall()
     content_by_source = {}
     for source, chunk in rows:
         if root_path:
@@ -788,9 +783,132 @@ def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: s
             if resolved != root_path and not resolved.startswith(root_prefix):
                 continue
         content_by_source.setdefault(source, []).append(chunk or "")
+    result = {}
     for source, chunks in content_by_source.items():
         result[source] = _content_digest("".join(chunks))
     return result
+
+
+def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None) -> dict[str, str]:
+    """Return {source_path: digest} from all ordered live chunks."""
+    params = []
+    where = "WHERE deleted_at IS NULL AND source_type='file'"
+    if zone:
+        where += " AND zone=?"
+        params.append(zone)
+    rows = conn.execute(
+        "SELECT source_path, user_prompt FROM raw_turns "
+        f"{where} ORDER BY source_path, turn_index, id",
+        params,
+    ).fetchall()
+    return _build_file_state(rows, root)
+
+
+def _track_live_predicate(conn: sqlite3.Connection) -> str:
+    """Live-line predicate for zone_index, alias z.
+
+    On the pre-S1 schema zone_index has no deleted_at column and therefore
+    no soft-deleted lines exist, so the predicate is empty there; on the
+    S1 schema it is mandatory.
+    """
+    return " AND z.deleted_at IS NULL" if _has_column(conn, "zone_index", "deleted_at") else ""
+
+
+def get_track_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None, subzone=None) -> dict[str, str]:
+    """Return {source_path: digest} for ONE (zone, subzone) track (S2 §4).
+
+    The chunks are the live raw_turns rows holding a live zone_index line
+    of this track (subzone matched NULL-safe, so subzone=None selects the
+    lines with subzone NULL). The digest is built by the same chunk-join
+    the merged oracle uses, so track and merged digests compare 1-1.
+    """
+    params: list = [subzone]
+    sql = (
+        "SELECT r.source_path, r.user_prompt FROM raw_turns r "
+        "JOIN zone_index z ON z.raw_turn_id = r.id AND z.zone = r.zone "
+        "AND z.subzone IS ? "
+        "WHERE r.deleted_at IS NULL AND r.source_type='file'"
+        + _track_live_predicate(conn)
+    )
+    if zone:
+        sql += " AND r.zone=?"
+        params.append(zone)
+    sql += " ORDER BY r.source_path, r.turn_index, r.id"
+    rows = conn.execute(sql, params).fetchall()
+    return _build_file_state(rows, root)
+
+
+def ensure_track_membership(conn: sqlite3.Connection, source_path: str, zone: str | None, subzone, ingested_at: str) -> int:
+    """Attach this track's zone_index line to every live row of a source (C3/S7).
+
+    Idempotent: a row that already holds a live line of this track is left
+    alone. Returns the number of lines attached.
+    """
+    if zone is None:
+        return 0
+    where = "source_path=? AND deleted_at IS NULL AND zone=?"
+    params: list = [source_path, zone]
+    try:
+        if _has_column(conn, "raw_turns", "source_type"):
+            where += " AND source_type='file'"
+    except Exception:
+        pass
+    live = " AND deleted_at IS NULL" if _has_column(conn, "zone_index", "deleted_at") else ""
+    attached = 0
+    for (row_id,) in conn.execute(
+        "SELECT id FROM raw_turns WHERE " + where, params
+    ).fetchall():
+        exists = conn.execute(
+            "SELECT 1 FROM zone_index WHERE raw_turn_id=? AND zone IS ? "
+            f"AND subzone IS ?{live} LIMIT 1",
+            (row_id, zone, subzone),
+        ).fetchone()
+        if exists:
+            continue
+        try:
+            conn.execute(
+                "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL "
+                "DO UPDATE SET ingested_at=excluded.ingested_at",
+                (row_id, zone, subzone, ingested_at),
+            )
+        except sqlite3.OperationalError:
+            continue
+        attached += 1
+    return attached
+
+
+def _retire_track_line(conn: sqlite3.Connection, raw_turn_id: int, zone: str | None, subzone, stamp: str | None = None) -> int:
+    """Retire this track's live zone_index line for one row (S6/S7).
+
+    On the S1 schema the line is soft-deleted in place (deleted_at set,
+    kept as history). On the pre-S1 schema lines carry no deleted_at and
+    are removed outright, mirroring soft_delete_subtree's DELETE there.
+    """
+    if _has_column(conn, "zone_index", "deleted_at"):
+        cur = conn.execute(
+            "UPDATE zone_index SET deleted_at=? WHERE raw_turn_id=? "
+            "AND zone IS ? AND subzone IS ? AND deleted_at IS NULL",
+            (stamp or utc_now(), raw_turn_id, zone, subzone),
+        )
+    else:
+        cur = conn.execute(
+            "DELETE FROM zone_index WHERE raw_turn_id=? "
+            "AND zone IS ? AND subzone IS ?",
+            (raw_turn_id, zone, subzone),
+        )
+    return cur.rowcount
+
+
+def _has_live_line_outside_track(conn: sqlite3.Connection, raw_turn_id: int, zone: str | None, subzone) -> bool:
+    """True when the row still holds a live zone_index line of another track."""
+    live = " AND deleted_at IS NULL" if _has_column(conn, "zone_index", "deleted_at") else ""
+    row = conn.execute(
+        "SELECT 1 FROM zone_index WHERE raw_turn_id=? "
+        f"AND NOT (zone IS ? AND subzone IS ?){live} LIMIT 1",
+        (raw_turn_id, zone, subzone),
+    ).fetchone()
+    return row is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1026,8 +1144,8 @@ def ingest_file(
             try:
                 conn.execute(
                     "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
-                    "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
-                    "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
+                    "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL "
+                    "DO UPDATE SET ingested_at=excluded.ingested_at",
                     (row_id, zone, subzone, ts),
                 )
             except sqlite3.OperationalError:
@@ -1701,8 +1819,15 @@ def revive_derived(conn: sqlite3.Connection, raw_turn_id: int) -> int:
         raise
 
 
-def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | None) -> int:
-    """Soft-delete exact live file rows and all downstream indexes for one source."""
+def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | None, subzone=None) -> int:
+    """Soft-delete exact live file rows and all downstream indexes for one source.
+
+    subzone=None keeps the legacy behaviour byte-for-byte. With a subzone
+    (S6 line-level law, PLAN.md:35(iii)): retire only this track's
+    zone_index lines; a row that still holds a live line of another track
+    is kept, and only a row with no live line left is soft-deleted.
+    The return value keeps its meaning: number of rows soft-deleted.
+    """
     where = "source_path=? AND deleted_at IS NULL"
     params: list = [source_path]
     try:
@@ -1720,6 +1845,16 @@ def soft_delete_source(conn: sqlite3.Connection, source_path: str, zone: str | N
         params).fetchall()]
     if not ids:
         return 0
+    if subzone is not None:
+        stamp = utc_now()
+        doomed = []
+        for row_id in ids:
+            _retire_track_line(conn, int(row_id), zone, subzone, stamp=stamp)
+            if not _has_live_line_outside_track(conn, int(row_id), zone, subzone):
+                doomed.append(int(row_id))
+        ids = doomed
+        if not ids:
+            return 0
     soft_delete_subtree(
         conn, raw_turn_ids=ids, actor="folder_watcher",
         reason="folder_watcher: source file removed",
@@ -1753,6 +1888,21 @@ def replace_file_atomic(
         _report_policy_skip(reason, path)
         return 0
     from clm_lib.routes_write import _retire_stale_file_chunks
+
+    def _retire_track_scoped(conn_, *, raw_turn_ids, actor, reason, stamp=None, **_ignored):
+        # S7 (PLAN.md:35(iii)): retire only rows owned by the track being
+        # written. A stale row that still holds a live zone_index line of
+        # another track keeps its row; only this track's line is retired.
+        # Rows with no live line outside this track retire as before.
+        doomed = []
+        for row_id in raw_turn_ids or []:
+            _retire_track_line(conn_, int(row_id), zone, subzone, stamp=stamp)
+            if not _has_live_line_outside_track(conn_, int(row_id), zone, subzone):
+                doomed.append(int(row_id))
+        if doomed:
+            soft_delete_subtree(conn_, raw_turn_ids=doomed, actor=actor,
+                                reason=reason, stamp=stamp)
+
     conn.execute("SAVEPOINT folder_watcher_replace")
     try:
         # D1 code-dump gate: neu ban moi la code-dump, giu nguyen hanh vi cu (khong doi).
@@ -1803,8 +1953,8 @@ def replace_file_atomic(
                 try:
                     conn.execute(
                         "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
-                        "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
+                        "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL "
+                        "DO UPDATE SET ingested_at=excluded.ingested_at",
                         (rid, zone, subzone, ts),
                     )
                 except sqlite3.OperationalError:
@@ -1846,8 +1996,8 @@ def replace_file_atomic(
                 try:
                     conn.execute(
                         "INSERT INTO zone_index(raw_turn_id, zone, subzone, ingested_at) VALUES(?,?,?,?) "
-                        "ON CONFLICT(raw_turn_id, zone) DO UPDATE SET "
-                        "subzone=excluded.subzone, ingested_at=excluded.ingested_at",
+                        "ON CONFLICT(raw_turn_id, zone, COALESCE(subzone, '')) WHERE deleted_at IS NULL "
+                        "DO UPDATE SET ingested_at=excluded.ingested_at",
                         (row_id, zone, subzone, ts),
                     )
                 except sqlite3.OperationalError:
@@ -1855,7 +2005,7 @@ def replace_file_atomic(
                 inserted += int(row_changed)
         _retire_stale_file_chunks(conn, writer="A", source_type="file",
                                   source_path=path, zone=zone, keep_hashes=set(),
-                                  keep_ids=keep_ids, now=ts, retire=soft_delete_subtree)
+                                  keep_ids=keep_ids, now=ts, retire=_retire_track_scoped)
         conn.execute("RELEASE SAVEPOINT folder_watcher_replace")
         return inserted
     except Exception:
@@ -1869,6 +2019,7 @@ def apply_ttl(
     root: str,
     ttl_hours: int,
     current_files: set[str] | None = None,
+    subzone=None,
 ) -> int:
     """Soft-delete expired rows only when their exact source no longer exists.
 
@@ -1905,6 +2056,17 @@ def apply_ttl(
         if source_path in present if present is not None else source_path.exists():
             continue
         ids.append(int(row_id))
+    if subzone is not None and ids:
+        # S6 line-level law (PLAN.md:35(iii)): an expired, absent row is
+        # purged only when it holds no live line of another track. Retire
+        # this track's own lines first, then judge what is left.
+        stamp = utc_now()
+        purge_ids = []
+        for row_id in ids:
+            _retire_track_line(conn, int(row_id), zone, subzone, stamp=stamp)
+            if not _has_live_line_outside_track(conn, int(row_id), zone, subzone):
+                purge_ids.append(row_id)
+        ids = purge_ids
     if not ids:
         return 0
     reason = f"folder_watcher: TTL {ttl_hours}h expired and source missing"
@@ -2205,6 +2367,11 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
 
         # current DB state for this zone/path only; avoids cross-folder deletes.
         db_state = get_db_file_state(folder_db, zone=zone, root=path)
+        # S2 §4: per-track state for this folder's (zone, subzone) track,
+        # bulk-loaded beside db_state and never overwriting it. db_state
+        # stays the merged state for outside-scope, removal and TTL key
+        # sets; track_state drives the digest decision of this scan.
+        track_state = get_track_file_state(folder_db, zone=zone, root=path, subzone=subzone)
         outside_scan_scope: set[str] = set()
         if not recursive_bool:
             root_path = Path(path).resolve()
@@ -2212,6 +2379,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                                   if Path(source).resolve().parent != root_path}
             db_state = {source: digest for source, digest in db_state.items()
                         if source not in outside_scan_scope}
+            track_state = {source: digest for source, digest in track_state.items()
+                           if source not in outside_scan_scope}
         # A complete inventory is required before any absence-driven mutation.
         # Permission/share/stat errors are not evidence that a source was removed.
         scan_errors: list[str] = []
@@ -2293,6 +2462,20 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         stats["text_skipped_unchanged"] = 0
         stats["text_quarantined"] = []
         stats["text_verify_slice"] = len(rotation.selected) if rotation else 0
+
+        def _ensure_track(fp):
+            # C3 gate: an early return (or a digest-equal skip) must not
+            # swallow this track's membership line for a shared row. The
+            # presence check rides on track_state, the bulk load of exactly
+            # this track's live zone_index lines for this scan.
+            if dry_run or fp in track_state:
+                return
+            attached = ensure_track_membership(
+                folder_db, fp, zone, subzone, utc_now())
+            if attached:
+                track_state[fp] = db_state.get(fp, "")
+                _tick()
+
         def _visit_file(fp, fp_mtime, fp_size):
             _ext = os.path.splitext(fp)[1].lower()
             if contract_on and not dry_run:
@@ -2309,9 +2492,11 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             if _sig_on and _ext in VISION_EXT:
                 _sig = sig_state.get(fp)
                 if fp in db_state and _source_unchanged(_sig, fp_size, fp_mtime):
+                    _ensure_track(fp)
                     stats["vision_skipped_unchanged"] += 1
                     return
                 if _sig is None and fp in db_state:
+                    _ensure_track(fp)
                     if not dry_run:
                         record_source_signature(
                             folder_db, fp, zone, fp_size, fp_mtime,
@@ -2344,6 +2529,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     if not _source_unchanged((stat.st_size, stat.st_mtime), fp_size, fp_mtime):
                         stats["guard_skipped_changed_during_read"] += 1
                         return
+                    _ensure_track(fp)
                     stats["text_skipped_unchanged"] += 1
                     return
             _undecodable: list = []
@@ -2365,7 +2551,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             if policy_skip:
                 _report_policy_skip(policy_skip, fp)
                 return
-            db_digest = db_state.get(fp)
+            db_digest = track_state.get(fp)
             content_digest = _content_digest(persisted)
             if dry_run:
                 return
@@ -2397,6 +2583,10 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     # chu ky, neu khong cycle sau lai decode lai tu dau.
                     record_source_signature(folder_db, fp, zone, fp_size,
                                             fp_mtime, content_digest)
+                elif db_digest == content_digest and not dry_run:
+                    # S2 ruling 4 / C3: a digest-equal skip still owes this
+                    # track its membership line on a shared row.
+                    _ensure_track(fp)
                 if _text_on and _ext not in VISION_EXT:
                     record_verified_text(folder_db, fp, zone, fp_size, fp_mtime, content_digest)
             except Exception:
@@ -2502,14 +2692,15 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 if fp in filtered_files:
                     stats["filtered_kept"] += 1
                     continue
-                stats["deleted"] += soft_delete_source(folder_db, fp, zone)
+                stats["deleted"] += soft_delete_source(folder_db, fp, zone, subzone=subzone)
                 _tick()
 
         # TTL cleanup is also absence-driven and must not run on partial scans.
         if ttl and not dry_run and not scan_errors:
             stats["ttl_purged"] = apply_ttl(
                 folder_db, zone, path, int(ttl),
-                set(current_files) | filtered_files | outside_scan_scope
+                set(current_files) | filtered_files | outside_scan_scope,
+                subzone=subzone,
             )
 
         # FixQ-2607: sweep derived rows that outlived their raw turn. The per-source
