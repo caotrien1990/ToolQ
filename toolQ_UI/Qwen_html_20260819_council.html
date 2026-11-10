@@ -365,7 +365,7 @@ html.rm *{animation:none!important;transition:none!important}
     <div class="qmark">Q</div>
     <div class="bname">ToolQ<span class="bsub">bàn làm việc của thủ thư</span></div>
   </div>
-  <button class="chip" id="svcChip" title="Làm mới trạng thái dịch vụ" aria-label="Làm mới dịch vụ"><i class="dot ok"></i><b id="svcTxt">5/5 dịch vụ</b><span id="svcIco">⟳</span></button>
+  <button class="chip" id="svcChip" title="Làm mới trạng thái dịch vụ" aria-label="Làm mới dịch vụ"><i class="dot"></i><b id="svcTxt">— đầu kiểm tra sức khỏe</b><span id="svcIco">⟳</span></button>
   <div class="tspace"></div>
   <button class="chip" id="openPalette">⌕ tìm kiếm / lệnh&nbsp;<kbd>Ctrl K</kbd></button>
   <div class="chip"><b id="ptsTop">0</b>&nbsp;PTS</div>
@@ -417,7 +417,7 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="cm rv" style="--i:1">tổng quan kho trí nhớ</div>
     </div>
     <div class="herometa">
-      <span class="chip" id="ovSvcChip"><i class="dot ok"></i><b id="ovSvcTxt">…</b></span>
+      <span class="chip" id="ovSvcChip"><i class="dot"></i><b id="ovSvcTxt">— đầu kiểm tra sức khỏe</b></span>
       <span class="chip">QNight · lịch 04:12</span>
     </div>
   </div>
@@ -444,7 +444,7 @@ html.rm *{animation:none!important;transition:none!important}
     </div>
   </div>
 
-  <div class="cm rv" style="--i:3;margin-bottom:10px">việc hay làm — ba tác vụ ~90% thời gian</div>
+  <div class="cm rv" style="--i:3;margin-bottom:10px">việc hay làm nhất</div>
   <div class="g c3" style="margin-bottom:18px">
     <div class="pnl taskcard tilt rv" style="--i:4" data-go="ask">
       <div class="tglow"></div>
@@ -471,9 +471,9 @@ html.rm *{animation:none!important;transition:none!important}
 
   <div class="g c12">
     <div>
-      <div class="cm rv" style="--i:6;margin-bottom:10px">cần chú ý — chỉ hiện khi có bất thường</div>
+      <div class="cm rv" style="--i:6;margin-bottom:10px">cần chú ý</div>
       <div class="pnl pad rv" style="--i:7;margin-bottom:16px">
-        <div id="ovAlerts"></div>
+        <div id="ovAlerts">đang kiểm tra…</div>
         <button class="btn" data-go="diag" style="margin-top:10px">Chạy chẩn đoán →</button>
       </div>
       <div class="pnl pad rv" style="--i:8">
@@ -494,8 +494,8 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="cm rv" style="--i:10;margin:14px 0 8px">hoạt động model — trực tiếp</div>
       <div class="pnl pad rv" style="--i:11">
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">
-          <span style="font-size:11px;color:var(--mut)">live embed/rerank throughput</span>
-          <b id="ovTps" style="color:var(--accB);font-size:18px">—</b>
+          <span id="ovTpsLbl" style="font-size:11px;color:var(--mut)">live throughput</span>
+          <span><b id="ovTps" style="color:var(--accB);font-size:18px">—</b> <span id="ovTpsUnit" class="sub"></span> <span id="ovTpsAge" class="sub"></span></span>
         </div>
         <canvas id="ovSpark" style="width:100%;height:64px;display:block"></canvas>
       </div>
@@ -745,7 +745,7 @@ html.rm *{animation:none!important;transition:none!important}
   <div class="g c2 rv" style="--i:1;margin-bottom:16px">
     <div class="pnl pad">
       <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
-        <h3>Thông lượng suy luận</h3><div><b id="mTps" style="color:var(--accB);font-size:22px">—</b> <span class="sub">token/s</span></div>
+        <h3>Thông lượng suy luận</h3><div><b id="mTps" style="color:var(--accB);font-size:22px">—</b> <span class="sub">token/s</span> <span id="mTpsAge" class="sub"></span></div>
       </div>
       <canvas id="mSpark" style="width:100%;height:120px;display:block"></canvas>
     </div>
@@ -2662,7 +2662,7 @@ function setLogProgress(phase,prog){
 }
 /* Live model throughput (no fake data): panel-side ring buffer fed by
    /ops_progress embed section every poll; draws real polyline. */
-let TPS_HIST=[],TPS_LAST=0;
+let TPS_HIST=[],TPS_LAST=0,TPS_SRC='',MTPS_LAST=0;
 function tpsPush(v){if(typeof v!=='number'||!isFinite(v))return;TPS_HIST.push(v);if(TPS_HIST.length>40)TPS_HIST.shift();tpsDraw();}
 function tpsDraw(){
   const cv=$('#ovSpark');if(!cv)return;
@@ -2671,18 +2671,21 @@ function tpsDraw(){
   const W=r.width,H=r.height;if(!W||!H)return;
   cv.width=W*d;cv.height=H*d;ctx.setTransform(d,0,0,d,0,0);
   ctx.clearRect(0,0,W,H);
-  if(!TPS_HIST.length){drawSparkEmpty('#ovSpark');return;}
+  const nums=TPS_HIST.filter(x=>typeof x==='number'&&isFinite(x));
+  if(!nums.length){drawSparkEmpty('#ovSpark');return;}
   cv._emptyDrawn=true;
-  const mx=Math.max.apply(null,TPS_HIST.concat([1]))*1.2;
+  const mx=Math.max.apply(null,nums.concat([1]))*1.2;
   ctx.beginPath();
-  TPS_HIST.forEach((v,i)=>{const x=4+i*(W-8)/39,y=H-5-(v/mx)*(H-12);if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);});
+  let pen=false;
+  TPS_HIST.forEach((v,i)=>{if(v==null){pen=false;return;}const x=4+i*(W-8)/39,y=H-5-(v/mx)*(H-12);if(pen)ctx.lineTo(x,y);else ctx.moveTo(x,y);pen=true;});
   ctx.strokeStyle='#5b8cff';ctx.lineWidth=1.6;ctx.stroke();
 }
 function fmtRate(v){if(v==null||!isFinite(v))return null;if(v<10)return v.toFixed(1);if(v<100)return v.toFixed(0);return Math.round(v)+'';}
+function tpsAgeStr(t){const s=Math.max(0,Math.floor((Date.now()-t)/1000));if(s<60)return s+'s';const m=Math.floor(s/60),r=s%60;return r?m+'p'+r+'s':m+'p';}
 function updateTps(r){
   const e=(r&&r.embed)||null;
   const rr=e&&e.reranker,bg=e&&e.bge,qw=e&&e.qwen;
-  let v=null,lbl='live embed/rerank throughput';
+  let v=null,lbl='live throughput';
   const rrN=(rr&&typeof rr.pairs_per_s==='number'&&isFinite(rr.pairs_per_s))?rr.pairs_per_s:null;
   const qwN=(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s))?qw.tok_per_s:null;
   const qwBusy=!!(qw&&qw.busy===true);
@@ -2698,13 +2701,32 @@ function updateTps(r){
   else if(qwN!=null){v=qwN;lbl='qwen tok/s';}
   const el=$('#ovTps');
   if(el){
-    if(v!=null){el.textContent=fmtRate(v);el.title=lbl;tpsPush(v);TPS_LAST=Date.now();}
+    if(v!=null){
+      /* K-28: nguồn chuyển rerank <-> qwen thì cắt chuỗi sparkline bằng
+         điểm gãy null — không nối hai đơn vị thành một đường. */
+      if(TPS_SRC&&TPS_SRC!==lbl)TPS_HIST.push(null);
+      TPS_SRC=lbl;
+      el.textContent=fmtRate(v);el.title=lbl;el.style.opacity='';
+      tpsPush(v);TPS_LAST=Date.now();
+      const un=$('#ovTpsUnit');if(un)un.textContent=lbl;
+      const lb=$('#ovTpsLbl');if(lb)lb.textContent=lbl;
+      const ag=$('#ovTpsAge');if(ag)ag.textContent='';
+    }else if(TPS_LAST){
+      /* K-42: đã từng có mẫu mà nguồn ngừng cho mẫu -> số cuối mang tem
+         tuổi của mẫu cuối (TPS_LAST), làm mờ số; tooltip không khẳng
+         định tình trạng hiện tại. */
+      const ageTxt='(cách đây '+tpsAgeStr(TPS_LAST)+')';
+      el.title='mẫu cuối '+ageTxt+' — nguồn đang không cho mẫu mới';
+      el.style.opacity='0.55';
+      const ag=$('#ovTpsAge');if(ag)ag.textContent=ageTxt;
+    }
     else if(qwBusy){el.title='qwen busy — chưa có mẫu tok/s';}
     else{el.title='waiting for first live sample';}
   }
   const m=$('#mTps');
   if(m){
-    if(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s)){m.textContent=fmtRate(qw.tok_per_s);m.title='qwen tok/s (slots delta)';}
+    if(qw&&typeof qw.tok_per_s==='number'&&isFinite(qw.tok_per_s)){m.textContent=fmtRate(qw.tok_per_s);m.title='qwen tok/s (slots delta)';m.style.opacity='';MTPS_LAST=Date.now();const ma=$('#mTpsAge');if(ma)ma.textContent='';}
+    else if(MTPS_LAST){const ageTxt='(cách đây '+tpsAgeStr(MTPS_LAST)+')';m.title='mẫu cuối '+ageTxt+' — qwen đang không cho mẫu mới';m.style.opacity='0.55';const ma=$('#mTpsAge');if(ma)ma.textContent=ageTxt;}
     else{m.title='qwen idle or between tasks';}
   }
 }
@@ -2877,6 +2899,7 @@ function startModelPoll(){
       if(!r.ok)return;
       LAST_OPS=r;LAST_OPS_AT=Date.now();
       try{updateTps(r);}catch(_){}
+      try{svcPollTick();}catch(_){}
       dataStatus.textContent='Đã cập nhật '+new Date().toLocaleTimeString();
       renderDistill();
       try{refreshOverviewFresh();}catch(_){}
@@ -3154,6 +3177,15 @@ function initNight(){
 }
 
 /* ═════════════════ DỊCH VỤ — /service_health thật ═════════════════ */
+/* K-19: nhịp làm mới dịch vụ 30s khi đang ở Tổng quan — đếm vòng poll 6s
+   của startModelPoll (mỗi 5 vòng gọi refreshServices 1 lần); không thêm
+   timer độc lập thứ hai. */
+let SVC_POLL_N=0;
+function svcPollTick(){
+  if(cur!=='overview')return;
+  SVC_POLL_N++;
+  if(SVC_POLL_N%5===0)refreshServices(true);
+}
 async function refreshServices(silent){
   try{
     const r=await TQ.api.get('/service_health');
@@ -3162,7 +3194,7 @@ async function refreshServices(silent){
     const isLoading=s=>!!(s&&(s.state==='loading'||s.loading===true));
     const ok=keys.filter(k=>sv[k]&&sv[k].ok).length;
     const loadingKeys=keys.filter(k=>isLoading(sv[k]));
-    const summary=ok+'/'+keys.length+' dịch vụ'+(loadingKeys.length?' · '+loadingKeys.length+' đang nạp':'');
+    const summary=ok+'/'+keys.length+' đầu kiểm tra sức khỏe'+(loadingKeys.length?' · '+loadingKeys.length+' đang nạp':'');
     const chipTxt=$('#svcTxt');if(chipTxt)chipTxt.textContent=summary;
     const chipDot=$('#svcChip .dot');if(chipDot)chipDot.className='dot '+(ok===keys.length?'ok':'wr');
     const ovTxt=$('#ovSvcTxt');if(ovTxt)ovTxt.textContent=summary;
@@ -3171,31 +3203,48 @@ async function refreshServices(silent){
     const al=$('#ovAlerts');
     if(al){const abnormal=keys.filter(k=>!(sv[k]&&sv[k].ok));
       al.innerHTML=abnormal.length?abnormal.map(k=>{const s=sv[k]||{};const loading=isLoading(s);const isUp=(s.upstream_ok===false);
-        const title=loading?'Model '+esc(k)+' đang nạp':(isUp?'Upstream '+esc(k)+' lỗi':'Dịch vụ '+esc(k)+' đang lỗi');
+        const staleM=(k==='qwen'||k==='qgen')&&s.upstream_stale===true?' (dữ liệu cũ)':'';
+        const title=(loading?'Model '+esc(k)+' đang nạp':(isUp?'Upstream '+esc(k)+' lỗi':'Dịch vụ '+esc(k)+' đang lỗi'))+staleM;
         const detail=loading?('Loading model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')):String(s.error||s.reason||'down').slice(0,48);
         return '<div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><i class="dot wr"></i><h3>'+title+'</h3><span class="tag amb" style="margin-left:auto">'+esc(detail)+'</span></div>'}).join(''):'<div style="display:flex;align-items:center;gap:9px"><i class="dot ok"></i><h3>Tất cả dịch vụ ổn định</h3></div>';}
     const rn=$('#ovRerankNote');const rr=sv.reranker;
     if(rn){rn.textContent=isLoading(rr)?'đang nạp':(rr&&rr.ok?'ổn định':'chậm/lỗi');rn.style.color=rr&&rr.ok?'var(--acc)':'var(--amb)'}
     const ml=$('#modelLoad');
     if(ml){ml.innerHTML=keys.map(k=>{const s=sv[k]||{};const loading=isLoading(s);
-      const split=(k==='qwen'||k==='qgen')&&s.upstream_ok!==undefined&&s.upstream_ok!==null;
-      const status=loading?'Đang nạp model':(split?(s.ok?'Local: chạy · Upstream: ổn':'Local: chạy · Upstream: lỗi'):(s.ok?'up':'down'));
-      const tagClass=s.ok?'blu':(loading?'amb':'red');const width=s.ok?'100':(loading?'45':'8');
-      return '<div><div style="display:flex;justify-content:space-between;margin-bottom:5px"><span>'+esc(k)+'</span><span class="tag '+tagClass+'">'+esc(status)+'</span></div><div class="bar"><div class="fill'+(s.ok?'':' amb')+'" style="width:'+width+'%"></div></div></div>'}).join('')}
+      const gw=(k==='qwen'||k==='qgen');
+      const unknown=gw&&s.upstream_ok===null;
+      const split=gw&&s.upstream_ok!==undefined&&s.upstream_ok!==null;
+      const staleMark=gw&&s.upstream_stale===true?' (dữ liệu cũ)':'';
+      const dispName=k==='api'?'api (tự kiểm tra)':k;
+      const status=loading?'Đang nạp model':(unknown?'chưa rõ':(split?(s.ok?'Local: chạy · Upstream: ổn'+staleMark:'Local: chạy · Upstream: lỗi'+staleMark):(s.ok?'up':'down')));
+      const tagClass=unknown?'amb':(s.ok?'blu':(loading?'amb':'red'));const width=unknown?'45':(s.ok?'100':(loading?'45':'8'));
+      return '<div><div style="display:flex;justify-content:space-between;margin-bottom:5px"><span>'+esc(dispName)+'</span><span class="tag '+tagClass+'">'+esc(status)+'</span></div><div class="bar"><div class="fill'+(s.ok&&!unknown?'':' amb')+'" style="width:'+width+'%"></div></div></div>'}).join('')}
     // bảng chẩn đoán
     const tb=$('#diagSvc');
     if(tb){tb.innerHTML=keys.map(k=>{const s=sv[k]||{};const loading=isLoading(s);
+      const gw=(k==='qwen'||k==='qgen');
+      const unknown=gw&&s.upstream_ok===null;
+      const staleMark=gw&&s.upstream_stale===true?' (dữ liệu cũ)':'';
+      const dispName=k==='api'?'api (tự kiểm tra)':k;
       const cell=loading?('<span style="color:var(--amb)">Đang nạp model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')+'</span>')
-        :(s.ok?('<span>'+(s.model?esc(s.model):'up')+'</span>')
-        :((s.upstream_ok===false)?'<span style="color:var(--amb)">Local: chạy · Upstream: lỗi'+(s.error?' — '+esc(String(s.error).slice(0,40)):'')+'</span>'
-        :(s.error?'<span style="color:var(--red)">'+esc(String(s.error).slice(0,60))+'</span>':'down')));
-      return '<tr><td><i class="dot '+(s.ok?'ok':'wr')+'" style="display:inline-block;margin-right:8px"></i>'+esc(k)+'</td><td style="text-align:right">'+cell+'</td></tr>'}).join('')}
+        :(unknown?'<span style="color:var(--dim)">Local: chạy · Upstream: chưa rõ</span>'
+        :(s.ok?('<span>'+(s.model?esc(s.model):'up')+esc(staleMark)+'</span>')
+        :((s.upstream_ok===false)?'<span style="color:var(--amb)">Local: chạy · Upstream: lỗi'+esc(staleMark)+(s.error?' — '+esc(String(s.error).slice(0,40)):'')+'</span>'
+        :(s.error?'<span style="color:var(--red)">'+esc(String(s.error).slice(0,60))+'</span>':'down'))));
+      return '<tr><td><i class="dot'+(unknown?'':(s.ok?' ok':' wr'))+'" style="display:inline-block;margin-right:8px"></i>'+esc(dispName)+'</td><td style="text-align:right">'+cell+'</td></tr>'}).join('')}
     if(!silent)toast('Đã làm mới: '+summary,ok===keys.length?'ok':'wr');
     return r;
   }catch(e){
     if(!silent)toast('Không kiểm tra được dịch vụ: '+TQ.api.err(e),'err');
     const chipTxt=$('#svcTxt');if(chipTxt)chipTxt.textContent='mất kết nối :8082';
     const chipDot=$('#svcChip .dot');if(chipDot)chipDot.className='dot wr';
+    const ovTxt=$('#ovSvcTxt');if(ovTxt)ovTxt.textContent='mất kết nối';
+    const ovDot=$('#ovSvcChip .dot');if(ovDot)ovDot.className='dot wr';
+    const mc=$('#svcModelChip');if(mc)mc.textContent='mất kết nối';
+    const al=$('#ovAlerts');if(al)al.innerHTML='<div style="display:flex;align-items:center;gap:9px"><i class="dot wr"></i><h3>mất kết nối dịch vụ — không kiểm tra được :8082</h3></div>';
+    const rn=$('#ovRerankNote');if(rn){rn.textContent='chưa rõ';rn.style.color='var(--amb)'}
+    const ml=$('#modelLoad');if(ml)ml.innerHTML='<div class="sub">mất kết nối — không kiểm tra được dịch vụ</div>';
+    const tb=$('#diagSvc');if(tb)tb.innerHTML='<tr><td>mất kết nối — không kiểm tra được dịch vụ</td><td style="text-align:right"></td></tr>';
   }
 }
 
