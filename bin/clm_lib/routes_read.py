@@ -4224,9 +4224,17 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
 
     Doctor v1: observe-only. Probe fail => reason=probe_unknown (stall insecure).
     rss_flat requires two working-set samples with gap >= 1s. Never os.kill.
+
+    K-25: `running` stays the embed-SLOT field (fail-closed -- a
+    PID-less flag still reads True, so the slot is never treated as
+    free). `display_running` is the separate display field: True only
+    when a pid was read from the flag AND that pid is alive (this
+    phase carries no heartbeat field, so pid liveness is the gate).
+    Displays (the overview ticker) must trust display_running, never
+    running, for this phase.
     """
     flag = led / "embed.running"
-    base: dict[str, Any] = {"running": False, "job": "embed", "source": "embed.running"}
+    base: dict[str, Any] = {"running": False, "display_running": False, "job": "embed", "source": "embed.running"}
     if not flag.exists():
         return base
     raw = None
@@ -4261,8 +4269,12 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
         except Exception:
             pass
     # Empty / unreadable / PID-less flag is live (fail-closed), matching embed slot.
+    # K-25: that fail-closed value is the SLOT field only -- with no pid
+    # read, display_running stays False so no display may claim the
+    # phase is running.
     if pid is None:
         base["running"] = True
+        base["display_running"] = False
         if _p5_interactive_hold_active(led):
             base["reason"] = "interactive_hold"
             base["stall"] = False
@@ -4271,15 +4283,24 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
             base["reason"] = "flag_present_no_pid"
         return base
     alive = True
+    alive_probe_failed = False
     try:
         from clm_lib.runlock import _pid_alive as _rl_pid_alive
         alive = bool(_rl_pid_alive(pid))
     except Exception:
+        # Slot path stays fail-open (alive=True); M-1: liveness was
+        # never established, so the display field must stay False.
         alive = True
+        alive_probe_failed = True
     if not alive:
         base["running"] = False
         base["reason"] = "dead_pid"
         return base
+    # K-25: a pid was read AND the liveness probe confirmed it alive
+    # (no probe exception) -- the display field may trust this phase
+    # from here on, except the bind-mismatch return below (M-1).
+    if not alive_probe_failed:
+        base["display_running"] = True
     ident: dict[str, Any] = {}
     try:
         ident = _p5_pid_identity(pid) or {}
@@ -4296,6 +4317,9 @@ def _p5_from_embed_flag(led) -> dict[str, Any]:
         base["stall"] = None
         base["probe_ok"] = False
         base["pid_bind"] = "mismatch"
+        # M-1: bind mismatch PROVES this pid is not the flag writer --
+        # the display field must not claim the phase is running.
+        base["display_running"] = False
         return base
     if bind is True:
         base["pid_bind"] = "ok"

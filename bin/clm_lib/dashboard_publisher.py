@@ -103,7 +103,7 @@ def _coverage_zones_compute(database, deadline=None):
     started = time.monotonic()
     result = {"coverage": _empty_distill_coverage("covered_raw_count_unavailable"),
               "coverage_exc": None, "coverage_degraded_timeout": False,
-              "zones": [], "zones_exc": None, "counts_status": "ok",
+              "zones": [], "zones_computed": False, "zones_exc": None, "counts_status": "ok",
               "names_exc": None, "connect_exc": None,
               "durations": {"names": 0.0, "coverage": 0.0, "zones": 0.0},
               "close_s": 0.0, "computed_mono": None, "duration_s": 0.0}
@@ -220,6 +220,12 @@ def _coverage_zones_compute(database, deadline=None):
                             "raw_turns_total": zone_counts.get(name, (0, 0))[0] if known else None,
                             "description": "", "subzones": subzones.get(name, []), "auto_update": False,
                             "counts_status": counts_status} for name in sorted(names)[:100]]
+        # Q-4/K-12: reaching this line means the zones-list phase (the
+        # names query above) actually ran and this list -- even an
+        # empty one -- is its result for this generation. The marker
+        # is about the LIST phase only; a counts failure
+        # (counts_status=unknown_*) does not un-compute the list.
+        result["zones_computed"] = True
         result["zones_exc"] = zones_exc
         result["counts_status"] = counts_status
         result["durations"]["zones"] = time.monotonic() - _t0
@@ -253,6 +259,7 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
     phase_records = []
     _teardown_s = 0.0
     out = {"counts": {key: None for key in TABLES}, "writers": [], "zones": [],
+           "zones_computed": False,  # Q-4/K-12: True only when the zones phase lands below
            "recent_raw_turns": [], "recent_distilled": [], "errors": [],
            "counts_source": "unknown", "counts_observed_at": None,
            "database": str(Path(database).resolve()), "published_at": time.time(),
@@ -413,6 +420,7 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
             cache_age_s = time.monotonic() - cache["computed_mono"]
             out["distill_coverage"] = cache["coverage"]
             out["zones"] = cache["zones"]
+            out["zones_computed"] = bool(cache.get("zones_computed", False))
             if cache["coverage_exc"] is not None:
                 phase_records.append(_phase_record("coverage", time.monotonic() - _phase_t0, "error",
                                                    cache["coverage_exc"], cache_age_s=cache_age_s))
@@ -443,6 +451,7 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
         _teardown_s += res["close_s"]
         out["distill_coverage"] = res["coverage"]
         out["zones"] = res["zones"]
+        out["zones_computed"] = bool(res.get("zones_computed", False))
         if res["connect_exc"] is not None or res["names_exc"] is not None:
             _exc = res["connect_exc"] if res["connect_exc"] is not None else res["names_exc"]
             out["errors"].append("recent:" + type(_exc).__name__)
@@ -564,7 +573,11 @@ class Publisher:
             return value
         errors = value.get("errors") or []
         if any(str(entry).startswith("recent:") for entry in errors):
-            for key in ("zones", "recent_raw_turns", "recent_distilled"):
+            # Q-4/K-12: zones_computed moves AS A PAIR with zones -- the
+            # merged snapshot's marker is the marker of the generation
+            # its zones actually came from (last-good), never the
+            # current generation's marker for a list it did not keep.
+            for key in ("zones", "zones_computed", "recent_raw_turns", "recent_distilled"):
                 if key in last:
                     value[key] = last[key]
         new_coverage = value.get("distill_coverage") or {}
@@ -678,9 +691,13 @@ class Publisher:
                           recent_distilled=distilled, recent_window=100, filtered_partial=bool(zone))
         elif kind == "zone_list":
             result["zones"] = data.get("zones", [])
+            # Q-4/K-12: the zones marker of THIS snapshot (False/absent
+            # = not computed yet -- the FE renders unknown, never 0).
+            result["zones_computed"] = bool(data.get("zones_computed", False))
         elif kind == "maintenance_diagnostics":
             status = "snapshot" if value is not None and not data.get("errors") else "degraded"
-            result.update(status=status, counts=counts, zones=data.get("zones", []), coverage={},
+            result.update(status=status, counts=counts, zones=data.get("zones", []),
+                          zones_computed=bool(data.get("zones_computed", False)), coverage={},
                           query_only=True, integrity_check=["skipped_request_budget"],
                           foreign_key_violations={"count": None, "sample": []},
                           reason="bounded_publisher_snapshot_no_request_scan")

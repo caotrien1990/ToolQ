@@ -418,7 +418,6 @@ html.rm *{animation:none!important;transition:none!important}
     </div>
     <div class="herometa">
       <span class="chip" id="ovSvcChip"><i class="dot"></i><b id="ovSvcTxt">— đầu kiểm tra sức khỏe</b></span>
-      <span class="chip">QNight · lịch 04:12</span>
     </div>
   </div>
   <div id="ovTicker" class="rv" style="--i:1;font:11px var(--mono);color:var(--dim);padding:6px 2px 0;letter-spacing:.04em;cursor:default;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">○ Không có tác vụ nền</div>
@@ -432,8 +431,8 @@ html.rm *{animation:none!important;transition:none!important}
     </div>
     <div class="pnl pad stat tilt rv" style="--i:2">
       <div class="tglow"></div>
-      <div class="lbl lz" style="--z:20px">vùng đang hoạt động</div>
-      <div class="val lz" style="--z:36px"><b id="ovZones">0</b><small id="zFoot">…</small></div>
+      <div class="lbl lz" style="--z:20px">số vùng trong kho</div>
+      <div class="val lz" style="--z:36px"><b id="ovZones">—</b><small id="zFoot"></small></div>
       <div class="foot"><span id="ovZoneFoot">…</span></div>
     </div>
     <div class="pnl pad stat tilt rv" style="--i:3">
@@ -1136,7 +1135,7 @@ function savePrefs(p){try{localStorage.setItem('toolq.prefs',JSON.stringify(p));
   catch(e){toast('Không lưu được: localStorage bị chặn','err')}}
 
 /* ═════════════════ API layer — mọi fetch đi qua đây ═════════════════ */
-const TQ={zones:[],pend:null,jobs:new Map(),lastEventId:null,svc:null};
+const TQ={zones:[],zonesComputed:false,zonesStale:false,zonesCached:false,pend:null,jobs:new Map(),lastEventId:null,svc:null};
 TQ.api={
   async req(method,path,body,timeoutMs=30000,extSignal){
     const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),timeoutMs);
@@ -2356,9 +2355,24 @@ function renderDistill(){
 function ovQueueText(){return (typeof TQ.pend==='number')?nf(TQ.pend)+(TQ.queueStale?' ('+STALE_TXT+')':''):'\u2014';}
 function ovAgeStr(s){if(s==null)return '';if(s<90)return Math.round(s)+'s';if(s<5400)return Math.round(s/60)+'m';if(s<172800)return Math.round(s/3600)+'h';return Math.round(s/86400)+'d';}
 function renderOverview(){
-  if(TQ.zones.length){anim($('#ovZones'),TQ.zones.length);
-    const zt=$('#ovZoneFoot');if(zt)zt.textContent=TQ.zones.map(z=>z.name).join(' · ');
-    const zf=$('#zFoot');if(zf)zf.textContent='/ '+TQ.zones.length;}
+  /* K-12 (Q-4) + K-44: the zone card shows ONE count -- the number of
+     zones in the current list -- and only when the backend marker that
+     travelled with THIS list (zones_computed, via TQ.zonesComputed)
+     says the zones phase actually ran. Marker off/absent => unknown
+     ("—"), never 0 and never the old N/N fraction. A computed empty
+     list is a real 0 with its own line. Stale (K-44) and cached
+     (K-12) marks live on the card itself, not only in a toast. */
+  const _zs=TQ.zones||[];
+  const _zMark=(TQ.zonesStale?' · '+STALE_TXT:'')+(TQ.zonesCached?' · (cached)':'');
+  const _zf=$('#zFoot');if(_zf)_zf.textContent='';
+  const _zt=$('#ovZoneFoot');
+  if(TQ.zonesComputed===true){
+    if(_zs.length){anim($('#ovZones'),_zs.length);if(_zt)_zt.textContent=_zs.map(z=>z.name).join(' · ')+_zMark;}
+    else{const _zv=$('#ovZones');if(_zv){_zv.dataset.from=0;_zv.textContent='0';}if(_zt)_zt.textContent='chưa có vùng nào'+_zMark;}
+  }else{
+    const _zv=$('#ovZones');if(_zv){_zv.dataset.from=0;_zv.textContent='—';}
+    if(_zt)_zt.textContent=_zs.length?_zs.map(z=>z.name).join(' · ')+_zMark:'—';
+  }
   renderDistill();
   const ok=!!(BROWSE&&BROWSE.ok);
   const c=(ok&&BROWSE.counts)||{};
@@ -2822,30 +2836,39 @@ function startModelPoll(){
   /* D3 ticker: LAST_OPS. running du khong co done/total (P5 embed). */
   function renderTicker(newestLogTs){
     const tk=$('#ovTicker');if(!tk)return;
-    let run=null;
+    let run=null,runExtra=0;
     if(LAST_OPS){
       const defs=LOG_PHASE_LAZY.concat(LOG_PHASES);
       for(const p of defs){
         const pr=p.progKey?LAST_OPS[p.progKey]:null;
-        if(!(pr&&pr.running))continue;
+        if(!pr)continue;
+        /* K-25: for p5 the ticker trusts ONLY the display field
+           (display_running = pid read + pid alive). pr.running stays
+           the embed-slot field and must not drive this display; the
+           other phases keep their K-23-gated running unchanged.
+           K-24: count every further display-running phase instead of
+           breaking silently at the first one. */
+        const disp=(p.progKey==='p5')?(pr.display_running===true):!!pr.running;
+        if(!disp)continue;
+        if(run){runExtra++;continue;}
         if(pr.done!=null&&pr.total!=null&&pr.done<pr.total){
           const pct=(pr.pct!=null?pr.pct:Math.round(pr.done/pr.total*100));
           run={label:p.label,done:pr.done,total:pr.total,pct:pct};
         }else{
           run={label:p.label,pid:pr.pid,elapsed:pr.elapsed_s};
         }
-        break;
       }
     }
     if(run){
       const agoTxt=newestLogTs?(' · phát hiện log mới '+fmtAge(newestLogTs)):'';
+      const moreTxt=runExtra>0?(' · +'+runExtra+' tác vụ nữa'):'';
       if(run.done!=null&&run.total!=null){
-        tk.textContent='● Đang chạy: '+run.label+' — cụm '+nf(run.done)+'/'+nf(run.total)+' · '+run.pct+'%'+agoTxt;
+        tk.textContent='● Đang chạy: '+run.label+' — cụm '+nf(run.done)+'/'+nf(run.total)+' · '+run.pct+'%'+agoTxt+moreTxt;
       }else{
         const bits=[];
         if(run.pid!=null)bits.push('pid '+run.pid);
         if(run.elapsed!=null)bits.push(run.elapsed+'s');
-        tk.textContent='● Đang chạy: '+run.label+(bits.length?' — '+bits.join(' · '):'')+agoTxt;
+        tk.textContent='● Đang chạy: '+run.label+(bits.length?' — '+bits.join(' · '):'')+agoTxt+moreTxt;
       }
       tk.style.color='var(--accB)';tk.style.cursor='pointer';
       tk.onclick=()=>go('model');
@@ -2906,10 +2929,13 @@ function startModelPoll(){
       /* Tự nạp lại /browse mỗi 60s khi đang ở Tổng quan: /browse là 2 full-scan
          SQL trên ổ chậm (xem STAB-275) nên KHÔNG đi theo nhịp 6s của ops.
          60s khớp nhịp dedupe snapshot nặng đã có trong trang (STAB-275b);
-         loadBrowse tự có inflight-guard + snapDecision giữ last-good. */
+         loadBrowse tự có inflight-guard + snapDecision giữ last-good.
+         K-12: zones nạp lại tại CÙNG điểm nhịp 60s này — cổng &&BROWSE
+         tự nó thuộc K-41 (Gói 5 sửa cho hết tự khóa); gói này chỉ gắn
+         loadZones vào đúng điểm đó, không sửa cổng. */
       if(cur==='overview'&&BROWSE){
         if(!LAST_BROWSE_AUTO)LAST_BROWSE_AUTO=Date.now();
-        else if(Date.now()-LAST_BROWSE_AUTO>=60000){LAST_BROWSE_AUTO=Date.now();loadBrowse();}
+        else if(Date.now()-LAST_BROWSE_AUTO>=60000){LAST_BROWSE_AUTO=Date.now();loadBrowse();try{loadZones();}catch(_){}}
       }
       /* Lazy P5: log co data HOAC p5.running (embed.running + PID song) */
       LOG_PHASE_LAZY.forEach(p=>{
@@ -3258,16 +3284,18 @@ async function loadZones(){
     renderZones();renderZoneSel();renderCmZone();fillKwZone();fillAskZone();renderOverview();
     if(typeof G!=='undefined'&&G&&typeof G.fillZone==='function')G.fillZone();};
   if(!(TQ.zones&&TQ.zones.length)){const c=_stabCacheGet('toolq.cache.zones');
-    if(c&&Array.isArray(c.zones)&&c.zones.length)paint(c.zones);}
+    if(c&&Array.isArray(c.zones)&&c.zones.length){TQ.zonesComputed=c.zones_computed===true;TQ.zonesCached=true;paint(c.zones);}}
   try{
     const r=await _stabFetch(()=>TQ.api.get('/zone/list',90000),2,3000);
     if(!r.ok)throw r;
     const empty=!(r.zones&&r.zones.length);
     const dec=snapDecision(r,empty,TQ.zones.length);
     if(dec.cache)_stabCacheSet('toolq.cache.zones',r);
-    if(dec.paint)paint(r.zones||[]);
+    if(dec.paint){TQ.zonesComputed=r.zones_computed===true;TQ.zonesCached=false;TQ.zonesStale=false;paint(r.zones||[]);}
+    else{TQ.zonesStale=true;renderOverview();}
     if(empty&&((Array.isArray(r.errors)&&r.errors.length)||(r.snapshot&&r.snapshot.stale)))toast(dec.paint?'snapshot lỗi pha — danh sách chưa xác minh':'snapshot lỗi pha — giữ danh sách cũ','wr',5200);
   }catch(e){
+    TQ.zonesStale=true;renderOverview();
     if(TQ.zones&&TQ.zones.length)toast('Đang hiển thị vùng từ cache — tải /zone/list thất bại: '+TQ.api.err(e),'wr',5200);
     else toast('Không tải được danh sách vùng: '+TQ.api.err(e),'err');
   }
