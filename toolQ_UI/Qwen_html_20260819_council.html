@@ -428,7 +428,7 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="tglow"></div>
       <div class="lbl lz" style="--z:20px">tổng điểm tri thức</div>
       <div class="val lz" style="--z:36px"><b id="ovPts">0</b><small>PTS</small></div>
-      <div class="foot">+<b id="ovToday">0</b> hôm nay · chờ chắt lọc: <b id="ovRaw2">—</b> <span id="ovCountsAge"></span></div>
+      <div class="foot"><b id="ovToday">—</b> điểm hôm nay · chờ chắt lọc: <b id="ovRaw2">—</b> <span id="ovCountsAge"></span></div>
     </div>
     <div class="pnl pad stat tilt rv" style="--i:2">
       <div class="tglow"></div>
@@ -2357,10 +2357,10 @@ function renderOverview(){
     anim($('#ovPts'),c.distilled_points||0);anim($('#ptsTop'),c.distilled_points||0);
     anim($('#ovRaw'),c.raw_turns||0);
     const ov2=$('#ovRaw2');if(ov2)ov2.textContent=(typeof TQ.pend==='number')?nf(TQ.pend):'—';
-    /* recent_raw_turns is a CAPPED window (<=limit of a 100-row snapshot), so a day
-       count taken from it is a FLOOR, never a total. When every row returned is from
-       today the window is saturated: say 'at least'. */
-    const ovT=$('#ovToday');if(ovT){let n=0,cap=false;try{const dy=new Date().toDateString();const rows=BROWSE.recent_raw_turns||[];n=rows.filter(t=>{const dd=new Date(t.created_at);return !isNaN(dd)&&dd.toDateString()===dy;}).length;cap=rows.length>0&&n===rows.length;}catch(_){}ovT.textContent=nf(n)+(cap?'+':'');ovT.title=cap?'at least '+nf(n)+': /browse returns only a capped recent window':'';}
+    /* Q-3: today's points come from the backend counts.points_today (a real
+       SQL day count) -- never from counting the capped recent window, which
+       only ever yielded a floor. Unknown (null/absent) renders as a dash. */
+    const ovT=$('#ovToday');if(ovT){const pt=c.points_today;ovT.textContent=(typeof pt==='number'&&isFinite(pt))?nf(pt):'—';ovT.title='';}
     const ageEl=$('#ovCountsAge');if(ageEl){ageEl.textContent=ovCountsAgeText();}
   }else{
     setTxt('#ovPts',dash);setTxt('#ptsTop',dash);setTxt('#ovRaw',dash);setTxt('#ovRaw2',dash);setTxt('#ovToday',dash);setTxt('#ovCountsAge','');

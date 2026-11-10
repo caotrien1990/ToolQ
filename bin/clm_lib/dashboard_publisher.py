@@ -175,7 +175,7 @@ def _coverage_zones_compute(database, deadline=None):
                 # subzone on the Zones page; the deleted_at predicate is
                 # guarded for pre-S1 schemas without that column.
                 zi_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(zone_index)")}
-                zi_live = " AND deleted_at IS NULL" if "deleted_at" in zi_cols else ""
+                zi_live = " AND COALESCE(deleted_at,'')=''" if "deleted_at" in zi_cols else ""
                 for zone, sub in conn.execute(
                         "SELECT zone, subzone FROM zone_index WHERE COALESCE(subzone,'')!=''" + zi_live + " "
                         "GROUP BY zone, subzone LIMIT 1000"):
@@ -227,6 +227,7 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
            "database": str(Path(database).resolve()), "published_at": time.time(),
            "distill_coverage": _empty_distill_coverage("covered_raw_count_unavailable")}
     out["counts"]["vector_chunks_semantic"] = None
+    out["counts"]["points_today"] = None  # Q-3: unknown until live_counts computes it
     _phase_t0 = time.monotonic()
     try:
         with Path(metrics_path).open("rb") as handle:
@@ -312,11 +313,38 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
             # fast path, which never dispatches the progress handler, so a
             # single large count could overrun the deadline unbounded
             # (records: one COUNT ran 1.6-7.3s past the 1.0s wall).
+            # The Q-1 live predicate added below does not change that: a
+            # COALESCE(deleted_at,'')='' filter still visits every row, so
+            # the progress handler keeps its interrupt points.
             for table in TABLES:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("live_count_budget")
-                n = lconn.execute("SELECT COUNT(*) FROM " + table + " WHERE id IS NOT NULL").fetchone()[0]
+                # Q-1: one live-row meaning for every count in this module --
+                # COALESCE(deleted_at,'')='' (NULL and '' are live, a timestamp
+                # is soft-deleted), matching coverage/zone counts above. The
+                # column guard mirrors _browse_scan's count_live: a legacy
+                # schema without the column keeps the plain id scan for that
+                # table instead of failing the whole phase.
+                _tbl_cols = {str(r[1]) for r in lconn.execute("PRAGMA table_info(" + table + ")")}
+                _live_pred = " AND COALESCE(deleted_at,'')=''" if "deleted_at" in _tbl_cols else ""
+                n = lconn.execute("SELECT COUNT(*) FROM " + table + " WHERE id IS NOT NULL" + _live_pred).fetchone()[0]
                 out["counts"][table] = int(n)
+            # Q-3: points_today -- live points whose created_at calendar day,
+            # converted UTC -> server-local by SQLite 'localtime', is today.
+            # One SQL count on this same connection/budget (never a Python
+            # row loop). Best-effort by design: a missed deadline or any
+            # error leaves the field None (unknown) and must NOT fail or
+            # annotate the live_counts phase; the FE renders None as a dash,
+            # never as 0.
+            if time.monotonic() < deadline:
+                try:
+                    _today = lconn.execute(
+                        "SELECT COUNT(*) FROM distilled_points WHERE id IS NOT NULL "
+                        "AND COALESCE(deleted_at,'')='' "
+                        "AND date(created_at,'localtime')=date('now','localtime')").fetchone()[0]
+                    out["counts"]["points_today"] = int(_today)
+                except Exception:
+                    out["counts"]["points_today"] = None
             live_ok = True
             out["counts_source"] = "live_count"
             out["counts_observed_at"] = datetime.now(timezone.utc).isoformat()
@@ -605,7 +633,7 @@ class Publisher:
                   "counts_age_s": counts_age, "counts_observed_at": observed,
                   "exact_live": bool(data.get("exact_live", False))},
                   "errors": data.get("errors", [])}
-        counts = data.get("counts", {key: None for key in (*TABLES, "vector_chunks_semantic")})
+        counts = data.get("counts", {key: None for key in (*TABLES, "vector_chunks_semantic", "points_today")})
         if kind == "browse":
             try:
                 limit = max(1, min(100, int((body or {}).get("limit", 20))))

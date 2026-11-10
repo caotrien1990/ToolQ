@@ -50,13 +50,20 @@ def test_html_stays_utf8_without_mojibake_or_entity_escapes():
 
 
 def test_today_count_from_a_capped_window_says_at_least():
+    """Renamed in substance by Q-3 (the name is kept so the suite's symbol
+    set does not drift): the "today" figure is now the backend's
+    counts.points_today, an exact SQL day count rendered as-is. The old
+    capped-window behaviour this test used to pin -- count today's rows
+    inside the recent window and mark saturation with a '+' floor suffix
+    ("at least") -- is removed by council decision Q-3; the renderer must
+    not reference the window or any cap/floor logic for this number."""
     src = _html()
     line = [ln for ln in src.splitlines() if "const ovT=$('#ovToday')" in ln]
     assert len(line) == 1, line
     body = line[0]
-    assert "cap=rows.length>0&&n===rows.length" in body, body
-    assert "nf(n)+(cap?'+':'')" in body, body
-    assert "at least" in body, body
+    assert "points_today" in body, body
+    assert "recent_raw_turns" not in body, body
+    assert "cap" not in body, body
 
 
 def test_progress_is_complete_only_when_it_says_finished():
