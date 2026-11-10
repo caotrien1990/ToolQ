@@ -89,6 +89,36 @@ def _empty_distill_coverage(reason, computed_at=None):
             "queue_count": None, "pend": None, "pending_breakdown": None}
 
 
+def _coverage_exact_live(coverage):
+    """K-33: the coverage block's exact_live, HYBRID definition -- true
+    only when BOTH conditions hold:
+      (1) compute-time stamp: the block is the result of a successful
+          direct-on-DB compute (status "ok") and carries the stamp set
+          in _coverage_zones_compute; empty/timeout/error blocks keep
+          exact_live False and never qualify;
+      (2) serve-time age bound: the block's computed_at is at most 120s
+          old (the snapshot's own stale bound) -- past that, the flag
+          dies with the data it certifies instead of living forever in
+          a stale-while-revalidate cache.
+    This is the coverage-tier flag only; the collect tier's exact_live
+    (live counts, read out as counts_live) is a separate fact and is
+    not computed here."""
+    if not isinstance(coverage, dict):
+        return False
+    if coverage.get("status") != "ok" or coverage.get("exact_live") is not True:
+        return False
+    computed_at = coverage.get("computed_at")
+    if not isinstance(computed_at, str) or not computed_at:
+        return False
+    try:
+        parsed = datetime.strptime(
+            computed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    age_s = (datetime.now(timezone.utc) - parsed).total_seconds()
+    return -5.0 <= age_s <= 120.0
+
+
 def _coverage_zones_compute(database, deadline=None):
     """Compute the distill-coverage + per-zone counts block on its own
     connection (SP-3.2 WI-1) -- the single source for this block. The
@@ -172,7 +202,17 @@ def _coverage_zones_compute(database, deadline=None):
                     "computed_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "status": "ok",
                     "reason": "distinct_live_raw_lineage" if total else "no_live_raw",
-                    "exact_live": False,
+                    # K-33 exact_live -- HYBRID definition, condition 1 of
+                    # 2 (the compute-time stamp): True is stamped HERE,
+                    # only on this successful direct-on-DB compute path
+                    # (status "ok", distinct-live-lineage method); the
+                    # empty/timeout/error coverage built by
+                    # _empty_distill_coverage keeps False. Condition 2 --
+                    # the serve-time age bound on computed_at (<= 120s) --
+                    # is enforced by _coverage_exact_live wherever the
+                    # flag is read, so a stale-while-revalidate cache
+                    # entry cannot keep the flag alive past its data.
+                    "exact_live": True,
                     "queue_count": (pending_breakdown["captured"]
                                     + pending_breakdown["distilled_z4_requeue"]),
                     "pend": sum(pending_breakdown.values()),
@@ -421,6 +461,10 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
             out["distill_coverage"] = cache["coverage"]
             out["zones"] = cache["zones"]
             out["zones_computed"] = bool(cache.get("zones_computed", False))
+            # K-32 (Q-7, marker point b): carry the cache layer's
+            # served-last-good marker into the snapshot, where read()'s
+            # degraded axis reads the union of both markers.
+            out["coverage_cache_stale"] = bool(cache.get("coverage_cache_stale", False))
             if cache["coverage_exc"] is not None:
                 phase_records.append(_phase_record("coverage", time.monotonic() - _phase_t0, "error",
                                                    cache["coverage_exc"], cache_age_s=cache_age_s))
@@ -494,6 +538,9 @@ class Publisher:
         self._coverage_cache = None
         self._coverage_lock = threading.Lock()
         self._coverage_last_error = None
+        # K-32 (Q-7, marker point b): True while the coverage/zones cache
+        # is being served past a failed refresh (stale-while-revalidate).
+        self._coverage_cache_stale = False
 
     def refresh(self):
         # Dirty-flag protocol (fix 3): the flag is set BEFORE the lock is
@@ -572,6 +619,7 @@ class Publisher:
         if last is None:
             return value
         errors = value.get("errors") or []
+        filled = False
         if any(str(entry).startswith("recent:") for entry in errors):
             # Q-4/K-12: zones_computed moves AS A PAIR with zones -- the
             # merged snapshot's marker is the marker of the generation
@@ -580,10 +628,12 @@ class Publisher:
             for key in ("zones", "zones_computed", "recent_raw_turns", "recent_distilled"):
                 if key in last:
                     value[key] = last[key]
+                    filled = True
         new_coverage = value.get("distill_coverage") or {}
         last_coverage = last.get("distill_coverage") or {}
         if new_coverage.get("status") == "unknown" and last_coverage.get("status") == "ok":
             value["distill_coverage"] = last_coverage
+            filled = True
         counts = value.get("counts") or {}
         last_counts = last.get("counts") or {}
         if counts and all(item is None for item in counts.values()) \
@@ -593,9 +643,24 @@ class Publisher:
             for key in ("counts", "counts_observed_at", "counts_source", "exact_live"):
                 if key in last:
                     value[key] = last[key]
+                    filled = True
+        # K-32 (Q-7, marker point a): when any section above was filled
+        # from last-good, this generation serves last-good values because
+        # its own refresh failed -- stamp that fact on the dict this
+        # function RETURNS, in every branch. The oversized fallback below
+        # returns dict(last), a different dict than the one the
+        # replacements above mutated, so the fallback is stamped
+        # explicitly (it serves last-good wholesale by construction);
+        # stamping only the mutated dict would lose the mark exactly in
+        # the branch where no other degraded condition can see the fill
+        # (the fallback snapshot has a fresh publish age and every
+        # section present). read()'s degraded axis reads this stamp.
+        if filled:
+            value["served_last_good"] = True
         if len(json.dumps(value).encode()) > MAX_BYTES:
             fallback = dict(last)
             fallback["errors"] = list(errors)
+            fallback["served_last_good"] = True
             return fallback
         return value
 
@@ -611,8 +676,17 @@ class Publisher:
         """Zero-arg cache view handed to collect() (SP-3.2 WI-1): the side
         computation's latest result dict, or None before the first fill.
         The dict is replaced wholesale per fill and never mutated in
-        place, so readers can hold it without a lock."""
-        return self._coverage_cache
+        place, so readers can hold it without a lock. While the cache is
+        being served past a failed refresh (stale-while-revalidate), the
+        view is a copy carrying "coverage_cache_stale": True (K-32,
+        marker point b) -- the stored cache dict itself stays unmarked,
+        so a later successful refresh needs no un-marking."""
+        cache = self._coverage_cache
+        if cache is None or not self._coverage_cache_stale:
+            return cache
+        marked = dict(cache)
+        marked["coverage_cache_stale"] = True
+        return marked
 
     def _refresh_coverage_cache(self):
         """TTL side computation (SP-3.2 WI-1): recompute the coverage +
@@ -638,11 +712,23 @@ class Publisher:
                     # a fresh cache fill -- keep the previous cache.
                     self._coverage_last_error = (res["connect_exc"]
                                                  if res["connect_exc"] is not None else res["names_exc"])
+                    if self._coverage_cache is not None:
+                        # K-32 (Q-7, marker point b): the previous cache
+                        # keeps being SERVED after this failed refresh
+                        # (stale-while-revalidate). Mark that fact so it
+                        # can travel through collect() into the snapshot
+                        # and the degraded axis can see it -- the failure
+                        # itself is recorded only here and in the collect
+                        # phase records, never in the snapshot's errors[].
+                        self._coverage_cache_stale = True
                 else:
                     self._coverage_cache = res
                     self._coverage_last_error = None
+                    self._coverage_cache_stale = False
             except Exception as exc:
                 self._coverage_last_error = exc
+                if self._coverage_cache is not None:
+                    self._coverage_cache_stale = True
         finally:
             self._coverage_lock.release()
 
@@ -670,13 +756,48 @@ class Publisher:
         age = max(0., time.monotonic() - started_mono) if started_mono is not None else None
         observed = data.get("counts_observed_at")
         counts_age = stamp_age_seconds(observed)
-        result = {"ok": True, "result": kind, "read_only": True, "partial": True,
-                  "degraded": True, "counts_live": bool(data.get("exact_live", False)),
+        # K-32 (Q-7): partial/degraded are TWO INDEPENDENT axes computed
+        # from real snapshot state -- never constants.
+        #   partial: the snapshot is missing a part -- there is no
+        #     snapshot yet, or some counts section (the counts block, the
+        #     coverage block, the recent lists) has neither a fresh value
+        #     nor a last-good fill. Errors alone do NOT make a snapshot
+        #     partial: the last-good merge fills the failed sections.
+        #   degraded: the snapshot's quality is reduced -- it is stale
+        #     (older than 2*interval, the same bound snapshot.stale
+        #     reports), or the latest collect recorded errors, or
+        #     last-good values are being served because the refresh
+        #     failed. That third condition is read from the UNION of the
+        #     two explicit markers, never inferred from errors: the
+        #     merge stamp _merge_last_good puts on the dict it returns
+        #     ("served_last_good"), and the coverage/zones cache's
+        #     stale-while-revalidate marker collect() carries into the
+        #     snapshot ("coverage_cache_stale").
+        counts_now = data.get("counts") or {}
+        counts_present = bool(counts_now) and any(
+            item is not None for item in counts_now.values())
+        coverage_now = data.get("distill_coverage")
+        coverage_present = isinstance(coverage_now, dict) \
+            and coverage_now.get("status") == "ok"
+        recent_present = bool(data.get("recent_raw_turns")) \
+            or bool(data.get("recent_distilled"))
+        if value is None:
+            partial = True
+        else:
+            partial = not (counts_present and coverage_present
+                           and recent_present)
+        stale = age is None or age > self.interval * 2
+        errors = data.get("errors") or []
+        served_last_good = bool(data.get("served_last_good", False)) \
+            or bool(data.get("coverage_cache_stale", False))
+        degraded = bool(stale or errors or served_last_good)
+        result = {"ok": True, "result": kind, "read_only": True, "partial": partial,
+                  "degraded": degraded, "counts_live": bool(data.get("exact_live", False)),
                   "snapshot": {"source": data.get("counts_source", "unknown"),
-                  "age_s": age, "stale": age is None or age > self.interval * 2,
+                  "age_s": age, "stale": stale,
                   "counts_age_s": counts_age, "counts_observed_at": observed,
                   "exact_live": bool(data.get("exact_live", False))},
-                  "errors": data.get("errors", [])}
+                  "errors": errors}
         counts = data.get("counts", {key: None for key in (*TABLES, "vector_chunks_semantic", "points_today")})
         if kind == "browse":
             try:

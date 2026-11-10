@@ -53,15 +53,21 @@ def test_b9_ovraw2_binds_tq_pend_not_the_total():
     for line in text.splitlines():
         if "ovRaw2" in line and "textContent" in line:
             assert "c.raw_turns" not in line, line
-    overview = _body(text, "function renderOverview(){")
-    assert "typeof TQ.pend==='number'" in overview
-    assert "nf(TQ.pend)" in overview
+            # Goi 2 (Q-2): every direct #ovRaw2 paint goes through the
+            # shared ovQueueText() helper -- no site formats TQ.pend alone.
+            assert "ovQueueText()" in line, line
+    helper = _body(text, "function ovQueueText(){")
+    assert "typeof TQ.pend==='number'" in helper
+    assert "nf(TQ.pend)" in helper
 
 
 def test_b9_pend_computed_once_in_render_distill_with_clamp():
     distill = _body(_html(), "function renderDistill(){")
-    assert "Math.max(d.total_raw-d.distilled,0)" in distill
-    assert "TQ.pend=pendNum" in distill
+    # Goi 2 (Q-2, supersedes the 20261029 clamp): TQ.pend is the backend
+    # queue_count -- the FE must never re-derive it by subtracting again.
+    assert "Math.max(d.total_raw-d.distilled,0)" not in distill
+    assert "d.queue_count" in distill
+    assert "TQ.pend=qNum" in distill
     # OBS-A: the no-data else branch must also reset the figure.
     assert "TQ.pend=null" in distill
 

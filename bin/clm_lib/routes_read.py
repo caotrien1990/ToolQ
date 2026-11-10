@@ -3804,10 +3804,13 @@ def _qgen_heartbeat(led) -> dict:
 def _distill_progress() -> dict | None:
     """Coverage requires distinct live raw lineage; point totals cannot prove it."""
     try:
-        from clm_lib.dashboard_publisher import get_publisher
+        from clm_lib.dashboard_publisher import _coverage_exact_live, get_publisher
         snapshot = get_publisher(HOME, DB_PATH)._snapshot
     except Exception:
         snapshot = None
+
+        def _coverage_exact_live(coverage) -> bool:  # fallback: publisher import failed
+            return False  # no trusted compute stamp: never affirm exact-live
     source = snapshot.get("counts_source", "unknown") if isinstance(snapshot, dict) else "dashboard_snapshot_unavailable"
     observed = snapshot.get("counts_observed_at") if isinstance(snapshot, dict) else None
     cov = snapshot.get("distill_coverage") if isinstance(snapshot, dict) else None
@@ -3822,7 +3825,7 @@ def _distill_progress() -> dict | None:
                 "source": source, "computed_at": cov.get("computed_at") or observed,
                 "status": str(cov.get("status") or "unknown"),
                 "reason": str(cov.get("reason") or "covered_raw_count_unavailable"),
-                "exact_live": False,
+                "exact_live": _coverage_exact_live(cov),
                 "queue_count": None, "pend": None, "pending_breakdown": None}
     by_zone = cov.get("by_zone") if isinstance(cov.get("by_zone"), dict) else {}
     total_raw = cov.get("total_raw")
@@ -3838,13 +3841,17 @@ def _distill_progress() -> dict | None:
             ("captured", "distilled_z4_requeue", "distilled_other",
              "skipped", "unindexable"))):
         breakdown = None
+    # K-33: forward the coverage block's hybrid exact_live (compute-time
+    # stamp + 120s serve-time age bound, _coverage_exact_live) instead of
+    # hard-coding False; only the no-coverage branch above keeps False,
+    # because there is no computed block whose stamp could be read.
     return {"total_raw": total_raw if type(total_raw) is int else None,
             "distilled": distilled if type(distilled) is int else None,
             "pct": float(pct), "by_zone": by_zone, "source": source,
             "computed_at": cov.get("computed_at") or observed,
             "status": str(cov.get("status") or "ok"),
             "reason": str(cov.get("reason") or "distinct_live_raw_lineage"),
-            "exact_live": False,
+            "exact_live": _coverage_exact_live(cov),
             "queue_count": queue_count if type(queue_count) is int else None,
             "pend": pend if type(pend) is int else None,
             "pending_breakdown": breakdown}
