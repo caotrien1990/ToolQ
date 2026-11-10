@@ -3814,24 +3814,40 @@ def _distill_progress() -> dict | None:
     if not isinstance(cov, dict):
         return {"total_raw": None, "distilled": None, "pct": None, "by_zone": {},
                 "source": source, "computed_at": observed, "status": "unknown",
-                "reason": "covered_raw_count_unavailable", "exact_live": False}
+                "reason": "covered_raw_count_unavailable", "exact_live": False,
+                "queue_count": None, "pend": None, "pending_breakdown": None}
     pct = cov.get("pct")
     if type(pct) not in (int, float) or pct != pct:
         return {"total_raw": None, "distilled": None, "pct": None, "by_zone": {},
                 "source": source, "computed_at": cov.get("computed_at") or observed,
                 "status": str(cov.get("status") or "unknown"),
                 "reason": str(cov.get("reason") or "covered_raw_count_unavailable"),
-                "exact_live": False}
+                "exact_live": False,
+                "queue_count": None, "pend": None, "pending_breakdown": None}
     by_zone = cov.get("by_zone") if isinstance(cov.get("by_zone"), dict) else {}
     total_raw = cov.get("total_raw")
     distilled = cov.get("distilled")
+    # Q-2/K-04: forward the publisher's queue partition untouched (same
+    # coverage generation as pct/total above); malformed values degrade
+    # to None (unknown), never to a fabricated 0.
+    queue_count = cov.get("queue_count")
+    pend = cov.get("pend")
+    breakdown = cov.get("pending_breakdown")
+    if not (isinstance(breakdown, dict) and all(
+            type(breakdown.get(k)) is int for k in
+            ("captured", "distilled_z4_requeue", "distilled_other",
+             "skipped", "unindexable"))):
+        breakdown = None
     return {"total_raw": total_raw if type(total_raw) is int else None,
             "distilled": distilled if type(distilled) is int else None,
             "pct": float(pct), "by_zone": by_zone, "source": source,
             "computed_at": cov.get("computed_at") or observed,
             "status": str(cov.get("status") or "ok"),
             "reason": str(cov.get("reason") or "distinct_live_raw_lineage"),
-            "exact_live": False}
+            "exact_live": False,
+            "queue_count": queue_count if type(queue_count) is int else None,
+            "pend": pend if type(pend) is int else None,
+            "pending_breakdown": breakdown}
 
 _EMBED_TP_CACHE: dict = {"ts": 0.0, "data": None, "last_rerank": None, "last_qwen": None}
 _EMBED_TP_LOCK = threading.Lock()

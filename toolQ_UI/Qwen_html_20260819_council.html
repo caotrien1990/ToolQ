@@ -479,7 +479,7 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="pnl pad rv" style="--i:8">
         <h3 style="margin-bottom:10px">Chắt lọc kho · <span id="ovDistillH">…</span></h3>
         <div class="bar"><div class="fill" id="ovDistillFill" style="width:0%"></div></div>
-        <div class="sub" style="margin-top:8px">tỉ lệ điểm đã chắt lọc trên tổng lượt thô</div>
+        <div class="sub" style="margin-top:8px">tỉ lệ lượt thô đã có điểm tri thức trên tổng lượt thô</div>
       </div>
     </div>
     <div>
@@ -2313,12 +2313,13 @@ function initRecent(){
 /* ═════════════════ TỔNG QUAN — số liệu thật ═════════════════ */
 /* LAST_OPS = response /ops_progress cuối cùng (do startModelPoll lưu mỗi 6s).
    Nguồn số liệu "Chắt lọc kho" — thay cho công thức cũ tính từ /browse. */
-let LAST_OPS=null,LAST_OPS_AT=0,LAST_DISTILL=null,LAST_DISTILL_AT=0;
+let LAST_OPS=null,LAST_OPS_AT=0,LAST_DISTILL=null;
 let LAST_BROWSE_AUTO=0;
+const STALE_TXT='bản gần nhất — chưa cập nhật được';
 function renderDistill(){
   const dNow=(LAST_OPS&&LAST_OPS.distill)||null;
   const dFresh=(dNow&&typeof dNow.pct==='number'&&isFinite(dNow.pct));
-  if(dFresh){LAST_DISTILL=dNow;LAST_DISTILL_AT=LAST_OPS_AT;}
+  if(dFresh){LAST_DISTILL=dNow;}
   const d=dFresh?dNow:LAST_DISTILL;
   const pct=(d&&typeof d.pct==='number'&&isFinite(d.pct))?Math.round(d.pct):null;
   const bar=$('#ovDistillFill');
@@ -2331,18 +2332,28 @@ function renderDistill(){
       else if(pct<95)bar.classList.add('amb');
     }
   }
-  const barH=$('#ovDistillH');if(barH){barH.textContent=(pct!=null?pct+'%'+(dFresh?'':'*'):'\u2014');barH.title=dFresh?'live':'last good';}
+  const barH=$('#ovDistillH');if(barH){barH.textContent=(pct!=null?pct+'%'+(dFresh?'':' — '+STALE_TXT):'—');barH.title=pct==null?'':(dFresh?'live':'last good');}
   const barTxt=$('#ovDistillTxt');
   if(barTxt){
     if(pct!=null){
       const tot=(d.total_raw!=null?nf(d.total_raw):'—');
       const dis=(d.distilled!=null?nf(d.distilled):'—');
-      const pendNum=(d.total_raw!=null&&d.distilled!=null)?Math.max(d.total_raw-d.distilled,0):null;TQ.pend=pendNum;const pend=pendNum==null?'—':nf(pendNum);
-      const stamp=dFresh?LAST_OPS_AT:LAST_DISTILL_AT;const ts=stamp?new Date(stamp).toTimeString().slice(0,8):'\u2014';
-      barTxt.innerHTML=pct+'% lượt thô đã được chắt lọc<div style="font:10px var(--mono);color:var(--dim);margin-top:3px">'+dis+' / '+tot+' lượt có điểm tri thức · '+pend+' đang chờ · cập nhật '+ts+'</div>';
-    }else{barTxt.textContent='—';TQ.pend=null;}
+      /* Q-2/K-04: the queue number and its partition come from the backend
+         (queue_count + pending_breakdown + pend, one snapshot generation);
+         the FE no longer subtracts total-distilled and calls it waiting. */
+      const qNum=(typeof d.queue_count==='number'&&isFinite(d.queue_count))?d.queue_count:null;TQ.pend=qNum;TQ.queueStale=!dFresh;
+      const bd=(d.pending_breakdown&&typeof d.pending_breakdown==='object')?d.pending_breakdown:null;
+      const bn=k=>(bd&&typeof bd[k]==='number'&&isFinite(bd[k]))?nf(bd[k]):'—';
+      const qTxt=qNum==null?'—':nf(qNum);
+      const pendTxt=(typeof d.pend==='number'&&isFinite(d.pend))?nf(d.pend):'—';
+      /* K-09: the stamp is the backend computed_at of THIS payload (for a
+         last-good payload, of that payload), never the client poll time. */
+      const _cd=d.computed_at?new Date(d.computed_at):null;const ts=(_cd&&isFinite(_cd.getTime()))?_cd.toTimeString().slice(0,8):'—';
+      barTxt.innerHTML=pct+'% lượt thô đã được chắt lọc<div style="font:10px var(--mono);color:var(--dim);margin-top:3px">'+dis+' / '+tot+' lượt có điểm tri thức · Chờ chắt lọc '+qTxt+' (gồm '+bn('captured')+' lượt mới + '+bn('distilled_z4_requeue')+' lượt Z4 nhặt lại) · Tổng chưa có điểm '+pendTxt+': đã chắt lọc nhưng điểm đã dọn '+bn('distilled_other')+' · đã bỏ qua '+bn('skipped')+' · không lập chỉ mục được '+bn('unindexable')+' · cập nhật '+ts+(dFresh?'':' · '+STALE_TXT)+'</div>';
+    }else{barTxt.textContent='—';TQ.pend=null;TQ.queueStale=false;}
   }
 }
+function ovQueueText(){return (typeof TQ.pend==='number')?nf(TQ.pend)+(TQ.queueStale?' ('+STALE_TXT+')':''):'\u2014';}
 function ovAgeStr(s){if(s==null)return '';if(s<90)return Math.round(s)+'s';if(s<5400)return Math.round(s/60)+'m';if(s<172800)return Math.round(s/3600)+'h';return Math.round(s/86400)+'d';}
 function renderOverview(){
   if(TQ.zones.length){anim($('#ovZones'),TQ.zones.length);
@@ -2356,7 +2367,7 @@ function renderOverview(){
   if(ok){
     anim($('#ovPts'),c.distilled_points||0);anim($('#ptsTop'),c.distilled_points||0);
     anim($('#ovRaw'),c.raw_turns||0);
-    const ov2=$('#ovRaw2');if(ov2)ov2.textContent=(typeof TQ.pend==='number')?nf(TQ.pend):'—';
+    const ov2=$('#ovRaw2');if(ov2)ov2.textContent=ovQueueText();
     /* Q-3: today's points come from the backend counts.points_today (a real
        SQL day count) -- never from counting the capped recent window, which
        only ever yielded a floor. Unknown (null/absent) renders as a dash. */
@@ -2398,7 +2409,7 @@ function ovCountsAgeText(){
    đồng hồ hiện tại (trước đây chỉ tính một lần lúc loadBrowse vẽ). */
 function refreshOverviewFresh(){
   if(!(BROWSE&&BROWSE.ok))return;
-  const ov2=$('#ovRaw2');if(ov2)ov2.textContent=(typeof TQ.pend==='number')?nf(TQ.pend):'—';
+  const ov2=$('#ovRaw2');if(ov2)ov2.textContent=ovQueueText();
   const ageEl=$('#ovCountsAge');if(ageEl)ageEl.textContent=ovCountsAgeText();
   $$('#ovRecent td[data-ts]').forEach(td=>{td.textContent=ago(td.getAttribute('data-ts'));});
 }

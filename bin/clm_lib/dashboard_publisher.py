@@ -85,7 +85,8 @@ def _finish_collect_record(metrics_path, phase_records, total_s, errors, teardow
 def _empty_distill_coverage(reason, computed_at=None):
     return {"total_raw": None, "distilled": None, "pct": None, "by_zone": {},
             "computed_at": computed_at, "status": "unknown",
-            "reason": reason, "exact_live": False}
+            "reason": reason, "exact_live": False,
+            "queue_count": None, "pend": None, "pending_breakdown": None}
 
 
 def _coverage_zones_compute(database, deadline=None):
@@ -138,6 +139,32 @@ def _coverage_zones_compute(database, deadline=None):
                 covered = live & point_raws
                 total = len(live)
                 distilled = len(covered)
+                # Q-2/K-04: partition pend (live raw turns with no live
+                # point) by status/zone in THIS SAME coverage generation.
+                # pend is defined over the 4-status universe below; the
+                # 5 keys are a true partition of it, and queue_count is
+                # the eligible subset (captured anywhere + distilled Z4
+                # requeue) -- an eligibility count by status/zone/points,
+                # NOT a simulation of the distill selector's writer
+                # whitelist, dedup guard or per-cycle LIMIT.
+                pending_breakdown = {"captured": 0, "distilled_z4_requeue": 0,
+                                     "distilled_other": 0, "skipped": 0,
+                                     "unindexable": 0}
+                for rid, status, zone in conn.execute(
+                        "SELECT id, status, zone FROM raw_turns "
+                        "WHERE COALESCE(deleted_at,'')=''"):
+                    if rid in covered:
+                        continue
+                    if status == "captured":
+                        pending_breakdown["captured"] += 1
+                    elif status == "distilled" and zone == "Z4":
+                        pending_breakdown["distilled_z4_requeue"] += 1
+                    elif status == "distilled":
+                        pending_breakdown["distilled_other"] += 1
+                    elif status == "skipped":
+                        pending_breakdown["skipped"] += 1
+                    elif status == "unindexable":
+                        pending_breakdown["unindexable"] += 1
                 result["coverage"] = {
                     "total_raw": total, "distilled": distilled,
                     "pct": (round(100.0 * distilled / total, 2) if total else 0.0),
@@ -146,6 +173,10 @@ def _coverage_zones_compute(database, deadline=None):
                     "status": "ok",
                     "reason": "distinct_live_raw_lineage" if total else "no_live_raw",
                     "exact_live": False,
+                    "queue_count": (pending_breakdown["captured"]
+                                    + pending_breakdown["distilled_z4_requeue"]),
+                    "pend": sum(pending_breakdown.values()),
+                    "pending_breakdown": pending_breakdown,
                 }
             except sqlite3.Error as exc:
                 result["coverage_exc"] = exc
