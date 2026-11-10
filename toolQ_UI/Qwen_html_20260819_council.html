@@ -2154,7 +2154,7 @@ function refreshAskCount(){
 }
 
 /* ═════════════════ GẦN ĐÂY — /browse thật ═════════════════ */
-let rTab='distilled';let BROWSE=null;let _browseInflight=null;
+let rTab='distilled';let BROWSE=null;let _browseInflight=null;let BROWSE_ERR=false,BROWSE_ERR_AT=0;
 /* STAB-275 2026-09-09: ổn định boot sau hard refresh khi nightly bão hoà I/O D: HDD.
    /browse + /zone/list COUNT/GROUP BY full-scan 12-86s > timeout mặc định 30s → data trống.
    Helper: cache last-good trong localStorage (stale-while-revalidate) + fetch retry backoff. */
@@ -2178,10 +2178,18 @@ function snapDecision(r,incomingEmpty,currentCount){
 }
 async function loadBrowse(){
   if(_browseInflight)return _browseInflight;
-  _browseInflight=(async()=>{
-    const cached=_stabCacheGet('toolq.cache.browse.v2');
-    if(cached&&!BROWSE&&!((Array.isArray(cached.errors)&&cached.errors.length)&&!(cached.recent_raw_turns||[]).length&&!(cached.recent_distilled||[]).length)){BROWSE=cached;refreshAskCount();renderRecent();renderOverview();}
+  /* NB-6 (cont.): the inflight slot is assigned BEFORE the body settles
+     and cleared by the wrapper below — clearing inside the body's own
+     finally raced the assignment when the body settled synchronously
+     (a throwing cache paint), leaving the settled promise in the slot. */
+  const p=(async()=>{
     try{
+      /* NB-6: the session-cache paint lives INSIDE the try — a cache
+         object that is valid JSON but the wrong shape throws here, and
+         outside the try that throw skipped the release of the inflight
+         slot, wedging browse on a rejected promise until page reload. */
+      const cached=_stabCacheGet('toolq.cache.browse.v2');
+      if(cached&&!BROWSE&&!((Array.isArray(cached.errors)&&cached.errors.length)&&!(cached.recent_raw_turns||[]).length&&!(cached.recent_distilled||[]).length)){BROWSE=cached;refreshAskCount();renderRecent();renderOverview();}
       const r=await _stabFetch(()=>TQ.api.post('/browse',{limit:20},90000),2,3000);
       if(!r.ok)throw r;
       r.ts=Date.now();
@@ -2193,17 +2201,23 @@ async function loadBrowse(){
       const merged={...r};
       if(!dLists.paint&&prev){merged.recent_raw_turns=prev.recent_raw_turns;merged.recent_distilled=prev.recent_distilled;}
       if(!dCounts.cache&&prev&&prev.counts)merged.counts=prev.counts;
-      BROWSE=merged;
+      BROWSE=merged;BROWSE_ERR=false;
       if(dLists.cache)_stabCacheSet('toolq.cache.browse.v2',merged);
       if(listsEmpty&&((Array.isArray(r.errors)&&r.errors.length)||(r.snapshot&&r.snapshot.stale)))toast(dLists.paint?'snapshot lỗi pha — danh sách chưa xác minh':'snapshot lỗi pha — giữ danh sách cũ','wr',5200);
       refreshAskCount();renderRecent();renderOverview();
     }catch(e){
+      /* K-41: structured error state — distinguishes "never loaded"
+         from "load failed"; the 60s gate and the stale marks read it,
+         and the toast stays on as a secondary signal only. */
+      BROWSE_ERR=true;BROWSE_ERR_AT=Date.now();
       if(BROWSE&&BROWSE.ok)toast('Đang hiển thị dữ liệu cache'+(_stabFresh(BROWSE)?'':' (cũ)')+' — /browse thất bại: '+TQ.api.err(e),'wr',5200);
       else{toast('Không tải được dữ liệu gần đây: '+TQ.api.err(e),'err');}
-      renderOverview();
-    }finally{_browseInflight=null}
+      try{renderOverview();}catch(_){}
+    }
   })();
-  return _browseInflight;
+  _browseInflight=p;
+  try{await p;}finally{if(_browseInflight===p)_browseInflight=null;}
+  return p;
 }
 /* Fix-P 2026-08-21: bang "Gan day" truoc day chi co tieu de + zone + thoi diem,
    nen bam vao khong theo doi duoc gi - inspector chi lap lai dung 3 truong ay.
@@ -2314,10 +2328,16 @@ function initRecent(){
    Nguồn số liệu "Chắt lọc kho" — thay cho công thức cũ tính từ /browse. */
 let LAST_OPS=null,LAST_OPS_AT=0,LAST_DISTILL=null;
 let LAST_BROWSE_AUTO=0;
+/* K-43: structured ops-poll state — OPS_ERR (+ its timestamp) is set by
+   the poll catch and cleared by the next success; OPS_INCOMPLETE marks
+   an ok payload that carried no phase keys at all (no fake rest). */
+let OPS_ERR=false,OPS_ERR_AT=0,OPS_INCOMPLETE=false;
 const STALE_TXT='bản gần nhất — chưa cập nhật được';
 function renderDistill(){
   const dNow=(LAST_OPS&&LAST_OPS.distill)||null;
-  const dFresh=(dNow&&typeof dNow.pct==='number'&&isFinite(dNow.pct));
+  /* K-43: while the ops poll is in error, the panel renders its last
+     good WITH the stale marks instead of freezing in its fresh form. */
+  const dFresh=(dNow&&typeof dNow.pct==='number'&&isFinite(dNow.pct))&&!(typeof OPS_ERR!=='undefined'&&OPS_ERR);
   if(dFresh){LAST_DISTILL=dNow;}
   const d=dFresh?dNow:LAST_DISTILL;
   const pct=(d&&typeof d.pct==='number'&&isFinite(d.pct))?Math.round(d.pct):null;
@@ -2363,7 +2383,9 @@ function renderOverview(){
      list is a real 0 with its own line. Stale (K-44) and cached
      (K-12) marks live on the card itself, not only in a toast. */
   const _zs=TQ.zones||[];
-  const _zMark=(TQ.zonesStale?' · '+STALE_TXT:'')+(TQ.zonesCached?' · (cached)':'');
+  /* K-41: a /browse failure marks the zone card too — one shared stale
+     mark for every cluster still showing last-good numbers. */
+  const _zMark=((TQ.zonesStale||(typeof BROWSE_ERR!=='undefined'&&BROWSE_ERR))?' · '+STALE_TXT:'')+(TQ.zonesCached?' · (cached)':'');
   const _zf=$('#zFoot');if(_zf)_zf.textContent='';
   const _zt=$('#ovZoneFoot');
   if(TQ.zonesComputed===true){
@@ -2379,8 +2401,15 @@ function renderOverview(){
   const dash='—';
   const setTxt=(sel,v)=>{const el=$(sel);if(el)el.textContent=v};
   if(ok){
-    anim($('#ovPts'),c.distilled_points||0);anim($('#ptsTop'),c.distilled_points||0);
-    anim($('#ovRaw'),c.raw_turns||0);
+    /* NB-5: a null count field means the publisher has no snapshot
+       value for it yet (unknown) — render the dash, never a fabricated
+       0. A real 0 still renders as 0. */
+    const _cnt=v=>(typeof v==='number'&&isFinite(v))?v:null;
+    const _dp=_cnt(c.distilled_points),_rt=_cnt(c.raw_turns);
+    if(_dp==null){const _p1=$('#ovPts');if(_p1){_p1.dataset.from=0;_p1.textContent=dash;}const _p2=$('#ptsTop');if(_p2)_p2.textContent=dash;}
+    else{anim($('#ovPts'),_dp);anim($('#ptsTop'),_dp);}
+    if(_rt==null){const _r1=$('#ovRaw');if(_r1){_r1.dataset.from=0;_r1.textContent=dash;}}
+    else anim($('#ovRaw'),_rt);
     const ov2=$('#ovRaw2');if(ov2)ov2.textContent=ovQueueText();
     /* Q-3: today's points come from the backend counts.points_today (a real
        SQL day count) -- never from counting the capped recent window, which
@@ -2395,12 +2424,15 @@ function renderOverview(){
      tieu de + thoi diem - neu khong thi phai sang tab Gan day moi biet gi vao kho. */
   if(!raw)return;
   if(!ok){raw.innerHTML='<tr><td style="color:var(--dim)">'+dash+'</td></tr>';return;}
-  raw.innerHTML=(BROWSE.recent_raw_turns||[]).slice(0,4).map(t=>
+  const _rowsHtml=(BROWSE.recent_raw_turns||[]).slice(0,4).map(t=>
     '<tr><td>'+esc(String(t.up||'#'+t.id).slice(0,72))
     +(t.source_path?'<div title="'+esc(t.source_path)+'" style="font-size:10px;color:var(--dim);margin-top:3px">'
       +esc(shortPath(t.source_path))+'</div>':'')
     +'</td><td data-ts="'+esc(t.created_at||'')+'" style="text-align:right;color:var(--dim);white-space:nowrap;vertical-align:top">'
-    +ago(t.created_at)+'</td></tr>').join('')||'<tr><td style="color:var(--dim)">kho đang trống</td></tr>';
+    +ago(t.created_at)+'</td></tr>').join('');
+  /* K-41: rows kept from the last good load carry the shared stale
+     mark inside the panel itself while /browse is in error. */
+  raw.innerHTML=((typeof BROWSE_ERR!=='undefined'&&BROWSE_ERR)?'<tr><td colspan="2" style="color:var(--amb)">'+STALE_TXT+'</td></tr>':'')+(_rowsHtml||'<tr><td style="color:var(--dim)">kho đang trống</td></tr>');
 }
 
 /* Tuổi counts của card điểm: tuổi snapshot phía server + thời gian đã trôi
@@ -2408,13 +2440,16 @@ function renderOverview(){
    coi là "live" trong 75s sau fetch (nhịp nạp lại /browse là 60s); quá hạn
    mà chưa nạp lại được thì hiện (old …) và tuổi cứ tăng — không im lặng. */
 function ovCountsAgeText(){
-  if(!(BROWSE&&BROWSE.ok))return '';
+  const bErr=(typeof BROWSE_ERR!=='undefined'&&BROWSE_ERR);
+  if(!(BROWSE&&BROWSE.ok))return bErr?STALE_TXT:'';
   const snap=BROWSE.snapshot||{};
   const a=(typeof snap.counts_age_s==='number')?snap.counts_age_s:null;
   const el=(typeof BROWSE.ts==='number')?Math.max(0,(Date.now()-BROWSE.ts)/1000):0;
   const tot=(a!=null)?a+el:null;
-  if(BROWSE.counts_live&&(tot==null||tot<75))return '';
-  return (tot!=null)?'(old '+ovAgeStr(tot)+')':'(cached)';
+  const base=(BROWSE.counts_live&&(tot==null||tot<75))?'':((tot!=null)?'(old '+ovAgeStr(tot)+')':'(cached)');
+  /* K-41: after a failed reload, the numbers on this card are the last
+     good ones — they carry the shared stale mark at the card itself. */
+  return bErr?(STALE_TXT+(base?' · '+base:'')):base;
 }
 /* Vẽ lại 3 thứ phụ thuộc /browse trên Tổng quan theo nhịp poll ops 6s, từ
    state đã có (không fetch): (1) #ovRaw2 ← TQ.pend — cùng nguồn với card
@@ -2422,7 +2457,13 @@ function ovCountsAgeText(){
    (2) nhãn tuổi counts; (3) nhãn "X trước" của panel Gần đây tính lại theo
    đồng hồ hiện tại (trước đây chỉ tính một lần lúc loadBrowse vẽ). */
 function refreshOverviewFresh(){
-  if(!(BROWSE&&BROWSE.ok))return;
+  if(!(BROWSE&&BROWSE.ok)){
+    /* K-41: a structured browse error is not "nothing to refresh" —
+       the queue number is ops-fed, so its value and stale marks keep
+       tracking the poll state instead of freezing behind this return. */
+    if(typeof BROWSE_ERR!=='undefined'&&BROWSE_ERR){const ov2=$('#ovRaw2');if(ov2)ov2.textContent=ovQueueText();const ageEl=$('#ovCountsAge');if(ageEl)ageEl.textContent=ovCountsAgeText();}
+    return;
+  }
   const ov2=$('#ovRaw2');if(ov2)ov2.textContent=ovQueueText();
   const ageEl=$('#ovCountsAge');if(ageEl)ageEl.textContent=ovCountsAgeText();
   $$('#ovRecent td[data-ts]').forEach(td=>{td.textContent=ago(td.getAttribute('data-ts'));});
@@ -2836,6 +2877,12 @@ function startModelPoll(){
   /* D3 ticker: LAST_OPS. running du khong co done/total (P5 embed). */
   function renderTicker(newestLogTs){
     const tk=$('#ovTicker');if(!tk)return;
+    /* K-43: structured poll state, set by the poll in startModelPoll —
+       typeof-guarded so sliced contexts without the state keep the
+       pre-K-43 behaviour. */
+    const _opsErr=(typeof OPS_ERR!=='undefined')?!!OPS_ERR:false;
+    const _opsInc=(typeof OPS_INCOMPLETE!=='undefined')?!!OPS_INCOMPLETE:false;
+    const _staleTxt=(typeof STALE_TXT!=='undefined')?STALE_TXT:'bản gần nhất — chưa cập nhật được';
     let run=null,runExtra=0;
     if(LAST_OPS){
       const defs=LOG_PHASE_LAZY.concat(LOG_PHASES);
@@ -2862,16 +2909,28 @@ function startModelPoll(){
     if(run){
       const agoTxt=newestLogTs?(' · phát hiện log mới '+fmtAge(newestLogTs)):'';
       const moreTxt=runExtra>0?(' · +'+runExtra+' tác vụ nữa'):'';
+      const lostTxt=_opsErr?' · Không đọc được':'';
       if(run.done!=null&&run.total!=null){
-        tk.textContent='● Đang chạy: '+run.label+' — cụm '+nf(run.done)+'/'+nf(run.total)+' · '+run.pct+'%'+agoTxt+moreTxt;
+        tk.textContent='● Đang chạy: '+run.label+' — cụm '+nf(run.done)+'/'+nf(run.total)+' · '+run.pct+'%'+agoTxt+moreTxt+lostTxt;
       }else{
         const bits=[];
         if(run.pid!=null)bits.push('pid '+run.pid);
         if(run.elapsed!=null)bits.push(run.elapsed+'s');
-        tk.textContent='● Đang chạy: '+run.label+(bits.length?' — '+bits.join(' · '):'')+agoTxt+moreTxt;
+        tk.textContent='● Đang chạy: '+run.label+(bits.length?' — '+bits.join(' · '):'')+agoTxt+moreTxt+lostTxt;
       }
       tk.style.color='var(--accB)';tk.style.cursor='pointer';
       tk.onclick=()=>go('model');
+    }else if(_opsErr){
+      /* K-43: the poll is failing — never assert idleness from stale or
+         absent data; show the unknown / last-good state instead. */
+      tk.textContent=LAST_OPS?('○ Không đọc được — '+_staleTxt):'○ Chưa biết — Không đọc được';
+      tk.style.color='var(--dim)';tk.style.cursor='default';
+      tk.onclick=null;
+    }else if(_opsInc){
+      /* K-43: ok payload without any phase keys — missing data, not rest. */
+      tk.textContent='○ Chưa biết — dữ liệu thiếu';
+      tk.style.color='var(--dim)';tk.style.cursor='default';
+      tk.onclick=null;
     }else{
       tk.textContent='○ Không có tác vụ nền';
       tk.style.color='var(--dim)';tk.style.cursor='default';
@@ -2920,7 +2979,8 @@ function startModelPoll(){
     try{
       const r=await TQ.api.post('/ops_progress',{});
       if(!r.ok)return;
-      LAST_OPS=r;LAST_OPS_AT=Date.now();
+      LAST_OPS=r;LAST_OPS_AT=Date.now();OPS_ERR=false;
+      OPS_INCOMPLETE=('distill' in r||'embed' in r)&&LOG_PHASE_LAZY.concat(LOG_PHASES).every(p=>!(p.progKey in r));
       try{updateTps(r);}catch(_){}
       try{svcPollTick();}catch(_){}
       dataStatus.textContent='Đã cập nhật '+new Date().toLocaleTimeString();
@@ -2930,10 +2990,12 @@ function startModelPoll(){
          SQL trên ổ chậm (xem STAB-275) nên KHÔNG đi theo nhịp 6s của ops.
          60s khớp nhịp dedupe snapshot nặng đã có trong trang (STAB-275b);
          loadBrowse tự có inflight-guard + snapDecision giữ last-good.
-         K-12: zones nạp lại tại CÙNG điểm nhịp 60s này — cổng &&BROWSE
-         tự nó thuộc K-41 (Gói 5 sửa cho hết tự khóa); gói này chỉ gắn
-         loadZones vào đúng điểm đó, không sửa cổng. */
-      if(cur==='overview'&&BROWSE){
+          K-12: zones nạp lại tại CÙNG điểm nhịp 60s này.
+          K-41 (Gói 5): cổng KHÔNG còn đòi BROWSE — trạng thái lỗi có cấu
+          trúc (BROWSE_ERR) phân biệt "chưa từng nạp" với "nạp lỗi", nên
+          nhịp 60s tự nạp lại cả khi lần nạp đầu lỗi và chưa có cache;
+          cổng cũ (&&BROWSE) tự khóa đúng trạng thái nó tồn tại để cứu. */
+      if(cur==='overview'){
         if(!LAST_BROWSE_AUTO)LAST_BROWSE_AUTO=Date.now();
         else if(Date.now()-LAST_BROWSE_AUTO>=60000){LAST_BROWSE_AUTO=Date.now();loadBrowse();try{loadZones();}catch(_){}}
       }
@@ -3018,7 +3080,7 @@ function startModelPoll(){
       const newestTs=refreshLivenessUI();
       renderTicker(newestTs);
       autoFollow();
-    }catch(e){dataStatus.textContent='Không tải được trạng thái model: '+TQ.api.err(e);}
+    }catch(e){dataStatus.textContent='Không tải được trạng thái model: '+TQ.api.err(e);OPS_ERR=true;OPS_ERR_AT=Date.now();try{renderDistill();}catch(_){}try{renderTicker(null);}catch(_){}try{refreshOverviewFresh();}catch(_){}const _ta=$('#ovTpsAge');if(_ta)_ta.textContent='(Không đọc được)';const _tp=$('#ovTps');if(_tp&&typeof TPS_LAST!=='undefined'&&TPS_LAST)_tp.style.opacity='0.55';}
     finally{inFlight=false}
   }
   modelPollRefresh=poll;poll();modelPoll=setInterval(poll,6000);

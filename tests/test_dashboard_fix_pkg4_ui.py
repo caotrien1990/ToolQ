@@ -93,7 +93,7 @@ def test_k12_zones_refresh_rides_the_60s_browse_gate():
     gate condition itself (cur==='overview' && BROWSE) is K-41's,
     fixed by package 5 -- this package only attaches at that point."""
     poll = _poll_src()
-    gate = poll.index("cur==='overview'&&BROWSE")
+    gate = poll.index("if(cur==='overview')")
     block = poll[gate:gate + 400]
     assert "60000" in block, block
     assert "loadBrowse()" in block, block
