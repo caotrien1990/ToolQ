@@ -3190,8 +3190,27 @@ class Handler(BaseHTTPRequestHandler):
             qgen_tile["error"] = qgen_gw.get("error")
         elif qgen_gw.get("local_ok") and qgen_gw.get("upstream_ok") is False:
             qgen_tile["error"] = qgen_gw.get("upstream_last_error") or "upstream down"
+        # PkgC-a (residual (a) cua Q-5): handle_health khai status CHU
+        # ("healthy" / "degraded" / "unavailable", routes_read.handle_health);
+        # "degraded" van giu ok=True o do (tien trinh api van tra loi, chi
+        # lop semantic/retrieval bi degraded). Tile khong duoc lam phang
+        # thanh ok day du: giu status chu tren tile, tach ma so ra
+        # http_status, va dem degraded la khong-ok de header FE
+        # ("{ok}/6 đầu kiểm tra sức khỏe", chi dem tile theo `ok`) nhat quan.
+        api_ok_raw = bool(api_health.get("ok"))
+        api_status_text = str(api_health.get("status") or "").strip().lower()
+        if api_status_text not in ("healthy", "degraded", "unavailable"):
+            api_status_text = "healthy" if api_ok_raw else "unavailable"
+        api_degraded = api_status_text == "degraded"
+        api_tile: dict[str, Any] = {
+            "ok": api_ok_raw and not api_degraded,
+            "status": api_status_text,
+            "http_status": 200 if api_ok_raw else 503,
+            "state": "degraded" if api_degraded else ("ready" if api_ok_raw else "down"),
+            "degraded": api_degraded,
+        }
         return {"ok": True, "services": {
-            "api": {"ok": bool(api_health.get("ok")), "status": 200 if api_health.get("ok") else 503},
+            "api": api_tile,
             "qwen": qwen_tile,
             "bge": bge_local,
             "bge_8094": bge_8094,
