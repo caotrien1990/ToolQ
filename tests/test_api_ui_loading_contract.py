@@ -219,3 +219,40 @@ def test_ui_renderer_has_explicit_loading_state():
     html = _live_ui().read_text(encoding="utf-8")
     assert "Đang nạp model" in html
     assert "s.state==='loading'" in html
+
+
+HTML_502_BODY = (
+    b"<html><head><title>502 Bad Gateway</title></head>"
+    b"<body><center><h1>502 Bad Gateway</h1></center>"
+    b"<hr><center>nginx</center></body></html>"
+)
+
+
+def test_probe_error_sanitizes_html_document_body(monkeypatch):
+    api = load_api()
+    monkeypatch.setattr(api.urlrequest, "urlopen", raise_http(502, HTML_502_BODY))
+    result = api.Handler._probe_local_service(8088, "/v1/models")
+    assert result["ok"] is False
+    assert result["status"] == 502
+    # Human-facing error becomes a short status label, never raw markup.
+    assert result["error"] == "502 Bad Gateway"
+    assert "<" not in result["error"]
+    # body_preview stays the raw diagnostic preview by contract.
+    assert "<html" in result["body_preview"]
+
+
+def test_probe_error_strips_stray_tags_from_json_message(monkeypatch):
+    api = load_api()
+    body = b'{"error":{"message":"Connection failed: <b>gateway</b> unreachable"}}'
+    monkeypatch.setattr(api.urlrequest, "urlopen", raise_http(502, body))
+    result = api.Handler._probe_local_service(8088, "/v1/models")
+    assert result["error"] == "Connection failed: gateway unreachable"
+
+
+def test_probe_error_passes_plain_text_body_through(monkeypatch):
+    api = load_api()
+    monkeypatch.setattr(
+        api.urlrequest, "urlopen", raise_http(502, b"upstream timeout after 30s")
+    )
+    result = api.Handler._probe_local_service(8088, "/v1/models")
+    assert result["error"] == "upstream timeout after 30s"

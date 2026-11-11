@@ -3110,7 +3110,7 @@ class Handler(BaseHTTPRequestHandler):
             detail: Any = payload.get("error")
             if isinstance(detail, dict):
                 detail = detail.get("message") or detail.get("type")
-            result["error"] = clean_space(str(detail or preview or reason))[:120]
+            result["error"] = _display_error_text(clean_space(str(detail or preview or reason))) or reason
         return result
 
     @staticmethod

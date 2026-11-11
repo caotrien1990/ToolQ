@@ -30,7 +30,7 @@ from . import circuit as cb
 from .config import ConfigStore, validate_base_url
 from .errors import (BAD_REQUEST, CIRCUIT_OPEN, CONFIG_INVALID, PROVIDER_AUTH_FAILED,
                      PROVIDER_BAD_OUTPUT, PROVIDER_MODEL_MISSING, PROVIDER_RATE_LIMITED,
-                     PROVIDER_UNAVAILABLE, QAgentError, SECRET_NOT_CONFIGURED, redact)
+                     PROVIDER_UNAVAILABLE, QAgentError, SECRET_NOT_CONFIGURED, display_error_text, redact)
 from .secret_store import SecretStore
 
 # transport: (method, url, headers, body_bytes|None, timeout) -> (status, headers_dict, body_bytes)
@@ -453,7 +453,7 @@ class ProviderService:
             return "model_missing", "configured model not in /v1/models catalog"
         if res.kind == "bad_output":
             return "bad_output", "provider returned malformed JSON"
-        return "transient", redact((res.error or "transient upstream error")[:120])
+        return "transient", display_error_text(redact(res.error or "transient upstream error"), "transient") or "transient upstream error"
 
     def _run_upstream_probe_once(self) -> None:
         """One probe cycle. Single-flight guarded; never raises; updates cache."""

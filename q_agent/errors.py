@@ -94,6 +94,55 @@ def redact(text: str, limit: int = 400) -> str:
     return out[:limit]
 
 
+def display_error_text(raw: Any, error_class: Any = None) -> str | None:
+    """Make an upstream error string safe to show on a status surface.
+
+    Gateway-side twin of the dashboard sanitizer in
+    bin/clm_librarian_api.py (_display_error_text); the two processes
+    cannot import each other, so the semantics are mirrored here on
+    purpose: an upstream error body may be a whole HTML error page (an
+    nginx 502, say) and truncation alone would still leak markup into
+    /health's upstream_last_error. Rules:
+    - empty input -> None (callers keep their "no error" shape);
+    - text with no real HTML tag -> returned unchanged, capped at 120
+      chars (a comparison such as "latency < 5s" is plain text, never
+      a tag, and survives verbatim);
+    - text that IS an HTML document -> replaced by a short label: the
+      first HTTP status phrase found in the stripped text (e.g.
+      "502 Bad Gateway"); if no status code can be found,
+      "upstream <error_class>" (or "upstream error");
+    - other text with stray real tags mixed in -> tags stripped, words
+      kept, whitespace collapsed, capped at 120 chars.
+    Verdict data (error class / status) is never touched here; this
+    only rewrites the human-facing description string. Callers redact()
+    secrets BEFORE calling this.
+    """
+    text = str(raw or "")
+    if not text.strip():
+        return None
+    tag_pattern = r"<!--.*?-->|</?[a-zA-Z][^>]*>"
+    if not re.search(tag_pattern, text, flags=re.DOTALL):
+        return text[:120]
+    stripped = re.sub(r"\s+", " ", re.sub(tag_pattern, " ", text, flags=re.DOTALL)).strip()
+    is_document = text.lstrip().lower().startswith(
+        ("<html", "<!doctype", "<head", "<body", "<title")
+    ) or "<title" in text.lower()
+    if is_document:
+        match = re.search(
+            r"\b([45]\d\d)\b(?:\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}))?",
+            stripped)
+        if match:
+            label = match.group(1) + (
+                " " + match.group(2) if match.group(2) else "")
+            return label.strip()[:120]
+        cls = re.sub(r"\s+", " ", str(error_class or "")).strip()
+        return (f"upstream {cls}" if cls else "upstream error")[:120]
+    if not stripped:
+        cls = re.sub(r"\s+", " ", str(error_class or "")).strip()
+        return (f"upstream {cls}" if cls else "upstream error")[:120]
+    return stripped[:120]
+
+
 class QAgentError(Exception):
     """Application error carrying a stable code for the v2 envelope."""
 
