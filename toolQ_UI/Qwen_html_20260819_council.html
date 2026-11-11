@@ -3298,7 +3298,15 @@ async function refreshServices(silent){
   try{
     const r=await TQ.api.get('/service_health');
     TQ.svc=r;
-    const sv=r.services||{};const keys=Object.keys(sv);
+    const sv=r.services||{};
+    /* T-14p: mẫu số theo tập tile KỲ VỌNG cố định (khớp đúng 6 tile BE
+       _service_health dựng ở bin/clm_librarian_api.py: api, qwen, bge,
+       bge_8094, qgen, reranker), KHÔNG theo Object.keys(sv): tile vắng
+       mặt khỏi payload = chưa hề được kiểm tra -> tính là KHÔNG ok,
+       header không được hiện toàn phần ổn + chấm xanh. Khóa lạ ngoài
+       tập kỳ vọng không đội mẫu số/tử số. */
+    const EXPECTED_SVC=['api','qwen','bge','bge_8094','qgen','reranker'];
+    const keys=EXPECTED_SVC;
     const isLoading=s=>!!(s&&(s.state==='loading'||s.loading===true));
     const ok=keys.filter(k=>sv[k]&&sv[k].ok).length;
     const loadingKeys=keys.filter(k=>isLoading(sv[k]));
@@ -3310,10 +3318,10 @@ async function refreshServices(silent){
     const mc=$('#svcModelChip');if(mc)mc.textContent=summary;
     const al=$('#ovAlerts');
     if(al){const abnormal=keys.filter(k=>!(sv[k]&&sv[k].ok));
-      al.innerHTML=abnormal.length?abnormal.map(k=>{const s=sv[k]||{};const loading=isLoading(s);const isUp=(s.upstream_ok===false);
+      al.innerHTML=abnormal.length?abnormal.map(k=>{const s=sv[k]||{};const missing=!(k in sv)||sv[k]==null;const loading=isLoading(s);const isUp=(s.upstream_ok===false);
         const staleM=(k==='qwen'||k==='qgen')&&s.upstream_stale===true?' (dữ liệu cũ)':'';
-        const title=(loading?'Model '+esc(k)+' đang nạp':(isUp?'Upstream '+esc(k)+' lỗi':'Dịch vụ '+esc(k)+' đang lỗi'))+staleM;
-        const detail=loading?('Loading model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')):String(s.error||s.reason||'down').slice(0,48);
+        const title=(missing?'Dịch vụ '+esc(k)+' chưa rõ':(loading?'Model '+esc(k)+' đang nạp':(isUp?'Upstream '+esc(k)+' lỗi':'Dịch vụ '+esc(k)+' đang lỗi')))+staleM;
+        const detail=missing?'thiếu dữ liệu — chưa được kiểm tra':(loading?('Loading model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')):String(s.error||s.reason||'down').slice(0,48));
         return '<div style="display:flex;align-items:center;gap:9px;margin-bottom:8px"><i class="dot wr"></i><h3>'+title+'</h3><span class="tag amb" style="margin-left:auto">'+esc(detail)+'</span></div>'}).join(''):'<div style="display:flex;align-items:center;gap:9px"><i class="dot ok"></i><h3>Tất cả dịch vụ ổn định</h3></div>';}
     const rn=$('#ovRerankNote');const rr=sv.reranker;
     if(rn){rn.textContent=isLoading(rr)?'đang nạp':(rr&&rr.ok?'ổn định':'chậm/lỗi');rn.style.color=rr&&rr.ok?'var(--acc)':'var(--amb)'}

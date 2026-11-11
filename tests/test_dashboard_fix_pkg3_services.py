@@ -7,20 +7,20 @@ test_fe_pkg3_ui_harness below), which runs the real refreshServices /
 updateTps / svcPollTick slices of the UI file against stub DOM.
 
 T-14p (recorded limit of K-14) lives in
-tests/test_dashboard_fix_pkg3_t14p.js and is xfail by design: it asserts
-the DESIRED behaviour for a /service_health payload missing one tile.
-Current code shrinks the denominator silently and the header still
-claims full-ok, so the test is expected to fail; that failure is a NEW
-finding outside the claim set, reported by the pkg3 fix report, NOT
-fixed in this package.
+tests/test_dashboard_fix_pkg3_t14p.js: it asserts the behaviour for a
+/service_health payload missing one tile. FIXED in Pha C (lane T-14p):
+refreshServices now counts against the fixed expected set of 6 tiles
+(api, qwen, bge, bge_8094, qgen, reranker -- the set BE _service_health
+builds), so a missing tile counts as not-ok, the header shows "{ok}/6"
+and the panel no longer claims all-stable. The test is a plain PASS
+test now (xfail marker removed); the JS harness also pins the kept
+behaviours (6 present / 1 down -> "5/6"; 6 present / all ok -> "6/6"
++ all-stable) and the empty / multi-missing edges.
 """
 import os
 import shutil
 import subprocess
 from pathlib import Path
-
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 HTML = ROOT / "toolQ_UI" / "Qwen_html_20260819_council.html"
 
@@ -121,14 +121,7 @@ def test_fe_pkg3_ui_harness():
     assert "PASS" in proc.stdout, proc.stdout
 
 
-@pytest.mark.xfail(
-    reason="FINDING pkg3 (T-14p, recorded limit of K-14): a /service_health "
-           "payload missing one tile shrinks the denominator silently - "
-           "header shows full-ok with a green dot and the alerts panel "
-           "claims all-stable. Desired behaviour asserted; current code "
-           "violates it. Out of pkg3 scope: coordinator/parent decides.",
-    strict=False)
 def test_t14p_missing_tile_must_not_claim_full_ok():
     proc = _run_node("test_dashboard_fix_pkg3_t14p.js")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "PASS" in proc.stdout, proc.stdout
+    assert proc.returncode == 0, (proc.stdout or "") + (proc.stderr or "")
+    assert "PASS" in (proc.stdout or ""), proc.stdout
