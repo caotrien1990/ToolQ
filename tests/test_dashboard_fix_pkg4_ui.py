@@ -47,9 +47,13 @@ def _poll_src() -> str:
 def test_k26_chip_removed_other_0412_untouched():
     src = _html()
     assert "QNight · lịch 04:12" not in src
-    # Q-6 records five other hard-coded 04:12 sites in this file as
-    # OUT of scope for this package; they must still be there.
-    assert src.count("04:12") == 5, src.count("04:12")
+    # Residual (b) of Q-6, closed by pkgc-b: the five other hard-coded
+    # 04:12 sites Q-6 recorded as OUT of scope for this package have
+    # since been removed by the follow-up lane, so the count is now 0
+    # (full contract: tests/test_dashboard_fix_pkgc_b_no_0412.py). The
+    # old == 5 assertion pinned the fabricated time as expected
+    # behaviour and is superseded for that reason.
+    assert src.count("04:12") == 0, src.count("04:12")
 
 
 # ------------------------------------------------------------------ K-12

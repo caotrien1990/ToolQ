@@ -770,12 +770,12 @@ html.rm *{animation:none!important;transition:none!important}
 <!-- ─────────── TÁC VỤ ĐÊM ─────────── -->
 <section class="page" id="pg-night">
   <div class="pghead rv" style="--i:0">
-    <div><h1>Tác vụ đêm</h1><div class="cm">qnight — pipeline chắt lọc · 04:12 hằng đêm</div></div>
+    <div><h1>Tác vụ đêm</h1><div class="cm">qnight — pipeline chắt lọc · chạy liên tục, không hẹn giờ</div></div>
     <div style="display:flex;gap:8px">
       <span class="chip" id="ngBeApi" title="Backend qnight — click để chuyển API ↔ CLI" style="cursor:pointer">qnight: <b id="ngBeApiTxt">…</b></span>
       <span class="chip" id="ngBeQs" title="Backend qsleep — click để chuyển API ↔ CLI" style="cursor:pointer">qsleep: <b id="ngBeQsTxt">…</b></span>
       <button class="btn" id="runNight" title="Khởi động pipeline QNight thật ngay bây giờ, bỏ qua QSleep và xóa trạng thái tạm dừng">▶ Chạy QNight ngay</button>
-      <button class="btn" id="schedNight">⏾ Lên lịch 04:12</button>
+      <button class="btn" id="schedNight">⏾ Lịch chạy QNight</button>
     </div>
     <div class="cm" style="width:100%;text-align:right;margin-top:4px;font-size:10.5px">Chạy thật các phase metadata → dedup → rerank → purge.</div>
   </div>
@@ -798,7 +798,7 @@ html.rm *{animation:none!important;transition:none!important}
     <div class="pnl pad">
       <div style="display:flex;justify-content:space-between;align-items:center">
         <h3>Pipeline P1 → P4</h3>
-        <span class="tag blu" id="nightTag">hoàn tất 04:12</span>
+        <span class="tag blu" id="nightTag">—</span>
       </div>
   <ul class="tl" id="nightTl"><li class="dim"><i class="nd"></i><b>đang tải trạng thái job…</b><div class="meta">poll /qjobs/status mỗi 5s</div></li></ul>
     </div>
@@ -818,7 +818,7 @@ html.rm *{animation:none!important;transition:none!important}
           <tr><td>Thời lượng</td><td style="text-align:right"><b id="nsDur">—</b></td></tr>
           <tr><td>Điểm tri thức mới</td><td style="text-align:right;color:var(--accB)"><b id="nsPts">—</b></td></tr>
           <tr><td>Lỗi</td><td style="text-align:right"><b id="nsErr">—</b></td></tr>
-          <tr><td>Lần chạy kế tiếp</td><td style="text-align:right" id="nextNight">04:12 đêm nay</td></tr>
+          <tr><td>Chế độ chạy</td><td style="text-align:right" id="nextNight">liên tục, không hẹn giờ</td></tr>
         </tbody></table>
       </div>
     </div>
@@ -3261,7 +3261,7 @@ function startNightPoll(force){
 }
 function initNight(){
   $('#runNight').onclick=e=>runNightNow(e.currentTarget);
-  $('#schedNight').onclick=()=>toast('Lịch 04:12 do Task Scheduler của ToolQ quản lý (toolq_startup.bat) — không đổi từ UI','wr',5000);
+  $('#schedNight').onclick=()=>toast('QNight không có lịch hẹn giờ: resident chạy liên tục, không hẹn giờ — không đặt lịch từ UI','wr',5000);
 }
 
 /* ═════════════════ DỊCH VỤ — /service_health thật ═════════════════ */
