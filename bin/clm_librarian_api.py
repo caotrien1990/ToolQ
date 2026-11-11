@@ -268,6 +268,59 @@ def clean_space(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
+def _display_error_text(raw: Any, error_class: Any = None) -> str | None:
+    """Make an upstream error string safe to show on a dashboard tile.
+
+    The gateway may surface the raw body of an upstream error page (an
+    nginx 502 page, say) as upstream_last_error. Truncation alone does
+    not make that displayable: the first 120 chars are still markup.
+    Rules:
+    - empty input -> None (callers keep their "no error" shape);
+    - text with no real HTML tag -> returned unchanged, capped at 120
+      chars. A "real" tag is "<" or "</" immediately followed by a
+      letter (HTML comments count too); a comparison such as
+      "latency < 5s and rising > threshold" is plain text, never a
+      tag, and survives verbatim (G3b L-1);
+    - text that IS an HTML document -> replaced by a short label: the
+      first HTTP status phrase found in the stripped text (e.g.
+      "502 Bad Gateway"); if no status code can be found,
+      "upstream <error_class>" (or "upstream error"). A document is
+      recognised strictly: after lstrip it starts with <html,
+      <!DOCTYPE, <head, <body or <title, or it contains a <title>
+      tag anywhere;
+    - other text with stray real tags mixed in -> tags stripped,
+      words kept, whitespace collapsed, capped at 120 chars. A lone
+      leading tag followed by plain text lands here, NOT in the
+      document branch, so its words survive (G3b L-2).
+    Verdict data (ok / upstream_ok / status / class) is never touched
+    here; this only rewrites the human-facing description string.
+    """
+    text = str(raw or "")
+    if not text.strip():
+        return None
+    tag_pattern = r"<!--.*?-->|</?[a-zA-Z][^>]*>"
+    if not re.search(tag_pattern, text, flags=re.DOTALL):
+        return text[:120]
+    stripped = clean_space(re.sub(tag_pattern, " ", text, flags=re.DOTALL))
+    is_document = text.lstrip().lower().startswith(
+        ("<html", "<!doctype", "<head", "<body", "<title")
+    ) or "<title" in text.lower()
+    if is_document:
+        match = re.search(
+            r"\b([45]\d\d)\b(?:\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}))?",
+            stripped)
+        if match:
+            label = match.group(1) + (
+                " " + match.group(2) if match.group(2) else "")
+            return label.strip()[:120]
+        cls = clean_space(str(error_class or ""))
+        return (f"upstream {cls}" if cls else "upstream error")[:120]
+    if not stripped:
+        cls = clean_space(str(error_class or ""))
+        return (f"upstream {cls}" if cls else "upstream error")[:120]
+    return stripped[:120]
+
+
 def norm_actor(value: Any) -> str:
     """STT-22: normalize an actor/agent label (clean + truncate) consistently."""
     return clean_space(value or "unknown")[:ACTOR_MAX_CHARS]
@@ -3099,9 +3152,12 @@ class Handler(BaseHTTPRequestHandler):
             "upstream_last_success_ts": payload.get("upstream_last_success_ts"),
             "upstream_error_class": payload.get("upstream_error_class"),
             # Sanitize: the gateway already returns a redacted upstream_last_error;
-            # we additionally truncate defensively so a misbehaving upstream
-            # cannot stuff a long blob into the tile.
-            "upstream_last_error": (str(upstream_error)[:120] if upstream_error else None),
+            # we additionally pass it through _display_error_text so an HTML
+            # error page from the upstream can never reach a tile verbatim:
+            # HTML documents become a short HTTP-code label, plain text is
+            # kept, and the result stays within the 120-char budget so a
+            # misbehaving upstream cannot stuff a long blob into the tile.
+            "upstream_last_error": _display_error_text(upstream_error, payload.get("upstream_error_class")),
         }
 
     def _service_health(self) -> dict[str, Any]:

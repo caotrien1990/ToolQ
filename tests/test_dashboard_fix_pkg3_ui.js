@@ -122,6 +122,34 @@ async function services() {
   assert(c39.boxes['#ovAlerts'].innerHTML.includes('Tất cả dịch vụ ổn định'), 'T-39 restore panel: ' + c39.boxes['#ovAlerts'].innerHTML);
   assert.equal(c39.boxes['#ovRerankNote'].textContent, 'ổn định', 'T-39 restore rerank note');
   assert(!c39.boxes['#modelLoad'].innerHTML.includes('mất kết nối'), 'T-39 restore modelLoad');
+
+  // QGEN-BADGE-1: sanitized payload (BE fix output) shows the short label
+  const cq1 = svcContext();
+  cq1.ctl.payload = svcPayload(sv => { sv.qgen.ok = false; sv.qgen.upstream_ok = false; sv.qgen.upstream_error_class = 'transient'; sv.qgen.error = '502 Bad Gateway'; });
+  await vm.runInContext('refreshServices(true)', cq1.s);
+  assert(cq1.boxes['#ovAlerts'].innerHTML.includes('Upstream qgen lỗi'), 'QGEN-BADGE-1 badge title: ' + cq1.boxes['#ovAlerts'].innerHTML);
+  assert(cq1.boxes['#ovAlerts'].innerHTML.includes('502 Bad Gateway'), 'QGEN-BADGE-1 badge detail: ' + cq1.boxes['#ovAlerts'].innerHTML);
+  assert(!cq1.boxes['#ovAlerts'].innerHTML.includes('<html'), 'QGEN-BADGE-1 badge must not contain markup');
+  assert(cq1.boxes['#diagSvc'].innerHTML.includes('502 Bad Gateway'), 'QGEN-BADGE-1 diag detail: ' + cq1.boxes['#diagSvc'].innerHTML);
+  assert(!cq1.boxes['#diagSvc'].innerHTML.includes('<html'), 'QGEN-BADGE-1 diag must not contain markup');
+
+  // QGEN-BADGE-2: unsanitized payload (old server) -> FE guard shows the
+  // upstream_error_class label instead of the raw HTML page on both surfaces
+  const cq2 = svcContext();
+  cq2.ctl.payload = svcPayload(sv => { sv.qgen.ok = false; sv.qgen.upstream_ok = false; sv.qgen.upstream_error_class = 'transient'; sv.qgen.error = '<html>\n<head><title>502 Bad Gateway</title></head>\n<body><center><h1>502 Bad Gateway</h1></center></body></html>'; });
+  await vm.runInContext('refreshServices(true)', cq2.s);
+  assert(!cq2.boxes['#ovAlerts'].innerHTML.includes('<html'), 'QGEN-BADGE-2 badge must not contain raw markup: ' + cq2.boxes['#ovAlerts'].innerHTML);
+  assert(!cq2.boxes['#ovAlerts'].innerHTML.includes('<head>'), 'QGEN-BADGE-2 badge must not contain head tag');
+  assert(cq2.boxes['#ovAlerts'].innerHTML.includes('upstream transient'), 'QGEN-BADGE-2 badge shows class label: ' + cq2.boxes['#ovAlerts'].innerHTML);
+  assert(!cq2.boxes['#diagSvc'].innerHTML.includes('<html'), 'QGEN-BADGE-2 diag must not contain raw markup: ' + cq2.boxes['#diagSvc'].innerHTML);
+  assert(cq2.boxes['#diagSvc'].innerHTML.includes('upstream transient'), 'QGEN-BADGE-2 diag shows class label: ' + cq2.boxes['#diagSvc'].innerHTML);
+
+  // QGEN-BADGE-3: plain-text error keeps the existing display behaviour
+  const cq3 = svcContext();
+  cq3.ctl.payload = svcPayload(sv => { sv.qgen.ok = false; sv.qgen.upstream_ok = false; sv.qgen.upstream_error_class = 'transient'; sv.qgen.error = 'upstream timeout after 30s'; });
+  await vm.runInContext('refreshServices(true)', cq3.s);
+  assert(cq3.boxes['#ovAlerts'].innerHTML.includes('upstream timeout after 30s'), 'QGEN-BADGE-3 badge keeps plain text: ' + cq3.boxes['#ovAlerts'].innerHTML);
+  assert(cq3.boxes['#diagSvc'].innerHTML.includes('upstream timeout after 30s'), 'QGEN-BADGE-3 diag keeps plain text: ' + cq3.boxes['#diagSvc'].innerHTML);
 }
 
 /* ---------------- throughput slice ---------------- */
