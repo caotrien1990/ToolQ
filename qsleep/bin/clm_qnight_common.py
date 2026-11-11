@@ -796,6 +796,23 @@ class QNightJob:
         os.replace(temporary, path)
         return path
 
+    def write_failed_final(self, exc, completed_count):
+        stem = "%s-final-%s-%s" % (self.job, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex)
+        path = self.queue / (stem + ".jsonl")
+        temporary = self.queue / (stem + ".tmp")
+        marker = {"_qnight_final_marker": "failed", "job": self.job,
+                  "error": "%s: %s" % (type(exc).__name__, exc),
+                  "candidates": len(self.final_items),
+                  "clusters_completed": completed_count}
+        with temporary.open("x", encoding="utf-8") as stream:
+            for item in self.final_items:
+                stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+            stream.write(json.dumps(marker, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        return path
+
     def run_clusters(self, cluster_ids, process_fn, track_processed=True):
         """Loop clusters: skip processed, QPause-aware, lease per cluster (job-prefixed key)."""
         # Fix-I 2026-08-20: flag mang PID de biet CHU SO HUU. Truoc day chi ghi
@@ -1058,6 +1075,10 @@ class QNightJob:
                                "started_at": started, "updated_at": time.time()})
             self.log("%s FAILED cluster=%s: %s" %
                      (self.job, current_cid, error_text))
+            try:
+                self.write_failed_final(exc, completed_count)
+            except Exception as ff_exc:
+                self.log("%s write_failed_final failed: %s" % (self.job, ff_exc))
             raise
         finally:
             conn.close()

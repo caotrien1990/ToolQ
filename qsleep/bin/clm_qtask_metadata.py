@@ -714,6 +714,8 @@ def main():
                "message": str(exc), "drained": False, "incomplete": True}
     except MetadataPhaseError as exc:
         res = _failure_payload(exc.error_name, str(exc), job, args.db)
+    except Exception as exc:
+        res = _failure_payload("METADATA_PHASE_ABORT", "%s: %s" % (type(exc).__name__, exc), job, args.db)
     finally:
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))
