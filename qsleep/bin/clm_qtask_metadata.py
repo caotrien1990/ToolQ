@@ -344,10 +344,28 @@ def count_metadata_remaining(db):
 # Any model answer (valid or not) proves the backend is alive and resets the streak;
 # a cap-derived stop is the phase budget, not the backend, and is not counted.
 MODEL_CONSECUTIVE_FAILURE_LIMIT = 3
+# Sprint 2 classified streak limits (plan disposition table): SILENCE
+# and UNAVAIL mirror the legacy limit's shape; SLOW = 6 is the Phase 0
+# decision (plan 2b, safety-margin argument); VISIBLE surfaces a
+# phase-level visible failure at 3.
+SILENCE_STREAK_LIMIT = 3
+SLOW_STREAK_LIMIT = 6
+UNAVAIL_STREAK_LIMIT = 3
+VISIBLE_STREAK_LIMIT = 3
 
 
 class ModelBackendDown(RuntimeError):
     """Consecutive model-call failures across clusters: stop the whole phase."""
+
+
+class MetadataPhaseError(RuntimeError):
+    """Visible phase failure under its own error_name: raised when the
+    VISIBLE streak reaches its limit. Never a defer, never labelled
+    down; main() prints it via _failure_payload and returns 1."""
+
+    def __init__(self, error_name, message):
+        super().__init__(message)
+        self.error_name = error_name
 
 
 def make_process_fn(url, clusters, job):
@@ -357,16 +375,24 @@ def make_process_fn(url, clusters, job):
     log_fn = getattr(job, "log", None)
     if callable(log_fn):
         log_fn("metadata classify v1 active")
+    legacy_mode = os.environ.get("QNIGHT_METADATA_BREAKER_CLASSIFY") == "0"
+    if callable(log_fn):
+        log_fn("metadata breaker mode=%s" % ("legacy" if legacy_mode else "classify"))
     consecutive_failures = 0
+    silence_streak = 0
+    slow_streak = 0
+    unavail_streak = 0
+    visible_streak = 0
 
     def process(conn, cid):
-        nonlocal consecutive_failures
+        nonlocal consecutive_failures, silence_streak, slow_streak, unavail_streak, visible_streak
         cands = []
         attempted = 0
         skipped_dead = 0
         errors: list[str] = []
         paused = False
         deferred = {}
+        yield_deferred = {}
         # Fix-AAB 2026-08-23: budget cua phase phai duoc ton trong GIUA cluster.
         # Mot cluster = toi 100 diem x ~11.4s ~ 19 phut, nen neu chi kiem o bien
         # cluster (run_clusters) thi phase co the vuot cap den 19 phut va bi
@@ -433,14 +459,59 @@ def make_process_fn(url, clusters, job):
                 failure = "%s: %s" % (error_class, failure)
                 job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
-                consecutive_failures += 1
-                if consecutive_failures >= MODEL_CONSECUTIVE_FAILURE_LIMIT:
-                    job.log("MODEL_BACKEND_DOWN consecutive=%d at cluster %s id=%s last=%s -> stop phase"
-                            % (consecutive_failures, cid, pid, failure))
-                    raise ModelBackendDown("MODEL_BACKEND_DOWN consecutive=%d last=%s"
-                                           % (consecutive_failures, failure)) from exc
+                if legacy_mode:
+                    consecutive_failures += 1
+                    if consecutive_failures >= MODEL_CONSECUTIVE_FAILURE_LIMIT:
+                        job.log("MODEL_BACKEND_DOWN consecutive=%d at cluster %s id=%s last=%s -> stop phase"
+                                % (consecutive_failures, cid, pid, failure))
+                        raise ModelBackendDown("MODEL_BACKEND_DOWN consecutive=%d last=%s"
+                                               % (consecutive_failures, failure)) from exc
+                elif error_class == "envelope_error":
+                    # A response was received; its envelope is garbage.
+                    # It is an answer: it resets every streak.
+                    silence_streak = 0
+                    slow_streak = 0
+                    unavail_streak = 0
+                    visible_streak = 0
+                elif error_class == "timeout_deadline":
+                    slow_streak += 1
+                    if slow_streak >= SLOW_STREAK_LIMIT:
+                        yield_deferred = {"deferred": True,
+                                          "error_name": "MODEL_UNAVAILABLE",
+                                          "reason": "%s streak=%d" % (error_class, slow_streak)}
+                elif error_class in ("transport_refused", "transport_other"):
+                    silence_streak += 1
+                    if silence_streak >= SILENCE_STREAK_LIMIT:
+                        yield_deferred = {"deferred": True,
+                                          "error_name": "MODEL_UNAVAILABLE",
+                                          "reason": "%s streak=%d" % (error_class, silence_streak)}
+                elif error_class in ("http_429", "http_5xx_unavailable"):
+                    unavail_streak += 1
+                    if unavail_streak >= UNAVAIL_STREAK_LIMIT:
+                        yield_deferred = {"deferred": True,
+                                          "error_name": "MODEL_UNAVAILABLE",
+                                          "reason": "%s streak=%d" % (error_class, unavail_streak)}
+                elif error_class == "http_5xx_other":
+                    pass  # never counts: point-level cluster error only
+                else:
+                    # http_4xx / config_error / unclassified_error
+                    visible_streak += 1
+                    if visible_streak >= VISIBLE_STREAK_LIMIT:
+                        visible_name = ("METADATA_UNCLASSIFIED"
+                                        if error_class == "unclassified_error"
+                                        else "METADATA_AUTH_CONFIG")
+                        raise MetadataPhaseError(
+                            visible_name,
+                            "%s streak=%d last=%s"
+                            % (error_class, visible_streak, failure)) from exc
             else:
-                consecutive_failures = 0
+                if legacy_mode:
+                    consecutive_failures = 0
+                else:
+                    silence_streak = 0
+                    slow_streak = 0
+                    unavail_streak = 0
+                    visible_streak = 0
             # Fix-A 2026-08-20: nhip tim sau MOI diem (khong doi het cluster) de
             # watchdog stale_kill_1800s khong giet job dang chay tot.
             try:
@@ -450,6 +521,9 @@ def make_process_fn(url, clusters, job):
                 pass
             if not res:
                 errors.append(failure or "invalid_model_response")
+                if yield_deferred:
+                    deferred.update(yield_deferred)
+                    break
                 continue
             qid = "metadata_enrich__dp_%s" % pid
             payload = {"target_table": "distilled_points", "target_id": pid,
@@ -496,7 +570,7 @@ def make_process_fn(url, clusters, job):
         # exception -> thoat CA job, 1 diem chet lam sap toan phase). Nay tra ve
         # cluster_failed trong stats: run_clusters ghi nhan roi DI TIEP cluster sau.
         cluster_failed = None
-        if errors and attempted and not paused and not cap_stop:
+        if errors and attempted and not paused and not cap_stop and not deferred:
             cluster_failed = ("MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
                               % (attempted, len(errors), errors[0]))
             job.log("cluster %s FAILED (di tiep): %s" % (cid, cluster_failed))
@@ -542,6 +616,32 @@ def _model_ready(url, timeout=8):
             return False, err_type_and_tail(exc, 120)
         except ImportError:
             return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
+
+
+def _failure_payload(error_name, message, job, db):
+    """Build a failure payload that can never itself raise.
+
+    ``remaining`` comes from count_metadata_remaining(db) guarded: on
+    any exception it is None and a log line records the failure --
+    payload emission on a failure path must never itself fail.
+    """
+    try:
+        remaining = count_metadata_remaining(db)
+    except Exception:
+        remaining = None
+        try:
+            log_fn = getattr(job, "log", None)
+            if callable(log_fn):
+                log_fn("metadata failure payload: remaining count failed for %s" % error_name)
+        except Exception:
+            pass
+    try:
+        candidates = len(job.final_items)
+    except Exception:
+        candidates = 0
+    return {"ok": False, "error_name": error_name, "error": message,
+            "drained": False, "incomplete": True,
+            "candidates": candidates, "remaining": remaining}
 
 
 def main():
@@ -595,6 +695,8 @@ def main():
     except ModelBackendDown as exc:
         res = {"ok": False, "error": "MODEL_BACKEND_DOWN", "error_name": "MODEL_BACKEND_DOWN",
                "message": str(exc), "drained": False, "incomplete": True}
+    except MetadataPhaseError as exc:
+        res = _failure_payload(exc.error_name, str(exc), job, args.db)
     finally:
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))

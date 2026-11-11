@@ -257,4 +257,4 @@ def test_make_process_fn_emits_classify_marker(metadata):
 
     job = _Job()
     metadata.make_process_fn(URL, {}, job)
-    assert job.logs == ["metadata classify v1 active"]
+    assert job.logs == ["metadata classify v1 active", "metadata breaker mode=classify"]
