@@ -423,7 +423,7 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
         "cause=unknown stdout_tail=" + repr(out[-500:]) + " stderr_tail=" + repr(err[-500:]))
     _log("qnight pass %s RESULT=%s rc=%s elapsed=%.1fs %s summary_source=%s cause=%s alarms=%s"
          % (pass_id, item["outcome"], code, elapsed, diagnostic, source, item["cause"], item["alarms"]))
-    if item["outcome"] in ("failed", "stalled_unhealthy") or item["alarms"]:
+    if item["outcome"] in ("failed", "stalled_unhealthy") or (item["alarms"] and item["outcome"] not in ("deferred_phase", "collision")):
         return False
     if item["pending"] or item["outcome"] != "completed":
         return None
@@ -560,7 +560,7 @@ def _run_cycle_pass(*, with_qsleep=False, p5_only=False):
             return "failed"
         return "ran_p5" if p5_only else "ran"
     kind = item["outcome"]
-    if kind in ("failed", "stalled_unhealthy") or item["alarms"]:
+    if kind in ("failed", "stalled_unhealthy") or (item["alarms"] and kind not in ("deferred_phase", "collision")):
         return "failed"
     if item["pending"]:
         return "deferred(state_publication)"
@@ -648,6 +648,9 @@ def _cycle_with_backoff():
     consumed = state.setdefault("accounted_passes", [])
     if not isinstance(consumed, list) or any(not isinstance(t, str) for t in consumed):
         raise ValueError("RESIDENT_RETRY_ACCOUNTING_INVALID")
+    collisions = state.setdefault("collisions", 0)
+    if type(collisions) is not int or collisions < 0:
+        raise ValueError("RESIDENT_RETRY_ACCOUNTING_INVALID")
     _PREFER_P5 = state.get("prefer_p5") is True
 
     def save():
@@ -665,7 +668,11 @@ def _cycle_with_backoff():
         for pass_token, item in load_book(LED)["applied"].items():
             if pass_token in consumed:
                 continue
-            if item["outcome"] in ("failed", "stalled_unhealthy") or item["alarms"]:
+            if item["outcome"] == "collision":
+                state["collisions"] = int(state.get("collisions", 0)) + 1
+            elif item["outcome"] == "deferred_phase":
+                pass
+            elif item["outcome"] in ("failed", "stalled_unhealthy") or item["alarms"]:
                 failed(float(item["accounted_at"]))
             elif item["outcome"] == "completed":
                 state.update(failures=0, next_retry_at=0)
@@ -705,12 +712,12 @@ def _cycle_with_backoff():
         result = cycle()
     except Exception:
         added = fold()
-        if not any(i["outcome"] in ("failed", "stalled_unhealthy") or i["alarms"] for i in added):
+        if not any(i["outcome"] in ("failed", "stalled_unhealthy") or (i["alarms"] and i["outcome"] not in ("deferred_phase", "collision")) for i in added):
             failed(time.time())
         save()
         raise
     added = fold()
-    if result == "failed" and not any(i["outcome"] in ("failed", "stalled_unhealthy") or i["alarms"] for i in added):
+    if result == "failed" and not any(i["outcome"] in ("failed", "stalled_unhealthy") or (i["alarms"] and i["outcome"] not in ("deferred_phase", "collision")) for i in added):
         failed(time.time())
     elif not added and result in ("ran", "ran_p5", "idle"):
         state.update(failures=0, next_retry_at=0)

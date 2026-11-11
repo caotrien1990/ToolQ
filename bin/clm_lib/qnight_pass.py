@@ -38,6 +38,8 @@ def classify(record, code, *, killed=False, completion_age=None, fresh_seconds: 
     is_final = bool(record) and record.get("final") is not False
     summary = (record.get("summary") if is_final else record.get("evidence")) if record else {}
     summary = summary if isinstance(summary, dict) else {}
+    if summary.get("error") == "qnight_already_running":
+        return "collision", "already_running"
     if failure_evidence(summary):
         return "failed", "error"
     if summary.get("paused") is True:
