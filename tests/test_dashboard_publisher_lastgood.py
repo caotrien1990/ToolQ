@@ -171,7 +171,13 @@ def test_zone_counts_status_degradation_alone_does_not_merge(monkeypatch):
     pub.refresh()
     pub.refresh()
     read = pub.read("zone_list")
-    assert read["zones"] == gen2["zones"]
+    # PkgC-c A11a: this hand snapshot carries no activity block, so
+    # zones_activity_computed is false at read() and read("zone_list")
+    # must emit the 4 per-zone activity keys as null (never absent) --
+    # the zone itself is still gen2's, unmerged (the point of this test).
+    assert read["zones"] == [dict(z, raw_new_in_window=None, points_new_in_window=None,
+                                  active_in_window=None, last_activity_at=None)
+                             for z in gen2["zones"]]
     assert read["errors"] == []
 
 

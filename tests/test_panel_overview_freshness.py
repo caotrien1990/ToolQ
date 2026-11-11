@@ -123,8 +123,17 @@ def _zone_db(path):
 
 
 def _zone(name, alive, total, subzones=(), status="ok"):
+    # PkgC-c shape (DRAFT_V2 section 4): every zone dict also carries the 4 activity
+    # keys. In this file they are always None (unknown): _zone_db's
+    # distilled_points has no created_at column, so the points-family query
+    # fails -> points_window_ok=False -> per the A10 sign formula
+    # zones_activity_computed=False; and in the fail-alone test the raw
+    # GROUP BY raises -> counts_status != "ok" -> raw_window_ok=False.
+    # A11a: when the activity sign is false, all 4 keys are null.
     return {"name": name, "raw_turns_alive": alive, "raw_turns_total": total, "description": "",
-            "subzones": list(subzones), "auto_update": False, "counts_status": status}
+            "subzones": list(subzones), "auto_update": False, "counts_status": status,
+            "raw_new_in_window": None, "points_new_in_window": None,
+            "active_in_window": None, "last_activity_at": None}
 
 
 def test_collect_counts_raw_turns_per_zone_off_request(tmp_path):

@@ -434,6 +434,7 @@ html.rm *{animation:none!important;transition:none!important}
       <div class="lbl lz" style="--z:20px">số vùng trong kho</div>
       <div class="val lz" style="--z:36px"><b id="ovZones">—</b><small id="zFoot"></small></div>
       <div class="foot"><span id="ovZoneFoot">…</span></div>
+      <div class="foot"><span id="ovZoneAct">—</span></div>
     </div>
     <div class="pnl pad stat tilt rv" style="--i:3">
       <div class="tglow"></div>
@@ -1135,7 +1136,7 @@ function savePrefs(p){try{localStorage.setItem('toolq.prefs',JSON.stringify(p));
   catch(e){toast('Không lưu được: localStorage bị chặn','err')}}
 
 /* ═════════════════ API layer — mọi fetch đi qua đây ═════════════════ */
-const TQ={zones:[],zonesComputed:false,zonesStale:false,zonesCached:false,pend:null,jobs:new Map(),lastEventId:null,svc:null};
+const TQ={zones:[],zonesComputed:false,zonesStale:false,zonesCached:false,zonesActiveCount:null,zonesActComputed:false,zonesActWindowDays:null,pend:null,jobs:new Map(),lastEventId:null,svc:null};
 TQ.api={
   async req(method,path,body,timeoutMs=30000,extSignal){
     const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),timeoutMs);
@@ -2395,6 +2396,25 @@ function renderOverview(){
     const _zv=$('#ovZones');if(_zv){_zv.dataset.from=0;_zv.textContent='—';}
     if(_zt)_zt.textContent=_zs.length?_zs.map(z=>z.name).join(' · ')+_zMark:'—';
   }
+  /* PkgC-c (§8 + A4 + A11): ONE activity sub-line on the zone card,
+     built only from the activity block of the /zone/list payload held
+     in TQ state. The window comes from zones_activity_window_days
+     (never hard-coded); the two family lists follow the zones array
+     order and go through textContent, like the name strip above.
+     Unknown (activity marker off, or count/window missing) => the
+     whole sub-line is the dash; a computed 0 is a real "0 vùng".
+     The main count N, its label and the name strip are governed by
+     zonesComputed alone and are NOT touched by this block. */
+  const _za=$('#ovZoneAct');
+  if(_za){
+    const _aN=(typeof TQ.zonesActiveCount==='number'&&isFinite(TQ.zonesActiveCount))?TQ.zonesActiveCount:null;
+    const _aW=(typeof TQ.zonesActWindowDays==='number'&&isFinite(TQ.zonesActWindowDays))?TQ.zonesActWindowDays:null;
+    if(TQ.zonesActComputed===true&&_aN!=null&&_aW!=null){
+      const _rawL=_zs.filter(z=>z&&z.raw_new_in_window===true).map(z=>z.name);
+      const _ptsL=_zs.filter(z=>z&&z.points_new_in_window===true).map(z=>z.name);
+      _za.textContent='Có lượt mới hoặc điểm mới trong '+_aW+' ngày qua: '+_aN+' vùng — lượt mới: '+(_rawL.length?_rawL.join(', '):'—')+' · điểm mới: '+(_ptsL.length?_ptsL.join(', '):'—');
+    }else{_za.textContent='—';}
+  }
   renderDistill();
   const ok=!!(BROWSE&&BROWSE.ok);
   const c=(ok&&BROWSE.counts)||{};
@@ -3346,14 +3366,14 @@ async function loadZones(){
     renderZones();renderZoneSel();renderCmZone();fillKwZone();fillAskZone();renderOverview();
     if(typeof G!=='undefined'&&G&&typeof G.fillZone==='function')G.fillZone();};
   if(!(TQ.zones&&TQ.zones.length)){const c=_stabCacheGet('toolq.cache.zones');
-    if(c&&Array.isArray(c.zones)&&c.zones.length){TQ.zonesComputed=c.zones_computed===true;TQ.zonesCached=true;paint(c.zones);}}
+    if(c&&Array.isArray(c.zones)&&c.zones.length){TQ.zonesComputed=c.zones_computed===true;TQ.zonesActiveCount=(typeof c.zones_active_count==='number'&&isFinite(c.zones_active_count))?c.zones_active_count:null;TQ.zonesActComputed=c.zones_activity_computed===true;TQ.zonesActWindowDays=(typeof c.zones_activity_window_days==='number'&&isFinite(c.zones_activity_window_days))?c.zones_activity_window_days:null;TQ.zonesCached=true;paint(c.zones);}}
   try{
     const r=await _stabFetch(()=>TQ.api.get('/zone/list',90000),2,3000);
     if(!r.ok)throw r;
     const empty=!(r.zones&&r.zones.length);
     const dec=snapDecision(r,empty,TQ.zones.length);
     if(dec.cache)_stabCacheSet('toolq.cache.zones',r);
-    if(dec.paint){TQ.zonesComputed=r.zones_computed===true;TQ.zonesCached=false;TQ.zonesStale=false;paint(r.zones||[]);}
+    if(dec.paint){TQ.zonesComputed=r.zones_computed===true;TQ.zonesActiveCount=(typeof r.zones_active_count==='number'&&isFinite(r.zones_active_count))?r.zones_active_count:null;TQ.zonesActComputed=r.zones_activity_computed===true;TQ.zonesActWindowDays=(typeof r.zones_activity_window_days==='number'&&isFinite(r.zones_activity_window_days))?r.zones_activity_window_days:null;TQ.zonesCached=false;TQ.zonesStale=false;paint(r.zones||[]);}
     else{TQ.zonesStale=true;renderOverview();}
     if(empty&&((Array.isArray(r.errors)&&r.errors.length)||(r.snapshot&&r.snapshot.stale)))toast(dec.paint?'snapshot lỗi pha — danh sách chưa xác minh':'snapshot lỗi pha — giữ danh sách cũ','wr',5200);
   }catch(e){

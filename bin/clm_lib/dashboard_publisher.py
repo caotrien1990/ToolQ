@@ -119,7 +119,115 @@ def _coverage_exact_live(coverage):
     return -5.0 <= age_s <= 120.0
 
 
-def _coverage_zones_compute(database, deadline=None):
+def _normalize_activity_now(value):
+    """A12 seam: normalize an injected activity anchor to the SQL form
+    'YYYY-MM-DD HH:MM:SS' (UTC). Accepts a datetime or a string in the
+    emitted stamp format; anything else raises ValueError, which the
+    caller treats as 'no anchor' (activity unknown, never guessed)."""
+    if isinstance(value, datetime):
+        dt = value
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _format_activity_stamp(value):
+    """A8: re-emit a SQLite datetime() value ('YYYY-MM-DD HH:MM:SS') in
+    the single emitted format %Y-%m-%dT%H:%M:%SZ -- never the raw
+    SQLite string. Unparseable values become None (unknown)."""
+    if not value:
+        return None
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            continue
+    return None
+
+
+def _reset_zones_activity_unknown(result):
+    """A9/A11a: force every activity field of a compute result to
+    unknown in place (count/computed/stamps + per-zone flags)."""
+    result["zones_active_count"] = None
+    result["zones_activity_computed"] = False
+    result["zones_activity_computed_at"] = None
+    result["zones_activity_computed_mono"] = None
+    for zone in result.get("zones") or []:
+        if isinstance(zone, dict):
+            zone["raw_new_in_window"] = None
+            zone["points_new_in_window"] = None
+            zone["active_in_window"] = None
+            zone["last_activity_at"] = None
+
+
+def _zones_activity_view(data):
+    """Serve-time activity view for read() (A1/A8/A11a): applies the
+    180s age bound to a snapshot's activity block and returns the
+    normalized zones + top-level activity fields. Mono, when present,
+    decides ALONE (wall is never consulted); the wall stamp is used
+    only when mono is absent, with the -5s tolerance of
+    _coverage_exact_live, and a missing/unparseable stamp with no
+    mono is unknown. On unknown/stale, per-zone flags and
+    last_activity_at are null (never partial values)."""
+    zones_in = data.get("zones") or []
+    ok = bool(data.get("zones_activity_computed", False))
+    if ok:
+        mono = data.get("zones_activity_computed_mono")
+        if mono is not None:
+            try:
+                age = time.monotonic() - float(mono)
+            except (TypeError, ValueError):
+                age = None
+            if age is None:
+                ok = False
+            else:
+                if age < 0:
+                    age = 0.0
+                ok = age <= 180.0
+        else:
+            stamp = data.get("zones_activity_computed_at")
+            parsed = None
+            if isinstance(stamp, str) and stamp:
+                try:
+                    parsed = datetime.strptime(
+                        stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                except ValueError:
+                    parsed = None
+            if parsed is None:
+                ok = False
+            else:
+                age = (datetime.now(timezone.utc) - parsed).total_seconds()
+                if -5.0 <= age < 0:
+                    age = 0.0
+                ok = 0.0 <= age <= 180.0
+    zones_out = []
+    for zone in zones_in:
+        entry = dict(zone) if isinstance(zone, dict) else zone
+        if isinstance(entry, dict) and not ok:
+            entry["raw_new_in_window"] = None
+            entry["points_new_in_window"] = None
+            entry["active_in_window"] = None
+            entry["last_activity_at"] = None
+        zones_out.append(entry)
+    return {"zones": zones_out,
+            "zones_active_count": data.get("zones_active_count") if ok else None,
+            "zones_activity_computed": bool(ok),
+            "zones_activity_window_days": data.get("zones_activity_window_days", 7),
+            "zones_activity_computed_at": data.get("zones_activity_computed_at") if ok else None}
+
+
+def _coverage_zones_compute(database, deadline=None, now_utc=None):
     """Compute the distill-coverage + per-zone counts block on its own
     connection (SP-3.2 WI-1) -- the single source for this block. The
     publisher's side computation calls it with no deadline (off the collect
@@ -134,6 +242,9 @@ def _coverage_zones_compute(database, deadline=None):
     result = {"coverage": _empty_distill_coverage("covered_raw_count_unavailable"),
               "coverage_exc": None, "coverage_degraded_timeout": False,
               "zones": [], "zones_computed": False, "zones_exc": None, "counts_status": "ok",
+              "zones_active_count": None, "zones_activity_computed": False,
+              "zones_activity_window_days": 7, "zones_activity_computed_at": None,
+              "zones_activity_computed_mono": None, "points_exc": None,
               "names_exc": None, "connect_exc": None,
               "durations": {"names": 0.0, "coverage": 0.0, "zones": 0.0},
               "close_s": 0.0, "computed_mono": None, "duration_s": 0.0}
@@ -228,18 +339,62 @@ def _coverage_zones_compute(database, deadline=None):
         _t0 = time.monotonic()
         zone_counts, subzones, counts_status = {}, {}, "ok"
         zones_exc = None
+        # PkgC-c activity anchor (A12): ONE now for both window
+        # predicates -- the injected now_utc when given, else a single
+        # SELECT datetime('now') captured here and bound as a parameter
+        # to both queries (neither query calls datetime('now') itself).
+        act_now_sql = None
+        try:
+            if now_utc is not None:
+                act_now_sql = _normalize_activity_now(now_utc)
+            else:
+                _act_row = conn.execute("SELECT datetime('now')").fetchone()
+                act_now_sql = _act_row[0] if _act_row else None
+        except Exception:
+            act_now_sql = None
+        raw_window = {}
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("zone_counts_budget")
-            for zone, total, alive in conn.execute(
-                    "SELECT zone, COUNT(*), SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END) "
-                    "FROM raw_turns GROUP BY zone"):
-                zone_counts[str(zone or "unknown")] = (int(total or 0), int(alive or 0))
+            if act_now_sql is not None:
+                for zone, total, alive, raw_new, raw_last in conn.execute(
+                        "SELECT zone, COUNT(*), SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END), "
+                        "SUM(CASE WHEN COALESCE(deleted_at,'')='' AND datetime(created_at) BETWEEN datetime(?,'-7 days') AND datetime(?) THEN 1 ELSE 0 END), "
+                        "MAX(CASE WHEN COALESCE(deleted_at,'')='' AND datetime(created_at) BETWEEN datetime(?,'-7 days') AND datetime(?) THEN datetime(created_at) END) "
+                        "FROM raw_turns GROUP BY zone", (act_now_sql, act_now_sql, act_now_sql, act_now_sql)):
+                    zone_counts[str(zone or "unknown")] = (int(total or 0), int(alive or 0))
+                    raw_window[str(zone or "unknown")] = (int(raw_new or 0) > 0, raw_last)
+            else:
+                for zone, total, alive in conn.execute(
+                        "SELECT zone, COUNT(*), SUM(CASE WHEN COALESCE(deleted_at,'')='' THEN 1 ELSE 0 END) "
+                        "FROM raw_turns GROUP BY zone"):
+                    zone_counts[str(zone or "unknown")] = (int(total or 0), int(alive or 0))
         except (sqlite3.Error, TimeoutError) as exc:
             zones_exc = exc
             zone_counts = {}
+            raw_window = {}
             counts_status = ("unknown_budget" if isinstance(exc, TimeoutError)
                              or "interrupt" in str(exc).lower() else "unknown_error")
+        # PkgC-c points family (A10): its own query in THIS zones phase,
+        # beside the raw GROUP BY, with its own try/except and its own
+        # points_exc -- Q-1 on BOTH sides (live point, live raw parent;
+        # the zone comes from the parent). It never touches zones_exc /
+        # counts_status, and coverage_exc never feeds the activity mark.
+        points_window = {}
+        points_exc = None
+        if act_now_sql is not None:
+            try:
+                for zone, n_points, last_at in conn.execute(
+                        "SELECT rt.zone, COUNT(*), MAX(datetime(dp.created_at)) "
+                        "FROM distilled_points dp JOIN raw_turns rt ON rt.id = dp.raw_turn_id "
+                        "WHERE COALESCE(dp.deleted_at,'')='' AND COALESCE(rt.deleted_at,'')='' "
+                        "AND datetime(dp.created_at) BETWEEN datetime(?,'-7 days') AND datetime(?) "
+                        "GROUP BY rt.zone", (act_now_sql, act_now_sql)):
+                    points_window[str(zone or "unknown")] = (int(n_points or 0) > 0, last_at)
+            except sqlite3.Error as exc:
+                points_exc = exc
+                points_window = {}
+        result["points_exc"] = points_exc
         if counts_status == "ok":
             try:
                 # SQ-1 (R7): only LIVE zone_index lines may advertise a
@@ -255,11 +410,47 @@ def _coverage_zones_compute(database, deadline=None):
                 zones_exc = zones_exc or exc
                 subzones = {}  # subzone tags are optional; the counts stand without them
         known = counts_status == "ok"
-        result["zones"] = [{"name": name,
-                            "raw_turns_alive": zone_counts.get(name, (0, 0))[1] if known else None,
-                            "raw_turns_total": zone_counts.get(name, (0, 0))[0] if known else None,
-                            "description": "", "subzones": subzones.get(name, []), "auto_update": False,
-                            "counts_status": counts_status} for name in sorted(names)[:100]]
+        # A10 sign formula: names_ok (this line is only reached when the
+        # names phase did not return early) AND raw_window_ok
+        # (counts_status == "ok" on the extended counts query) AND
+        # points_window_ok (the join above ran without exception).
+        raw_window_ok = counts_status == "ok" and act_now_sql is not None
+        points_window_ok = points_exc is None and act_now_sql is not None
+        activity_computed = bool(raw_window_ok and points_window_ok)
+        built_zones = []
+        active_count = 0
+        for name in sorted(names)[:100]:
+            entry = {"name": name,
+                     "raw_turns_alive": zone_counts.get(name, (0, 0))[1] if known else None,
+                     "raw_turns_total": zone_counts.get(name, (0, 0))[0] if known else None,
+                     "description": "", "subzones": subzones.get(name, []), "auto_update": False,
+                     "counts_status": counts_status}
+            if activity_computed:
+                raw_new, raw_last = raw_window.get(name, (False, None))
+                pts_new, pts_last = points_window.get(name, (False, None))
+                lasts = [v for v in (raw_last, pts_last) if v]
+                entry["raw_new_in_window"] = bool(raw_new)
+                entry["points_new_in_window"] = bool(pts_new)
+                entry["active_in_window"] = bool(raw_new or pts_new)
+                entry["last_activity_at"] = (_format_activity_stamp(max(lasts)) if lasts else None)
+                if raw_new or pts_new:
+                    active_count += 1
+            else:
+                entry["raw_new_in_window"] = None
+                entry["points_new_in_window"] = None
+                entry["active_in_window"] = None
+                entry["last_activity_at"] = None
+            built_zones.append(entry)
+        result["zones"] = built_zones
+        result["zones_active_count"] = active_count if activity_computed else None
+        result["zones_activity_computed"] = activity_computed
+        result["zones_activity_window_days"] = 7
+        if activity_computed:
+            result["zones_activity_computed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            result["zones_activity_computed_mono"] = time.monotonic()
+        else:
+            result["zones_activity_computed_at"] = None
+            result["zones_activity_computed_mono"] = None
         # Q-4/K-12: reaching this line means the zones-list phase (the
         # names query above) actually ran and this list -- even an
         # empty one -- is its result for this generation. The marker
@@ -283,6 +474,12 @@ def _coverage_zones_compute(database, deadline=None):
             result["close_s"] = time.monotonic() - _close_t0
         result["computed_mono"] = time.monotonic()
         result["duration_s"] = result["computed_mono"] - started
+        if result["duration_s"] > 120.0:
+            # A9 (PkgC-c): a whole-function compute slower than 120s
+            # forfeits ONLY its activity fields (unknown for this cycle);
+            # the zones list / coverage of the same run stay fresh and
+            # the cache still installs the dict whole.
+            _reset_zones_activity_unknown(result)
 
 
 def collect(database, metrics_path, budget=1.0, coverage_cache=None):
@@ -300,6 +497,9 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
     _teardown_s = 0.0
     out = {"counts": {key: None for key in TABLES}, "writers": [], "zones": [],
            "zones_computed": False,  # Q-4/K-12: True only when the zones phase lands below
+           "zones_active_count": None, "zones_activity_computed": False,
+           "zones_activity_window_days": 7, "zones_activity_computed_at": None,
+           "zones_activity_computed_mono": None,
            "recent_raw_turns": [], "recent_distilled": [], "errors": [],
            "counts_source": "unknown", "counts_observed_at": None,
            "database": str(Path(database).resolve()), "published_at": time.time(),
@@ -461,6 +661,11 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
             out["distill_coverage"] = cache["coverage"]
             out["zones"] = cache["zones"]
             out["zones_computed"] = bool(cache.get("zones_computed", False))
+            out["zones_active_count"] = cache.get("zones_active_count")
+            out["zones_activity_computed"] = bool(cache.get("zones_activity_computed", False))
+            out["zones_activity_window_days"] = cache.get("zones_activity_window_days", 7)
+            out["zones_activity_computed_at"] = cache.get("zones_activity_computed_at")
+            out["zones_activity_computed_mono"] = cache.get("zones_activity_computed_mono")
             # K-32 (Q-7, marker point b): carry the cache layer's
             # served-last-good marker into the snapshot, where read()'s
             # degraded axis reads the union of both markers.
@@ -496,6 +701,11 @@ def collect(database, metrics_path, budget=1.0, coverage_cache=None):
         out["distill_coverage"] = res["coverage"]
         out["zones"] = res["zones"]
         out["zones_computed"] = bool(res.get("zones_computed", False))
+        out["zones_active_count"] = res.get("zones_active_count")
+        out["zones_activity_computed"] = bool(res.get("zones_activity_computed", False))
+        out["zones_activity_window_days"] = res.get("zones_activity_window_days", 7)
+        out["zones_activity_computed_at"] = res.get("zones_activity_computed_at")
+        out["zones_activity_computed_mono"] = res.get("zones_activity_computed_mono")
         if res["connect_exc"] is not None or res["names_exc"] is not None:
             _exc = res["connect_exc"] if res["connect_exc"] is not None else res["names_exc"]
             out["errors"].append("recent:" + type(_exc).__name__)
@@ -625,7 +835,7 @@ class Publisher:
             # merged snapshot's marker is the marker of the generation
             # its zones actually came from (last-good), never the
             # current generation's marker for a list it did not keep.
-            for key in ("zones", "zones_computed", "recent_raw_turns", "recent_distilled"):
+            for key in ("zones", "zones_computed", "zones_active_count", "zones_activity_computed", "zones_activity_window_days", "zones_activity_computed_at", "zones_activity_computed_mono", "recent_raw_turns", "recent_distilled"):
                 if key in last:
                     value[key] = last[key]
                     filled = True
@@ -811,13 +1021,20 @@ class Publisher:
             result.update(counts=counts, writers=data.get("writers", []), recent_raw_turns=raws[:limit],
                           recent_distilled=distilled, recent_window=100, filtered_partial=bool(zone))
         elif kind == "zone_list":
-            result["zones"] = data.get("zones", [])
+            act = _zones_activity_view(data)
+            result["zones"] = act["zones"]
             # Q-4/K-12: the zones marker of THIS snapshot (False/absent
             # = not computed yet -- the FE renders unknown, never 0).
             result["zones_computed"] = bool(data.get("zones_computed", False))
+            # PkgC-c: the activity block of THIS snapshot, age-checked at
+            # serve time (A1/A8/A11a) -- mono is internal, never emitted.
+            result["zones_active_count"] = act["zones_active_count"]
+            result["zones_activity_computed"] = act["zones_activity_computed"]
+            result["zones_activity_window_days"] = act["zones_activity_window_days"]
+            result["zones_activity_computed_at"] = act["zones_activity_computed_at"]
         elif kind == "maintenance_diagnostics":
             status = "snapshot" if value is not None and not data.get("errors") else "degraded"
-            result.update(status=status, counts=counts, zones=data.get("zones", []),
+            result.update(status=status, counts=counts, zones=_zones_activity_view(data)["zones"],
                           zones_computed=bool(data.get("zones_computed", False)), coverage={},
                           query_only=True, integrity_check=["skipped_request_budget"],
                           foreign_key_violations={"count": None, "sample": []},
