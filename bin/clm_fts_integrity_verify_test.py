@@ -142,6 +142,29 @@ def _insert_chunk(conn, cid, dp_id=1, chunk_text="alpha text", subject="s",
         )
 
 
+_VCS_CREATE = """
+CREATE TABLE IF NOT EXISTS vector_chunks_semantic (
+    id INTEGER PRIMARY KEY,
+    chunk_id INTEGER NOT NULL,
+    deleted_at TEXT,
+    deleted_by TEXT,
+    deleted_reason TEXT
+)
+"""
+
+
+def _ensure_vcs(conn):
+    conn.execute(_VCS_CREATE)
+
+
+def _insert_vector(conn, vid, chunk_id, deleted_at=None):
+    conn.execute(
+        "INSERT INTO vector_chunks_semantic(id, chunk_id, deleted_at) "
+        "VALUES (?,?,?)",
+        (vid, chunk_id, deleted_at),
+    )
+
+
 class FtsIntegrityVerifyTests(unittest.TestCase):
     def setUp(self):
         self._paths = []
@@ -460,6 +483,86 @@ class FtsIntegrityVerifyTests(unittest.TestCase):
             report["invariants"]["live_dp_ok_no_live_chunk"], 0)
         reason_codes = {f["reason_code"] for f in report["findings"]}
         self.assertNotIn("eligible_dp_missing_chunk", reason_codes)
+
+    # ---- K-37: orphan mirrors (FTS + semantic vectors) --------------------
+    def test_k37_orphan_mirrors_flagged_for_deleted_parent(self):
+        """WHY (K-37, 2026-11-11): the production audit found 3,169 live
+        chunks whose parent point was soft-deleted or missing, and every
+        mirror layer still carried them (3,169 FTS rows, 2,973 live semantic
+        vectors). Retrieval filters them out today, but any future reader
+        that forgets the live-chain predicate would serve them. The chunk
+        invariant alone cannot see a mirror that drifts on its own, so each
+        mirror layer needs its own gauge + finding."""
+        conn = self._new()
+        _ensure_vcs(conn)
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, deleted_at="2026-08-11T01:00:00+00:00")
+        _insert_dp(conn, 2, rag_indexed=1)
+        _insert_chunk(conn, 100, dp_id=1, chunk_text="orphan text", insert_fts=True)
+        _insert_chunk(conn, 101, dp_id=2, chunk_text="healthy text", insert_fts=True)
+        _insert_vector(conn, 500, chunk_id=100)
+        _insert_vector(conn, 501, chunk_id=101)
+        _insert_vector(conn, 502, chunk_id=100, deleted_at="2026-08-11T02:00:00+00:00")
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(
+            report["invariants"]["live_chunks_with_missing_or_deleted_dp"], 1)
+        self.assertEqual(report["invariants"]["fts_rows_for_live_orphan_chunks"], 1)
+        self.assertEqual(
+            report["invariants"]["live_semantic_vectors_for_orphan_chunks"], 1)
+        reason_codes = {f["reason_code"] for f in report["findings"]}
+        self.assertIn("live_chunks_orphan_dp", reason_codes)
+        self.assertIn("fts_rows_orphan_chunk", reason_codes)
+        self.assertIn("semantic_vectors_orphan_chunk", reason_codes)
+        self.assertEqual(report["exit_hint"], 3)
+
+    def test_k37_orphan_mirrors_flagged_for_missing_parent(self):
+        """WHY: 620 of the 3,169 production orphans pointed at a point row
+        that no longer exists at all (not merely soft-deleted). The mirror
+        gauges must treat a missing parent exactly like a deleted one."""
+        conn = self._new()
+        _ensure_vcs(conn)
+        _insert_rt(conn, 1)
+        _insert_chunk(conn, 100, dp_id=999, chunk_text="orphan text", insert_fts=True)
+        _insert_vector(conn, 500, chunk_id=100)
+        conn.commit()
+        report = v.verify(conn, parity="strict")
+        self.assertEqual(report["invariants"]["fts_rows_for_live_orphan_chunks"], 1)
+        self.assertEqual(
+            report["invariants"]["live_semantic_vectors_for_orphan_chunks"], 1)
+
+    def test_k37_mirrors_clean_after_cascade_cleanup(self):
+        """WHY: the K-37 remediation (soft-delete the orphan chunk, delete
+        its FTS row, soft-delete its live semantic vectors) must bring all
+        three gauges back to 0; if a future cascade forgets one layer, this
+        test is the shape that catches it."""
+        conn = self._new()
+        _ensure_vcs(conn)
+        _insert_rt(conn, 1)
+        _insert_dp(conn, 1, deleted_at="2026-08-11T01:00:00+00:00")
+        _insert_chunk(conn, 100, dp_id=1, chunk_text="orphan text", insert_fts=True)
+        _insert_vector(conn, 500, chunk_id=100)
+        conn.commit()
+        before = v.verify(conn, parity="strict")
+        self.assertEqual(before["invariants"]["fts_rows_for_live_orphan_chunks"], 1)
+        # Simulate the K-37 cascade cleanup exactly as executed on production.
+        conn.execute(
+            "UPDATE rag_chunks SET deleted_at='2026-11-11T00:00:00', "
+            "deleted_by='muse1', deleted_reason='k37_orphan_cascade' WHERE id=100")
+        conn.execute("DELETE FROM rag_chunks_fts WHERE rowid=100")
+        conn.execute(
+            "UPDATE vector_chunks_semantic SET deleted_at='2026-11-11T00:00:00', "
+            "deleted_by='muse1', deleted_reason='k37_orphan_cascade' WHERE id=500")
+        conn.commit()
+        after = v.verify(conn, parity="strict")
+        self.assertEqual(
+            after["invariants"]["live_chunks_with_missing_or_deleted_dp"], 0)
+        self.assertEqual(after["invariants"]["fts_rows_for_live_orphan_chunks"], 0)
+        self.assertEqual(
+            after["invariants"]["live_semantic_vectors_for_orphan_chunks"], 0)
+        reason_codes = {f["reason_code"] for f in after["findings"]}
+        self.assertNotIn("fts_rows_orphan_chunk", reason_codes)
+        self.assertNotIn("semantic_vectors_orphan_chunk", reason_codes)
 
     # ---- schema gate ------------------------------------------------------
     def test_missing_fts_table_returns_unknown_unverified(self):

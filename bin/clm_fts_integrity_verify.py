@@ -40,6 +40,12 @@ Invariant checks (always run, both modes)
 -----------------------------------------
 * ``live_chunks_with_missing_or_deleted_dp`` – live chunks pointing at a
   missing or soft-deleted distilled_point.
+* ``fts_rows_for_live_orphan_chunks`` – FTS rows whose rowid is a live chunk
+  pointing at a missing or soft-deleted distilled_point (K-37 layer 2: the
+  FTS mirror of an orphan chunk can drift independently of the source row).
+* ``live_semantic_vectors_for_orphan_chunks`` – live
+  ``vector_chunks_semantic`` rows pointing at a live chunk whose
+  distilled_point is missing or soft-deleted (K-37 layer 3).
 * ``rag_indexed_but_no_live_chunk`` – live dp with ``rag_indexed=1`` but no
   live chunk (drift between dp flag and chunk reality).
 * ``live_dp_ok_no_live_chunk`` – eligible live dp (indexable per the P6
@@ -412,6 +418,28 @@ def verify(conn: sqlite3.Connection, *, parity: str, sample_limit: int = 25) -> 
         "LEFT JOIN distilled_points dp ON dp.id = rc.point_id "
         "WHERE rc.deleted_at IS NULL AND (dp.id IS NULL OR dp.deleted_at IS NOT NULL)",
     )
+    # K-37 layers 2+3: the two downstream mirrors of an orphan chunk. Each
+    # mirror can drift independently of the source row (the 2026-11-11 K-37
+    # audit found 3,169 live orphan chunks whose FTS rows and 2,973 live
+    # semantic vectors were still physically present), so each layer gets
+    # its own gauge instead of re-deriving it from the chunk count.
+    fts_rows_orphan_chunk = _scalar(
+        conn,
+        "SELECT COUNT(*) FROM rag_chunks_fts f "
+        "JOIN rag_chunks rc ON rc.id = f.rowid "
+        "LEFT JOIN distilled_points dp ON dp.id = rc.point_id "
+        "WHERE rc.deleted_at IS NULL AND (dp.id IS NULL OR dp.deleted_at IS NOT NULL)",
+    )
+    semantic_vectors_orphan_chunk = 0
+    if table_exists(conn, "vector_chunks_semantic"):
+        semantic_vectors_orphan_chunk = _scalar(
+            conn,
+            "SELECT COUNT(*) FROM vector_chunks_semantic v "
+            "JOIN rag_chunks rc ON rc.id = v.chunk_id "
+            "LEFT JOIN distilled_points dp ON dp.id = rc.point_id "
+            "WHERE v.deleted_at IS NULL AND rc.deleted_at IS NULL "
+            "AND (dp.id IS NULL OR dp.deleted_at IS NOT NULL)",
+        )
     rag_indexed_no_chunk = 0
     if "rag_indexed" in dp_cols:
         rag_indexed_no_chunk = _scalar(
@@ -443,6 +471,8 @@ def verify(conn: sqlite3.Connection, *, parity: str, sample_limit: int = 25) -> 
     )
     report["invariants"] = {
         "live_chunks_with_missing_or_deleted_dp": live_chunks_missing_dp,
+        "fts_rows_for_live_orphan_chunks": fts_rows_orphan_chunk,
+        "live_semantic_vectors_for_orphan_chunks": semantic_vectors_orphan_chunk,
         "rag_indexed_but_no_live_chunk": rag_indexed_no_chunk,
         "live_dp_ok_no_live_chunk": live_dp_ok_no_chunk,
         "trigger_drift_count": trigger_count,
@@ -454,6 +484,22 @@ def verify(conn: sqlite3.Connection, *, parity: str, sample_limit: int = 25) -> 
             "disposition": "investigate",
             "reason_code": "live_chunks_orphan_dp",
             "evidence": {"count": live_chunks_missing_dp},
+        })
+    if fts_rows_orphan_chunk:
+        report["findings"].append({
+            "class": "invariant",
+            "severity": "high",
+            "disposition": "investigate",
+            "reason_code": "fts_rows_orphan_chunk",
+            "evidence": {"count": fts_rows_orphan_chunk},
+        })
+    if semantic_vectors_orphan_chunk:
+        report["findings"].append({
+            "class": "invariant",
+            "severity": "high",
+            "disposition": "investigate",
+            "reason_code": "semantic_vectors_orphan_chunk",
+            "evidence": {"count": semantic_vectors_orphan_chunk},
         })
     if rag_indexed_no_chunk:
         report["findings"].append({
