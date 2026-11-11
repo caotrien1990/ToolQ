@@ -25,7 +25,7 @@ def test_b21_metadata_code_root_survives_data_home(tmp_path, home_kind):
     # bin bootstrap or HOME/bin precedence must fail before metadata is loaded.
     (bbin / "_b21_code_origin.py").write_text("MARKER = 'installed-code'\n")
     (qbin / "_qbackend_shim.py").write_text(
-        "from _b21_code_origin import MARKER\ndef require_local(*a, **k): pass\n")
+        "from _b21_code_origin import MARKER\ndef require_local(*a, **k): pass\nclass CloudNotAllowedForPipeline(Exception): pass\n")
     (qbin / "clm_qnight_common.py").write_text(
         "import os\nfrom pathlib import Path\n"
         "from _b21_code_origin import MARKER\n"
