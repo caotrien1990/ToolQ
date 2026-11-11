@@ -32,7 +32,7 @@ _INSTALL_ROOT = Path(__file__).resolve().parents[2]
 HOME = Path(os.environ.get("CLAUDE_MEM_HOME") or _INSTALL_ROOT)
 sys.path.insert(0, str(_INSTALL_ROOT / "bin"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _qbackend_shim import require_local  # noqa: E402
+from _qbackend_shim import CloudNotAllowedForPipeline, require_local  # noqa: E402
 from clm_qnight_common import (DEFAULT_DB, DEFAULT_URL, QNightJob, QNightYielded,  # noqa: E402
                                other_job_running, qpause_requested)
 from _qnight_budget import call_budget, stopped_by_cap  # noqa: E402
@@ -87,13 +87,62 @@ def _model_request(model, backend):
     return headers
 
 
+def _classify_error(exc) -> str:
+    """Map a transport failure to its error class (Sprint 1 taxonomy).
+
+    Predicates mirror _llm_dependency_unavailable in clm_qtask_dedup.py:
+    HTTP status is classified before transport (HTTPError is a URLError
+    subclass), and the URLError rule is exhaustive over reasons: a timeout
+    reason is timeout_deadline, a refused reason is transport_refused, and
+    ANY other reason is transport_other. An unknown exception is never
+    mapped to a silence class.
+    """
+    if isinstance(exc, _ue.HTTPError):
+        if exc.code == 429:
+            return "http_429"
+        if exc.code in (502, 503, 504):
+            return "http_5xx_unavailable"
+        if 500 <= exc.code <= 599:
+            return "http_5xx_other"
+        if 400 <= exc.code <= 499:
+            return "http_4xx"
+        return "unclassified_error"
+    if isinstance(exc, CloudNotAllowedForPipeline):
+        return "config_error"
+    if isinstance(exc, _ue.URLError):
+        reason = exc.reason
+        if isinstance(reason, TimeoutError):
+            return "timeout_deadline"
+        if isinstance(reason, ConnectionRefusedError):
+            return "transport_refused"
+        return "transport_other"
+    if isinstance(exc, ConnectionRefusedError):
+        return "transport_refused"
+    if isinstance(exc, ConnectionError):
+        return "transport_other"
+    if isinstance(exc, TimeoutError):
+        return "timeout_deadline"
+    return "unclassified_error"
+
+
+def _ensure_error_class(exc):
+    """Attach error_class from _classify_error if the exception lacks one."""
+    if not getattr(exc, "error_class", None):
+        exc.error_class = _classify_error(exc)
+    return exc
+
+
 def _post_chat(url, content, timeout):
     """Single chat-completion POST. Returns the assistant message text.
 
     Raises whatever urlopen / response-envelope decoding raises; retry policy
     lives in _fetch_with_transient_retry, not here.
     """
-    require_local("metadata", url_override=url)
+    try:
+        require_local("metadata", url_override=url)
+    except CloudNotAllowedForPipeline as exc:
+        setattr(exc, "error_class", "config_error")
+        raise
     model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
     # FixQ-2807-B: max_tokens 256->2048 vì mimo bỏ qua enable_thinking=False và
     # sinh reasoning trace dài trước JSON — tokens nhỏ bị cắt mất phần JSON.
@@ -103,10 +152,14 @@ def _post_chat(url, content, timeout):
     req = _u.Request(url, data=body, headers=_model_request(model, "local"), method="POST")
     with _u.urlopen(req, timeout=timeout) as response:
         data = response.read(4 * 1024 * 1024 + 1)
-    if len(data) > 4 * 1024 * 1024:
-        raise ValueError("metadata response exceeds 4 MiB")
-    raw = data.decode("utf-8", errors="strict")
-    return json.loads(raw)["choices"][0]["message"]["content"]
+    try:
+        if len(data) > 4 * 1024 * 1024:
+            raise ValueError("metadata response exceeds 4 MiB")
+        raw = data.decode("utf-8", errors="strict")
+        return json.loads(raw)["choices"][0]["message"]["content"]
+    except Exception as exc:
+        setattr(exc, "error_class", "envelope_error")
+        raise
 
 
 def _parse_enrich_json(txt):
@@ -138,17 +191,23 @@ def _parse_enrich_json(txt):
 def _fetch_with_transient_retry(url, content, timeout, attempts, deadline=None):
     """Retry transient gateway errors inside one overall point deadline."""
     deadline = deadline if deadline is not None else time.monotonic() + timeout
+    last_exc = None
     for attempt in range(max(1, min(10, attempts))):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("metadata enrichment deadline exceeded")
+            deadline_exc = TimeoutError("metadata enrichment deadline exceeded")
+            setattr(deadline_exc, "error_class", "timeout_deadline")
+            raise deadline_exc
         try:
             return _post_chat(url, content, min(timeout, remaining))
         except _ue.HTTPError as exc:
+            last_exc = exc
             # Authentication failures need corrected credentials, not backoff.
             if exc.code != 429 and not 500 <= exc.code <= 599:
+                _ensure_error_class(exc)
                 raise
             if attempt >= attempts - 1:
+                _ensure_error_class(exc)
                 raise
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
             try:
@@ -158,15 +217,21 @@ def _fetch_with_transient_retry(url, content, timeout, attempts, deadline=None):
                 delay = min(60.0, max(0.0, delay))
             except (TypeError, ValueError):
                 delay = min(12.0, 3.0 * (attempt + 1))
-        except (_ue.URLError, TimeoutError, OSError):
+        except (_ue.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
             if attempt >= attempts - 1:
+                _ensure_error_class(exc)
                 raise
             delay = min(12.0, 3.0 * (attempt + 1))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("metadata enrichment deadline exceeded")
+            deadline_exc = TimeoutError("metadata enrichment deadline exceeded")
+            setattr(deadline_exc, "error_class", "timeout_deadline")
+            raise deadline_exc from last_exc
         time.sleep(min(delay, remaining))
-    raise TimeoutError("metadata enrichment retries exhausted")
+    exhausted_exc = TimeoutError("metadata enrichment retries exhausted")
+    setattr(exhausted_exc, "error_class", "timeout_deadline")
+    raise exhausted_exc from last_exc
 
 
 def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _depth=0, _deadline=None):
@@ -289,6 +354,9 @@ def make_process_fn(url, clusters, job):
     from clm_qnight_common import wait_interactive_checkpoint
     from clm_lib.writer_admission import WriterBusy
 
+    log_fn = getattr(job, "log", None)
+    if callable(log_fn):
+        log_fn("metadata classify v1 active")
     consecutive_failures = 0
 
     def process(conn, cid):
@@ -356,11 +424,13 @@ def make_process_fn(url, clusters, job):
                     job.log("time cap -> stop metadata inside cluster %s at id=%s (%s)"
                             % (cid, pid, type(exc).__name__))
                     break
+                error_class = getattr(exc, "error_class", None) or _classify_error(exc)
                 try:
                     from clm_lib.error_format import err_type_and_tail
                     failure = err_type_and_tail(exc, 80)
                 except ImportError:
                     failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+                failure = "%s: %s" % (error_class, failure)
                 job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
                 consecutive_failures += 1
