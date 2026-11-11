@@ -644,6 +644,15 @@ def _failure_payload(error_name, message, job, db):
             "candidates": candidates, "remaining": remaining}
 
 
+# Sprint 3: the runner's defer set (clm_qnight_runner.py, the
+# _is_admission_defer gate). A printed payload with deferred=True and an
+# error_name in this set is classified by the runner as a deferral (pass
+# exit 75), so main exits 0 for it: rc != 0 would make _run_with_watchdog
+# flatten the JSON into an "err:" string and the defer would be lost.
+_RUNNER_DEFER_ERROR_NAMES = ("WRITER_BUSY", "MODEL_LOADING",
+                             "MODEL_UNAVAILABLE", "REVIEW_INGEST_DEADLINE")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=500)
@@ -681,10 +690,18 @@ def main():
     job = QNightJob("metadata", db=args.db)
     try:
         res = job.run_clusters(sorted(clusters.keys()), make_process_fn(args.model_url, clusters, job), track_processed=False)
-        remaining = count_metadata_remaining(args.db)
-        res["remaining"] = remaining
-        res["drained"] = remaining == 0
-        res["incomplete"] = bool(remaining)
+        try:
+            remaining = count_metadata_remaining(args.db)
+            res["remaining"] = remaining
+            res["drained"] = remaining == 0
+            res["incomplete"] = bool(remaining)
+        except Exception as bk_exc:
+            try:
+                log_fn = getattr(job, "log", None)
+                if callable(log_fn):
+                    log_fn("metadata bookkeeping: count_metadata_remaining failed (%s); keeping run_clusters outcome" % bk_exc)
+            except Exception:
+                pass
     except QNightYielded as y:
         # Fix-Y 2026-08-21: guard #1 o tren da chay TU LAU (truoc _model_ready va
         # build_clusters), nen mot job khac co the da claim trong khoang do.
@@ -701,6 +718,8 @@ def main():
         job.cleanup(release_after=args.release_after)
     print(json.dumps(res, ensure_ascii=False))
     if not res.get("ok", False):
+        if res.get("deferred") is True and res.get("error_name") in _RUNNER_DEFER_ERROR_NAMES:
+            return 0
         return 1
 
 

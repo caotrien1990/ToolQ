@@ -1104,7 +1104,11 @@ class QNightJob:
             result["clusters_left"] = max(0, total - completed_count)
         if failed_clusters:
             result["failed_clusters"] = failed_clusters[:20]
-            result["error_name"] = "CLUSTER_FAILURES"
+            # Sprint 3 (defer precedence, plan section 2c): a deferred
+            # result keeps error_name="MODEL_UNAVAILABLE"; only the
+            # verdict name is guarded -- the list stays for accounting.
+            if not deferred:
+                result["error_name"] = "CLUSTER_FAILURES"
             result["error"] = ("%d/%d cluster loi: %s"
                                % (len(failed_clusters), total,
                                   failed_clusters[0].get("error", "")[:200]))
