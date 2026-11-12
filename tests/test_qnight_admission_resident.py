@@ -64,9 +64,12 @@ def test_watcher_purge_admission_precedes_database_open(blocker, capsys, monkeyp
                 if isinstance(n, ast.If) and ast.unparse(n.test) == "_plock is not None")
     index = next(i for i, n in enumerate(slot.body)
                  if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "purge_conn" for t in n.targets))
-    fn = ast.FunctionDef(name="probe", args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-                         body=slot.body[:index + 1], decorator_list=[])
-    compiled = ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[]))
+    # Parsing supplies the AST fields required by the running Python version.
+    compiled = ast.parse("def probe():\n    pass\n")
+    fn = compiled.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    fn.body = slot.body[:index + 1]
+    ast.fix_missing_locations(compiled)
     calls = []
     def connect(*a, **k):
         calls.append("connect")
@@ -87,3 +90,37 @@ def test_watcher_purge_admission_precedes_database_open(blocker, capsys, monkeyp
         assert json.loads(capsys.readouterr().out)["blocked_by"] == blocker
     else:
         assert calls == ["folder_watcher_purge", "connect"]
+
+
+@pytest.mark.parametrize(
+    "recovered, expected, expected_calls",
+    [
+        ("paused(orphan)", "paused(orphan)", ["recovery"]),
+        (None, "paused(interactive)", ["recovery", "gate"]),
+    ],
+    ids=["recovery_wins", "no_recovery"],
+)
+def test_cycle_recovers_before_interactive_gate(
+    resident, monkeypatch, recovered, expected, expected_calls
+):
+    # WHY: an active query must not prevent reconciliation of an earlier pass.
+    import clm_qnight_common as common
+
+    calls: list[str] = []
+
+    def recover():
+        calls.append("recovery")
+        return recovered
+
+    def gate():
+        calls.append("gate")
+        return True
+
+    monkeypatch.setattr(resident, "_recover_passes", recover)
+    monkeypatch.setattr(common, "interactive_gate_active", gate)
+    monkeypatch.setattr(
+        resident, "qsleep_active", lambda: pytest.fail("cycle passed its stopping gate")
+    )
+
+    assert resident.cycle() == expected
+    assert calls == expected_calls
