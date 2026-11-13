@@ -164,15 +164,8 @@ def _launch_qnight():
         env = dict(os.environ)
         env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
         env["QSLEEP_DISTILL_BACKEND"] = "local"
-        # Pass protocol (Phan B): mint the pass token exactly like the
-        # resident does. Without it the runner writes no record, the pass
-        # never enters resident accounting, and its park can never close.
-        token = os.urandom(16).hex()
-        pass_id = time.strftime("%Y%m%dT%H%M%S") + "-" + token[:8]
-        spawned_at = time.time()
-        start = time.monotonic()
-        env.update(QNIGHT_PASS_TOKEN=token, QNIGHT_PASS_ID=pass_id,
-                   QNIGHT_PASS_SPAWNED_AT=str(spawned_at), QNIGHT_PASS_SPAWNED_MONO=str(start))
+        from clm_lib.qnight_launch import mint_pass
+        env = mint_pass(env, "idle_watcher")
         subprocess.Popen([sys.executable, str(runner)], cwd=str(runner.parent), env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -182,7 +175,7 @@ def _launch_qnight():
 
 def loop(max_cycles=None):
     ci = ca = 0
-    last_switch = 0.0
+    last_switch = float("-inf")  # no previous switch: no initial cooldown
     n = 0
     qn_done = False
     wd_fail = 0
@@ -230,7 +223,7 @@ def loop(max_cycles=None):
                     wd_fail += 1
                     if wd_fail >= WATCHDOG_FAILS_TO_RESTART:
                         mm.kill_llama(); mm.start_llama_mode(mode)
-                        last_switch = time.time(); wd_fail = 0
+                        last_switch = time.monotonic(); wd_fail = 0
                 else:
                     wd_fail = 0
             idle = get_idle_seconds()
@@ -247,7 +240,7 @@ def loop(max_cycles=None):
                 elif ca >= ACTIVE_HYST and qn_done:
                     qn_done = False; ca = 0
                 continue
-            if time.time() - last_switch < COOLDOWN:
+            if time.monotonic() - last_switch < COOLDOWN:
                 continue
             if ci >= IDLE_HYST and not qn_done:
                 # Low-only policy: QNight may run when idle, but the watcher must

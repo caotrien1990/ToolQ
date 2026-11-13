@@ -179,4 +179,7 @@ def test_runner_lock_uses_same_bound_as_resident(monkeypatch, tmp_path):
           "acquire_singleton_lock": lambda *a, **k: calls.append(k)}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), "<main>", "exec"), ns)
     assert ns["main"]() == 3
-    assert calls == [{"stale_after_s": QNIGHT_PASS_TIMEOUT_SEC, "reclaim_tree": True}]
+    (kwargs,) = calls
+    assert callable(kwargs["prepare_owner"])
+    assert kwargs["stale_after_s"] == QNIGHT_PASS_TIMEOUT_SEC
+    assert kwargs["reclaim_tree"] is True

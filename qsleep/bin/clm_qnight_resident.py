@@ -388,12 +388,11 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
     env = dict(os.environ)
     env["QSLEEP_MODEL_URL"] = "http://127.0.0.1:8088/v1/chat/completions"
     env["QSLEEP_DISTILL_BACKEND"] = "local"
-    token = os.urandom(16).hex()
-    pass_id = time.strftime("%Y%m%dT%H%M%S") + "-" + token[:8]
+    from clm_lib.qnight_launch import mint_pass
     spawned_at = time.time()
     start = time.monotonic()
-    env.update(QNIGHT_PASS_TOKEN=token, QNIGHT_PASS_ID=pass_id,
-               QNIGHT_PASS_SPAWNED_AT=str(spawned_at), QNIGHT_PASS_SPAWNED_MONO=str(start))
+    env = mint_pass(env, "resident", wall=spawned_at, mono=start)
+    token, pass_id = env["QNIGHT_PASS_TOKEN"], env["QNIGHT_PASS_ID"]
     code, out, err, run_error = _run_capture_tree(
         cmd, timeout=QNIGHT_PASS_TIMEOUT_SEC, env=env, cwd=str(RUNNER.parent))
     elapsed = time.monotonic() - start
@@ -405,6 +404,8 @@ def run_qnight_low(with_qsleep=False, p5_only=False):
     else:
         summary = _pass_summary(out)
         if summary:
+            if valid and not summary.get("owner_key"):
+                summary = dict(summary, owner_key=qa.result_body(record).get("owner_key"))
             record = {"token": token, "run_id": pass_id, "summary": summary}
             source = "stdout"
         elif valid and record.get("final") is False:

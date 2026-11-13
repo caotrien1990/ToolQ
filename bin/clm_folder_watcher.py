@@ -307,6 +307,7 @@ def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS):
         return [(text, 1, text.count("\n") + 1)]
     chunks = []
     pos = 0
+    line = 1
     while pos < len(text):
         end = min(pos + max_chars, len(text))
         if end < len(text):
@@ -314,15 +315,15 @@ def chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS):
             if br > pos + max_chars // 2:
                 end = br + 2
         chunk = text[pos:end]
-        ls = text[:pos].count("\n") + 1
-        le = text[:end].count("\n") + 1
-        chunks.append((chunk, ls, le))
+        next_line = line + chunk.count("\n")
+        chunks.append((chunk, line, next_line))
+        line = next_line
         pos = end
     return chunks
 
 
 def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None = None,
-               filtered_out: set[str] | None = None):
+               filtered_out: set[str] | None = None, *, cursor=None):
     """Yield allowed text files and report any incomplete inventory loudly.
 
     Fix-AAE 2026-08-23 (Bug #13): `filtered_out` thu cac duong dan CON TREN DIA
@@ -347,8 +348,10 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
     _skip_self_logs = _skip_self_logs_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     from clm_lib.ingest_paths import walk_contained
-    for dirpath, dirnames, filenames in walk_contained(root, recursive=recursive, onerror=_on_walk_error):
-        if _budget_exhausted():
+    source = (cursor.directories(walk_contained, recursive, _on_walk_error) if cursor else
+              walk_contained(root, recursive=recursive, onerror=_on_walk_error))
+    for dirpath, dirnames, filenames in source:
+        if cursor is None and _budget_exhausted():
             errors.append("inventory budget exhausted; scan incomplete")
             return
         # Fix-4: prune in place so os.walk never descends into a dead-run tree at
@@ -384,7 +387,7 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
                     _filtered(Path(dirpath) / fn)
             continue
         for fn in filenames:
-            if _budget_exhausted():
+            if cursor is None and _budget_exhausted():
                 errors.append("inventory budget exhausted; scan incomplete")
                 return
             ext = os.path.splitext(fn)[1].lower()
@@ -423,7 +426,7 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
                 _filtered(fp)
                 continue
             yield (str(fp), st.st_mtime, st.st_size)
-        if not recursive:
+        if not recursive and cursor is None:
             break
 
 
@@ -789,18 +792,29 @@ def _build_file_state(rows, root: str | None = None) -> dict[str, str]:
     return result
 
 
-def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None) -> dict[str, str]:
+def _source_keys(rows, root):
+    base = Path(root).resolve() if root else None
+    result = {}
+    for (source,) in rows:
+        if source and (base is None or Path(source).resolve().is_relative_to(base)):
+            result[source] = ""
+    return result
+
+
+def get_db_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None,
+                      *, keys_only=False, source=None) -> dict[str, str]:
     """Return {source_path: digest} from all ordered live chunks."""
     params = []
     where = "WHERE deleted_at IS NULL AND source_type='file'"
     if zone:
         where += " AND zone=?"
         params.append(zone)
-    rows = conn.execute(
-        "SELECT source_path, user_prompt FROM raw_turns "
-        f"{where} ORDER BY source_path, turn_index, id",
-        params,
-    ).fetchall()
+    if source is not None:
+        where += " AND source_path=?"
+        params.append(source)
+    if keys_only:
+        return _source_keys(conn.execute(f"SELECT DISTINCT source_path FROM raw_turns {where}", params), root)
+    rows = conn.execute(f"SELECT source_path,user_prompt FROM raw_turns {where} ORDER BY source_path,turn_index,id", params)
     return _build_file_state(rows, root)
 
 
@@ -814,7 +828,8 @@ def _track_live_predicate(conn: sqlite3.Connection) -> str:
     return " AND z.deleted_at IS NULL" if _has_column(conn, "zone_index", "deleted_at") else ""
 
 
-def get_track_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None, subzone=None) -> dict[str, str]:
+def get_track_file_state(conn: sqlite3.Connection, zone: str | None = None, root: str | None = None,
+                         subzone=None, *, keys_only=False, source=None) -> dict[str, str]:
     """Return {source_path: digest} for ONE (zone, subzone) track (S2 §4).
 
     The chunks are the live raw_turns rows holding a live zone_index line
@@ -833,9 +848,14 @@ def get_track_file_state(conn: sqlite3.Connection, zone: str | None = None, root
     if zone:
         sql += " AND r.zone=?"
         params.append(zone)
+    if source is not None:
+        sql += " AND r.source_path=?"
+        params.append(source)
+    if keys_only:
+        sql = sql.replace("SELECT r.source_path, r.user_prompt", "SELECT DISTINCT r.source_path", 1)
+        return _source_keys(conn.execute(sql, params), root)
     sql += " ORDER BY r.source_path, r.turn_index, r.id"
-    rows = conn.execute(sql, params).fetchall()
-    return _build_file_state(rows, root)
+    return _build_file_state(conn.execute(sql, params), root)
 
 
 def ensure_track_membership(conn: sqlite3.Connection, source_path: str, zone: str | None, subzone, ingested_at: str) -> int:
@@ -2462,13 +2482,50 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         project = os.path.basename(path)
         recursive_bool = bool(recursive)
 
+        # Read DB membership only after enumeration completes.
+        from clm_lib.watcher_inventory import Inventory
+        cursor = None
+        inventory_start = time.monotonic()
+        if not dry_run and RUN_MAX_SEC > 0:
+            policy = (zone, subzone, recursive_bool, VISION_INGEST_ENABLED, MAX_FILE_MB, MAX_PDF_MB,
+                      MAX_IMAGE_MB, _dead_run_dirs_enabled(), _skip_qsleep_runtime_enabled(),
+                      _skip_self_logs_enabled(), sorted(TEXT_EXT_ALLOWLIST), sorted(SKIP_DIRS), sorted(DEAD_RUN_DIRS))
+            cursor = Inventory(folder_db, path, policy, lambda: _budget_exhausted() or
+                               (slice_deadline is not None and time.monotonic() >= slice_deadline))
+        scan_errors: list[str] = list(cursor.state["errors"]) if cursor else []
+        current_files = cursor.state["files"] if cursor else {}
+        filtered_files = set(cursor.state["filtered"]) if cursor else set()
+        if cursor is None or cursor.state["dirs"]:
+            walk_options = {"cursor": cursor} if cursor else {}
+            for fp, mtime, size in walk_files(Path(path), recursive=recursive_bool,
+                    scan_errors=scan_errors, filtered_out=filtered_files, **walk_options):
+                current_files[fp] = (mtime, size)
+        stats.update(filtered_kept=0, filtered_seen=len(filtered_files), inventory_seen=len(current_files),
+                     inventory_resumed=bool(cursor and cursor.resumed),
+                     inventory_sec=round(time.monotonic() - inventory_start, 3), processing_sec=0.0)
+        stats["errors"].extend(scan_errors)
+        stats["inventory_complete"] = not scan_errors and not (cursor and cursor.paused)
+        if cursor:
+            cursor.state["filtered"] = sorted(filtered_files)
+            cursor.state["errors"] = scan_errors
+            if cursor.paused:
+                cursor.save()
+                message = "inventory budget exhausted; scan incomplete"
+                stats.update(budget_exhausted=_budget_exhausted(), slice_exhausted=True, inventory_complete=False)
+                stats["errors"].append(message)
+                _append_watcher_log(f"{message}: root={path} cursor={cursor.state['after']} seen={len(current_files)}", db_path)
+                return stats
+        if any("inventory budget exhausted" in error for error in scan_errors):
+            stats["budget_exhausted"] = True
+            return stats
+        processing_start = time.monotonic()
         # current DB state for this zone/path only; avoids cross-folder deletes.
-        db_state = get_db_file_state(folder_db, zone=zone, root=path)
+        db_state = get_db_file_state(folder_db, zone=zone, root=path, keys_only=True)
         # S2 §4: per-track state for this folder's (zone, subzone) track,
         # bulk-loaded beside db_state and never overwriting it. db_state
         # stays the merged state for outside-scope, removal and TTL key
         # sets; track_state drives the digest decision of this scan.
-        track_state = get_track_file_state(folder_db, zone=zone, root=path, subzone=subzone)
+        track_state = get_track_file_state(folder_db, zone=zone, root=path, subzone=subzone, keys_only=True)
         outside_scan_scope: set[str] = set()
         if not recursive_bool:
             root_path = Path(path).resolve()
@@ -2478,26 +2535,6 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                         if source not in outside_scan_scope}
             track_state = {source: digest for source, digest in track_state.items()
                            if source not in outside_scan_scope}
-        # A complete inventory is required before any absence-driven mutation.
-        # Permission/share/stat errors are not evidence that a source was removed.
-        scan_errors: list[str] = []
-        current_files = {}
-        # Fix-AAE (Bug #13): duong dan CON TREN DIA nhung bi walk_files loai vi
-        # chinh sach (size cap / vision off / access.log). Removal-detect phai bo
-        # qua chung, neu khong se gan nhan "source file removed" cho file dang song.
-        filtered_files: set[str] = set()
-        for fp, mtime, size in walk_files(
-            Path(path), recursive=recursive_bool, scan_errors=scan_errors,
-            filtered_out=filtered_files,
-        ):
-            current_files[fp] = (mtime, size)
-        stats["filtered_kept"] = 0
-        stats["filtered_seen"] = len(filtered_files)
-        stats["errors"].extend(scan_errors)
-        stats["inventory_complete"] = not scan_errors
-        if any("inventory budget exhausted" in error for error in scan_errors):
-            stats["budget_exhausted"] = True
-            return stats  # finally closes the connection; partial inventory proves no absence.
         # F021 fix (2026-07-11): commit in small batches. One implicit write
         # transaction across a full folder scan held the DB write lock for
         # MINUTES on large folders, starving every other writer (capture,
@@ -2539,13 +2576,15 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         _sig_on = _source_signature_enabled()
         sig_state = get_source_signatures(folder_db, zone=zone) if _sig_on else {}
         from clm_lib.watcher_scan import (
-            TextRotation, record_verified_text, text_signature_enabled, text_signatures,
+            TextRotation, record_verified_text, text_signature_enabled, text_signatures, verified_digests,
         )
-        _text_on = text_signature_enabled() and not contract_on and not dry_run and resume_paths is None
+        _text_on = text_signature_enabled() and not contract_on and not dry_run
         text_sigs = text_signatures(folder_db, zone) if _text_on else {}
+        verified = {}
         rotation = None
         if _text_on:
             try:
+                verified = verified_digests(folder_db, zone)
                 rotation = TextRotation(folder_db, path, zone, {
                     fp: sig for fp, sig in current_files.items()
                     if os.path.splitext(fp)[1].lower() not in VISION_EXT
@@ -2597,7 +2636,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     if not dry_run:
                         record_source_signature(
                             folder_db, fp, zone, fp_size, fp_mtime,
-                            db_state.get(fp),
+                            get_db_file_state(folder_db, zone=zone, source=fp).get(fp),
                         )
                         _tick()
                     stats["vision_adopted"] += 1
@@ -2616,7 +2655,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 return
             if _text_on and _ext not in VISION_EXT and fp in db_state:
                 signature = text_sigs.get(fp)
-                if (signature and signature[2] == db_state[fp]
+                if (signature and signature[2] == verified.get(fp)
                         and _source_unchanged(signature[:2], fp_size, fp_mtime)
                         and fp not in (rotation.selected if rotation else ())):
                     # Containment proof is from the opened handle, never the path string.
@@ -2648,7 +2687,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             if policy_skip:
                 _report_policy_skip(policy_skip, fp)
                 return
-            db_digest = track_state.get(fp)
+            db_digest = (get_track_file_state(folder_db, zone=zone, subzone=subzone, source=fp).get(fp)
+                         if fp in track_state else None)
             content_digest = _content_digest(persisted)
             if dry_run:
                 return
@@ -2701,9 +2741,13 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         ordered_paths = list(dict.fromkeys(
             [fp for fp in (rotation.selected if rotation else []) if fp in current_files]
             + list(current_files)))
-        if resume_paths is not None:
-            ordered_paths = [fp for fp in ordered_paths if fp in resume_paths]
-        completed = set(rotation.selected if rotation else []) - set(current_files)
+        remaining_paths = resume_paths if cursor is None or not cursor.invalidated else None
+        if cursor is not None and cursor.state["remaining"] is not None:
+            remaining_paths = set(cursor.state["remaining"] or [])
+        if remaining_paths is not None:
+            ordered_paths = [fp for fp in ordered_paths if fp in remaining_paths]
+        # The scheduler/cursor supplies only unvisited paths from this inventory.
+        completed = set(rotation.selected).difference(ordered_paths) if rotation else set()
         for index, fp in enumerate(ordered_paths):
             if index and slice_deadline is not None and time.monotonic() >= slice_deadline:
                 stats["slice_exhausted"] = True
@@ -2718,6 +2762,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                        len(current_files) - index))
                 stats["budget_exhausted"] = True
                 stats["processing_complete"] = False
+                stats["_remaining_paths"] = ordered_paths[index:]
                 break
             verifying = rotation is not None and fp in rotation.selected
             if rotation and fp in rotation.quarantined:
@@ -2754,9 +2799,20 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 break
         _flush()
         if rotation:
-            rotation.finish(completed)
+            # Keep the same verification slice until the logical folder scan ends.
+            if not stats.get("_remaining_paths"):
+                rotation.finish(completed)
             _commit_file_batch(folder_db)
-
+        stats["processing_sec"] = round(time.monotonic() - processing_start, 3)
+        if cursor is not None and stats.get("_remaining_paths"):
+            cursor.state["remaining"] = stats["_remaining_paths"]
+            cursor.save()
+            _append_watcher_log(f"processing deferred: root={path} pending={len(stats['_remaining_paths'])}", db_path)
+            return stats
+        if cursor is not None and not cursor.valid():
+            scan_errors.append("inventory changed before removal; retry next cycle")
+            stats["inventory_complete"] = False
+            stats["errors"].append(scan_errors[-1])
         # Detect removals only after a complete inventory. A partial scan keeps
         # every prior row and fails loud for operator follow-up.
         #
@@ -2829,11 +2885,15 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             # Keep the scan and its timestamp on one connection. Updating through
             # main_conn can leave a second write transaction open when this is the
             # single-DB deployment, locking the next watched folder or scan.
-            folder_db.execute(
-                "UPDATE watched_folders SET last_scanned_at=? WHERE path=?",
-                (utc_now(), path),
-            )
+            if stats["inventory_complete"]:
+                folder_db.execute(
+                    "UPDATE watched_folders SET last_scanned_at=? WHERE path=?",
+                    (utc_now(), path),
+                )
             folder_db.commit()
+            if cursor is not None:
+                cursor.finish()
+        stats["processing_sec"] = round(time.monotonic() - processing_start, 3)
     except Exception as e:
         folder_db.rollback()
         stats["processing_complete"] = False
@@ -2878,6 +2938,9 @@ def main() -> int:
     parser.add_argument("--repair-limit", type=int, default=1000)
     parser.add_argument("--zone", default="")
     args = parser.parse_args()
+    global _RUN_T0
+    preamble_start = time.monotonic()
+    purge_seconds = 0.0
     _POLICY_SKIPS.clear()
 
     # Fix-7 (2026-08-20): purge phai chay duoc KHI scan dang bi chiem.
@@ -2913,6 +2976,7 @@ def main() -> int:
             pass
 
     if not args.dry_run and not args.repair_missing_sources:
+        purge_start = time.monotonic()
         purge_stats = None
         _plock = acquire_singleton_lock("folder_watcher_purge")
         if _plock is not None:
@@ -2947,7 +3011,8 @@ def main() -> int:
                     pass
         else:
             purge_stats = {"skipped_overlap": True}
-        print(json.dumps({"maintenance_purges": purge_stats}, ensure_ascii=False))
+        purge_seconds = time.monotonic() - purge_start
+        print(json.dumps({"maintenance_purges": purge_stats, "elapsed_sec": purge_seconds}, ensure_ascii=False))
 
     if not args.dry_run:
         # F022: overlap guard - one folder-watch run at a time.
@@ -3072,20 +3137,37 @@ def main() -> int:
 
     from clm_lib.watcher_scan import run_folder_slices
     main_db_path = Path(args.db)
+    if not args.dry_run:
+        conn.execute("CREATE TABLE IF NOT EXISTS watcher_folder_attempt(path TEXT PRIMARY KEY, attempted TEXT)")
+        attempts = dict(conn.execute("SELECT path,attempted FROM watcher_folder_attempt"))
+        rows.sort(key=lambda row: attempts.get(row[0], ""))
 
     def remaining():
         return max(0.0, RUN_MAX_SEC - (time.monotonic() - _RUN_T0)) if RUN_MAX_SEC > 0 else float("inf")
 
     def process(row, deadline, pending):
+        if not args.dry_run:
+            conn.execute("INSERT INTO watcher_folder_attempt VALUES(?,?) "
+                         "ON CONFLICT(path) DO UPDATE SET attempted=excluded.attempted", (row[0], utc_now()))
+            conn.commit()
         return watch_folder(conn, row, args.dry_run, main_db_path=main_db_path,
                             slice_deadline=deadline, resume_paths=pending)
 
+    _RUN_T0 = time.monotonic()  # Schema, purge and surface refresh have their own timing.
     results = run_folder_slices(rows, process, remaining, time.monotonic)
+    for result in results:
+        if result.get("budget_exhausted") or result.get("slice_exhausted"):
+            _append_watcher_log(json.dumps({k: result.get(k) for k in
+                ("path", "zone", "inventory_complete", "inventory_seen", "processing_complete",
+                 "budget_exhausted", "slice_exhausted", "inventory_sec", "processing_sec", "errors")
+            }), main_db_path)
     total_inserted = sum(r["inserted"] for r in results)
     total_deleted = sum(r["deleted"] for r in results)
     total_ttl = sum(r["ttl_purged"] for r in results)
     total_filtered_kept = sum(int(r.get("filtered_kept") or 0) for r in results)
 
+    scan_seconds = time.monotonic() - _RUN_T0
+    auto_zone_start = time.monotonic()
     if not _budget_exhausted():
         auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
     else:
@@ -3116,7 +3198,11 @@ def main() -> int:
         "total_ttl_purged": total_ttl,
         "total_filtered_kept": total_filtered_kept,
         "run_budget_sec": int(RUN_MAX_SEC),
-        "run_elapsed_sec": int(time.monotonic() - _RUN_T0),
+        "run_elapsed_sec": int(time.monotonic() - preamble_start),
+        "preamble_sec": round(_RUN_T0 - preamble_start, 3),
+        "purge_sec": round(purge_seconds, 3),
+        "scan_sec": round(scan_seconds, 3),
+        "auto_zone_sec": round(time.monotonic() - auto_zone_start, 3),
         "budget_exhausted": bool(_budget_exhausted()),
         "policy_skips": dict(_POLICY_SKIPS),
         "auto_zones": auto_zone_stats,

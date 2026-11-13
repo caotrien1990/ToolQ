@@ -470,7 +470,7 @@ def test_incomplete_inventory_never_deletes_existing_rows(
 
     # Fix-AAE them kwarg filtered_out; stub phai nhan de mot TypeError khong
     # bi bien thanh "scan error" gia va lam test do vi ly do sai.
-    def incomplete_walk(_root, recursive=True, scan_errors=None, filtered_out=None):
+    def incomplete_walk(_root, recursive=True, scan_errors=None, filtered_out=None, *, cursor=None):
         assert scan_errors is not None
         scan_errors.append("injected stat error; inventory incomplete")
         return iter(())

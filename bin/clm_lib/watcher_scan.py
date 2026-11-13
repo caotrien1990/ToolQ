@@ -13,6 +13,43 @@ def text_signature_enabled() -> bool:
         "0", "false", "off", "no")
 
 
+def verified_digests(conn, zone):
+    # Populate only after comparing the actual live chunk text. Invalidate in
+    # the writer's transaction, including writes made outside this watcher.
+    conn.execute("CREATE TABLE IF NOT EXISTS watcher_verified_digest "
+                 "(source_path TEXT, zone TEXT, digest TEXT NOT NULL, PRIMARY KEY(source_path,zone))")
+    for action, refs in (("INSERT", ("NEW",)), ("DELETE", ("OLD",)),
+                         ("UPDATE OF user_prompt,turn_index,id,deleted_at,source_type,source_path,zone", ("OLD", "NEW"))):
+        event = action.split()[0]
+        statements = " ".join(
+            f"DELETE FROM watcher_verified_digest WHERE source_path={r}.source_path "
+            f"AND zone=coalesce({r}.zone,'');" for r in refs)
+        relevant = " OR ".join(f"{r}.source_type='file'" for r in refs)
+        name = f"watcher_digest_{event.lower()}"
+        body = f"AFTER {action} ON raw_turns WHEN {relevant} BEGIN {statements} END"
+        if event == "DELETE":
+            # A retired row no longer contributes to the digest. Its physical purge
+            # must preserve a stamp established after the replacement was verified.
+            legacy = f"CREATE TRIGGER {name} {body}"
+            body = (f"AFTER DELETE ON raw_turns WHEN OLD.source_type='file' AND OLD.deleted_at IS NULL "
+                    f"BEGIN {statements} END")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=? AND sql=?",
+                            (name, legacy)).fetchone():
+                conn.execute("SAVEPOINT watcher_digest_upgrade")
+                try:
+                    conn.execute("DROP TRIGGER watcher_digest_delete")
+                    conn.execute(f"CREATE TRIGGER {name} {body}")
+                except sqlite3.Error:
+                    conn.execute("ROLLBACK TO watcher_digest_upgrade")
+                    raise
+                finally:
+                    conn.execute("RELEASE watcher_digest_upgrade")
+                continue
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
+    return dict(conn.execute("SELECT source_path,digest FROM watcher_verified_digest WHERE zone=?",
+                             (zone or "",)))
+
+
 def text_signatures(conn: sqlite3.Connection, zone: str) -> dict:
     try:
         return {path: (int(size), float(mtime), digest) for path, size, mtime, digest in
@@ -32,6 +69,10 @@ def record_verified_text(conn, path, zone, size, mtime, digest) -> bool:
     if not stored or hashlib.sha256("".join(stored).encode("utf-8")).hexdigest() != digest:
         return False
     try:
+        conn.execute(
+            "INSERT INTO watcher_verified_digest VALUES(?,?,?) "
+            "ON CONFLICT(source_path,zone) DO UPDATE SET digest=excluded.digest",
+            (path, zone or "", digest))
         conn.execute(
             "INSERT INTO source_signature(source_path,zone,size,mtime_epoch,text_digest,recorded_at) "
             "VALUES(?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) "
@@ -145,7 +186,9 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
         result = results[index]
         # Counters accumulate; outcome flags describe the completed second slice.
         for key, value in extra.items():
-            if isinstance(value, list):
+            if key in ("inventory_seen", "filtered_seen", "text_verify_slice"):
+                result[key] = value
+            elif isinstance(value, list):
                 result.setdefault(key, []).extend(value)
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 result[key] = result.get(key, 0) + value

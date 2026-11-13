@@ -156,16 +156,24 @@ def singleton_owner(ledger):
             raw = stream.read().decode("ascii").strip()
     except FileNotFoundError:
         return None
-    except (OSError, UnicodeError):
+    except UnicodeError:
+        raw = ""  # A witnessed inode still has a provable owner.
+    except OSError:
         return {"key": "unreadable", "alive": None}
-    try:
-        parts = raw.split("|", 1)
-        pid = int(parts[0])
-        stamp = float(parts[1]) if len(parts) > 1 else None
-        if pid <= 0:
-            raise ValueError
-    except ValueError:
-        return {"key": "unreadable", "alive": None}
+    from clm_lib.qnight_lock import witnessed_owner
+    evidence = witnessed_owner(path)
+    if evidence is not None:
+        pid, stamp, _ = evidence
+        raw = f"{pid}|{stamp}"
+    else:
+        try:
+            parts = raw.split("|", 1)
+            pid = int(parts[0])
+            stamp = float(parts[1]) if len(parts) > 1 else None
+            if pid <= 0:
+                raise ValueError
+        except ValueError:
+            return {"key": "unreadable", "alive": None}
     return {"key": raw, "alive": owner_state(pid, written_at=stamp+1 if stamp else None)}
 
 
@@ -206,6 +214,10 @@ def parked(ledger, book, owner, now, log):
             continue
         active = True
         elapsed = max(0., now - row["since"])
+        if old_key == "unreadable" and not row.get("operator_action"):
+            row["operator_action"] = "inspect_qnight_lock_identity"
+            save_book(ledger, book)
+            log("QNIGHT_LOCK_OPERATOR_REQUIRED owner=unreadable; preserve original lock for attribution")
         periods = int(elapsed // 21600)
         if (row["last_report"] is not None and now - row["last_report"] < 3600
                 and periods <= row["six_hour_periods"]):
@@ -220,12 +232,42 @@ def parked(ledger, book, owner, now, log):
     return active
 
 
+def _repair_owner(ledger, book, token, record, log):
+    """Repair identity only from a matching runner record; never replay its outcome."""
+    item = book["applied"][token]
+    if not record or record.get("token") != token:
+        return
+    run_id = record.get("run_id")
+    if item.get("run_id") and item["run_id"] != run_id:
+        log(f"QNIGHT_PASS_ID_CONFLICT token={token}")
+        return
+    key = result_body(record).get("owner_key")
+    if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]*[|][0-9]+", key):
+        return
+    if int(key.split("|")[0]) != record.get("pid") or key == item.get("owner_key"):
+        return
+    repaired = dict(item, owner_key=key, prior_owner_key=item.get("owner_key"))
+    updated = dict(book, applied={**book["applied"], token: repaired})
+    save_book(ledger, updated)
+    book.update(updated)
+    log(f"QNIGHT_PASS_OWNER_REPAIRED token={token} owner={key}")
+
+
 def sweep(ledger, book, log):
     directory = ledger / "qnight_pass_results"
     pending = {}
+    classified = {item.get("owner_key") for item in book["applied"].values()}
+    unmatched = any(key not in classified and key != "unreadable" and not row.get("closed_at")
+                    for key, row in book["parks"].items())
     for path in directory.glob("*.json"):
         token = path.name.split(".", 1)[0]
-        if token in book["applied"] or not _TOKEN.fullmatch(token):
+        if not _TOKEN.fullmatch(token):
+            continue
+        if token in book["applied"]:
+            item = book["applied"][token]
+            if path.name == token + ".json" and (
+                    not item.get("owner_key") or unmatched):
+                _repair_owner(ledger, book, token, read_json(path), log)
             continue
         if path.name == token + ".terminal.json":
             pending[token] = path

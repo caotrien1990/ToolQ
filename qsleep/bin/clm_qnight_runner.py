@@ -991,6 +991,7 @@ def _pass_record(summary, *, final):
              if _PASS_FRAME is not None else utc_now())
     return {"token": os.environ.get("QNIGHT_PASS_TOKEN", ""), "run_id": _RUN_ID,
             "pid": os.getpid(), "timestamp": stamp, "final": final,
+            "launcher": os.environ.get("QNIGHT_PASS_SOURCE") or "cli",
             "summary" if final else "evidence": summary}
 
 def _checkpoint_pass(state):
@@ -1061,6 +1062,7 @@ def _emit_result(encoded):
     # This file is unique to the invocation, so no progress poll can veto replacing it.
     compact = {key: value for key, value in summary.items() if key != "results"}
     compact["results_omitted"] = "results" in summary
+    publication_error = None
     try:
         atomic_write_json(path, record)
         compact["result_record"] = str(path)
@@ -1070,15 +1072,18 @@ def _emit_result(encoded):
               json.dumps(_state_error_record(exc, "pass_result_publish")),
               file=sys.stderr, flush=True)
         if summary.get("incomplete") and summary.get("outcome") in ("budget_exhausted", "stalled_unhealthy", "failed"):
-            raise
+            publication_error = exc
     if len(json.dumps(compact, ensure_ascii=False).encode("utf-8")) > 12000:
         compact = {"ok": summary.get("ok"), "summary_oversize": True,
+                   "token": token, "run_id": _RUN_ID, "owner_key": summary.get("owner_key"),
                    "failed_at": str(summary.get("failed_at") or "")[:256],
                    "error": str(summary.get("error") or "")[:512],
                    "result_record": compact.get("result_record"),
                    "result_record_error": compact.get("result_record_error"),
                    "state_publication": summary.get("state_publication")}
     print(json.dumps(compact, ensure_ascii=False), flush=True)
+    if publication_error is not None:
+        raise publication_error
 
 
 def _heartbeat_once():
@@ -2611,23 +2616,35 @@ def _calibrate_pass():
 def main():
     global _PASS_FRAME, _RUN_ID
     from clm_lib.qnight_pass import Frame
-    _PASS_FRAME = Frame(os.environ, time.time(), time.monotonic())
+    from clm_lib.qnight_launch import reserve_pass
+    try:
+        frame = Frame(os.environ, time.time(), time.monotonic())
+    except (OSError, ValueError) as exc:
+        print(f"QNIGHT_PASS_ADMISSION_FAILED: {exc}", file=sys.stderr, flush=True)
+        return 2
+    _PASS_FRAME = frame
     _RUN_ID = os.environ.get("QNIGHT_PASS_ID") or os.environ.get("QNIGHT_PASS_TOKEN") or new_run_id("qnight")
     from clm_lib.qnight_apply_pause import pause_distill
     from clm_lib.qnight_control import QNIGHT_PASS_TIMEOUT_SEC, acknowledge_runner
     # Singleton recovery needs dead-owner proof; duration alone never authorizes
     # killing a live process. The resident owns the pass execution timeout.
-    run_lock = acquire_singleton_lock("qnight", stale_after_s=QNIGHT_PASS_TIMEOUT_SEC,
-                                      reclaim_tree=True)
+    def prepare_owner():
+        epoch = reserve_pass(os.environ, LEDGER)
+        frame.owner_key = f"{os.getpid()}|{epoch}"
+        return epoch
+
+    try:
+        run_lock = acquire_singleton_lock("qnight", stale_after_s=QNIGHT_PASS_TIMEOUT_SEC,
+                                          reclaim_tree=True, prepare_owner=prepare_owner)
+    except (OSError, ValueError) as exc:
+        print(f"QNIGHT_PASS_ADMISSION_FAILED: {exc}", file=sys.stderr, flush=True)
+        return 2
     if run_lock is None:
+        _PASS_FRAME.owner_key = None
         result = {"ok": False, "error": "qnight_already_running"}
         _emit_result(json.dumps(result))
         return 3
     previous = apply_derived(_runner_state())
-    from clm_lib.qnight_accounting import singleton_owner
-    _owner = singleton_owner(LEDGER)
-    _PASS_FRAME.owner_key = _owner.get("key") if _owner else None
-    # Bind the first token checkpoint before mode probes or global-state publication.
     _checkpoint_pass({"current": "opening", "done": [], "results": {}, "failed_phases": [],
                       "resumed_from": previous.get("run_id"), "started": _PASS_FRAME.spawn_epoch})
     _calibrate_pass()

@@ -356,13 +356,17 @@ def _lock_holder_alive(pid: int, epoch=None) -> bool:
 
 
 def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
-                           reclaim_tree: bool = False) -> str | None:
+                           reclaim_tree: bool = False, prepare_owner=None) -> str | None:
     """Return the owned lock path, or None when another owner still holds it.
 
     Ownership is released at exit; live owners are never killed by lock age.
     OS acquisition errors propagate instead of granting unproven ownership.
     """
     path = _lock_path(name)
+    if prepare_owner is not None:
+        from clm_lib.qnight_lock import acquire
+        return acquire(path, prepare_owner(), alive=_lock_holder_alive,
+                       audit=lambda message: _audit(name, message))
     try:
         if os.path.exists(path):
             # Fix-ZC 2026-08-21: khoa BIEN MAT giua cac buoc kiem tra la BINH

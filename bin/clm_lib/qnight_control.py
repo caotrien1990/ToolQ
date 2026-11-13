@@ -105,11 +105,13 @@ def ensure_resident(home: Path, code_root: Path, env: dict) -> dict:
 
 
 def launch_runner(home: Path, code_root: Path, env: dict, *, skip_qsleep: bool = False) -> dict:
+    from clm_lib.qnight_launch import mint_pass
     token = uuid.uuid4().hex
-    child_env = dict(env, CLM_QNIGHT_LAUNCH_TOKEN=token)
+    start = time.monotonic()
+    child_env = mint_pass(dict(env, CLM_QNIGHT_LAUNCH_TOKEN=token), "api", mono=start)
     proc = _spawn(home, code_root, "clm_qnight_runner.py",
                   ["--skip-qsleep"] if skip_qsleep else [], child_env)
-    deadline = time.monotonic() + 2.0
+    deadline = start + 2.0
     while True:
         rc = proc.poll()
         if rc is not None and rc != 0:
