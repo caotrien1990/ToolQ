@@ -21,7 +21,7 @@ from typing import Iterable
 # nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
 # ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
 # mot nua he thong.
-SCHEMA_VERSION = 2026110902
+SCHEMA_VERSION = 2026111401
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -121,6 +121,10 @@ CREATE TABLE IF NOT EXISTS retrieval_log(id INTEGER PRIMARY KEY AUTOINCREMENT, p
 INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_raw_turns_writer_session ON raw_turns(writer, session_id);
 CREATE INDEX IF NOT EXISTS idx_raw_turns_status ON raw_turns(status);
+CREATE INDEX IF NOT EXISTS idx_raw_file_live_source ON raw_turns(source_path, zone, turn_index, id)
+    WHERE source_type='file' AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_raw_file_live_nocase ON raw_turns(source_path COLLATE NOCASE, COALESCE(zone,''), turn_index, id)
+    WHERE source_type='file' AND deleted_at IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_distilled_points_unique ON distilled_points(raw_turn_id, point);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_subject ON rag_chunks(subject);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_project ON rag_chunks(project);
@@ -144,7 +148,14 @@ CREATE INDEX IF NOT EXISTS idx_filter_events_created ON filter_events(created_at
 """
 
 COLUMNS = {
-    "raw_turns": {"writer": "TEXT NOT NULL DEFAULT 'codex'", "session_id": "TEXT NOT NULL DEFAULT ''", "status": "TEXT NOT NULL DEFAULT 'captured'", "zone": "TEXT DEFAULT 'Z3'", "source_type": "TEXT DEFAULT 'manual'", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+    "raw_turns": {
+        "writer": "TEXT NOT NULL DEFAULT 'codex'", "session_id": "TEXT NOT NULL DEFAULT ''",
+        # SQLite needs a constant default to add a NOT NULL column to populated tables.
+        # An empty path leaves pre-existing rows without an invented file association.
+        "source_path": "TEXT NOT NULL DEFAULT ''", "turn_index": "INTEGER NOT NULL DEFAULT 0",
+        "status": "TEXT NOT NULL DEFAULT 'captured'", "zone": "TEXT DEFAULT 'Z3'",
+        "source_type": "TEXT DEFAULT 'manual'", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT",
+    },
     "distilled_points": {"point": "TEXT NOT NULL DEFAULT ''", "observation_count": "INTEGER NOT NULL DEFAULT 1", "session_ids": "TEXT NOT NULL DEFAULT '[]'", "last_seen": "TEXT", "tags": "TEXT NOT NULL DEFAULT '[]'", "aliases": "TEXT NOT NULL DEFAULT '[]'", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "suggested_subjects": "TEXT", "qwen_verify_status": "TEXT", "vector_eligible": "INTEGER NOT NULL DEFAULT 0", "verify_source": "TEXT", "qwen_score": "REAL", "qwen_scored_at": "TEXT", "migration_batch_id": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT", "retrieval_hits": "INTEGER NOT NULL DEFAULT 0", "last_retrieved_at": "TEXT",
         # CD-P0-A containment (2026-08-11): additive retrieval_class policy
         # column. Defaults to the benign "legacy" sentinel so existing rows

@@ -840,7 +840,7 @@ def get_track_file_state(conn: sqlite3.Connection, zone: str | None = None, root
     params: list = [subzone]
     sql = (
         "SELECT r.source_path, r.user_prompt FROM raw_turns r "
-        "JOIN zone_index z ON z.raw_turn_id = r.id AND z.zone = r.zone "
+        f"{'CROSS JOIN' if source is not None else 'JOIN'} zone_index z ON z.raw_turn_id = r.id AND z.zone = r.zone "
         "AND z.subzone IS ? "
         "WHERE r.deleted_at IS NULL AND r.source_type='file'"
         + _track_live_predicate(conn)
@@ -2499,7 +2499,10 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             walk_options = {"cursor": cursor} if cursor else {}
             for fp, mtime, size in walk_files(Path(path), recursive=recursive_bool,
                     scan_errors=scan_errors, filtered_out=filtered_files, **walk_options):
-                current_files[fp] = (mtime, size)
+                if cursor:
+                    cursor.observe(fp, mtime, size)
+                else:
+                    current_files[fp] = (mtime, size)
         stats.update(filtered_kept=0, filtered_seen=len(filtered_files), inventory_seen=len(current_files),
                      inventory_resumed=bool(cursor and cursor.resumed),
                      inventory_sec=round(time.monotonic() - inventory_start, 3), processing_sec=0.0)
@@ -2507,6 +2510,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         stats["inventory_complete"] = not scan_errors and not (cursor and cursor.paused)
         if cursor:
             cursor.state["filtered"] = sorted(filtered_files)
+            if cursor.pending is not None:
+                cursor.state["remaining"] = sorted(cursor.pending)
             cursor.state["errors"] = scan_errors
             if cursor.paused:
                 cursor.save()
@@ -2588,7 +2593,8 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 rotation = TextRotation(folder_db, path, zone, {
                     fp: sig for fp, sig in current_files.items()
                     if os.path.splitext(fp)[1].lower() not in VISION_EXT
-                })
+                }, continuing=(resume_paths is not None and not (cursor and cursor.invalidated))
+                   or bool(cursor and cursor.state["remaining"] is not None))
             except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 # This is an acceleration cache, not ingest's source of truth.
                 folder_db.rollback()
@@ -2598,6 +2604,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         stats["text_skipped_unchanged"] = 0
         stats["text_quarantined"] = []
         stats["text_verify_slice"] = len(rotation.selected) if rotation else 0
+        stats["text_verify_attempted"] = stats["text_verified"] = 0
 
         def _ensure_track(fp):
             # C3 gate: an early return (or a digest-equal skip) must not
@@ -2725,7 +2732,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     # track its membership line on a shared row.
                     _ensure_track(fp)
                 if _text_on and _ext not in VISION_EXT:
-                    record_verified_text(folder_db, fp, zone, fp_size, fp_mtime, content_digest)
+                    landed = record_verified_text(folder_db, fp, zone, fp_size, fp_mtime, content_digest)
+                    if landed and rotation and fp in rotation.selected:
+                        stats["text_verified"] += 1
             except Exception:
                 stats["inserted"] = inserted_before
                 folder_db.execute("ROLLBACK TO SAVEPOINT watcher_file")
@@ -2748,6 +2757,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             ordered_paths = [fp for fp in ordered_paths if fp in remaining_paths]
         # The scheduler/cursor supplies only unvisited paths from this inventory.
         completed = set(rotation.selected).difference(ordered_paths) if rotation else set()
+        if rotation:
+            rotation.finish(completed)
+            _commit_file_batch(folder_db)  # absent-prefix progress must not span decoding
         for index, fp in enumerate(ordered_paths):
             if index and slice_deadline is not None and time.monotonic() >= slice_deadline:
                 stats["slice_exhausted"] = True
@@ -2774,7 +2786,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 continue
             if verifying and rotation is not None:
                 _flush()
+                rotation.finish(completed)
                 rotation.begin_file(fp, (fp_mtime, fp_size))
+                stats["text_verify_attempted"] += 1
             try:
                 _visit_file(fp, fp_mtime, fp_size)
             except _WatcherCommitError:
@@ -2799,20 +2813,24 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 break
         _flush()
         if rotation:
-            # Keep the same verification slice until the logical folder scan ends.
-            if not stats.get("_remaining_paths"):
-                rotation.finish(completed)
+            rotation.finish(completed)
             _commit_file_batch(folder_db)
-        stats["processing_sec"] = round(time.monotonic() - processing_start, 3)
-        if cursor is not None and stats.get("_remaining_paths"):
-            cursor.state["remaining"] = stats["_remaining_paths"]
-            cursor.save()
+            stats["text_rotation_offset"] = rotation.state["offset"]
+            stats["text_rotation_bytes"] = rotation.written_bytes
+        if stats.get("_remaining_paths"):
             _append_watcher_log(f"processing deferred: root={path} pending={len(stats['_remaining_paths'])}", db_path)
-            return stats
-        if cursor is not None and not cursor.valid():
-            scan_errors.append("inventory changed before removal; retry next cycle")
-            stats["inventory_complete"] = False
-            stats["errors"].append(scan_errors[-1])
+        # The walk finished, but a later rename/create can invalidate negative evidence
+        # under that directory. Retain these sources for both removal and TTL. Actual
+        # enumeration errors continue to disable absence-based cleanup for the whole root.
+        changed_dirs = cursor.changed_directories() if cursor and not scan_errors else set()
+        held_sources = set()
+        if changed_dirs:
+            changed_keys = {os.path.normcase(p) for p in changed_dirs}
+            for source in db_state:
+                if any(os.path.normcase(str(p)) in changed_keys for p in Path(os.path.abspath(source)).parents):
+                    held_sources.add(source)
+            stats["cleanup_deferred_dirs"] = len(changed_dirs)
+            stats["cleanup_protected_sources"] = len(held_sources)
         # Detect removals only after a complete inventory. A partial scan keeps
         # every prior row and fails loud for operator follow-up.
         #
@@ -2840,7 +2858,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     resolved_fp = str(Path(fp).resolve())
                 except Exception:
                     resolved_fp = fp
-                if resolved_fp in present or fp in current_files or dry_run:
+                if resolved_fp in present or fp in current_files or fp in held_sources or dry_run:
                     continue
                 if fp in filtered_files:
                     stats["filtered_kept"] += 1
@@ -2852,7 +2870,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         if ttl and not dry_run and not scan_errors:
             stats["ttl_purged"] = apply_ttl(
                 folder_db, zone, path, int(ttl),
-                set(current_files) | filtered_files | outside_scan_scope,
+                set(current_files) | filtered_files | outside_scan_scope | held_sources,
                 subzone=subzone,
             )
 
@@ -2892,7 +2910,11 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 )
             folder_db.commit()
             if cursor is not None:
-                cursor.finish()
+                if stats.get("_remaining_paths"):
+                    cursor.state["remaining"] = stats["_remaining_paths"]
+                    cursor.save()
+                else:
+                    cursor.finish()
         stats["processing_sec"] = round(time.monotonic() - processing_start, 3)
     except Exception as e:
         folder_db.rollback()
@@ -2972,8 +2994,10 @@ def main() -> int:
                                   "info": "ask/query/pre_search dang giu gate - nhuong cycle sau"},
                                  ensure_ascii=False))
                 return 0
-        except Exception:
-            pass
+        except Exception as exc:
+            print(json.dumps({"ok": False, "yielded": True, "stage": "interactive_gate",
+                              "error_name": type(exc).__name__, "error": str(exc)}))
+            return 0
 
     if not args.dry_run and not args.repair_missing_sources:
         purge_start = time.monotonic()
@@ -3135,21 +3159,33 @@ def main() -> int:
         "ORDER BY last_scanned_at ASC NULLS LAST, path ASC"
     ).fetchall()
 
+    from clm_lib.writer_admission import WriterBusy, WriterDeadline
     from clm_lib.watcher_scan import run_folder_slices
     main_db_path = Path(args.db)
     if not args.dry_run:
-        conn.execute("CREATE TABLE IF NOT EXISTS watcher_folder_attempt(path TEXT PRIMARY KEY, attempted TEXT)")
-        attempts = dict(conn.execute("SELECT path,attempted FROM watcher_folder_attempt"))
-        rows.sort(key=lambda row: attempts.get(row[0], ""))
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS watcher_folder_attempt(path TEXT PRIMARY KEY, attempted TEXT)")
+            attempts = dict(conn.execute("SELECT path,attempted FROM watcher_folder_attempt"))
+            rows.sort(key=lambda row: attempts.get(row[0], ""))
+        except Exception as exc:
+            conn.close()  # rolls back a failed setup before returning to the scheduler
+            deferred = isinstance(exc, (WriterBusy, WriterDeadline))
+            print(json.dumps({"ok": False, "yielded": deferred, "stage": "folder_attempt_setup",
+                              "error_name": type(exc).__name__, "error": str(exc)}))
+            return 0 if deferred else 1
 
     def remaining():
         return max(0.0, RUN_MAX_SEC - (time.monotonic() - _RUN_T0)) if RUN_MAX_SEC > 0 else float("inf")
 
     def process(row, deadline, pending):
         if not args.dry_run:
-            conn.execute("INSERT INTO watcher_folder_attempt VALUES(?,?) "
-                         "ON CONFLICT(path) DO UPDATE SET attempted=excluded.attempted", (row[0], utc_now()))
-            conn.commit()
+            try:
+                conn.execute("INSERT INTO watcher_folder_attempt VALUES(?,?) "
+                             "ON CONFLICT(path) DO UPDATE SET attempted=excluded.attempted", (row[0], utc_now()))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         return watch_folder(conn, row, args.dry_run, main_db_path=main_db_path,
                             slice_deadline=deadline, resume_paths=pending)
 
@@ -3189,8 +3225,13 @@ def main() -> int:
         pass
     conn.close()
 
+    elapsed = time.monotonic() - preamble_start
+    overrun = max(0., elapsed - RUN_MAX_SEC) if RUN_MAX_SEC > 0 else 0.
+    failed = any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results)
+    partial = any(r.get("processing_complete") is False or r.get("cleanup_deferred_dirs") for r in results)
     print(json.dumps({
-        "ok": not any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results),
+        "ok": not (failed or partial or overrun),
+        "status": "failed" if failed else "partial" if partial or overrun else "complete",
         "watched_folders": len(rows),
         "dry_run": args.dry_run,
         "total_inserted": total_inserted,
@@ -3198,7 +3239,8 @@ def main() -> int:
         "total_ttl_purged": total_ttl,
         "total_filtered_kept": total_filtered_kept,
         "run_budget_sec": int(RUN_MAX_SEC),
-        "run_elapsed_sec": int(time.monotonic() - preamble_start),
+        "run_elapsed_sec": int(elapsed),
+        "run_overrun_sec": round(overrun, 3),
         "preamble_sec": round(_RUN_T0 - preamble_start, 3),
         "purge_sec": round(purge_seconds, 3),
         "scan_sec": round(scan_seconds, 3),
@@ -3208,7 +3250,7 @@ def main() -> int:
         "auto_zones": auto_zone_stats,
         "details": results,
     }, indent=2))
-    return 1 if any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results) else 0
+    return 1 if failed else 0
 
 
 # Diagnostics are separate from subprocess stderr: policy deferral and pypdf

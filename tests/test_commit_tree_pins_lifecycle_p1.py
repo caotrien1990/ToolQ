@@ -86,10 +86,10 @@ def _live_lines(conn: sqlite3.Connection, raw_id: int):
 
 
 def test_temp_db_uses_current_schema_version(conn: sqlite3.Connection):
-    assert SCHEMA_VERSION == 2026110902
+    assert SCHEMA_VERSION >= 2026110902
     versions = {int(r[0]) for r in conn.execute(
         "SELECT version FROM schema_versions")}
-    assert 2026110902 in versions
+    assert SCHEMA_VERSION in versions
     assert conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' "
         "AND name='ingest_root_stop'").fetchone() is not None

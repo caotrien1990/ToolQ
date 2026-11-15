@@ -99,7 +99,7 @@ def test_cursor_restarts_on_directory_generation_or_policy_change(tmp_path):
         stat = tmp_path.stat()
         os.utime(tmp_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
         reopened = open_cursor("all")
-        assert reopened.invalidated and reopened.state["dirs"] == [str(tmp_path)]
+        assert reopened.resumed and not reopened.invalidated and reopened.state["dirs"] == [str(tmp_path)]
         assert reopened.state["after"] is None and not reopened.state["files"]
     finally:
         conn.close()
@@ -139,6 +139,8 @@ def test_slow_preamble_gets_its_own_clock_without_starving_folder(tmp_path, monk
     assert calls == [False]
     output = capsys.readouterr().out
     assert '"preamble_sec": 1000.0' in output and '"scan_sec": 0.0' in output
+    summary = json.loads(output[output.index('{\n'):])
+    assert not summary["ok"] and summary["status"] == "partial" and summary["run_overrun_sec"] == 970.
 
 
 def test_fast_path_reads_no_bulk_chunk_payload(tmp_path, monkeypatch):

@@ -85,27 +85,35 @@ def record_verified_text(conn, path, zone, size, mtime, digest) -> bool:
 
 
 class TextRotation:
-    """A frozen snapshot and a slice cursor survive task/process restarts.
-
-    Progress advances only after every selected source was visited. Persisted
-    in-flight markers identify a repeatedly interrupted file without inferring
-    the culprit from filesystem enumeration order. Quarantine is metadata only;
-    changing the source signature releases it and no file/knowledge is deleted.
-    """
-    def __init__(self, conn, root, zone, inventory):
+    """Persist a frozen verification window and its first unvisited entry."""
+    def __init__(self, conn, root, zone, inventory, *, continuing=False):
         self.conn = conn
         self.key = (os.path.normcase(os.path.abspath(root)), zone or "")
         conn.execute("CREATE TABLE IF NOT EXISTS watcher_text_rotation ("
                      "root TEXT NOT NULL, zone TEXT NOT NULL, state_json TEXT NOT NULL, "
                      "PRIMARY KEY(root,zone))")
+        conn.execute("CREATE TABLE IF NOT EXISTS watcher_rotation_progress ("
+                     "root TEXT NOT NULL, zone TEXT NOT NULL, snapshot_hash TEXT NOT NULL, "
+                     "progress TEXT NOT NULL, PRIMARY KEY(root,zone))")
         row = conn.execute("SELECT state_json FROM watcher_text_rotation WHERE root=? AND zone=?",
                            self.key).fetchone()
-        self.state = json.loads(row[0]) if row else {
+        self.state = state = json.loads(row[0]) if row else {
             "snapshot": [], "offset": 0, "active": None, "retries": 0, "quarantine": {}}
-        state = self.state
-        if (not isinstance(state, dict) or not isinstance(state.get("snapshot"), list)
-                or any(not isinstance(p, str) for p in state["snapshot"])
-                or type(state.get("offset")) is not int or state["offset"] < 0
+        if not isinstance(state, dict) or not isinstance(state.get("snapshot"), list):
+            raise ValueError("invalid watcher rotation snapshot")
+        if any(not isinstance(p, str) for p in state["snapshot"]):
+            raise ValueError("invalid watcher rotation path")
+        self.written_bytes = 0
+        self.snapshot_hash = hashlib.sha256(row[0].encode()).hexdigest() if row else ""
+        progress = conn.execute("SELECT progress FROM watcher_rotation_progress "
+                                "WHERE root=? AND zone=? AND snapshot_hash=?",
+                                (*self.key, self.snapshot_hash)).fetchone()
+        if progress:
+            small = json.loads(progress[0])
+            if not isinstance(small, dict) or "snapshot" in small:
+                raise ValueError("invalid watcher rotation progress")
+            state.update(small)
+        if (type(state.get("offset")) is not int or not 0 <= state["offset"] <= len(state["snapshot"])
                 or not isinstance(state.get("quarantine"), dict)):
             raise ValueError("invalid watcher rotation state")
         active = state.get("active")
@@ -118,11 +126,21 @@ class TextRotation:
         for path, signature in list(state["quarantine"].items()):
             if path not in inventory or list(inventory[path]) != signature:
                 state["quarantine"].pop(path)
-        if state["offset"] >= len(state["snapshot"]):
-            state["snapshot"] = sorted(inventory)
-            state["offset"] = 0
+        if not row or (state["offset"] == len(state["snapshot"]) and not continuing):
+            state.update(snapshot=sorted(inventory), offset=0, window_end=0)
+            payload = json.dumps(state, ensure_ascii=False)
+            self.snapshot_hash = hashlib.sha256(payload.encode()).hexdigest()
+            conn.execute("INSERT INTO watcher_text_rotation VALUES(?,?,?) ON CONFLICT(root,zone) "
+                         "DO UPDATE SET state_json=excluded.state_json", (*self.key, payload))
+            self.written_bytes += len(payload.encode())
         self.width = max(1, math.ceil(len(state["snapshot"]) / 10))
-        self.selected = state["snapshot"][state["offset"]:state["offset"] + self.width]
+        end = state.get("window_end")
+        if end is None or (end == state["offset"] and not continuing):
+            end = min(len(state["snapshot"]), state["offset"] + self.width)
+        if type(end) is not int or not state["offset"] <= end <= len(state["snapshot"]):
+            raise ValueError("invalid watcher rotation window")
+        state["window_end"] = end
+        self.selected = state["snapshot"][state["offset"]:end]
         self._save()
         conn.commit()
 
@@ -131,27 +149,35 @@ class TextRotation:
         return set(self.state["quarantine"])
 
     def _save(self):
-        self.conn.execute(
-            "INSERT INTO watcher_text_rotation VALUES(?,?,?) "
-            "ON CONFLICT(root,zone) DO UPDATE SET state_json=excluded.state_json",
-            (*self.key, json.dumps(self.state, ensure_ascii=False)))
+        progress = json.dumps({k: v for k, v in self.state.items() if k != "snapshot"}, ensure_ascii=False)
+        self.conn.execute("INSERT INTO watcher_rotation_progress VALUES(?,?,?,?) ON CONFLICT(root,zone) "
+                          "DO UPDATE SET snapshot_hash=excluded.snapshot_hash, progress=excluded.progress",
+                          (*self.key, self.snapshot_hash, progress))
+        self.written_bytes += len(progress.encode())
 
     def begin_file(self, path, signature):
         if self.state.get("active") != [path, list(signature)]:
             self.state["retries"] = 0
         self.state["active"] = [path, list(signature)]
         self._save()
-        self.conn.commit()  # no write transaction may span decoding/inference
+        self.conn.commit()
 
     def end_file(self):
-        self.state["active"] = None
-        self.state["retries"] = 0
+        path = self.state["active"][0]
+        offset = self.state["offset"]
+        if offset < self.state["window_end"] and self.state["snapshot"][offset] == path:
+            self.state["offset"] += 1
+        self.state.update(active=None, retries=0)
         self._save()
         self.conn.commit()
 
     def finish(self, completed):
-        if set(self.selected) <= set(completed):
-            self.state["offset"] += len(self.selected)
+        completed = set(completed)
+        offset = self.state["offset"]
+        while offset < self.state["window_end"] and self.state["snapshot"][offset] in completed:
+            offset += 1
+        if offset != self.state["offset"]:
+            self.state["offset"] = offset
             self._save()
 
 
@@ -162,6 +188,18 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
     A single file is indivisible, so callers check deadlines BETWEEN files.
     The hard run budget wins before starting a folder; no floor overrides it.
     """
+    def dispatch(row, deadline, paths):
+        try:
+            return process(row, deadline, paths)
+        except Exception as exc:
+            from clm_lib.writer_admission import WriterBusy, WriterDeadline
+            # Skip a blocked root for this run. Do not spend the remaining scan budget
+            # waiting here: the scheduler can give that time to the next root.
+            deferred = isinstance(exc, (WriterBusy, WriterDeadline))
+            return {"path": row[0], "zone": row[2], "inserted": 0, "deleted": 0, "ttl_purged": 0,
+                    "folder_failed": not deferred, "dispatch_deferred": deferred, "processing_complete": False,
+                    "errors": [f"folder dispatch: {type(exc).__name__}: {exc}"]}
+
     results = []
     pending = []
     for index, row in enumerate(rows):
@@ -172,7 +210,7 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
                             "processing_complete": False, "errors": ["run budget exhausted before folder"]})
             continue
         deadline = clock() + min(guaranteed_seconds, left / (len(rows) - index))
-        result = process(row, deadline, None)
+        result = dispatch(row, deadline, None)
         paths = result.pop("_remaining_paths", [])
         results.append(result)
         if paths:
@@ -181,12 +219,12 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
         left = remaining()
         if left <= 0:
             break
-        extra = process(row, clock() + left, set(paths))
+        extra = dispatch(row, clock() + left, set(paths))
         extra.pop("_remaining_paths", None)
         result = results[index]
         # Counters accumulate; outcome flags describe the completed second slice.
         for key, value in extra.items():
-            if key in ("inventory_seen", "filtered_seen", "text_verify_slice"):
+            if key in ("inventory_seen", "filtered_seen", "text_verify_slice", "text_rotation_offset"):
                 result[key] = value
             elif isinstance(value, list):
                 result.setdefault(key, []).extend(value)

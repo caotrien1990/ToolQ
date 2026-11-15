@@ -64,7 +64,7 @@ try {
         throw "unexpected stderr: $($stderrRecords.Count) record(s); child exit=0"
     } elseif (($output | Out-String) -match '"(yielded|skipped_overlap)"\s*:\s*true') {
         Write-Log "[$ts] folder_watcher DEFERRED (see structured reason above)"
-    } elseif (($output | Out-String) -match '"(inventory_complete|processing_complete)"\s*:\s*false') {
+    } elseif (($output | Out-String) -match '"status"\s*:\s*"partial"|"(inventory_complete|processing_complete)"\s*:\s*false') {
         Write-Log "[$ts] folder_watcher PARTIAL (see inventory/processing details)"
     } else {
         Write-Log "[$ts] folder_watcher done OK"

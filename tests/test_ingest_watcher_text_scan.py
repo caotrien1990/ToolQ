@@ -117,7 +117,7 @@ def test_rotation_freezes_snapshot_and_replays_incomplete_slice(tmp_path):
         first.finish({selected[0]})
         conn.commit()
         second = TextRotation(conn, "folder", "Z1", {"-1": (1.0, 10), **inventory})
-        assert second.selected == selected
+        assert second.selected == selected[1:] and "-1" not in second.state["snapshot"]
         second.finish(set(selected))
         conn.commit()
         third = TextRotation(conn, "folder", "Z1", inventory)
