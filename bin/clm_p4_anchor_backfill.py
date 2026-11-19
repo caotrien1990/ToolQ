@@ -8,8 +8,9 @@ The CD-P2 JIT block (``clm_librarian_distill.insert_point``) anchors *freshly*
 inserted points when ``CODE_MEMORY_GRAPH_ANCHOR=1``. It does NOT touch the
 28,335 already-existing rows. This script mirrors the JIT resolution
 (``clm_lib.anchor.resolve_anchor_for_point``) over EXISTING rows, keyed by
-``raw_turns.source_path`` + ``raw_turns.source_line_start`` (with
-``source_line_end`` as fallback), and writes ``anchor_symbol`` /
+``raw_turns.source_path`` + the POINT'S OWN fragment line (its
+``evidence_snippet`` located in the turn's frozen source window — CD-P2
+per-fragment fix 2026-11-19), and writes ``anchor_symbol`` /
 ``anchor_provenance`` ONLY where the resolver returns a hit.
 
 Design contract (HARD)
@@ -28,7 +29,8 @@ Design contract (HARD)
     - ``distilled_points.deleted_at IS NULL`` AND ``raw_turns.deleted_at IS NULL``
     - ``raw_turns.source_path`` matches a code extension
       (.py/.ts/.js/.tsx — case-insensitive)
-    - ``raw_turns.source_line_start > 0`` (or ``source_line_end > 0`` fallback)
+    - the point's evidence_snippet locates to ONE contiguous line run in the
+      turn's frozen source window (requires ``source_line_start > 0``)
     - the point has NO anchor yet, OR ``--overwrite`` was passed
   No ``retrieval_class`` filter is applied — the corpus is 100% ``legacy``
   pre-CD-P0-A and source_path is the authoritative code-bearing signal at
@@ -49,7 +51,7 @@ A JSON report to stdout (and an optional ``--report PATH``) with:
   skipped_no_match_file     — resolver reason: no_matching_file
   skipped_no_contains_line  — resolver reason: no_symbol_contains_line
   skipped_no_symbols        — resolver reason: no_symbols
-  skipped_no_input          — resolver reason: no_input
+  skipped_no_input          — no_input / unlocatable or ambiguous fragment
   skipped_other             — rows skipped for any other reason
   overwrite_applied         — count of --overwrite rewrites
   reason_histogram          — full resolver reason histogram
@@ -81,6 +83,12 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from clm_lib.anchor_fragment import (
+    dto_postdates_turn,
+    live_source_crosscheck,
+    locate_fragment_line,
+)
+
 CODE_EXTS = (".py", ".ts", ".js", ".tsx")
 
 
@@ -96,22 +104,14 @@ def _is_code_path(sp: str) -> bool:
 
 
 def _pick_line(row: sqlite3.Row) -> int:
-    """Pick a representative line: prefer source_line_start; fall back to
-    source_line_end when start is missing or non-positive. Mirrors the JIT
-    block in clm_librarian_distill.insert_point."""
-    ls = row["source_line_start"]
-    le = row["source_line_end"]
-    try:
-        ls_i = int(ls) if ls is not None else 0
-    except (TypeError, ValueError):
-        ls_i = 0
-    if ls_i > 0:
-        return ls_i
-    try:
-        le_i = int(le) if le is not None else 0
-    except (TypeError, ValueError):
-        le_i = 0
-    return le_i
+    """Per-fragment line (CD-P2 fix 2026-11-19): locate the point's own
+    evidence_snippet in the turn's frozen source window. Returns 0 when the
+    fragment is unlocatable/ambiguous (leave alone). Mirrors the JIT block
+    in clm_librarian_distill.insert_point."""
+    line, _reason = locate_fragment_line(
+        row["user_prompt"] or "", row["source_line_start"],
+        row["evidence_snippet"] or "")
+    return line or 0
 
 
 def _iter_candidates(conn: sqlite3.Connection, *, limit: int,
@@ -131,7 +131,9 @@ def _iter_candidates(conn: sqlite3.Connection, *, limit: int,
         sql = """
             SELECT dp.id AS point_id, dp.anchor_symbol AS cur_anchor,
                    dp.anchor_provenance AS cur_prov, rt.source_path,
-                   rt.source_line_start, rt.source_line_end
+                   rt.source_line_start, rt.source_line_end,
+                   dp.evidence_snippet, rt.user_prompt,
+                   rt.created_at AS turn_created_at
             FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id
             WHERE """ + " AND ".join(predicates) + " ORDER BY dp.id LIMIT ?"
         params.append(500)
@@ -253,6 +255,9 @@ def main() -> int:
     # reason) result is byte-identical.
     # ------------------------------------------------------------------
     resolve = _anchor.anchor_resolver(symbols)
+
+    # D2 cross-check reads live source files; cache text per path for the run.
+    _live_file_cache: dict = {}
 
     # ------------------------------------------------------------------
     # B-01 (MEDIUM): never create / mutate a misspelled DB. Two guards:
@@ -400,15 +405,27 @@ def main() -> int:
             report["next_after_id"] = row["point_id"]
             report["total_rows_scanned"] += 1
             sp = row["source_path"] or ""
-            line = _pick_line(row)
-            if line <= 0:
+            # CD-P2 per-fragment fix (2026-11-19, ANCHOR_CLAIM): resolve from
+            # the point's OWN fragment line, not the turn-level representative.
+            line, frag_reason = locate_fragment_line(
+                row["user_prompt"] or "", row["source_line_start"],
+                row["evidence_snippet"] or "")
+            if not line:
                 report["skipped_no_input"] += 1
-                report["reason_histogram"]["no_input_line"] = (
-                    report["reason_histogram"].get("no_input_line", 0) + 1)
+                report["reason_histogram"][frag_reason] = (
+                    report["reason_histogram"].get(frag_reason, 0) + 1)
                 continue
 
             report["eligible"] += 1
             anchor, reason = resolve(sp, line)
+            # D2: a DTO newer than the turn's frozen source must agree with
+            # the LIVE full-file resolution before it may stamp.
+            if anchor and dto_postdates_turn(dto, row["turn_created_at"]):
+                _ok, _drift = live_source_crosscheck(
+                    sp, row["evidence_snippet"] or "", resolve, anchor,
+                    file_cache=_live_file_cache)
+                if not _ok:
+                    anchor, reason = None, _drift
             report["reason_histogram"][reason] = (
                 report["reason_histogram"].get(reason, 0) + 1)
 

@@ -68,6 +68,14 @@ function Invoke-WriterProcess {
 $Python = Resolve-ClmPython
 $Timestamp = Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"
 $env:PYTHONIOENCODING = "utf-8"
+# CD-P2 per-fragment anchor fix (2026-11-19, ANCHOR_CLAIM_OPE verified):
+# enable JIT symbol anchoring at distill-insert time. Rollback = set the
+# two flags back to "0" (flags-off path is a byte-identical no-op). The
+# DTO is kept fresh by clm_cd_maintenance; the D2 live-file cross-check
+# guards revision drift before any stamp.
+$env:CODE_MEMORY_GRAPH_ANCHOR = "1"
+$env:CODE_MEMORY_GRAPH_ENABLED = "1"
+$env:CODE_MEMORY_GRAPH_DTO_PATH = Join-Path $InstallRoot "dto\toola_orchestrator_cbm_graph_current.json"
 $DistillOut = Join-Path $LogDir "librarian-distill.stdout.tmp"
 $DistillErr = Join-Path $LogDir "librarian-distill.stderr.tmp"
 $VectorOut = Join-Path $LogDir "librarian-vector.stdout.tmp"

@@ -101,20 +101,25 @@ def _build_db(db_path: Path, *, with_anchor_cols: bool = True,
     schema = _load("clm_lib.schema_cdp4_backfill", "clm_lib/schema.py")
     conn = sqlite3.connect(str(db_path))
     schema.ensure_schema(conn)
-    # Seed a code-bearing raw_turn + distilled points whose source lines fall
-    # inside DTO symbols (alpha: 4-6, beta: 8-9).
+    # Seed a code-bearing raw_turn + distilled points whose fragment lines
+    # fall inside DTO symbols (alpha: 4-6, beta: 8-9). CD-P2 per-fragment fix
+    # (2026-11-19): the backfill locates each point's evidence_snippet in the
+    # turn's frozen source window, so the seed carries a real window line at
+    # line 5 and a snippet naming it verbatim.
+    window_line = "    value_5 = compute_5(a, b)"
     conn.execute(
         "INSERT INTO raw_turns(writer, session_id, source_path, user_prompt, "
         "assistant_response, content_hash, created_at, source_line_start, "
-        "source_line_end) VALUES ('w','s','mod_a.py','p','r','h1',"
-        "'2026-08-11T00:00:00Z', 5, 5)")
+        "source_line_end) VALUES ('w','s','mod_a.py',?,'r','h1',"
+        "'2026-08-11T00:00:00Z', 5, 5)", (window_line,))
     rt_id = conn.execute("SELECT id FROM raw_turns").fetchone()[0]
     for i in range(n_rows):
         conn.execute(
             "INSERT INTO distilled_points(raw_turn_id, subject, point, "
-            "point_type, confidence, created_at) VALUES (?,?,?,?,?,?)",
+            "point_type, confidence, created_at, evidence_snippet) "
+            "VALUES (?,?,?,?,?,?,?)",
             (rt_id, f"s{i}", f"pt-{i}", "extractive", 0.5,
-             "2026-08-11T00:00:00Z"))
+             "2026-08-11T00:00:00Z", "value_5 = compute_5(a, b)"))
     conn.commit()
     if not with_anchor_cols:
         # Simulate a pre-CD-P2 DB: physically drop the anchor columns so the

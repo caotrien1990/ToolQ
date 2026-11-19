@@ -9,7 +9,7 @@ import re
 import unicodedata
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 
 REPLACEMENT_CHAR = "�"  # U+FFFD, the Unicode replacement char
@@ -24,6 +24,24 @@ MOJIBAKE_PAIR_RE = re.compile("[À-ÿ][-¿]")
 # CP437 high bytes (\x80-\x9F) decoded as-is into UTF-8 text, followed by an ASCII
 # letter, is a strong corruption signal (e.g., "chÆ°a" where ° is \xF8 in CP437).
 CP437_CORRUPTION_RE = re.compile(r"[\x80-\x9F][a-zA-Z]")
+
+# P1FIX S1: the ONE shared control-character set — C0 controls (U+0000-U+001F)
+# except tab/LF/CR, plus DEL (U+007F). ESC (U+001B) is included, so ANSI
+# escape sequences are rejected. Every consumer imports this object; do not
+# redefine the set elsewhere (tripwire: tests/test_p1fix_s01_guard.py).
+CONTROL_CHARS = frozenset(
+    [chr(code) for code in range(0x00, 0x20) if code not in (0x09, 0x0A, 0x0D)] + ["\x7f"]
+)
+
+
+class _ScanDepthExceeded:
+    """Sentinel type for string_leaves depth exceedance (identity-compared)."""
+
+    def __repr__(self) -> str:
+        return "SCAN_DEPTH_EXCEEDED"
+
+
+SCAN_DEPTH_EXCEEDED = _ScanDepthExceeded()
 
 
 @dataclass(frozen=True)
@@ -92,7 +110,38 @@ def validate_text_integrity(text: str) -> TextIntegrityResult:
         issues.append("base64_roundtrip_failed")
     if looks_like_mojibake(text):
         issues.append("mojibake_suspected")
+    if "\x00" in text:
+        issues.append("nul_byte_present")
+    if any(char in CONTROL_CHARS and char != "\x00" for char in text):
+        issues.append("control_char_present")
     return TextIntegrityResult(ok=not issues, issues=issues)
+
+
+def string_leaves(value: Any, max_depth: int = 100) -> Iterator[tuple[tuple[Any, ...], Any]]:
+    """Yield (path, leaf) for every string leaf of a parsed JSON value.
+
+    Iterative scan: dict keys are scanned as leaves too, with a key's path
+    equal to its parent path + the key. Leaves are yielded in insertion
+    order; a dict key's leaf precedes its value's leaves. When nesting
+    exceeds max_depth, yield (path, SCAN_DEPTH_EXCEEDED) once and stop;
+    consumers must compare the leaf with `is SCAN_DEPTH_EXCEEDED`.
+    """
+    stack: list[tuple[Any, tuple[Any, ...], int]] = [(value, (), 0)]
+    while stack:
+        current, path, depth = stack.pop()
+        if depth > max_depth:
+            yield (path, SCAN_DEPTH_EXCEEDED)
+            return
+        if isinstance(current, str):
+            yield (path, current)
+        elif isinstance(current, dict):
+            for key, child in reversed(list(current.items())):
+                stack.append((child, path + (key,), depth + 1))
+                if isinstance(key, str):
+                    stack.append((key, path + (key,), depth + 1))
+        elif isinstance(current, list):
+            for index in range(len(current) - 1, -1, -1):
+                stack.append((current[index], path + (index,), depth + 1))
 
 
 def integrity_findings(

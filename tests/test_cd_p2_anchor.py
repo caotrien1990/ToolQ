@@ -361,20 +361,29 @@ class TestSchemaAdditive:
 def _make_turn_and_point(source_path="mod_a.py", source_line_start=5,
                          source_line_end=5):
     """Build a minimal RawTurn + Point that insert_point accepts, with a
-    code-bearing source_path/line so anchoring is possible."""
+    code-bearing source_path/line so anchoring is possible.
+
+    CD-P2 per-fragment fix (2026-11-19): the JIT now locates the point's
+    evidence_snippet inside the turn's frozen source window (user_prompt)
+    instead of trusting the turn-level line, so the fixture carries a
+    one-line window whose text the snippet names verbatim. The located line
+    equals source_line_start, preserving every pre-fix assertion.
+    """
     distill = _load("clm_librarian_distill_test_cdp2_" + os.urandom(4).hex(),
                     "clm_librarian_distill.py")
+    line_text = f"    value_{source_line_start} = compute_{source_line_start}(a, b)"
     turn = distill.RawTurn(
         id=1, writer="w", session_id="s", project="p",
         source_path=source_path, source_line_start=source_line_start,
         source_line_end=source_line_end,
         assistant_timestamp="2026-08-11T00:00:00Z",
-        user_prompt="hello", assistant_response="world",
+        user_prompt=line_text, assistant_response="world",
         source_type="session",
     )
     point = distill.Point(
         subject="s", subtopic="t", point="p1",
-        confidence=0.72, evidence_snippet="e",
+        confidence=0.72,
+        evidence_snippet=f"value_{source_line_start} = compute_{source_line_start}(a, b)",
         tags=["s"], token_estimate=4,
     )
     return distill, turn, point

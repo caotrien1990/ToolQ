@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from clm_text_integrity import validate_text_integrity
+from clm_text_integrity import CONTROL_CHARS, validate_text_integrity
 from clm_lib.schema import NON_SERVABLE_POINT_STATUSES, ensure_schema, point_is_indexable
 from clm_lib.code_classifier import classify_record, is_code_dump, is_machine_structured
 
@@ -251,6 +251,84 @@ def _record_unindexable_skip(conn: sqlite3.Connection, turn: "RawTurn", n_bad: i
                 }, ensure_ascii=False),
                 "[]",
                 int(n_bad),
+                utc_now(),
+            ),
+        )
+    except sqlite3.OperationalError:
+        pass
+
+def _record_empty_points_skip(conn: sqlite3.Connection, turn: "RawTurn") -> None:
+    """p1fix S4: audit an empty-candidate skip in filter_events. Never raises.
+
+    One record per skipped turn, stable across retries (the event_id is
+    keyed on the turn id only). Without this record an empty-candidate skip
+    leaves no trace at all: the status flip is the only other artefact, so
+    a skipped turn is indistinguishable from one never processed.
+    """
+    try:
+        import hashlib as _hl
+        event_id = _hl.sha256(
+            f"empty_points_skip:{turn.id}".encode("utf-8")
+        ).hexdigest()[:32]
+        conn.execute(
+            "INSERT OR IGNORE INTO filter_events(event_id, action, actor, reason, query, match_json, "
+            "affected_json, affected_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                f"empty_points_skip-{event_id}",
+                "empty_points_skip",
+                "distill",
+                "empty_candidate_set",
+                turn.source_path or "",
+                json.dumps({
+                    "raw_turn_id": turn.id,
+                    "path": turn.source_path or "",
+                    "reason": "empty_candidate_set",
+                }, ensure_ascii=False),
+                "[]",
+                0,
+                utc_now(),
+            ),
+        )
+    except sqlite3.OperationalError:
+        pass
+
+
+def _record_quarantine_blocked_skip(
+    conn: sqlite3.Connection, turn: "RawTurn", kind: str, row_id: int, reason: str | None
+) -> None:
+    """Audit one quarantine-blocked reuse: a re-distill hit a quarantine_p1fix tombstone.
+
+    Own namespace (action quarantine_reuse_blocked); one record per blocked
+    point/chunk, keyed on turn + kind + row identity, never turn alone.
+    NEVER-RAISE (sibling pattern): a recorder failure never propagates.
+    """
+    try:
+        import hashlib as _hl
+
+        event_id = _hl.sha256(
+            f"quarantine_blocked:{turn.id}:{kind}:{row_id}".encode("utf-8")
+        ).hexdigest()[:32]
+        conn.execute(
+            "INSERT OR IGNORE INTO filter_events(event_id, action, actor, reason, query, match_json, "
+            "affected_json, affected_count, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                f"quarantine_reuse_blocked-{event_id}",
+                "quarantine_reuse_blocked",
+                "distill",
+                "p1fix_nul_quarantine",
+                turn.source_path or "",
+                json.dumps(
+                    {
+                        "raw_turn_id": turn.id,
+                        "path": turn.source_path or "",
+                        "kind": kind,
+                        "point_or_chunk_id": row_id,
+                        "reason": reason,
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps([row_id]),
+                1,
                 utc_now(),
             ),
         )
@@ -607,6 +685,11 @@ def is_structural_noise(line: str) -> bool:
 
     Loc theo hinh dang, khong theo do dai — xem ghi chu Fix-AAG (a) o tren.
     """
+    # P1FIX S3 (C7): byte-hygiene signal — any CONTROL_CHARS byte makes the
+    # line structural noise, whatever its shape. Checked on the RAW line:
+    # strip() would erase VT/FF before the shape rules run.
+    if any(ch in CONTROL_CHARS for ch in line):
+        return True
     stripped = line.strip()
     if not stripped:
         return True
@@ -844,7 +927,10 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
             continue
         seen.add(key)
         confidence = compute_confidence(line)
-        evidence = compact(line, 260)
+        # S23 (X5): context-window evidence -- +-1 neighbors in the FILTERED
+        # lines list, capped with the existing compact(window, 260).
+        window = lines[max(0, _idx - 1):_idx + 2]
+        evidence = compact("\n".join(window), 260)
         points.append(
             Point(
                 subject=subject,
@@ -882,6 +968,26 @@ def distill_turn(turn: RawTurn, max_points_per_turn: int) -> list[Point]:
     return points
 
 
+class QuarantinedReuseBlocked(Exception):
+    """Refusal to revive a quarantine_p1fix tombstone at the re-distill boundary (SC-3).
+
+    A DIRECT Exception subclass — deliberately NOT ValueError (the Fix-AAI
+    signal) and NOT sqlite3.IntegrityError (the recover path) — so the catch
+    arm in _distill_turns is unambiguous. Attributes: kind ("point" or
+    "chunk"), row_id, actor, reason — the tombstone identity, read by the
+    catch arm to build the recorder's event_id/match_json.
+    """
+
+    def __init__(self, kind: str, row_id: int, actor: str | None, reason: str | None) -> None:
+        super().__init__(
+            f"quarantine reuse blocked: {kind} {row_id} actor={actor} reason={reason}"
+        )
+        self.kind = kind
+        self.row_id = row_id
+        self.actor = actor
+        self.reason = reason
+
+
 def _reuse_existing_point(
     conn: sqlite3.Connection, turn: RawTurn, point: Point
 ) -> int | None:
@@ -893,13 +999,27 @@ def _reuse_existing_point(
     change. No production DB write.
     """
     row = conn.execute(
-        "SELECT id, deleted_at FROM distilled_points WHERE raw_turn_id = ? AND point = ?",
+        "SELECT id, deleted_at, deleted_by, deleted_reason FROM distilled_points "
+        "WHERE raw_turn_id = ? AND point = ?",
         (turn.id, point.point),
     ).fetchone()
     if not row:
         return None
     point_id = int(row[0])
     if len(row) > 1 and row[1] not in (None, ""):
+        # P1FIX S2 (SC-3): refuse BEFORE the un-delete UPDATE — a quarantine
+        # tombstone is terminal at the re-distill boundary. A reason mismatch
+        # is a loud anomaly, logged, still refused.
+        if row[2] == "quarantine_p1fix":
+            if row[3] != "p1fix_nul_quarantine":
+                print(
+                    "quarantine_reuse_anomaly: point row has actor quarantine_p1fix "
+                    f"with unexpected reason {row[3]!r} (row_id={point_id})",
+                    file=sys.stderr,
+                )
+            raise QuarantinedReuseBlocked(
+                kind="point", row_id=point_id, actor=row[2], reason=row[3]
+            )
         # Fix 2026-10-09 (F1): refresh stale metadata on reuse, not just undelete.
         # Without this, re-distilled points keep old confidence/tags/evidence/subject.
         conn.execute(
@@ -1044,24 +1164,54 @@ def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int |
                         "CODE_MEMORY_GRAPH_DTO_PATH", "") or ""
                     if _dto_src:
                         _dto = _ga_load_dto(_dto_src)
-                        # Choose a representative line for the point's source
-                        # range: prefer source_line_start; fall back to
-                        # source_line_end when start is missing.
-                        _line = getattr(turn, "source_line_start", 0) or 0
-                        if not _line:
-                            _line = getattr(turn, "source_line_end", 0) or 0
-                        _anchor, _reason, _prov = _anchor_resolve(
-                            getattr(turn, "source_path", "") or "",
-                            _line,
-                            _dto,
+                        # CD-P2 per-fragment fix (2026-11-19, ANCHOR_CLAIM verified by Ope):
+                        # D1 — resolve from the POINT'S OWN fragment line, never the
+                        # turn-level representative line (which stamped every point of a
+                        # turn with the first line's symbol). Locate evidence_snippet in
+                        # the frozen source window; unlocatable/ambiguous fragments are
+                        # left NULL and logged.
+                        import logging as _logging
+                        from clm_lib.anchor_fragment import (
+                            dto_postdates_turn as _frag_postdates,
+                            live_source_crosscheck as _frag_crosscheck,
+                            locate_fragment_line as _frag_locate,
                         )
-                        if _anchor:
-                            conn.execute(
-                                "UPDATE distilled_points "
-                                "SET anchor_symbol=?, anchor_provenance=? "
-                                "WHERE id=?",
-                                (_anchor, _prov, _new_point_id),
-                            )
+                        _frag_log = _logging.getLogger("clm_librarian_distill.anchor")
+                        _src_path = getattr(turn, "source_path", "") or ""
+                        _snippet = getattr(point, "evidence_snippet", "") or ""
+                        _line, _frag_reason = _frag_locate(
+                            getattr(turn, "user_prompt", "") or "",
+                            getattr(turn, "source_line_start", 0) or 0,
+                            _snippet,
+                        )
+                        if not _line:
+                            _frag_log.info(
+                                "anchor_fragment_skip point=%s reason=%s",
+                                _new_point_id, _frag_reason)
+                        else:
+                            _anchor, _reason, _prov = _anchor_resolve(
+                                _src_path, _line, _dto)
+                            # D2 — a DTO that postdates the turn's frozen source must
+                            # agree with the LIVE full-file resolution before it may
+                            # stamp (revision drift guard).
+                            if _anchor and _frag_postdates(
+                                    _dto, getattr(turn, "assistant_timestamp", "")):
+                                _ok, _dreason = _frag_crosscheck(
+                                    _src_path, _snippet,
+                                    lambda p, l: _anchor_resolve(p, l, _dto)[:2],
+                                    _anchor)
+                                if not _ok:
+                                    _frag_log.info(
+                                        "anchor_fragment_skip point=%s reason=%s",
+                                        _new_point_id, _dreason)
+                                    _anchor = None
+                            if _anchor:
+                                conn.execute(
+                                    "UPDATE distilled_points "
+                                    "SET anchor_symbol=?, anchor_provenance=? "
+                                    "WHERE id=?",
+                                    (_anchor, _prov, _new_point_id),
+                                )
         except Exception:
             # Fail-open: leave anchor columns NULL. Never block the distill
             # INSERT on an anchor write failure.
@@ -1097,13 +1247,30 @@ def _reuse_existing_chunk(conn: sqlite3.Connection, point_id: int, chunk_text: s
     unrelated work; it never commits their outer transaction.
     """
     existing = conn.execute(
-        "SELECT id, deleted_at FROM rag_chunks WHERE point_id = ? "
+        "SELECT id, deleted_at, deleted_by, deleted_reason FROM rag_chunks WHERE point_id = ? "
         "ORDER BY CASE WHEN COALESCE(deleted_at,'')='' THEN 0 ELSE 1 END, id LIMIT 1",
         (point_id,),
     ).fetchone()
     if not existing:
         return False
     chunk_id = int(existing[0])
+    # P1FIX S2 (SC-3): refuse BEFORE BEGIN/SAVEPOINT — a quarantine tombstone
+    # is terminal at the re-distill boundary. A reason mismatch is a loud
+    # anomaly, logged, still refused.
+    if (
+        len(existing) > 1
+        and existing[1] not in (None, "")
+        and existing[2] == "quarantine_p1fix"
+    ):
+        if existing[3] != "p1fix_nul_quarantine":
+            print(
+                "quarantine_reuse_anomaly: chunk row has actor quarantine_p1fix "
+                f"with unexpected reason {existing[3]!r} (row_id={chunk_id})",
+                file=sys.stderr,
+            )
+        raise QuarantinedReuseBlocked(
+            kind="chunk", row_id=chunk_id, actor=existing[2], reason=existing[3]
+        )
     if not conn.in_transaction:
         conn.execute("BEGIN")
     conn.execute("SAVEPOINT reuse_chunk")
@@ -1263,6 +1430,7 @@ def distill(conn: sqlite3.Connection, args: argparse.Namespace) -> dict[str, int
         "retryable_turns": 0,
         "points_deferred": 0,
         "points_rejected": 0,
+        "quarantine_blocked": 0,
     }
     try:
         _distill_turns(conn, args, raw_turns, stats)
@@ -1321,6 +1489,7 @@ def _distill_turns(conn: sqlite3.Connection, args: argparse.Namespace,
                     "UPDATE raw_turns SET status = 'skipped' WHERE id = ?",
                     (turn.id,),
                 )
+                _record_empty_points_skip(conn, turn)
                 conn.commit()
             continue
         if args.dry_run:
@@ -1337,6 +1506,8 @@ def _distill_turns(conn: sqlite3.Connection, args: argparse.Namespace,
         rejected = 0
         transient_fail = False
         permanent_skip = 0
+        blocked_count = 0
+        blocked_facts: list[QuarantinedReuseBlocked] = []
         try:
             for point in points:
                 # Fix-AAI 2026-08-23 (Bug 1): mot point HONG VINH VIEN khong duoc
@@ -1356,21 +1527,31 @@ def _distill_turns(conn: sqlite3.Connection, args: argparse.Namespace,
                 except ValueError:
                     permanent_skip += 1
                     continue
-                point_id = insert_point(conn, turn, point)
-                if point_id is None:
-                    transient_fail = True
-                    break
-                if not index_chunk(conn, turn, point_id, point):
-                    columns = "verify_status, qwen_verify_status" if qwen_gate else "verify_status"
-                    status = conn.execute(
-                        "SELECT " + columns + " FROM distilled_points WHERE id=?",
-                        (point_id,),
-                    ).fetchone()
-                    if status and any(s in NON_SERVABLE_POINT_STATUSES for s in status):
-                        rejected += 1
-                        continue
-                    transient_fail = True
-                    break
+                # P1FIX S2 (SC-3): one inner try enclosing BOTH insert_point and
+                # index_chunk. A quarantine tombstone refuses loudly here; the
+                # arm counts it, retains the facts for deferred recording, and
+                # CONTINUES to the next point. Other errors still propagate.
+                try:
+                    point_id = insert_point(conn, turn, point)
+                    if point_id is None:
+                        transient_fail = True
+                        break
+                    if not index_chunk(conn, turn, point_id, point):
+                        columns = "verify_status, qwen_verify_status" if qwen_gate else "verify_status"
+                        status = conn.execute(
+                            "SELECT " + columns + " FROM distilled_points WHERE id=?",
+                            (point_id,),
+                        ).fetchone()
+                        if status and any(s in NON_SERVABLE_POINT_STATUSES for s in status):
+                            rejected += 1
+                            continue
+                        transient_fail = True
+                        break
+                except QuarantinedReuseBlocked as blocked:
+                    blocked_count += 1
+                    stats["quarantine_blocked"] = stats.get("quarantine_blocked", 0) + 1
+                    blocked_facts.append(blocked)
+                    continue
                 created += 1
                 indexed += int(bool(conn.execute(
                     "SELECT rag_indexed FROM distilled_points WHERE id=?", (point_id,)
@@ -1382,6 +1563,14 @@ def _distill_turns(conn: sqlite3.Connection, args: argparse.Namespace,
             conn.execute("ROLLBACK TO %s" % savepoint)
             conn.execute("RELEASE %s" % savepoint)
             raise
+
+        # P1FIX S2: deferred recording — the savepoint has SETTLED here
+        # (released, or rolled back on the transient-fail path), so the
+        # retained facts are recorded on the outer connection and commit
+        # with the turn. The generic-exception path re-raised above and
+        # never reaches this point (stated boundary, DEC-C1).
+        for blocked in blocked_facts:
+            _record_quarantine_blocked_skip(conn, turn, blocked.kind, blocked.row_id, blocked.reason)
 
         if transient_fail:
             # Loi tam thoi: giu 'captured' de chu ky sau thu lai.
@@ -1405,6 +1594,18 @@ def _distill_turns(conn: sqlite3.Connection, args: argparse.Namespace,
                 "UPDATE raw_turns SET status = 'distilled' WHERE id = ?",
                 (turn.id,),
             )
+        elif blocked_count > 0:
+            conn.execute(
+                "UPDATE raw_turns SET status = 'skipped' WHERE id = ?",
+                (turn.id,),
+            )
+            stats["skipped"] += 1
+            stats["points_rejected"] += rejected
+            stats["turns_quarantine_blocked"] = stats.get("turns_quarantine_blocked", 0) + 1
+            if permanent_skip > 0:
+                stats["points_unindexable"] = stats.get("points_unindexable", 0) + permanent_skip
+                stats["turns_unindexable"] = stats.get("turns_unindexable", 0) + 1
+                _record_unindexable_skip(conn, turn, permanent_skip)
         elif rejected and not permanent_skip:
             stats["skipped"] += 1
             stats["points_rejected"] += rejected
