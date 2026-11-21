@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,6 +32,15 @@ from . import jobs as J
 from .errors import QAgentError, redact
 from .provider import ProviderService
 
+# S24 (D2-10, D-S24-1): the shared control-character set lives in bin/
+# (clm_text_integrity, a stdlib-only leaf — no cycle possible). q_agent
+# runs standalone with bin/ off sys.path, so resolve it with an explicit
+# __file__-derived guard (the fallback.py / watcher guard pattern). No
+# local definition: the S1 tripwire owns the set; import it, don't copy it.
+_BIN_DIR = str(Path(__file__).resolve().parent.parent / "bin")
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+from clm_text_integrity import CONTROL_CHARS  # noqa: E402
 PROMPT_VERSION = "qagent-distill-v1"
 MAX_POINTS_PER_TURN = 6
 MAX_ATTEMPTS = 3
@@ -55,6 +65,20 @@ def _utc_now() -> str:
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def _byte_reason(field: str, value: str) -> str | None:
+    """Byte-failure reason for one parsed field, or None when clean.
+
+    S24 (D2-10, D-S24-4): the two byte predicates mirror
+    ``validate_text_integrity`` exactly — NUL distinguished from the other
+    CONTROL_CHARS. Tab/LF/CR are not in CONTROL_CHARS and pass.
+    """
+    if "\x00" in value:
+        return f"nul_byte_present:{field}"
+    if any(ch in CONTROL_CHARS and ch != "\x00" for ch in value):
+        return f"control_char_present:{field}"
+    return None
 
 
 @contextmanager
@@ -244,6 +268,19 @@ class DistillPipeline:
                 tags = [str(x) for x in (_tags if isinstance(_tags, list) else []) if str(x).strip()][:8]
             except (TypeError, ValueError):
                 return {"ok": False, "reason": f"points[{i}] field types invalid"}
+            # S24 (D2-10): byte check over the PARSED fields (D-S24-2: placed
+            # here, before grounding/length checks, so a byte failure
+            # surfaces the byte reason). Bare <code>:<field> (D-S24-5).
+            for _field, _value in (("subject", subject), ("point", point),
+                                   ("evidence_snippet", snippet),
+                                   ("subtopic", subtopic)):
+                _byte_failure = _byte_reason(_field, _value)
+                if _byte_failure is not None:
+                    return {"ok": False, "reason": _byte_failure}
+            for _tag in tags:
+                _byte_failure = _byte_reason("tags", _tag)
+                if _byte_failure is not None:
+                    return {"ok": False, "reason": _byte_failure}
             if tid not in by_id:
                 return {"ok": False,
                         "reason": f"points[{i}] ungrounded raw_turn_id {tid} (not in snapshot)"}

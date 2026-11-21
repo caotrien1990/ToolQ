@@ -121,10 +121,13 @@ def prepare(con: sqlite3.Connection, decisions: list[dict[str, Any]], *,
                 raise RuntimeError("QS_APPLY_SOURCE_NOT_LIVE")
             if digest(before) != item["expected_hash"]:
                 raise RuntimeError("QS_APPLY_SOURCE_CHANGED")
+            # p1fix S5: no migration_batch_id stamp here — the after-image
+            # keeps the row's original stamp; assess compares against the
+            # journaled after-image, not the batch id.
             after = dict(before, qwen_verify_status=item["verdict"],
                          vector_eligible=int(item["verdict"] == "semantic_verified"),
                          verify_source="qs_precision_clone", qwen_score=item["score"],
-                         qwen_scored_at=stamp, migration_batch_id=batch_id)
+                         qwen_scored_at=stamp)
             con.execute("INSERT INTO qs_apply_entries VALUES(?,?,?,?,?,?)",
                         (batch_id, item["point_id"], json.dumps(before, sort_keys=True),
                          json.dumps(after, sort_keys=True), digest(before), digest(after)))
@@ -200,10 +203,13 @@ def assess_and_recover(con: sqlite3.Connection, batch_id: str, post: dict[str, A
             con.execute("UPDATE qs_apply_control SET consecutive_rollbacks=0 WHERE singleton=1")
         else:
             state = "rolled_back"
-            for pid, before, _after, _before_hash, after_hash in entries(con, batch_id):
+            for pid, before, after, _before_hash, after_hash in entries(con, batch_id):
                 current = point(con, pid)
+                after = json.loads(after)
                 # Preserve any later owner's update, including edits to unrelated source text.
-                if current is None or current["migration_batch_id"] != batch_id or digest(current) != after_hash:
+                # p1fix S5: the owner compared is the stamp in the journaled
+                # after-image, not the batch id.
+                if current is None or current["migration_batch_id"] != after["migration_batch_id"] or digest(current) != after_hash:
                     skipped.append(pid)
                     continue
                 restored = json.loads(before)

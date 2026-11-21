@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import random
 import socket
 import threading
@@ -293,6 +294,13 @@ class LTNAIClient:
                          reasoning_effort=None)
 
 
+def _askfix_s04_enabled() -> bool:
+    """S04 flag (CLM_ASKFIX_S04, default off). Same truthy set as S03:
+    1/true/on/yes (case-insensitive); lazy env read."""
+    raw = str(os.environ.get("CLM_ASKFIX_S04", "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
 class ProviderService:
     """Config + secret + circuit wiring, isolated per pipeline target."""
 
@@ -319,6 +327,7 @@ class ProviderService:
         # Upstream probe cache. upstream_ok: True/False/None(unknown-at-startup).
         # Lock-guarded; status() reads the cache without performing any I/O.
         self._upstream_lock = threading.Lock()
+        self._upstream_checked_mono: float | None = None
         self._upstream_state: dict[str, Any] = {
             "upstream_ok": None,
             "upstream_last_check_ts": None,
@@ -422,10 +431,10 @@ class ProviderService:
         Read-only; performs NO I/O. Called by status() and /health."""
         with self._upstream_lock:
             snap = dict(self._upstream_state)
-        last_check = snap.get("upstream_last_check_ts")
+            checked_mono = self._upstream_checked_mono
         snap["upstream_stale"] = (
-            last_check is None
-            or (time.time() - last_check) > self.UPSTREAM_PROBE_STALE_SEC
+            checked_mono is None
+            or (time.monotonic() - checked_mono) > self.UPSTREAM_PROBE_STALE_SEC
         )
         return snap
 
@@ -467,6 +476,7 @@ class ProviderService:
                 # Provider not configured yet — cache as unknown so /health does
                 # not flash a bogus "upstream_ok: true" before first config save.
                 with self._upstream_lock:
+                    self._upstream_checked_mono = None
                     self._upstream_state.update({
                         "upstream_ok": None,
                         "upstream_error_class": "unconfigured",
@@ -486,6 +496,7 @@ class ProviderService:
             except Exception as exc:
                 cls, msg = self._classify_upstream_error(None, exc=exc)
                 with self._upstream_lock:
+                    self._upstream_checked_mono = time.monotonic()
                     self._upstream_state.update({
                         "upstream_ok": False,
                         "upstream_last_check_ts": time.time(),
@@ -496,6 +507,7 @@ class ProviderService:
             now = time.time()
             if res.ok:
                 with self._upstream_lock:
+                    self._upstream_checked_mono = time.monotonic()
                     self._upstream_state.update({
                         "upstream_ok": True,
                         "upstream_last_check_ts": now,
@@ -506,6 +518,7 @@ class ProviderService:
             else:
                 cls, msg = self._classify_upstream_error(res)
                 with self._upstream_lock:
+                    self._upstream_checked_mono = time.monotonic()
                     self._upstream_state.update({
                         "upstream_ok": False,
                         "upstream_last_check_ts": now,
@@ -612,6 +625,12 @@ class ProviderService:
             try:
                 catalog = self.list_models(target)
             except QAgentError:
+                # S04 (D5): when the flag is on, a catalog-fetch failure
+                # keeps its own kind (fetch error or CONFIG_INVALID) instead
+                # of being masked as MODEL_MISSING. Flag off preserves the
+                # legacy swallow byte-for-byte.
+                if _askfix_s04_enabled():
+                    raise
                 catalog = []
             if requested_model not in (catalog or []):
                 raise QAgentError(PROVIDER_MODEL_MISSING,

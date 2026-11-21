@@ -32,6 +32,7 @@ if str(_HERE) not in sys.path:
 from clm_lib.schema import ensure_schema, soft_delete_subtree
 from clm_lib.code_classifier import classify_record, is_code_dump
 from clm_lib.error_format import err_type_and_tail
+from clm_lib.input_contract import detect_encoding_and_language
 
 MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
 ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
@@ -648,29 +649,20 @@ def _watcher_fresh_mtime_sec() -> float:
         return 60.0
 
 
-_TEXT_DECODE_CANDIDATES = ("utf-8-sig", "cp1252")
-
-
 def _decode_text_bytes(raw: bytes) -> str | None:
-    """Decode text bytes with an explicit short codec list. None = undecodable.
+    """Decode text bytes via the shared decoder. None = refused/undecodable.
 
-    Strict decoding only: errors="replace" silently ingests mojibake (the old
-    behavior that produced garbage points). Anything outside utf-8-sig/cp1252
-    is skipped for this cycle so an operator can convert the file, instead of
-    landing as garbage in distilled_points.
-
-    Newlines are normalized to \n, replicating the universal-newline mode of
-    the old text-mode read: without this, Windows files (\r\n on disk)
-    would get a different chunk text and content_hash than before, breaking
-    dedup against rows ingested by the old code.
+    COMPAT SHIM (S22, DEC-A18): decode DECISIONS live in the shared
+    decoder (clm_lib.input_contract.detect_encoding_and_language); this
+    function keeps its signature, its CRLF normalization (the pinned
+    behavior -- the shared decoder does no newline normalization), and
+    its None-on-refusal shape. Callers (_read_file, ingest_file, the
+    laya shadow) inherit the shared ladder unchanged.
     """
-    for enc in _TEXT_DECODE_CANDIDATES:
-        try:
-            text = raw.decode(enc)
-        except (UnicodeDecodeError, ValueError):
-            continue
-        return text.replace("\r\n", "\n").replace("\r", "\n")
-    return None
+    detected = detect_encoding_and_language(raw)
+    if detected.refused:
+        return None
+    return detected.text.replace("\r\n", "\n").replace("\r", "\n")
 
 def _guard_skip_reason(fp: str, fp_mtime: float, fp_size: int) -> tuple[str, str] | None:
     """(stats_counter, detail) when the file must be skipped this cycle."""
@@ -3259,6 +3251,7 @@ _WATCHER_LOG: Path | None = None
 _POLICY_SKIPS: dict[str, int] = {}
 _KNOWN_POLICY_SKIPS = frozenset({
     "operational_source", "operational_event_stream", "operational_heartbeat",
+    "text_integrity_refused",
 })
 
 

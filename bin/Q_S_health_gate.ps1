@@ -54,10 +54,10 @@ function Test-OwnerStartedAfter([int]$P, [int]$ExpectedPid, $SinceUtc) {
     return ($started.ToUniversalTime() -gt $SinceUtc)
 }
 
-$deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+$readinessClock = [Diagnostics.Stopwatch]::StartNew()
 $lastReason = "no attempt yet"
 
-while ((Get-Date) -lt $deadline) {
+while ($readinessClock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
   $ownerText = Get-PortOwnerPid $Port
   $ownerPid = 0
   if ($ownerText -eq "query_failed") {

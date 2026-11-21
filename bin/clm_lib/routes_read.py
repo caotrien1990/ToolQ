@@ -24,9 +24,11 @@ import re
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, cast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+_HANDLER_SNAPSHOT_FAILURES = 0
+_HANDLER_SNAPSHOT_FAILURES_LOCK = threading.Lock()
 from clm_lib.error_format import err_type_and_tail
 from clm_lib.retrieval_contract import QUERY_KEYS, query_text
 
@@ -50,6 +52,12 @@ def _env_flag(name: str, default: bool = False) -> bool:
     if raw in ("0", "false", "off", "no", ""):
         return False
     return default
+
+
+# S06 (RC-5): truncation instruction for both /ask sys_prompts. Text is verbatim
+# from docs/q_agent/score_contract.md slot (10); S25 unifies the '-'/'—' dash
+# difference between the two sites — do not unify here.
+_S06_TRUNCATION_INSTRUCTION = "Một số trích dẫn trong CONTEXT đã bị cắt ngắn tại ranh giới câu hoặc chunk và mang dấu '…' ở cuối. Đoạn trích mang dấu '…' là chưa đầy đủ: không trích dẫn hay suy luận nội dung nằm sau dấu cắt, và nếu phần bị cắt là cần thiết cho câu trả lời thì nói thẳng là không đủ dữ liệu."
 
 
 def _bench_hit_id(hit: Any) -> int | None:
@@ -591,6 +599,49 @@ def _track_final_page(
     return _cap_draft_hits(hits, draft_ids, int(top_k) // 3)
 
 
+def _cache_minmax_normalize(values: list[float]) -> tuple[list[float], dict]:
+    """Min-max normalize cache-path scores to [0,1] (contract section 1.4).
+
+    The population is the EMITTED cache list (observed values), never the
+    theoretical [1, _total] range: the branch filter can drop entries.
+    A degenerate list (min == max, including a 1-item list) maps every
+    value to 0.5. An empty list returns no values and a diagnostic 0.0
+    in the info dict -- a run-record diagnostic, NOT a score; it must
+    never flow into the gate and never fabricate a hit. Lists shorter
+    than 3 items carry an instability warning: the normalized scale is
+    exact but coarse. Full precision is returned; the caller rounds once
+    at assignment. A cache score means rank position mapped to [0,1],
+    not channel evidence (bounded exception, cache path only).
+    """
+    n = len(values)
+    if n == 0:
+        return [], {
+            "n": 0,
+            "min": None,
+            "max": None,
+            "degenerate": False,
+            "instability_warning": False,
+            "empty": True,
+            "diagnostic": 0.0,
+        }
+    lo = min(values)
+    hi = max(values)
+    degenerate = hi == lo
+    if degenerate:
+        normalized = [0.5 for _ in values]
+    else:
+        normalized = [(v - lo) / (hi - lo) for v in values]
+    return normalized, {
+        "n": n,
+        "min": lo,
+        "max": hi,
+        "degenerate": degenerate,
+        "instability_warning": n < 3,
+        "empty": False,
+        "diagnostic": None,
+    }
+
+
 def _hybrid_retrieve(
     conn: Any,
     query: str,
@@ -928,6 +979,18 @@ def _hybrid_retrieve(
         trace["bench"]["rrf_fused"] = [
             _bid for h in hits if (_bid := _bench_hit_id(h)) is not None
         ]
+    if _env_flag("CLM_ASKFIX_S03", False) and (zones or subzones):
+        # S03 fold (D13): record the raw_turns existence decision for the
+        # requested zones. Record-only: the pre-pool filter below applies
+        # the same kept set via resolve_existing_zones inside
+        # filter_hits_by_zone (same helper, same data).
+        _kept, _dropped, _null_rows = resolve_existing_zones(conn, zones)
+        trace["zone_existence"] = {
+            "requested": list(zones),
+            "applied": _kept,
+            "dropped_nonexistent": _dropped,
+            "null_zone_rows": _null_rows,
+        }
     if hits:
         if zones or subzones:
             zone_start = time.perf_counter()
@@ -995,6 +1058,24 @@ def _hybrid_retrieve(
                         break
             if len(_baseline_pool) >= _RERANK_TOPN:
                 break
+        # S13 (flag CLM_ASKFIX_S13): filter the baseline pool BEFORE
+        # backfill/legacy construction. The pre-pool filter above (:995)
+        # only sees the fused list; the rrf-mode backfill (:1083-1091)
+        # and the legacy pool (:1117, incl. the sparse fill below) draw
+        # from this unfiltered pool. Filtering once here closes all
+        # three entries; the post-pool filter (:1451, unconditional when
+        # the flag is on) remains the defense-in-depth. Flag off =
+        # byte-identical legacy behavior. Idempotent: the filter is a
+        # pure selection (F4 probe, Step 0).
+        if _env_flag("CLM_ASKFIX_S13", False) and (zones or subzones):
+            _pool_before = len(_baseline_pool)
+            _baseline_pool = filter_hits_by_zone(
+                conn, _baseline_pool, zones, subzones
+            )
+            trace["zone_filter_pool_source"] = {
+                "before": _pool_before,
+                "after": len(_baseline_pool),
+            }
         if _pool_mode == "rrf":
             # rrf_fuse already returns one row per chunk id (best original
             # score kept) sorted by fused RRF score desc, so hits[:30] IS the
@@ -1118,6 +1199,20 @@ def _hybrid_retrieve(
             _cand_draft_ids = _track_draft_ids(conn, _cand, track_scope)
             if _cand_draft_ids:
                 _cand = _cap_draft_hits(_cand, _cand_draft_ids, len(_cand) // 3)
+        # S03 fold (D13): re-apply the zone filter to the FINAL pool. The
+        # pre-pool filter above cannot see hits that enter via the legacy
+        # baseline pool or via rrf-mode backfill from it (the same leak
+        # shape the SQ-2 draft cap above closes for drafts). Without this
+        # a folded request can still serve out-of-zone chunks (Step-0
+        # repro: 15/30 non-Z1 ids in rerank_input despite the pre-pool
+        # filter). Flag-gated; flag off = byte-identical legacy behavior.
+        if _env_flag("CLM_ASKFIX_S03", False) and (zones or subzones):
+            _pool_before = len(_cand)
+            _cand = filter_hits_by_zone(conn, _cand, zones, subzones)
+            trace["zone_filter_pool"] = {
+                "before": _pool_before,
+                "after": len(_cand),
+            }
         if trace["bench"] is not None:
             trace["bench"]["rerank_input"] = [
                 _bid for h in _cand if (_bid := _bench_hit_id(h)) is not None
@@ -1145,17 +1240,34 @@ def _hybrid_retrieve(
             from clm_lib.rerank import rerank as _online_rerank
             _cand_ids = {int(h["id"]) for h in _cand}
             _min_cache = max(1, len(_cand_ids))
-            _cached_ranks, _cache_src = _read_rerank_cache(
-                conn, query, _cand_ids, _min_cache,
-            )
+            # S13/J3 Sprint 3 freeze (P0-11 reader switch, PHẢI-DỰNG):
+            # CLM_RERANK_CACHE_FROZEN=1 skips the cache read at this
+            # call-site; the pool is reranked online as on a cache miss.
+            # Default 0 = cache read live (legacy behavior). Reversal =
+            # unset the flag (+ restart per P0-8); no code removal.
+            if _env_flag("CLM_RERANK_CACHE_FROZEN", False):
+                _cached_ranks, _cache_src = {}, "cache_miss"
+                trace["rerank_cache_frozen"] = True
+            else:
+                _cached_ranks, _cache_src = _read_rerank_cache(
+                    conn, query, _cand_ids, _min_cache,
+                )
             _rstart = time.perf_counter()
             _ranked: list[tuple[int, float]] | None = None
             _rerank_source = _cache_src
+            _total = 1
             if _cache_src == "cache_full":
                 # Full cache hit: rebuild the ranked list from cache rows that
                 # point at the current pool. Rank is 1-based, lower = better;
                 # convert to a synthetic descending score so downstream merge
                 # logic can treat cache and online rows uniformly.
+                # S08 (flag CLM_ASKFIX_S08): the synthetic score is min-max
+                # normalized to [0,1] over the EMITTED list (contract
+                # section 1.4), so the cache path carries the same scale as
+                # the online sigmoid scores. The cache score means rank
+                # position mapped to [0,1], not channel evidence (bounded
+                # exception, cache path only). Flag off: the legacy N..1
+                # synthetic scale is kept byte-identically.
                 _sorted_cached = sorted(
                     _cached_ranks.items(), key=lambda kv: (kv[1], kv[0]),
                 )
@@ -1166,6 +1278,15 @@ def _hybrid_retrieve(
                     for pos, (cid, _rk) in enumerate(_sorted_cached)
                     if cid in _cand_index_by_id
                 ]
+                if _env_flag("CLM_ASKFIX_S08", False):
+                    _norm_values, _norm_info = _cache_minmax_normalize(
+                        [_sc for _oi, _sc in _ranked]
+                    )
+                    _ranked = [
+                        (_oi, _nv)
+                        for (_oi, _sc), _nv in zip(_ranked, _norm_values)
+                    ]
+                    trace["cache_minmax"] = dict(_norm_info)
                 trace["stage_ms"]["online_rerank"] = round(
                     (time.perf_counter() - _rstart) * 1000, 3
                 )
@@ -1175,6 +1296,7 @@ def _hybrid_retrieve(
                 # were computed against an FTS-only pool with Qwen semantics;
                 # mixing score scales would corrupt the merge.
                 _rtext: dict[int, str] = {}
+                from clm_lib.ask_planner import truncate_excerpt
                 _rids = [int(h["id"]) for h in _cand]
                 for _off in range(0, len(_rids), 500):
                     _b = _rids[_off:_off + 500]
@@ -1184,7 +1306,10 @@ def _hybrid_retrieve(
                         "WHERE id IN (" + _ph + ")", _b,
                     ).fetchall():
                         _rtext[int(_row[0])] = _row[1]
-                _docs = [(_rtext.get(int(h["id"]), "") or "")[:600] for h in _cand]
+                # S06 joint fix (RC-5 + M-B13 Sprint 2 :8093 leg): keep the 600-char
+                # budget; cut at a sentence/word boundary with marker via the choke-point.
+                # Sidecar/token leg hooks in here when rerank Sprint 2 builds the endpoint seam.
+                _docs = [truncate_excerpt(_rtext.get(int(h["id"]), "") or "", 600) for h in _cand]
                 # A3: retain the full pool and the approved rerank allowance,
                 # bounded by this request's remaining wall and response reserve.
                 _rerank_budget = min(
@@ -1238,7 +1363,21 @@ def _hybrid_retrieve(
                 _cand = [dict(h) for h in _cand]
                 for _pos, (_oi, _sc) in enumerate(_ranked):
                     if 0 <= _oi < len(_cand):
-                        _cand[_oi]["online_rerank_score"] = round(float(_sc), 6)
+                        _s05_score = float(_sc)
+                        if (
+                            _env_flag("CLM_ASKFIX_S05", False)
+                            and _rerank_source == "cache_full"
+                            and not _env_flag("CLM_ASKFIX_S08", False)
+                        ):
+                            # S05 boundary: cache-full synthetic scores are
+                            # N..1 by construction (:1190-1194); normalize
+                            # to (0,1] so the field is [0,1] on both paths.
+                            # Online path untouched (server sigmoid [0,1]).
+                            # S08: skipped when S08 is on -- S08 already
+                            # min-max normalizes the branch values to [0,1];
+                            # dividing again would double-scale to [0, 1/N].
+                            _s05_score = _s05_score / max(1, _total)
+                        _cand[_oi]["online_rerank_score"] = round(_s05_score, 6)
                         _cand[_oi]["online_rerank_pos"] = _pos
                 # P1b Lever B rerank-border refinement (2026-08-10): D_rank_gt5=13
                 # deterministic misses after P1a; in 8/13 the gold sat at pool
@@ -1274,6 +1413,16 @@ def _hybrid_retrieve(
                         _border_boosted += 1
                     if _border_boosted:
                         trace.setdefault("rerank_border", {})["boosted"] = _border_boosted
+                if _env_flag("CLM_ASKFIX_S05", False):
+                    # S05 boundary: clamp AFTER the border boost so a
+                    # boosted value can never exceed [0,1] on the
+                    # response. Identity for every in-range value.
+                    for _s05_hit in _cand:
+                        _s05_v = _s05_hit.get("online_rerank_score")
+                        if _s05_v is not None:
+                            _s05_hit["online_rerank_score"] = round(
+                                min(max(float(_s05_v), 0.0), 1.0), 6,
+                            )
                 hits = _cand
                 trace["reranker"] = {
                     "applied": True,
@@ -1327,7 +1476,16 @@ def _hybrid_retrieve(
                 _h["assist_score"] = _asc.get(int(_h["id"]))
         except Exception:
             pass
-        if not trace.get("zone_filter_pre_pool"):
+        # S13 (flag CLM_ASKFIX_S13): the zone filter ALWAYS runs here
+        # (Reading B). The old `if not trace.get("zone_filter_pre_pool"):`
+        # skip is deleted: when the pre-pool filter ran AND the fused
+        # list was short, backfill/legacy hits entered unfiltered, and
+        # the skip let them reach the finalizer. The pre-pool flag is
+        # kept as trace/diagnostic only (J4). Double application is
+        # idempotent (F4 probe, Step 0). Flag off = legacy skip.
+        if _env_flag("CLM_ASKFIX_S13", False) or not trace.get(
+            "zone_filter_pre_pool"
+        ):
             zone_start = time.perf_counter()
             hits = filter_hits_by_zone(conn, hits, zones, subzones)
             trace["stage_ms"]["zone_filter"] = round(
@@ -1429,9 +1587,11 @@ def _hybrid_retrieve(
                             # fail-open by construction.
                             _gs_anchor_by_chunk = {}
                             break
-                    hits, _gs_stats = _gs_apply(
+                    _gs_hits, _gs_stats = _gs_apply(
                         hits, _gs_anchor_by_chunk, _rc_intent,
                     )
+                    # This route supplies dicts, so graph supply returns dicts.
+                    hits = cast(list[dict[str, Any]], _gs_hits)
                     trace["graph_supply"] = _gs_stats
                     trace["stage_ms"]["graph_supply"] = round(
                         (time.perf_counter() - _gs_start) * 1000, 3
@@ -1452,6 +1612,13 @@ def _hybrid_retrieve(
                     }
         if _post_exhausted("finalize"):
             return _track_final_page(conn, hits[:top_k], top_k, track_scope)
+        if _env_flag("CLM_ASKFIX_S07", False):
+            # S07: stamp the finalizer-input ordinal (position in the list
+            # handed to _finalize_hit_ranking). The 5th sort leg; absent
+            # ordinals (direct callers) fall back to the sentinel rule
+            # inside the finalizer. Flag-off: no stamp, shapes unchanged.
+            for _s07_i, _s07_h in enumerate(hits):
+                _s07_h["input_ordinal"] = _s07_i
         hits = _finalize_hit_ranking(hits, query, top_k)
         hits = _track_final_page(conn, hits, top_k, track_scope)
         if "sparse_admission" in trace:
@@ -1478,6 +1645,7 @@ def _semantic_hits(
         from clm_lib.embed import semantic_search as _sem_search
 
         from clm_lib.retrieval_deadline import _WORKER_DEADLINE
+        from clm_lib.ask_planner import truncate_excerpt
         search_options = {}
         limits = [value for value in (deadline, _WORKER_DEADLINE) if value is not None]
         if limits:
@@ -1515,7 +1683,7 @@ def _semantic_hits(
             row = enriched.get(chunk_id)
             if row is None:
                 continue
-            hits.append({
+            hit = {
                 "id": chunk_id,
                 "raw_turn_id": int(row["raw_turn_id"]),
                 "score": float(sem_row["score"]),
@@ -1523,15 +1691,21 @@ def _semantic_hits(
                 "writer": row["writer"],
                 "project": row["project"],
                 "subject": row["subject"],
-                "subtopic": clean_space(row["subtopic"])[:180],
-                "snippet": clean_space(row["chunk_text"])[:700],
+                "subtopic": truncate_excerpt(clean_space(row["subtopic"]), 180),
+                "snippet": truncate_excerpt(clean_space(row["chunk_text"]), 700),
                 "source_ref": f"{row['source_path']}:{row['source_line_start']}",
                 "source_path": row["source_path"],
                 "source_line_start": row["source_line_start"],
                 "mood": row["mood"],
                 "created_at": row["rt_created_at"],
                 "priority": int(row["priority"] or 1),
-            })
+            }
+            # S12 carry-through (D-S12-1): chunk_id rides the live path so
+            # _hit_key's field-name namespacing separates rag ids from raw
+            # ids. Flag-off leaves the legacy shape byte-identical.
+            if _env_flag("CLM_ASKFIX_S12", False):
+                hit["chunk_id"] = chunk_id
+            hits.append(hit)
         return hits, semantic_note
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
@@ -1704,14 +1878,54 @@ def _finalize_hit_ranking(
         hit["literal_phrase_matches"] = phrase_hits
         hit["identifier_matches"] = identifier_hits
         hit["ranking_score"] = round(rank_score, 6)
-    hits.sort(
-        key=lambda hit: (
-            float(hit.get("ranking_score") or 0.0),
-            float(hit.get("rrf_score") or 0.0),
-            _priority_of(hit),
-        ),
-        reverse=True,
-    )
+    if _env_flag("CLM_ASKFIX_S07", False):
+        # S07 total-order key: (ranking_score desc, rrf_score desc,
+        # priority desc, id asc, input ordinal asc). Id = first present
+        # field per _ID_FIELDS, str-normalized; missing id -> slot-(7)
+        # sentinel (score_contract.md). Missing ordinal -> max+1
+        # (empty set -> 0). Stable sort; equal full keys keep input order.
+        from clm_lib.ask_planner import _ID_FIELDS
+
+        _S07_ID_SENTINEL = "\U0010FFFF"
+        _ordinals = [
+            hit["input_ordinal"]
+            for hit in hits
+            if isinstance(hit.get("input_ordinal"), int)
+            and not isinstance(hit.get("input_ordinal"), bool)
+        ]
+        _ordinal_sentinel = (max(_ordinals) + 1) if _ordinals else 0
+
+        def _s07_id_leg(hit):
+            for _field in _ID_FIELDS:
+                _v = hit.get(_field)
+                if _v is not None and str(_v) != "":
+                    return str(_v)
+            return _S07_ID_SENTINEL
+
+        def _s07_ordinal_leg(hit):
+            _o = hit.get("input_ordinal")
+            if isinstance(_o, int) and not isinstance(_o, bool):
+                return _o
+            return _ordinal_sentinel
+
+        hits.sort(
+            key=lambda hit: (
+                -float(hit.get("ranking_score") or 0.0),
+                -float(hit.get("rrf_score") or 0.0),
+                -_priority_of(hit),
+                _s07_id_leg(hit),
+                _s07_ordinal_leg(hit),
+            ),
+        )
+    else:
+        hits.sort(
+            key=lambda hit: (
+                float(hit.get("ranking_score") or 0.0),
+                float(hit.get("rrf_score") or 0.0),
+                _priority_of(hit),
+            ),
+            reverse=True,
+        )
     # Result cleanliness (2026-08-14): collapse near-duplicate / duplicate-value
     # hits and drop meaningless (too-short) ones so the returned list is clean.
     # The corpus carries many near-identical chunks (high-overlap distilled points
@@ -2095,6 +2309,7 @@ def semantic_capability() -> dict[str, Any]:
 
 
 def handle_health() -> dict[str, Any]:
+    global _HANDLER_SNAPSHOT_FAILURES
     _bind_api_globals()
     ok = DB_PATH.exists()
     error = None
@@ -2109,7 +2324,24 @@ def handle_health() -> dict[str, Any]:
     _sem = semantic_capability()
     from clm_lib.retrieval_health import snapshot
     _retrieval = snapshot()
-    if ok and (not _sem["semantic_ready"] or _retrieval["status"] == "degraded"):
+    try:
+        from clm_lib.handler_health import snapshot as handler_health_snapshot
+    except ImportError:
+        with _HANDLER_SNAPSHOT_FAILURES_LOCK:
+            _HANDLER_SNAPSHOT_FAILURES += 1
+            _snapshot_failures = _HANDLER_SNAPSHOT_FAILURES
+        _handler_errors = {"status": "unknown", "scope": "handler", "passive": True,
+                           "window_s": 300., "max_samples": 1000, "min_samples": 5,
+                           "samples": 0, "degraded_packets": 0, "by_path": {},
+                           "dropped": 0, "evicted": 0,
+                           "snapshot_failures": _snapshot_failures}
+    else:
+        _handler_errors = handler_health_snapshot()
+        # §10.2 merge: served snapshot_failures = recorder + fallback counter.
+        with _HANDLER_SNAPSHOT_FAILURES_LOCK:
+            _handler_errors["snapshot_failures"] += _HANDLER_SNAPSHOT_FAILURES
+    if ok and (not _sem["semantic_ready"] or _retrieval["status"] == "degraded"
+               or _handler_errors["status"] == "degraded"):
         status = "degraded"
     elif ok:
         status = "healthy"
@@ -2130,6 +2362,7 @@ def handle_health() -> dict[str, Any]:
         "semantic_available": _sem.get("semantic_available", _sem["semantic_ready"]),
         "semantic_snapshot": _sem.get("semantic_snapshot"),
         "retrieval": _retrieval,
+        "handler_errors": _handler_errors,
         "log_event_failures": log_event_failures,
         "last_log_event_error": last_log_event_error,
         "generation": str(globals().get("SERVER_GENERATION") or os.getpid()),
@@ -2239,6 +2472,7 @@ def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str
     Each compact hit has six fields; errors and debug=true keep the full response.
     Default replies retain their shape with explicit partial provenance when
     requested retrieval work fails or cannot complete within its budget."""
+    from clm_lib.ask_planner import truncate_excerpt
     # Completed cooperative partials need the same honesty as hard-wall responses.
     # Keep negation/hit policy; incompleteness is an independent property.
     trace = response.get("retrieval_trace")
@@ -2263,7 +2497,7 @@ def _apply_ca_format(body: dict[str, Any], response: dict[str, Any]) -> dict[str
             h.get("primary_text")
             or sc.get("point")
             or sc.get("evidence")
-            or clean_space(h.get("snippet"))[:500]
+            or truncate_excerpt(clean_space(h.get("snippet")), 500)
         )
         compact.append({
             "id": h.get("id"),
@@ -2412,6 +2646,10 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
                 hits = _track_filter_hits(conn, hits, track_scope)
                 hits = _track_final_page(conn, hits, top_k, track_scope)
+                if _env_flag("CLM_ASKFIX_S11", False):
+                    # S11(d): latest hits through the finalizer so they
+                    # carry ranking_score into the merge (S07/S10 key).
+                    hits = _finalize_hit_ranking(hits, query, top_k)
             elif body.get("fts_only") and callable(globals().get("fts_query")):
                 # Cheap fallback: 4s cap so FTS cannot add a second hybrid wall.
                 retrieval_trace["mode"] = "fts_only"
@@ -2558,6 +2796,10 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
                 hits = raw_latest_responses_query(conn, query, top_k, zones, subzones)
                 hits = _track_filter_hits(conn, hits, track_scope)
                 hits = _track_final_page(conn, hits, top_k, track_scope)
+                if _env_flag("CLM_ASKFIX_S11", False):
+                    # S11(d): latest hits through the finalizer so they
+                    # carry ranking_score into the merge (S07/S10 key).
+                    hits = _finalize_hit_ranking(hits, query, top_k)
                 retrieval_trace["mode"] = "latest_responses"
             else:
                 hits = _hybrid_retrieve(
@@ -2568,7 +2810,17 @@ def handle_query(body: dict[str, Any]) -> dict[str, Any]:
             _t_enrich = time.perf_counter()
             if not exhausted(start, retrieval_trace, "enrich"):
                 checkpoint("enrich", retrieval_trace, hits)
-                hits = enrich_query_hits(conn, query, hits)
+                # S15(b): enrich failure is fail-soft with log on BOTH
+                # paths (unified with pre_search). Flag-off keeps the
+                # legacy behavior byte-identical: the raise propagates
+                # to the outer except below (ok=false, 0 hits).
+                try:
+                    hits = enrich_query_hits(conn, query, hits)
+                except Exception as _s15_e:
+                    if _env_flag("CLM_ASKFIX_S15", False):
+                        retrieval_trace["enrich_failed"] = str(_s15_e)[:200]
+                    else:
+                        raise
             retrieval_trace.setdefault("stage_ms", {})["enrich"] = round(
                 (time.perf_counter() - _t_enrich) * 1000, 3)
         _t_post = time.perf_counter()
@@ -3162,7 +3414,8 @@ def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
                   "được cung cấp - không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
                   "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
-                  "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
+                  + (_S06_TRUNCATION_INSTRUCTION + " " if _env_flag("CLM_ASKFIX_S06", False) else "")
+                  + "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
     user_prompt = "CONTEXT:\n" + "\n".join(ctx_lines) + f"\n\nCÂU HỎI: {question}"
     return {"ok": True, "result": "prepared", "question": question, "sources": sources,
             "sys_prompt": sys_prompt, "user_prompt": user_prompt,
@@ -3247,7 +3500,8 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     sys_prompt = ("Bạn là 'second brain' cá nhân của người dùng. CHỈ trả lời dựa trên CONTEXT "
                   "được cung cấp — không bịa. Sau mỗi ý chính, trích nguồn bằng [n] khớp số "
                   "trong CONTEXT. Nếu context không đủ, nói thẳng là không đủ dữ liệu. "
-                  "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
+                  + (_S06_TRUNCATION_INSTRUCTION + " " if _env_flag("CLM_ASKFIX_S06", False) else "")
+                  + "Trả lời tiếng Việt, ngắn gọn, có cấu trúc.")
     # Qwen thinking model: without this the think block eats the whole token
     # budget and message.content comes back EMPTY (observed live 11-07;
     # '/no_think' soft-switch is NOT honored by this template — the
@@ -3281,18 +3535,24 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     slot_backend = clean_space(_slot.get("backend") or "").lower()
     slot_model = clean_space(_slot.get("model") or "")
     _ask_model_id = clean_space(body.get("model_id") or body.get("ask_model") or "")
-    # Doc model-id da luu tu ledger ask_pref.json (UI/CA nap truoc, tu luu lan cuoi).
-    _pref_api = ""; _pref_cli = ""
-    try:
-        _pf = json.loads((HOME / "qsleep" / "ledger" / "ask_pref.json").read_text(encoding="utf-8"))
-        if isinstance(_pf, dict):
-            _pref_api = clean_space(_pf.get("api_model") or "")
-            _pref_cli = clean_space(_pf.get("cli_model") or "")
-    except Exception:
-        pass
-    # backend cu the (khong auto) can co model khi api/cli.
+    from clm_lib.ask_prefs import AskPrefInvalid, read_ask_pref
+    saved_models = None
+
+    def model_for_leg(leg):
+        nonlocal saved_models
+        if leg == "local":
+            return _ask_model_id if backend != "auto" else ""
+        if _ask_model_id:
+            return _ask_model_id
+        if saved_models is None:
+            _, saved_models = read_ask_pref(HOME / "qsleep" / "ledger" / "ask_pref.json")
+        return clean_space(saved_models.get(leg + "_model") or "") or slot_model
+
     if backend in ("api", "cli"):
-        _eff = _ask_model_id or (_pref_api if backend == "api" else _pref_cli) or slot_model
+        try:
+            _eff = model_for_leg(backend)
+        except AskPrefInvalid as exc:
+            return {"ok": False, "result": "error", "error_name": "ASK_PREF_INVALID", "error": str(exc)}
         if not _eff:
             return {"ok": False, "result": "error", "error_name": "ASK_MODEL_NOT_CONFIGURED",
                     "error": "%s chua co model (nap o tab Nha cung cap Cloud hoac gui model_id)" % backend,
@@ -3354,14 +3614,29 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             _detail = "%s: %s" % (type(_exc).__name__, _exc)
             if isinstance(_exc, _ur.HTTPError):
                 try:
-                    _detail = "HTTP %s: %s" % (
-                        _exc.code, _exc.read()[:300].decode("utf-8", "replace"),
-                    )
-                except Exception:
+                    _detail = "HTTP %s: %s" % (_exc.code, _exc.read(300).decode("utf-8", "replace"))
+                except OSError:
                     pass
+                finally:
+                    _exc.close()
+            # Record routing metadata only. Even a malformed URL must preserve the leg error.
+            from urllib.parse import urlsplit
+            try:
+                selected = urlsplit(_url)
+                host, port = selected.hostname, selected.port
+            except ValueError:
+                host, port = None, None
+            log_event({"kind": "ask_leg_failed", "backend": _be, "error_name": _en,
+                       "host": host, "port": port, "model_target": model_target,
+                       "routing_backend": _headers.get("X-QGen-Backend"),
+                       "exception_type": type(_exc).__name__, "http_status": getattr(_exc, "code", None)})
             return False, "", "", _en, _detail, None, None, "", None
-        _choice = ((_resp.get("choices") or [{}])[0]) or {}
-        _m = _choice.get("message") or {}
+        choices = _resp.get("choices") if isinstance(_resp, dict) else None
+        _choice = choices[0] if isinstance(choices, list) and choices else None
+        _m = _choice.get("message") if isinstance(_choice, dict) else None
+        if (not isinstance(_choice, dict) or not isinstance(_m, dict) or any(_m.get(k) is not None and not isinstance(_m[k], str)
+                                            for k in ("content", "reasoning_content"))):
+            return False, "", "", "ASK_BAD_RESPONSE", "Invalid provider message", None, None, "", None
         _ans = (_m.get("content") or "").strip()
         _rc = (_m.get("reasoning_content") or "").strip()
         _finish = _choice.get("finish_reason")
@@ -3382,12 +3657,10 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     # slot da chon backend=api + model=laguna-s-2.1 lai gui request KHONG co
     # X-QGen-Model -> gateway 8090 khong biet nap model nao. Nay slot_backend
     # duoc thu DAU chuoi va slot_model la fallback cuoi cho moi chang api/cli.
+    from clm_lib.backend_guard import BackendConflictError
+    conflict = None
     try:
         if backend == "auto":
-            # H-02: request model_id > ask_pref > slot (explicit branch already does this).
-            _mids = {"api": _ask_model_id or _pref_api or slot_model,
-                     "cli": _ask_model_id or _pref_cli or slot_model,
-                     "local": ""}
             _order = ["api", "cli", "local"]
             if image_urls:
                 # H-03: images only attach on local; try local first even if require=off.
@@ -3395,14 +3668,10 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             elif slot_backend in _order:
                 _order.remove(slot_backend)
                 _order.insert(0, slot_backend)
-            _chain = [(_b, _mids[_b]) for _b in _order]
         else:
-            _chain = [(backend, _ask_model_id
-                       or (_pref_api if backend == "api" else
-                           (_pref_cli if backend == "cli" else ""))
-                       or (slot_model if backend in ("api", "cli") else ""))]
+            _order = [backend]
         _last = None; _tried = []; _skipped_cloud_local = False
-        for _be, _mid in _chain:
+        for _be in _order:
             try:
                 _co2 = (HOME / "qsleep" / "ledger" / "qbackend_cloud.flag").exists()
             except Exception:
@@ -3410,8 +3679,18 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             if _be == "local" and _co2:
                 _skipped_cloud_local = True
                 continue
-            _ok, answer, model_used, _en, _er, usage, _akind, _reason, _finish = _ask_once(_be, _mid)
+            try:
+                _mid = model_for_leg(_be)
+            except AskPrefInvalid as exc:
+                return {"ok": False, "result": "error", "error_name": "ASK_PREF_INVALID", "error": str(exc)}
             _tried.append(_be)
+            try:
+                _ok, answer, model_used, _en, _er, usage, _akind, _reason, _finish = _ask_once(_be, _mid)
+            except BackendConflictError as exc:
+                if backend != "auto":
+                    raise
+                conflict = conflict or exc
+                continue
             if _ok:
                 log_event({"kind": "ask", "agent_id": body.get("agent_id"), "hits": len(hits),
                            "retrieval": "librarian/pre_search", "backend": _be,
@@ -3436,6 +3715,8 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                         "elapsed_ms": int((time.perf_counter() - start) * 1000),
                         **_fields}
             _last = {"error_name": _en, "error": _er, "backend": _be}
+        if conflict is not None:
+            raise conflict
         if not _tried and _skipped_cloud_local:
             return {"ok": False, "result": "error",
                     "error_name": "LOCAL_DISABLED_CLOUD_ONLY",

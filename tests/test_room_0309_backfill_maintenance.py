@@ -24,13 +24,18 @@ def corpus(tmp_path):
     with sqlite3.connect(db) as c:
         c.executescript("""
             CREATE TABLE raw_turns(id INTEGER PRIMARY KEY, source_path TEXT,
-                source_line_start INTEGER, source_line_end INTEGER, deleted_at TEXT);
+                source_line_start INTEGER, source_line_end INTEGER, deleted_at TEXT,
+                user_prompt TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
             CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, raw_turn_id INTEGER,
                 anchor_symbol TEXT, anchor_provenance TEXT, deleted_at TEXT,
-                retrieval_class TEXT);
-            INSERT INTO raw_turns VALUES(1,'note.md',2,2,NULL),(2,'mod.py',2,2,NULL);
-            INSERT INTO distilled_points VALUES(1,1,NULL,NULL,NULL,'code'),
-                (2,2,NULL,NULL,NULL,'code'),(3,2,NULL,NULL,NULL,'code');
+                retrieval_class TEXT, evidence_snippet TEXT);
+            INSERT INTO raw_turns VALUES
+                (1,'note.md',2,2,NULL,'    value_2 = compute_2(a, b)','2026-08-11T00:00:00Z'),
+                (2,'mod.py',2,2,NULL,'    value_2 = compute_2(a, b)','2026-08-11T00:00:00Z');
+            INSERT INTO distilled_points VALUES
+                (1,1,NULL,NULL,NULL,'code','value_2 = compute_2(a, b)'),
+                (2,2,NULL,NULL,NULL,'code','value_2 = compute_2(a, b)'),
+                (3,2,NULL,NULL,NULL,'code','value_2 = compute_2(a, b)');
         """)
     dto = tmp_path / "dto.json"
     dto.write_text(json.dumps({"dto":"cbm.graph/v1","symbols":[
@@ -67,7 +72,8 @@ def test_backfill_preserves_concurrent_anchor(monkeypatch, capsys, corpus):
         conn.row_factory = sqlite3.Row
         rows = conn.execute("SELECT dp.id point_id, dp.anchor_symbol cur_anchor,"
             "dp.anchor_provenance cur_prov, rt.source_path, rt.source_line_start,"
-            "rt.source_line_end FROM distilled_points dp JOIN raw_turns rt "
+            "rt.source_line_end, dp.evidence_snippet, rt.user_prompt,"
+            "rt.created_at AS turn_created_at FROM distilled_points dp JOIN raw_turns rt "
             "ON rt.id=dp.raw_turn_id WHERE dp.id=2").fetchall()
         with sqlite3.connect(db) as other:
             other.execute("UPDATE distilled_points SET anchor_symbol='newer' WHERE id=2")

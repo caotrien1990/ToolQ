@@ -36,6 +36,9 @@ def _check_budget():
 def _bounded_int(name,default,low,high):
  try:return max(low,min(high,int(os.environ.get(name,str(default)))))
  except ValueError:return default
+def _askfix_s12_enabled():
+ raw=str(os.environ.get("CLM_ASKFIX_S12","0") or "").strip().lower()
+ return raw in ("1","true","on","yes")
 def _public(code,exc=None): return code if exc is None else f"{code}:{type(exc).__name__}"
 def _allowed_path(p,base):
  try:p.relative_to(base); return True
@@ -251,7 +254,9 @@ def sparse_query(conn,query,top_k,trace=None):
    for cid,score in part:
     r=rows.get(cid)
     if r is None:continue
-    hits.append({"id":cid,"raw_turn_id":int(r["raw_turn_id"]),"score":float(score),"source":"sparse","writer":r["writer"],"project":r["project"],"subject":r["subject"],"subtopic":_clean(r["subtopic"],180),"snippet":_clean(r["chunk_text"],700),"source_ref":f"{r['source_path']}:{r['source_line_start']}","mood":r["mood"],"priority":int(r["priority"] or 1)})
+    h={"id":cid,"raw_turn_id":int(r["raw_turn_id"]),"score":float(score),"source":"sparse","writer":r["writer"],"project":r["project"],"subject":r["subject"],"subtopic":_clean(r["subtopic"],180),"snippet":_clean(r["chunk_text"],700),"source_ref":f"{r['source_path']}:{r['source_line_start']}", "mood":r["mood"],"priority":int(r["priority"] or 1)}
+    if _askfix_s12_enabled():h["chunk_id"]=cid  # S12 carry-through (D-S12-1)
+    hits.append(h)
     if len(hits)>=top_k:return hits,None
   return hits,None
  except _SparseDeadline:

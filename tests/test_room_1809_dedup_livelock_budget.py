@@ -17,6 +17,7 @@ import sqlite3
 import sys
 import urllib.error as _ue
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -186,7 +187,8 @@ def test_failed_cluster_is_not_recorded(db, ledger, monkeypatch):
 
 
 def test_cap_stop_is_not_recorded(db, ledger, monkeypatch):
-    monkeypatch.setattr(d.time, "time", lambda: 109.8)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 109.8))
 
     def expire(*a, **kw):
         raise TimeoutError("DEDUP_REQUEST_DEADLINE")
@@ -272,6 +274,8 @@ def test_unwritable_progress_is_logged_and_the_merge_still_publishes(db, tmp_pat
 
 _ENRICHED = {"subjects": ["bugfix/debug", "mcp-config"], "tags": ["qid"],
              "aliases": [], "confidence": 0.8}
+_SUCCESS_DIAGNOSTICS = {"parse_attempts": 1, "last_error": "",
+                        "subjects_dropped": 0, "error_excerpt": ""}
 
 
 class _CapJob:
@@ -317,12 +321,13 @@ def _meta_run(conn, job):
 @pytest.mark.parametrize("left", [0.01, 0.4, 0.999, 1.25])
 def test_metadata_fractional_cap_is_passed_exactly(meta, monkeypatch, left):
     # int(budget) turned 0.4 into 0; enrich_one reads 0 as "no timeout" -> 120s past the cap.
-    monkeypatch.setattr(m.time, "time", lambda: 110 - left)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 110 - left))
     seen = []
 
     def enrich(*a, timeout, **kw):
         seen.append(timeout)
-        return _ENRICHED
+        return _ENRICHED, _SUCCESS_DIAGNOSTICS
     monkeypatch.setattr(m, "enrich_one", enrich)
     cands, stats = _meta_run(meta, _CapJob(10, 100))
     assert seen == pytest.approx([left]) and isinstance(seen[0], float)
@@ -334,7 +339,7 @@ def test_metadata_uncapped_job_gets_the_full_per_call_budget(meta, monkeypatch):
 
     def enrich(*a, timeout, **kw):
         seen.append(timeout)
-        return _ENRICHED
+        return _ENRICHED, _SUCCESS_DIAGNOSTICS
     monkeypatch.setattr(m, "enrich_one", enrich)
     _meta_run(meta, _CapJob())
     assert seen == [120.0]
@@ -342,7 +347,8 @@ def test_metadata_uncapped_job_gets_the_full_per_call_budget(meta, monkeypatch):
 
 @pytest.mark.parametrize("elapsed", [10.0, 11.0])
 def test_metadata_expired_cap_never_calls_the_model(meta, monkeypatch, elapsed):
-    monkeypatch.setattr(m.time, "time", lambda: 100 + elapsed)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 100 + elapsed))
     monkeypatch.setattr(m, "enrich_one", lambda *a, **kw: pytest.fail("cap bypass"))
     cands, stats = _meta_run(meta, _CapJob(10, 100))
     assert cands == [] and stats["stopped_by_cap"] is True and stats["attempted"] == 0
@@ -352,7 +358,8 @@ def test_metadata_expired_cap_never_calls_the_model(meta, monkeypatch, elapsed):
 @pytest.mark.parametrize("exc", [TimeoutError("metadata enrichment deadline exceeded"),
                                  _ue.URLError(TimeoutError("timed out"))])
 def test_metadata_timeout_against_the_cap_is_a_cap_stop(meta, monkeypatch, exc):
-    monkeypatch.setattr(m.time, "time", lambda: 109.0)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 109.0))
 
     def expire(*a, **kw):
         raise exc
@@ -366,7 +373,8 @@ def test_metadata_cap_crossed_during_a_full_per_call_budget_is_a_cap_stop(meta, 
     # The budget was the full 120s (from_cap False), but the pass cap ran out while the
     # call was in flight: cap_spent decides, not the budget source.
     clock = [100.0]
-    monkeypatch.setattr(m.time, "time", lambda: clock[0])
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
 
     def expire(*a, **kw):
         clock[0] = 301.0
@@ -378,7 +386,8 @@ def test_metadata_cap_crossed_during_a_full_per_call_budget_is_a_cap_stop(meta, 
 
 def test_metadata_per_call_timeout_below_cap_still_blames_the_cluster(meta, monkeypatch):
     # Mirror image: hours of cap left, so the model IS the cause.
-    monkeypatch.setattr(m.time, "time", lambda: 100.0)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 100.0))
 
     def expire(*a, **kw):
         raise TimeoutError("metadata enrichment deadline exceeded")
@@ -399,5 +408,7 @@ def test_metadata_parse_retry_keeps_the_callers_timeout(monkeypatch):
     monkeypatch.setattr(m, "_fetch_with_transient_retry", fetch)
     monkeypatch.setattr(m.time, "sleep", lambda seconds: None)
     monkeypatch.setenv("QNIGHT_ENRICH_PARSE_RETRIES", "1")
-    assert m.enrich_one("http://unused", "", "point", "", "", timeout=5.5) is not None
+    result, diagnostics = m.enrich_one("http://unused", "", "point", "", "", timeout=5.5)
+    assert result is not None
+    assert diagnostics["parse_attempts"] == 2
     assert seen == [5.5, 5.5]

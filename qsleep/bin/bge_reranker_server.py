@@ -29,6 +29,7 @@ _service_state = "loading"
 _service_reason: str | None = None
 
 _stats_lock = threading.Lock()
+_stats_started_mono = time.monotonic()
 _stats = {"requests": 0, "pairs": 0, "errors": 0, "latency_ms_total": 0.0,
           "started_at": time.time(), "last_at": None}
 
@@ -49,7 +50,7 @@ def _stats_snapshot() -> dict[str, Any]:
         snap = dict(_stats)
     ok = snap["requests"] - snap["errors"]
     snap["avg_latency_ms"] = (snap["latency_ms_total"] / ok) if ok > 0 else None
-    snap["uptime_s"] = time.time() - snap["started_at"]
+    snap["uptime_s"] = time.monotonic() - _stats_started_mono
     snap["model"] = MODEL_ID
     return snap
 
@@ -97,7 +98,7 @@ def load_model() -> None:
     except Exception:
         pass
 
-    started = time.time()
+    started = time.monotonic()
     _tok = AutoTokenizer.from_pretrained(MODEL_ID)
     _model = AutoModelForSequenceClassification.from_pretrained(MODEL_ID)
     _model.eval()
@@ -113,7 +114,7 @@ def load_model() -> None:
         _score_pairs("warmup", ["hello"])
     print(
         "[bge-reranker] loaded in %.1fs device=%s maxlen=%d quantized=%s"
-        % (time.time() - started, _device, MAX_LEN, QUANTIZE and _device == "cpu"),
+        % (time.monotonic() - started, _device, MAX_LEN, QUANTIZE and _device == "cpu"),
         flush=True,
     )
 
@@ -243,19 +244,19 @@ class Handler(BaseHTTPRequestHandler):
             if not query or not documents:
                 self._send(200, {"results": []})
                 return
-            started = time.time()
+            started = time.monotonic()
             try:
                 results = rerank(query, documents, top_n=top_n)
             except Exception:
                 _record_rerank_stats(len(documents), 0.0, True)
                 raise
-            _record_rerank_stats(len(documents), (time.time() - started) * 1000.0, False)
+            _record_rerank_stats(len(documents), (time.monotonic() - started) * 1000.0, False)
             self._send(
                 200,
                 {
                     "model": MODEL_ID,
                     "results": results,
-                    "usage": {"latency_ms": int((time.time() - started) * 1000)},
+                    "usage": {"latency_ms": int((time.monotonic() - started) * 1000)},
                 },
             )
         except Exception as exc:

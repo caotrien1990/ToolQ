@@ -49,7 +49,7 @@ def load() -> None:
     global _model
     from FlagEmbedding import BGEM3FlagModel
 
-    started = time.time()
+    started = time.monotonic()
     device = os.environ.get("CLM_SPARSE_DEVICE", "cpu").strip().lower()
     _model = BGEM3FlagModel(
         MODEL_ID,
@@ -65,7 +65,7 @@ def load() -> None:
         )
     print(
         "[sparse] loaded %s in %.1fs (device=%s)"
-        % (MODEL_ID, time.time() - started, device),
+        % (MODEL_ID, time.monotonic() - started, device),
         flush=True,
     )
 
@@ -136,14 +136,14 @@ class Handler(BaseHTTPRequestHandler):
             if not texts:
                 self._send(200, {"sparse": []})
                 return
-            started = time.time()
+            started = time.monotonic()
             sparse = encode_sparse(texts)
             self._send(
                 200,
                 {
                     "model": MODEL_ID,
                     "sparse": sparse,
-                    "usage": {"latency_ms": int((time.time() - started) * 1000)},
+                    "usage": {"latency_ms": int((time.monotonic() - started) * 1000)},
                 },
             )
         except Exception as exc:

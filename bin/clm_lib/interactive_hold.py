@@ -386,15 +386,40 @@ def release(holder_id, path=GATE_PATH, deadline=None):
         _write(data, path)
 
 
-def wait_clear(path=GATE_PATH, max_wait=0., sleep_fn=time.sleep, *, grace_s=0.):
-    """Wait for active leases and, when requested by a writer, their grace."""
-    waited = 0.
-    while active(path) or recently_released(path, grace_s=grace_s):
-        if max_wait > 0 and waited >= max_wait:
-            break
-        step = min(_poll(), max_wait - waited) if max_wait > 0 else _poll()
-        sleep_fn(step)
-        waited += step
+def wait_clear(path=GATE_PATH, *, max_wait, sleep_fn=time.sleep, grace_s=0.):
+    """Wait for leases/grace; max_wait=0 explicitly requests an unbounded park."""
+    if (isinstance(max_wait, bool) or not isinstance(max_wait, (int, float))
+            or not math.isfinite(max_wait) or max_wait < 0):
+        raise ValueError("max_wait must be finite and nonnegative; 0 explicitly parks")
+    started = time.monotonic()
+    blocked = False
+    reason = "cleared"
+    try:
+        while True:
+            # Check before another gate read: slow I/O and oversleep consume the
+            # same budget, rather than earning another polling interval.
+            waited = time.monotonic() - started
+            if blocked and max_wait > 0 and waited >= max_wait:
+                reason = "budget_exhausted"
+                break
+            if not (active(path) or recently_released(path, grace_s=grace_s)):
+                break
+            blocked = True
+            waited = time.monotonic() - started
+            if max_wait > 0 and waited >= max_wait:
+                reason = "budget_exhausted"
+                break
+            step = min(_poll(), max_wait - waited) if max_wait > 0 else _poll()
+            sleep_fn(step)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "interactive_wait_failed waited_seconds=%s max_wait=%s",
+            time.monotonic() - started, max_wait, exc_info=True)
+        raise
+    waited = time.monotonic() - started if blocked else 0.0
+    if blocked:
+        logging.getLogger(__name__).info(
+            "interactive_wait reason=%s waited_seconds=%s max_wait=%s", reason, waited, max_wait)
     return waited
 
 def after_reader_release(callback):
@@ -441,8 +466,7 @@ class InteractiveHold:
         if self.outcome:
             return self.outcome
         started = time.monotonic()
-        timings = dict(gate_wait_seconds=0., reservation_wait_seconds=0.,
-                       reservation_budget_seconds=0.)
+        timings = dict(reservation_wait_seconds=0., reservation_budget_seconds=0.)
         try:
             budget = _yield_wait() if max_wait is None else max_wait
             if (isinstance(budget, bool) or not isinstance(budget, (int, float))

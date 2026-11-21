@@ -16,4 +16,7 @@ def prepare_file_snapshot(path: str, content: str, writer: str = 'A') -> tuple[s
         content = clean
     from clm_librarian_capture import redact
     content, redacted = redact(content)
+    from clm_text_integrity import validate_text_integrity
+    if not validate_text_integrity(content).ok:
+        return content, 0, 'text_integrity_refused'
     return content, int(redacted), None

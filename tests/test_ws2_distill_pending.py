@@ -715,6 +715,9 @@ def test_kick_retry_kind_comes_from_the_exception_type(kick, monkeypatch, tmp_pa
 def test_kick_bail_carries_the_loop_transport_verdict(kick, monkeypatch, tmp_path, reason, want):
     out, _ = _kick_once(kick, monkeypatch, tmp_path,
                         loop={"status": "stopped", "stopped_reason": reason})
+    context = out.pop("provenance")
+    assert context["stage"] == "qsleep.cluster" and context["endpoint"] is None
+    assert context["attempt_id"] and context["request_id"] is None
     assert out == want
 
 
@@ -725,6 +728,10 @@ def test_kick_bail_carries_the_loop_transport_verdict(kick, monkeypatch, tmp_pat
 ])
 def test_kick_tells_a_dead_librarian_from_a_verdict(kick, monkeypatch, tmp_path, adj, want):
     out, _ = _kick_once(kick, monkeypatch, tmp_path, adjudicate=adj)
+    context = out.pop("provenance")
+    # This fixture replaces the producer, so an endpoint would be invented.
+    assert context["stage"] == "qsleep.cluster" and context["endpoint"] is None
+    assert context["attempt_id"] and context["request_id"] is None
     assert out == want
 
 
@@ -734,6 +741,10 @@ def test_kick_tells_a_dead_librarian_from_a_verdict(kick, monkeypatch, tmp_path,
 ])
 def test_kick_publish_fault_kind(kick, monkeypatch, tmp_path, exc, kind):
     out, _ = _kick_once(kick, monkeypatch, tmp_path, publish=exc)
+    context = out.pop("provenance")
+    # Publication is after successful RPCs: do not misattribute a disk failure.
+    assert context["stage"] == "qsleep.cluster" and context["endpoint"] is None
+    assert context["attempt_id"] and context["request_id"] is None
     assert out == {"error": "queue_publish_failed", "ok": False, "retry_kind": kind}
 
 
@@ -756,6 +767,9 @@ def test_kick_reruns_only_an_unreceipted_canonical_queue(kick, monkeypatch, tmp_
             json.dumps({"cluster_id": "X"}) + "\n", encoding="utf-8")
     out, loops = _kick_once(kick, monkeypatch, tmp_path)
     if receipt:
+        context = out.pop("provenance")
+        assert context["stage"] == "qsleep.cluster" and context["endpoint"] is None
+        assert context["attempt_id"] and context["request_id"] is None
         assert (out, loops) == ({"skipped": "queue_already_published", "cluster_id": "X",
                                  "retry_kind": "invalid"}, 0)
     else:

@@ -23,7 +23,7 @@ def main():
                     help="drop existing rag_chunks_sparse in v2 before rebuilding")
     args = ap.parse_args()
 
-    t0 = time.time()
+    t0 = time.monotonic()
     m = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
     src = sqlite3.connect("file:%s?mode=ro" % SRC.replace("\\", "/"), uri=True)
     src.row_factory = sqlite3.Row
@@ -69,8 +69,8 @@ def main():
             )
         dst.commit()
         if (off // B) % 20 == 0:
-            print("  %d/%d  %.0fs" % (off + len(batch), len(todo), time.time() - t0), flush=True)
-    print("DONE %d encoded in %.0fs  -> %s" % (len(todo), time.time() - t0, DST), flush=True)
+            print("  %d/%d  %.0fs" % (off + len(batch), len(todo), time.monotonic() - t0), flush=True)
+    print("DONE %d encoded in %.0fs  -> %s" % (len(todo), time.monotonic() - t0, DST), flush=True)
     dst.close()
 
 

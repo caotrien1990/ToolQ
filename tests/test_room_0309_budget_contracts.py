@@ -47,7 +47,8 @@ def pair(tmp_path):
 @pytest.mark.parametrize("elapsed", [10.0, 11.0])
 def test_expired_cap_never_calls_model(modules, pair, monkeypatch, elapsed):
     d = modules.dedup
-    monkeypatch.setattr(d.time, "time", lambda: 100 + elapsed)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 100 + elapsed))
     monkeypatch.setattr(d, "llm_same", lambda *a, **kw: pytest.fail("cap bypass"))
     job = SimpleNamespace(_max_sec=10, _cap_started=100, cap_reached=lambda: False, log=lambda s: None)
     candidates, stats = d.make_process_fn("unused", {"c":[1,2]}, False, job)(pair,"c")
@@ -58,7 +59,8 @@ def test_expired_cap_never_calls_model(modules, pair, monkeypatch, elapsed):
 @pytest.mark.parametrize("left", [.01, .25, .999, 1.25])
 def test_fractional_cap_is_not_rounded_or_extended(modules, pair, monkeypatch, left):
     d = modules.dedup
-    monkeypatch.setattr(d.time, "time", lambda: 110 - left)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 110 - left))
     seen = []
     monkeypatch.setattr(d, "llm_same", lambda *a, timeout: seen.append(timeout) or False)
     job = SimpleNamespace(_max_sec=10, _cap_started=100, log=lambda s: None)
@@ -68,7 +70,8 @@ def test_fractional_cap_is_not_rounded_or_extended(modules, pair, monkeypatch, l
 def test_timeout_at_cap_is_a_budget_stop(modules, pair, monkeypatch):
     d = modules.dedup
     clock = [109.8]
-    monkeypatch.setattr(d.time, "time", lambda: clock[0])
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
     def expire(*a, **kw):
         clock[0] = 110
         raise TimeoutError("DEDUP_REQUEST_DEADLINE")
@@ -86,7 +89,8 @@ def test_deadline_firing_early_is_still_a_budget_stop(modules, pair, monkeypatch
     # max_sec yet. Before the fix this fell through and blamed the cluster
     # (DEDUP_LLM_FAILURE + retryable) for the pass running out of time.
     d = modules.dedup
-    monkeypatch.setattr(d.time, "time", lambda: 109.0)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 109.0))
     def expire(*a, **kw):
         raise TimeoutError("DEDUP_REQUEST_DEADLINE")
     monkeypatch.setattr(d, "llm_same", expire)
@@ -99,7 +103,8 @@ def test_per_call_timeout_below_cap_still_blames_the_cluster(modules, pair, monk
     # expired while the pass cap still had hours left, so the model IS the cause.
     # Without this the fix could quietly turn every model timeout into a budget stop.
     d = modules.dedup
-    monkeypatch.setattr(d.time, "time", lambda: 100.0)
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 100.0))
     def expire(*a, **kw):
         raise TimeoutError("DEDUP_REQUEST_DEADLINE")
     monkeypatch.setattr(d, "llm_same", expire)
@@ -109,7 +114,7 @@ def test_per_call_timeout_below_cap_still_blames_the_cluster(modules, pair, monk
     assert stats["cluster_failed"].startswith("DEDUP_LLM_FAILURE")
     assert stats["retryable"]
 
-@pytest.mark.parametrize("raw,expected", [(None,20),("",20),("  ",20),("bad",20),("2000",2),("999999",120),("5000",5)])
+@pytest.mark.parametrize("raw,expected", [(None,40),("",40),("  ",40),("bad",40),("2000",2),("999999",120),("5000",5)])
 def test_output_inner_and_outer_budget_agree(modules, monkeypatch, raw, expected):
     import clm_lib
     from tests.helpers.route_deadline_setup import SETUP
@@ -127,11 +132,14 @@ def test_output_inner_and_outer_budget_agree(modules, monkeypatch, raw, expected
     result = namespace["handle_query"]({})
     assert result["retrieval_trace"]["query_budget_ms"] == expected * 1000
 
-def test_stage_budget_override_preserved(modules, monkeypatch):
+def test_legacy_llm_stage_cannot_shorten_quality_retrieval_wall(modules, monkeypatch):
     from clm_lib import stage_budget
-    monkeypatch.setattr(stage_budget,"stage_budget_enabled",lambda:True)
-    monkeypatch.setattr(stage_budget,"get_budget",lambda:SimpleNamespace(pre_search_s=5,rerank_s=3))
-    assert modules.wall.budget_seconds() == 8
+    monkeypatch.delenv("CLM_QUERY_DEADLINE_MS", raising=False)
+    monkeypatch.setattr(stage_budget, "stage_budget_enabled", lambda: True)
+    monkeypatch.setattr(stage_budget, "get_budget", lambda: SimpleNamespace(pre_search_s=5, rerank_s=3))
+    assert modules.wall.budget_seconds() == 40
+    monkeypatch.setenv("CLM_QUERY_DEADLINE_MS", "12000")
+    assert modules.wall.budget_seconds() == 12
 
 def test_p5_real_connection_has_60s_wait_and_no_store_import(modules, tmp_path, monkeypatch):
     import builtins

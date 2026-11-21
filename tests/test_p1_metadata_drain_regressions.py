@@ -66,7 +66,8 @@ def _create_count_db(path: Path) -> None:
             confidence REAL,
             tags TEXT,
             subject TEXT,
-            deleted_at TEXT
+            deleted_at TEXT,
+            verify_status TEXT
         );
         CREATE TABLE review_queue (
             candidate_type TEXT,
@@ -233,12 +234,12 @@ class _Job:
 
 
 def _enriched():
-    return {
-        "subjects": ["clau-mem/librarian", "general-session-memory"],
-        "tags": ["metadata"],
-        "aliases": [],
-        "confidence": 0.8,
-    }
+    return ({"subjects": ["clau-mem/librarian", "general-session-memory"],
+             "tags": ["metadata"],
+             "aliases": [],
+             "confidence": 0.8},
+            {"parse_attempts": 1, "last_error": "",
+             "subjects_dropped": 0, "error_excerpt": ""})
 
 
 def test_make_process_fn_honors_pause_between_records(monkeypatch, metadata):
@@ -358,7 +359,7 @@ def test_enrich_one_retries_transient_http_then_succeeds(monkeypatch, status, me
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
     monkeypatch.setattr(time, "sleep", lambda x: None)
 
-    result = metadata.enrich_one(
+    result, _diagnostics = metadata.enrich_one(
         url="http://127.0.0.1:8088",
         subject="test-subject",
         point="test-point",
@@ -455,7 +456,7 @@ def test_enrich_one_respects_retry_after_header(monkeypatch, metadata):
     monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
     monkeypatch.setattr(time, "sleep", mock_sleep)
 
-    result = metadata.enrich_one(
+    result, _diagnostics = metadata.enrich_one(
         url="http://127.0.0.1:8088",
         subject="test-subject",
         point="test-point",

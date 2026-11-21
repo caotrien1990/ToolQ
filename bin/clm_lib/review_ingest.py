@@ -5,12 +5,13 @@ invalidate a receipt; queue IDs alone never authorize skipping conflict checks.
 """
 from __future__ import annotations
 
+import fnmatch
 import glob
 import json
 import os
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -18,6 +19,7 @@ from itertools import islice
 
 from clm_lib.error_format import err_type_and_tail
 from clm_lib.writer_admission import WriterDeadline, writer_deadline, writer_budget_remaining
+from clm_text_integrity import CONTROL_CHARS, SCAN_DEPTH_EXCEEDED, string_leaves
 import time
 
 _MAX_LINE = 4 * 1024 * 1024
@@ -53,8 +55,25 @@ Connect = Callable[[], sqlite3.Connection]
 _INGEST_BUDGET_S = 90.0  # Runner's HTTP budget is 120s; leave room for rollback/response.
 
 
+class CommitOutcomeUnknown(sqlite3.OperationalError):
+    """The callback must not claim rollback after an uncertain commit."""
+
+
 class IngestDeadline(Exception):
     """Stop without acknowledging the unfinished batch."""
+
+
+@contextmanager
+def _batch_connection(connect: Connect):
+    conn = connect()
+    try:
+        yield conn
+    finally:
+        try:
+            conn.close()
+        except BaseException as exc:
+            # Closing can fail after commit; it cannot prove zero landed rows.
+            raise CommitOutcomeUnknown("REVIEW_INGEST_CLOSE_UNKNOWN") from exc
 
 
 def _check_budget() -> None:
@@ -103,6 +122,28 @@ class _Publication:
     size: int
 
 
+def _leaf_byte_failure(value: Any) -> tuple[str, tuple[Any, ...]] | None:
+    """First byte-check failure in a parsed value's string leaves, else None.
+
+    Same precedence as S7's single-slot rule: a definite corruption code wins
+    over depth exceedance (the sentinel reports scan-incompleteness, not
+    content). Returns (code, leaf path) for the deciding leaf.
+    """
+    seen_control: tuple[Any, ...] | None = None
+    for path, leaf in string_leaves(value):
+        if leaf is SCAN_DEPTH_EXCEEDED:
+            if seen_control is not None:
+                return ("control_char_present", seen_control)
+            return ("scan_depth_exceeded", path)
+        if "\x00" in leaf:
+            return ("nul_byte_present", path)
+        if seen_control is None and any(ch in CONTROL_CHARS for ch in leaf):
+            seen_control = path
+    if seen_control is not None:
+        return ("control_char_present", seen_control)
+    return None
+
+
 def _read_publication(path: str, root: str, fingerprint: str) -> _Publication:
     records: list[Record] = []
     invalid: list[dict[str, Any]] = []
@@ -137,6 +178,11 @@ def _read_publication(path: str, root: str, fingerprint: str) -> _Publication:
                 payload, refs = row.get("payload"), row.get("source_refs")
                 if not isinstance(payload, dict) or not isinstance(refs, list):
                     raise ValueError("payload must be an object and source_refs a list")
+                failure = _leaf_byte_failure(row)
+                if failure is not None:
+                    code, leaf_path = failure
+                    detail = ".".join(str(part) for part in leaf_path)[:120]
+                    raise ValueError(f"{code}:{detail}")
                 records.append((qid, cluster, kind,
                                 json.dumps(payload, ensure_ascii=False, allow_nan=False),
                                 json.dumps(refs, ensure_ascii=False, allow_nan=False)))
@@ -204,7 +250,7 @@ def _land_batch(batch: list[_Publication], qdir: str, root: str, connect: Connec
                 ) -> tuple[int, int, int, list[dict[str, Any]]]:
     inserted = duplicates = conflict_count = 0
     samples: list[dict[str, Any]] = []
-    with closing(connect()) as conn:
+    with _batch_connection(connect) as conn:
         try:
             ensure_review(conn)
             begin(conn)
@@ -297,9 +343,16 @@ def _land_batch(batch: list[_Publication], qdir: str, root: str, connect: Connec
             if remaining is not None:
                 busy = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
                 conn.execute("PRAGMA busy_timeout=%d" % min(busy, int(remaining * 1000)))
-            conn.commit()
+            try:
+                conn.commit()
+            except BaseException as exc:
+                # A lost acknowledgement cannot prove the commit did not land.
+                raise CommitOutcomeUnknown("REVIEW_INGEST_COMMIT_UNKNOWN") from exc
         except BaseException:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except BaseException as exc:
+                raise CommitOutcomeUnknown("REVIEW_INGEST_ROLLBACK_UNKNOWN") from exc
             raise
     return inserted, duplicates, conflict_count, samples
 
@@ -326,11 +379,13 @@ def _ingest_queue(qdir: str, root: str, connect: Connect, connect_readonly: Conn
         "ok": True, "result": "review_ingest", "queue_dir": qdir,
         "files": 0, "ingested": 0, "skipped_dup": 0, "skipped_invalid": 0,
         "invalid_samples": [], "errors": [], "error_count": 0,
-        "files_cached": 0, "files_read": 0, "records_parsed": 0,
-        "bytes_read": 0, "db_transactions": 0,
+        "files_cached": 0, "files_read": 0, "files_skipped_finals": 0, "records_parsed": 0,
+        "bytes_read": 0, "db_transactions": 0, "committed_batches": 0,
     }
 
     def error(path: str, exc: Exception, *, check_deadline: bool = True) -> None:
+        if isinstance(exc, CommitOutcomeUnknown):
+            result["outcome_uncertain"] = True
         if check_deadline:
             if isinstance(exc, WriterDeadline):
                 raise IngestDeadline('REVIEW_INGEST_DEADLINE') from exc
@@ -357,6 +412,7 @@ def _ingest_queue(qdir: str, root: str, connect: Connect, connect_readonly: Conn
             result["db_transactions"] += 1
             inserted, duplicates, conflict_count, samples = _land_batch(
                 batch, qdir, root, connect, ensure_review, begin)
+            result["committed_batches"] += 1
             result["ingested"] += inserted
             result["skipped_dup"] += duplicates
             conflicts(conflict_count, samples)
@@ -369,6 +425,12 @@ def _ingest_queue(qdir: str, root: str, connect: Connect, connect_readonly: Conn
     try:
         for path, receipt in _iter_receipts(connect_readonly, qdir):
             _check_budget()
+            # S20 (DEC-C28): finals exclusion, caller-side -- covers fresh
+            # scans AND cached-receipt replays; skipped files never count
+            # in result["files"] and are counted only in files_skipped_finals.
+            if fnmatch.fnmatchcase(os.path.basename(path), "*-final-*.jsonl"):
+                result["files_skipped_finals"] += 1
+                continue
             result["files"] += 1
             try:
                 # Replay needs identity only, not expensive realpath/open per file.

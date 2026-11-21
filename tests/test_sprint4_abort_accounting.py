@@ -163,7 +163,12 @@ def test_failed_final_with_zero_completed_clusters_is_marker_only(job):
 def test_failed_final_write_failure_never_masks_original_exception(job):
     _qc, j, queue = job
 
-    def broken_write(exc, completed_count):
+    seen = {}
+
+    def broken_write(exc, completed_count, counts=None,
+                     exception_excluded_clusters=0):
+        seen["counts"] = counts
+        seen["excluded"] = exception_excluded_clusters
         raise OSError("disk full while writing failed final")
 
     setattr(j, "write_failed_final", broken_write)
@@ -174,6 +179,13 @@ def test_failed_final_write_failure_never_masks_original_exception(job):
     with pytest.raises(KeyError) as caught:
         j.run_clusters(["c1"], process, track_processed=False)
     assert str(caught.value) == "'original failure'"
+    # DEC-F6: the double received the extended 4-arg call (first-cluster
+    # exception -> zero counts, excluded 1); a 2-arg call would leave
+    # counts None and this assertion would fail loudly.
+    assert seen["counts"] == {"committed_queue_items": 0,
+                              "failed_cluster_committed": 0,
+                              "metadata_parked_count": 0}
+    assert seen["excluded"] == 1
 
 
 # d. Success path: a clean run's final is byte-identical to what

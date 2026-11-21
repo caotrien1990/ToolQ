@@ -253,5 +253,23 @@ class TestRequireLocal(LedgerCase):
             require_local("ask", target="qgen", env={}, ledger=self.ledger)
 
 
+class TestExplicitLocalConflict(LedgerCase):
+    def test_normalized_local_conflicts_only_in_cloud_allowed_contexts(self):
+        from clm_lib.backend_guard import BackendConflictError
+
+        for ctx in CLOUD_ALLOWED_CONTEXTS:
+            with self.subTest(ctx=ctx):
+                with self.assertRaises(BackendConflictError) as cm:
+                    resolve_backend(ctx, backend_override=" Qwen ", env={"QBACKEND": "cli"}, ledger=self.ledger)
+                self.assertEqual(cm.exception.signals, ["V3:QBACKEND=cli"])
+                clean = resolve_backend(ctx, backend_override=" Qwen ", env={}, ledger=self.ledger)
+                self.assertFalse(clean["cloud"])
+                for backend in ("api", "cli"):
+                    allowed = resolve_backend(ctx, backend_override=backend, env={"QBACKEND": "cli"}, ledger=self.ledger)
+                    self.assertEqual(allowed["backend"], backend)
+        exc = self.assertRefused("distill", backend_override="local", env={"QBACKEND": "cli"})
+        self.assertEqual(exc.error_name, "CLOUD_NOT_ALLOWED_FOR_PIPELINE")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

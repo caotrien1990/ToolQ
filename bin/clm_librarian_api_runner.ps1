@@ -88,7 +88,7 @@ try {
     # A single slow HDD/DB health read is not evidence that the API is hung.
     $RecoveryTimeoutSeconds = 90
     $RecoveryProbeTimeoutSeconds = 10
-    $recoveryDeadline = (Get-Date).ToUniversalTime().AddSeconds($RecoveryTimeoutSeconds)
+    $recoveryClock = [Diagnostics.Stopwatch]::StartNew()
     $recoveryProbes = 0
     do {
       $recoveryProbes++
@@ -97,7 +97,7 @@ try {
         exit 0
       }
       Start-Sleep -Milliseconds 500
-    } while ((Get-Date).ToUniversalTime() -lt $recoveryDeadline)
+    } while ($recoveryClock.Elapsed.TotalSeconds -lt $RecoveryTimeoutSeconds)
 
     $currentOwner = Get-PortOwnerProcessIdentity 8082
     if ($currentOwner.reason -eq "PORT_QUERY_FAILED") {
@@ -117,8 +117,8 @@ try {
       # only use -Force if the process is still alive after 10s.
       try {
         Invoke-RestMethod -Uri "http://127.0.0.1:8082/shutdown" -Method Post -TimeoutSec 5 -ErrorAction SilentlyContinue | Out-Null
-        $gracefulDeadline = (Get-Date).AddSeconds(10)
-        while ((Get-Date) -lt $gracefulDeadline) {
+        $gracefulClock = [Diagnostics.Stopwatch]::StartNew()
+        while ($gracefulClock.Elapsed.TotalSeconds -lt 10) {
           if (-not (Get-Process -Id $owner.pid -ErrorAction SilentlyContinue)) { break }
           Start-Sleep -Milliseconds 500
         }
@@ -131,12 +131,12 @@ try {
         $killError = $_.Exception.Message
       }
       $KillReleaseTimeoutSeconds = 60
-      $releaseStarted = (Get-Date).ToUniversalTime()
+      $releaseClock = [Diagnostics.Stopwatch]::StartNew()
       $releasePolls = 0
       do {
         $releaseOwner = Get-PortOwnerProcessIdentity 8082
         $releasePolls++
-        $releaseElapsedSeconds = [int][math]::Floor(((Get-Date).ToUniversalTime() - $releaseStarted).TotalSeconds)
+        $releaseElapsedSeconds = [int][math]::Floor($releaseClock.Elapsed.TotalSeconds)
         if ($releaseOwner.reason -eq "NO_LISTENER") {
           Write-Log "port 8082 released after ${releaseElapsedSeconds}s polls=$releasePolls"
           break
@@ -192,7 +192,7 @@ try {
   $env:CODE_MEMORY_GRAPH_SUPPLY = "1"
   $env:CODE_MEMORY_TAXONOMY_ENABLED = "1"
   $env:CODE_MEMORY_LEGACY_COMPAT = "1"
-  $env:CODE_MEMORY_FILTER_ENABLED = "1"  # validated 2026-08-14: recall@10 0.35->0.425 on code-intent A/B
+  $env:CODE_MEMORY_FILTER_ENABLED = "0"  # QUERY_FIX_20261107 Buoc 0 (2026-11-07): tam tat cap loc+boost ve mac dinh code (filter_enabled default OFF; boost graph-supply AND-gate theo co nay nen tat cung). validated 2026-08-14: recall@10 0.35->0.425 on code-intent A/B
   # Retrieval quality (2026-08-14, Anh): widen candidate pool + clean results.
   # CANDIDATE_K 50->200: the semantic channel was hard-cut at 50, so a gold chunk
   # ranked 51-200 in the ~16K-vector space never entered RRF fusion (measured
@@ -205,6 +205,7 @@ try {
   # stays 200 (wider fusion is cheap; the reranker pool is the latency driver).
   $env:CLM_QUERY_CANDIDATE_K = "200"
   $env:CLM_POOL_SIZE = "30"
+  $env:CLM_SEM_SNAPSHOT_LOAD_SEC = "1200"  # QUERY_FIX_20261107 (2026-11-07): nang tran nap snapshot semantic 600 -> 1200s (user duyet 16:57; dai thiet ke trong code 1-1800)
   $env:CLM_RESULT_DEDUP = "1"
   # FixQ-2630 (ISSUE-10): the online cross-encoder reranker on :8093 is the sole
   # cause of the query-latency finding. Measured on the fixed n=115 benchmark:
@@ -253,7 +254,7 @@ try {
   # HDD contention can delay imports and the first read-only DB probe well past
   # the historical 25s fence. Match the independently verified Q_S health gate.
   $StartupTimeoutSeconds = 90
-  $deadline = (Get-Date).ToUniversalTime().AddSeconds($StartupTimeoutSeconds)
+  $startupClock = [Diagnostics.Stopwatch]::StartNew()
   do {
     if ($proc.HasExited) {
       $childCode = [int]$proc.ExitCode
@@ -271,7 +272,7 @@ try {
       exit 0
     }
     Start-Sleep -Milliseconds 500
-  } while ((Get-Date).ToUniversalTime() -lt $deadline)
+  } while ($startupClock.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds)
   Write-Crash "api startup readiness timeout=${StartupTimeoutSeconds}s pid=$($proc.Id); killing unready child"
   try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
   exit 5

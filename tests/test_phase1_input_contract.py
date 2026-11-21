@@ -49,9 +49,18 @@ def test_utf16_and_vietnamese_language():
 
 
 def test_latin1_flagged_replaced():
+    # S22 pinned-behavior change #4 (full design): the latin-1 last
+    # resort is DROPPED -- b"\x80\x81\x82" is refused, not returned
+    # flagged. The test NAME is kept (it names the removed behavior's
+    # pin site); the assertions pin the refused payload.
     det = ic.detect_encoding_and_language(b"\x80\x81\x82")
-    assert det.replaced is True
-    assert det.encoding == "latin-1"
+    assert det.refused is True
+    assert det.reason == "undecodable"
+    assert det.encoding is None
+    assert det.language is None
+    assert det.text == ""
+    assert det.bom is False
+    assert det.replaced is False
 
 
 def test_enqueue_dedup(conn):

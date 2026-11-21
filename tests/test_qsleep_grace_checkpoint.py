@@ -1,5 +1,6 @@
 """WHY: a query between QSleep model calls must retain its post-release grace."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,14 +13,18 @@ def test_qsleep_observes_a_query_released_before_model_checkpoint(tmp_path, monk
     gate.write_text(json.dumps({"until": 0, "released_at": 100}), encoding="utf-8")
     monkeypatch.setattr(ih, "GATE_PATH", gate)
     monkeypatch.setenv("CLM_QNIGHT_INTERACTIVE_GRACE_S", "60")
-    clock, sleeps, logs = [150.], [], []
-    monkeypatch.setattr(ih.time, "time", lambda: clock[0])
+    # UTC evaluates the persisted lease; monotonic measures time spent parked.
+    clock, sleeps, logs = [150., 5000.], [], []
+    monkeypatch.setattr(ih, "time", SimpleNamespace(
+        time=lambda: clock[0], monotonic=lambda: clock[1]))
+    monkeypatch.setattr(lo, "time", ih.time)
     monkeypatch.setattr(ih, "_poll", lambda: 1.)
     monkeypatch.setattr(lo, "_log_event", lambda *a, **kw: logs.append((a, kw)))
     real_wait = ih.wait_clear
     def sleep(seconds):
         sleeps.append(seconds)
         clock[0] += seconds
+        clock[1] += seconds
     monkeypatch.setattr(ih, "wait_clear", lambda **kw: real_wait(**kw, sleep_fn=sleep))
     assert lo._yield_to_interactive(tmp_path, "qdreamer2") == 10.
     assert len(sleeps) == 10, "grace must sleep, not spin"
@@ -30,11 +35,13 @@ def test_qsleep_observes_a_query_released_before_model_checkpoint(tmp_path, monk
 def test_grace_wait_obeys_max_wait_and_notices_renewed_lease(tmp_path, monkeypatch):
     gate = tmp_path / "interactive_gate.json"
     gate.write_text(json.dumps({"until": 0, "released_at": 100}), encoding="utf-8")
-    clock = [100.]
-    monkeypatch.setattr(ih.time, "time", lambda: clock[0])
+    clock = [100., 5000.]
+    monkeypatch.setattr(ih, "time", SimpleNamespace(
+        time=lambda: clock[0], monotonic=lambda: clock[1]))
     monkeypatch.setattr(ih, "_poll", lambda: .5)
     def sleep(seconds):
         clock[0] += seconds
+        clock[1] += seconds
         gate.write_text(json.dumps({"until": 200, "released_at": 100}), encoding="utf-8")
     assert ih.wait_clear(gate, max_wait=2., sleep_fn=sleep, grace_s=60.) == 2.
     assert ih.active(gate), "bounded wait must not clear another reader's lease"

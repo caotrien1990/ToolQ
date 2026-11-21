@@ -2,6 +2,7 @@
 golden queries, to decide whether a sparse channel raises the retrieval ceiling
 past the current union (0.859) / dense (0.482)."""
 import sqlite3, json, os, time, collections
+from typing import cast
 HOME = r"D:\0. TRIEN\1. DATA\DATA\5. VIBE APP\1. APP\21. ToolQ"
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 from FlagEmbedding import BGEM3FlagModel
@@ -10,11 +11,11 @@ def main():
     lib = sqlite3.connect("file:%s?mode=ro" % os.path.join(HOME,"librarian.db").replace("\\","/"), uri=True); lib.row_factory = sqlite3.Row
     spx = sqlite3.connect("file:%s?mode=ro" % os.path.join(HOME,"sparse_index.db").replace("\\","/"), uri=True)
     # load sparse index: chunk_id -> {token:weight}
-    t0=time.time()
+    t0=time.monotonic()
     idx = {}
     for cid, sj in spx.execute("SELECT chunk_id, sparse_json FROM rag_chunks_sparse"):
         idx[int(cid)] = json.loads(sj)
-    print("sparse index loaded: %d chunks %.0fs" % (len(idx), time.time()-t0), flush=True)
+    print("sparse index loaded: %d chunks %.0fs" % (len(idx), time.monotonic()-t0), flush=True)
     # chunk -> point
     c2p = {int(r[0]): int(r[1]) for r in lib.execute("SELECT id, point_id FROM rag_chunks WHERE point_id IS NOT NULL")}
     # golden batch
@@ -23,7 +24,7 @@ def main():
     m = BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)
     qtexts = [r["query_text"] for r in qs]
     out = m.encode(qtexts, return_dense=False, return_sparse=True, return_colbert_vecs=False, batch_size=16)
-    qsp = out["lexical_weights"]
+    qsp = cast(list[dict[str, float]], out["lexical_weights"])  # encode(list) sparse output
     depths=[5,10,20,50]
     cov={d:0 for d in depths}; byqt=collections.defaultdict(lambda:{"n":0,"h5":0}); N=0; dump={}
     items=list(idx.items())

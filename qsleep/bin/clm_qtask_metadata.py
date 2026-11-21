@@ -5,10 +5,12 @@ Apply that su do /review_apply (3-tang propagation). Usage:
 python clm_qtask_metadata.py [--limit N] [--db PATH] [--model-url URL] [--release-after]
 """
 import argparse
+import hashlib
 import json
 import math
 import os
 from contextlib import closing
+from dataclasses import dataclass
 import re
 import sqlite3
 import sys
@@ -87,8 +89,325 @@ def _model_request(model, backend):
     return headers
 
 
+class ParseFailure(Exception):
+    """Typed parse failure: enrich_one exhausted its parse retries.
+
+    Carries diagnostics; the message is the DEC-E5 failure string.
+    """
+
+    error_class = "parse_failure"
+
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        super().__init__("parse_failure: %s" % diagnostics.get("error_excerpt", ""))
+
+class SupersedeSeqExhausted(Exception):
+    """Typed supersede failure: 3 seq attempts all collided (S14, DEC-C29).
+
+    Carries a stats fragment (the cluster counters at the raise site) as
+    ``.stats``; the message carries ``supersede_seq_exhausted`` + the
+    attempt count, operator-visible via main()'s flattening.
+    """
+
+    def __init__(self, message, stats):
+        self.stats = stats
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class ParkVerdict:
+    """SC-2: the producer-typed park verdict (defined S10, consumed S12/S14)."""
+
+    kind: str
+    digest_inputs: dict
+    error_excerpt: str
+    deciding_cluster: str
+
+    def __post_init__(self):
+        if self.kind not in ("parse_failure", "same_digest"):
+            raise ValueError("unknown ParkVerdict kind: %r" % (self.kind,))
+
+
+# Parser/prompt version inputs for park digests (S12) and the pending-clause
+# arm (S12): bump PARSER_VERSION on any _parse_enrich_json/diagnostics change
+# or SUBJECTS change; bump PROMPT_OR_SCHEMA_VERSION on any prompt-template /
+# expected-schema change or RETRY_PROMPT change. A bump releases ALL parks.
+PARSER_VERSION = 1
+PROMPT_OR_SCHEMA_VERSION = 1
+# S12: park payload schema version + retry ladder. The clause arm keys
+# expiry off the 3 version inputs above, not PARK_VERSION; it versions
+# the payload shape (DEC-C13 validates it). Attempts 1-2 exclude for 6h
+# from the FIRST park; attempts >= 3 exclude permanently (WS2 precedent:
+# now + 10 * 365 * 86400, runner:849). v1 = post-S11 parser baseline: no
+# parks exist before S12, so S11's parser change needed no bump.
+PARK_VERSION = 1
+PARK_RETRY_SECONDS = 21600
+PARK_PERMANENT_SECONDS = 10 * 365 * 86400
+
+
+def _effective_model():
+    """The model fingerprint expression, shared by _post_chat and park digests."""
+    return os.environ.get("QNIGHT_MODEL", "").strip() or "q"
+
+
+def _is_valid_park_payload(payload, pid):
+    """DEC-C13 fail-closed predicate for an existing park row payload.
+
+    Valid = dict + every field present with the decided type/range.
+    Anything else is malformed: the re-park procedure REPLACES it with a
+    fresh payload (attempts=1) and a loud log, never blocks on it.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("park_version") != PARK_VERSION:
+        return False
+    if payload.get("target_table") != "distilled_points":
+        return False
+    target_id = payload.get("target_id")
+    if isinstance(target_id, bool) or not isinstance(target_id, int) or target_id != pid:
+        return False
+    digest = payload.get("digest")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)):
+        return False
+    for key in ("parser_version", "prompt_or_schema_version"):
+        value = payload.get(key)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False
+    if not isinstance(payload.get("model_fingerprint"), str):
+        return False
+    attempts = payload.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or not 1 <= attempts <= 3:
+        return False
+    for key in ("retry_at", "first_parked_at"):
+        value = payload.get(key)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            return False
+    if not isinstance(payload.get("cause"), str):
+        return False
+    if not isinstance(payload.get("error_excerpt"), str):
+        return False
+    if payload.get("actor") != "metadata_worker":
+        return False
+    if not isinstance(payload.get("deciding_cluster"), str):
+        return False
+    return True
+
+
+def park_point(conn, pid, verdict):
+    """Durable metadata point park (S12, SC-2 consumer contract).
+
+    Writes or refreshes the park row for pid in review_queue, with an
+    immediate commit (receipt-before-skip): the row COMMITS before the
+    point is skipped in run accounting. A failed park write RAISES
+    loudly; the caller must not swallow it. The digest gates row
+    identity: same digest = UPDATE, different digest = loud failure.
+    """
+    from clm_lib.writer_admission import WriterBusy
+    row = conn.execute("SELECT point FROM distilled_points WHERE id=?", (pid,)).fetchone()
+    if row is None:
+        raise RuntimeError("metadata_point_park: no distilled_points row for id=%s" % pid)
+    point_text = row[0]
+    if not isinstance(point_text, str):
+        raise RuntimeError("metadata_point_park: point is not text for id=%s" % pid)
+    digest_inputs = verdict.digest_inputs
+    digest = hashlib.sha256(json.dumps({
+        "park_version": PARK_VERSION,
+        "point_text_sha256": hashlib.sha256(point_text.encode("utf-8")).hexdigest(),
+        "parser_version": digest_inputs["parser_version"],
+        "prompt_or_schema_version": digest_inputs["prompt_or_schema_version"],
+        "model_fingerprint": digest_inputs["model_fingerprint"],
+    }, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    qid = "metadata_park__dp_%s__%s" % (pid, digest[:8])
+    now = int(time.time())
+    payload = {"park_version": PARK_VERSION, "target_table": "distilled_points",
+               "target_id": pid, "digest": digest,
+               "parser_version": digest_inputs["parser_version"],
+               "prompt_or_schema_version": digest_inputs["prompt_or_schema_version"],
+               "model_fingerprint": digest_inputs["model_fingerprint"],
+               "attempts": 1, "first_parked_at": now,
+               "retry_at": now + PARK_RETRY_SECONDS,
+               "cause": verdict.kind, "error_excerpt": verdict.error_excerpt[:400],
+               "actor": "metadata_worker", "deciding_cluster": verdict.deciding_cluster}
+    existing = conn.execute(
+        "SELECT payload_json FROM review_queue WHERE queue_id=?", (qid,)).fetchone()
+    if existing is None:
+        statement = ("INSERT INTO review_queue(queue_id,cluster_id,candidate_type,"
+                     "payload_json,source_refs_json,status,ingested_at) "
+                     "VALUES(?,?,?,?,?,'parked',?)")
+        params = (qid, "metadata_enrich", "metadata_enrich",
+                  json.dumps(payload, ensure_ascii=False),
+                  json.dumps({"park": True, "verdict_producer": "metadata_worker"}),
+                  datetime.now(timezone.utc).isoformat())
+    else:
+        try:
+            stored = json.loads(existing[0])
+        except (TypeError, ValueError):
+            stored = None
+        if stored is None or not _is_valid_park_payload(stored, pid):
+            print("metadata_point_park: malformed park payload replaced qid=%s" % qid,
+                  file=sys.stderr)
+            statement = ("UPDATE review_queue SET payload_json=?, status='parked' "
+                         "WHERE queue_id=?")
+            params = (json.dumps(payload, ensure_ascii=False), qid)
+        elif stored["digest"] != digest:
+            print("metadata_point_park: qid/digest collision qid=%s stored=%s computed=%s"
+                  % (qid, stored["digest"], digest), file=sys.stderr)
+            raise RuntimeError(
+                "metadata_point_park: qid/digest collision qid=%s stored=%s computed=%s"
+                % (qid, stored["digest"], digest))
+        else:
+            attempts = min(stored["attempts"] + 1, 3)
+            retry_at = now + (PARK_PERMANENT_SECONDS if attempts >= 3 else PARK_RETRY_SECONDS)
+            statement = ("UPDATE review_queue SET payload_json = json_set(payload_json, "
+                         "'$.attempts', ?, '$.retry_at', ?, '$.cause', ?, "
+                         "'$.error_excerpt', ?) WHERE queue_id=?")
+            params = (attempts, retry_at, verdict.kind,
+                      verdict.error_excerpt[:400], qid)
+    for lock_attempt in range(20):
+        try:
+            conn.execute(statement, params)
+            conn.commit()
+            return
+        except WriterBusy as exc:
+            conn.rollback()
+            if lock_attempt == 19:
+                raise
+            if str(exc) != "INTERACTIVE_READER_ACTIVE":
+                time.sleep(0.05 * (lock_attempt + 1))
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            if "locked" not in str(exc).casefold() or lock_attempt == 19:
+                raise
+            time.sleep(0.05 * (lock_attempt + 1))
+
+def _enrichment_digest(payload, digest_inputs):
+    """ONE definition (DEC-B26): sha256 over the canonical JSON of the
+    suggested fields + the 3 version inputs.
+
+    Total over enrich_one's normalized outputs (DEC-C31): the suggested
+    fields are JSON-serializable by normalization guarantee, so no
+    uncomputable input exists through the production path. Differs from
+    S12's park digest, which covers the point text.
+    """
+    canonical = {
+        "suggested_subjects": payload["suggested_subjects"],
+        "suggested_tags": payload["suggested_tags"],
+        "suggested_aliases": payload["suggested_aliases"],
+        "suggested_confidence": payload["suggested_confidence"],
+        "parser_version": digest_inputs["parser_version"],
+        "prompt_or_schema_version": digest_inputs["prompt_or_schema_version"],
+        "model_fingerprint": digest_inputs["model_fingerprint"],
+    }
+    return hashlib.sha256(json.dumps(
+        canonical, sort_keys=True, ensure_ascii=False,
+        separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _supersede_seq(queue_id):
+    """Parse the __s<seq> suffix of a candidate qid; the base qid (no
+    suffix) is seq 0 (DEC-F4). Unparseable suffixes read as seq 0."""
+    _head, sep, tail = queue_id.rpartition("__s")
+    if not sep or not tail.isdigit():
+        return 0
+    return int(tail)
+
+
+def _latest_enrichment_digest(conn, pid):
+    """DEC-F4: the latest stored enrichment digest for the target, or
+    None when no row for the target carries a digest.
+
+    Latest = highest __s<seq> suffix (base qid = seq 0), tiebreak latest
+    ingested_at, final tiebreak queue_id for determinism. The predicate
+    shape mirrors the seq query (payload-based target match).
+    """
+    rows = conn.execute(
+        "SELECT queue_id, payload_json, ingested_at FROM review_queue "
+        "WHERE candidate_type='metadata_enrich' AND json_valid(payload_json) "
+        "AND CAST(json_extract(payload_json,'$.target_id') AS INTEGER) = ? "
+        "AND json_extract(payload_json,'$.enrichment_digest') IS NOT NULL",
+        (pid,)).fetchall()
+    best = None
+    for queue_id, payload_json, ingested_at in rows:
+        try:
+            stored = json.loads(payload_json)
+        except (TypeError, ValueError):
+            continue
+        digest = stored.get("enrichment_digest") if isinstance(stored, dict) else None
+        if not isinstance(digest, str):
+            continue
+        key = (_supersede_seq(queue_id), ingested_at or "", queue_id)
+        if best is None or key > best[0]:
+            best = (key, digest)
+    return best[1] if best is not None else None
+
+
+def _supersede_or_park(conn, pid, base_qid, payload, raw_turn_id, digest_inputs,
+                       deciding_cluster, stats_snapshot):
+    """S14 supersede-or-park procedure (DEC-C31 precedence).
+
+    Triggered ONLY from the S13 terminal-conflict branch. Returns
+    ("superseded", supersede_qid, seq) or ("parked", None, None). The
+    supersede INSERT rides the caller's per-point commit (no separate
+    commit); the park branch commits immediately via park_point (the
+    per-point transaction holds only the ignored INSERT at that point).
+
+    Precedence: (1) no stored digest -> supersede once + write the
+    digest; (2) digests differ -> supersede + write the digest;
+    (3) digests equal -> park via S12 park_point (kind "same_digest").
+
+    Raises SupersedeSeqExhausted (with .stats) after 3 collided seq
+    attempts. ``stats_snapshot`` carries the live cluster counters for
+    the raise-site fragment (DEC-C29): the fragment mirrors the stats
+    assembly shape except cluster_failed/deferred (assembly-only), with
+    this point's routing counted and the supersede context attached.
+    """
+    digest = _enrichment_digest(payload, digest_inputs)
+    latest = _latest_enrichment_digest(conn, pid)
+    if latest is not None and latest == digest:
+        park_point(conn, pid, ParkVerdict(
+            kind="same_digest", digest_inputs=digest_inputs,
+            error_excerpt="", deciding_cluster=deciding_cluster))
+        return ("parked", None, None)
+    count = conn.execute(
+        "SELECT COUNT(*) FROM review_queue WHERE candidate_type='metadata_enrich' "
+        "AND json_valid(payload_json) "
+        "AND CAST(json_extract(payload_json,'$.target_id') AS INTEGER) = ?",
+        (pid,)).fetchone()[0]
+    seq = count + 1
+    supersede_payload = dict(payload)
+    supersede_payload["supersedes"] = base_qid
+    supersede_payload["enrichment_digest"] = digest
+    attempts = 0
+    while attempts < 3:
+        attempts += 1
+        supersede_qid = "metadata_enrich__dp_%s__s%s" % (pid, seq)
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
+            "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
+            (supersede_qid, "metadata_enrich", "metadata_enrich",
+             json.dumps(supersede_payload, ensure_ascii=False),
+             json.dumps([raw_turn_id], ensure_ascii=False),
+             datetime.now(timezone.utc).isoformat()))
+        if cursor.rowcount == 1:
+            return ("superseded", supersede_qid, seq)
+        seq += 1
+    fragment = dict(stats_snapshot)
+    fragment["insert_conflict_terminal"] = stats_snapshot.get("insert_conflict_terminal", 0) + 1
+    fragment["supersede_attempts"] = attempts
+    fragment["pid"] = pid
+    fragment["qid"] = base_qid
+    raise SupersedeSeqExhausted(
+        "supersede_seq_exhausted attempts=%d qid=%s" % (attempts, base_qid),
+        fragment)
+
+
 def _classify_error(exc) -> str:
     """Map a transport failure to its error class (Sprint 1 taxonomy).
+
+    S10: the parse_failure class is fed ONLY by the typed ParseFailure
+    exception, never by error text.
 
     Predicates mirror _llm_dependency_unavailable in clm_qtask_dedup.py:
     HTTP status is classified before transport (HTTPError is a URLError
@@ -97,6 +416,8 @@ def _classify_error(exc) -> str:
     ANY other reason is transport_other. An unknown exception is never
     mapped to a silence class.
     """
+    if isinstance(exc, ParseFailure):
+        return "parse_failure"
     if isinstance(exc, _ue.HTTPError):
         if exc.code == 429:
             return "http_429"
@@ -143,7 +464,7 @@ def _post_chat(url, content, timeout):
     except CloudNotAllowedForPipeline as exc:
         setattr(exc, "error_class", "config_error")
         raise
-    model = os.environ.get("QNIGHT_MODEL", "").strip() or "q"
+    model = _effective_model()
     # FixQ-2807-B: max_tokens 256->2048 vì mimo bỏ qua enable_thinking=False và
     # sinh reasoning trace dài trước JSON — tokens nhỏ bị cắt mất phần JSON.
     body = json.dumps({"model": model, "messages": [{"role": "user", "content": content}],
@@ -181,10 +502,11 @@ def _parse_enrich_json(txt):
         cursor = end
         if not isinstance(obj, dict) or not isinstance(obj.get("subjects"), list):
             continue
-        subs = list(dict.fromkeys(s.strip() for s in obj["subjects"]
-                                  if isinstance(s, str) and s.strip() in SUBJECTS))[:2]
-        if subs:
-            result = {"_obj": obj, "subjects": subs}
+        distinct = list(dict.fromkeys(s.strip() for s in obj["subjects"]
+                                      if isinstance(s, str) and s.strip() in SUBJECTS))
+        subs = distinct[:2]
+        if subs and result is None:
+            result = {"_obj": obj, "subjects": subs, "_pre_cut_count": len(distinct)}
     return result
 
 
@@ -234,7 +556,7 @@ def _fetch_with_transient_retry(url, content, timeout, attempts, deadline=None):
     raise exhausted_exc from last_exc
 
 
-def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _depth=0, _deadline=None):
+def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _depth=0, _deadline=None, _parse_attempts=0):
     """Enrich one point with bounded transport and parse retries."""
     try:
         timeout = float(timeout)
@@ -253,6 +575,7 @@ def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _dep
     attempts = max(1, min(10, attempts))
     txt = _fetch_with_transient_retry(url, content, timeout, attempts, deadline=deadline)
     parsed = _parse_enrich_json(txt)
+    parse_attempts = _parse_attempts + 1
     if parsed is None:
         try:
             parse_retries = int(os.environ.get("QNIGHT_ENRICH_PARSE_RETRIES", "1") or 1)
@@ -264,10 +587,15 @@ def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _dep
                 raise TimeoutError("metadata enrichment deadline exceeded")
             time.sleep(min(1.5 * (_depth + 1), remaining))
             return enrich_one(url, subject, point, ev, tags, timeout=timeout,
-                              _depth=_depth + 1, _deadline=deadline)
-        return None
+                              _depth=_depth + 1, _deadline=deadline,
+                              _parse_attempts=parse_attempts)
+        raise ParseFailure({"parse_attempts": parse_attempts,
+                            "last_error": "parse_failure",
+                            "subjects_dropped": 0,
+                            "error_excerpt": str(txt)[:400]})
     obj = parsed["_obj"]
     subs = list(parsed["subjects"])
+    subjects_dropped = max(0, parsed["_pre_cut_count"] - len(subs))
     if len(subs) == 1:
         fallback = subject if subject in SUBJECTS and subject not in subs else "general-session-memory"
         if fallback in subs:
@@ -287,9 +615,13 @@ def enrich_one(url, subject, point, ev, tags, timeout: "float | int" = 120, _dep
             raise ValueError("invalid confidence")
     except (TypeError, ValueError):
         conf = 0.6
-    return {"subjects": subs, "tags": strings(obj.get("tags"), 8),
+    return ({"subjects": subs, "tags": strings(obj.get("tags"), 8),
             "aliases": strings(obj.get("aliases"), 2),
-            "confidence": max(0.5, min(0.95, conf))}
+            "confidence": max(0.5, min(0.95, conf))},
+           {"parse_attempts": parse_attempts,
+            "last_error": "",
+             "subjects_dropped": subjects_dropped,
+            "error_excerpt": ""})
 
 
 # Fix-MQ 2026-09-23: NOT IN over a list built ONCE, not a correlated NOT EXISTS.
@@ -313,14 +645,29 @@ _METADATA_PENDING = (
     "THEN json_extract(rq.payload_json,'$.target_id') END AS t FROM review_queue rq "
     "WHERE rq.candidate_type='metadata_enrich' AND rq.status IN ('pending','applying','applied')) "
     "WHERE t IS NOT NULL)"
+    " AND dp.id NOT IN (SELECT t FROM (SELECT CASE WHEN json_valid(rq.payload_json) "
+    "THEN json_extract(rq.payload_json,'$.target_id') END AS t FROM review_queue rq "
+    "WHERE rq.candidate_type='metadata_enrich' AND rq.status='parked' "
+    "AND json_valid(rq.payload_json) "
+    "AND CAST(json_extract(rq.payload_json,'$.retry_at') AS REAL) > unixepoch() "
+    "AND json_extract(rq.payload_json,'$.parser_version') = ? "
+    "AND json_extract(rq.payload_json,'$.prompt_or_schema_version') = ? "
+    "AND json_extract(rq.payload_json,'$.model_fingerprint') = ?) "
+    "WHERE t IS NOT NULL)"
+    " AND COALESCE(dp.verify_status,'') <> 'quarantine'"
 )
+# S12: version params for the parked arm above, built ONCE at module
+# import (DEC-C16/DEC-D14: the clause-arm model value is import-time,
+# while the park/digest value is park-time). EVERY consumer passes these
+# params before its own parameters, in placeholder order.
+_METADATA_PENDING_PARAMS = (PARSER_VERSION, PROMPT_OR_SCHEMA_VERSION, _effective_model())
 
 
 def build_clusters(db, limit):
     with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as conn:
         rows = conn.execute(
             "SELECT dp.id FROM distilled_points dp WHERE " + _METADATA_PENDING
-            + " ORDER BY dp.id DESC LIMIT ?", (limit,)).fetchall()
+            + " ORDER BY dp.id DESC LIMIT ?", (*_METADATA_PENDING_PARAMS, limit)).fetchall()
     clusters = {}
     for row in rows:
         pid = int(row[0])
@@ -332,7 +679,8 @@ def count_metadata_remaining(db):
     """Count live candidates; invalid or NULL review payloads cannot poison SQL."""
     with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as conn:
         row = conn.execute(
-            "SELECT COUNT(*) FROM distilled_points dp WHERE " + _METADATA_PENDING
+            "SELECT COUNT(*) FROM distilled_points dp WHERE " + _METADATA_PENDING,
+            _METADATA_PENDING_PARAMS,
         ).fetchone()
         return int(row[0] or 0)
 
@@ -352,7 +700,67 @@ SILENCE_STREAK_LIMIT = 3
 SLOW_STREAK_LIMIT = 6
 UNAVAIL_STREAK_LIMIT = 3
 VISIBLE_STREAK_LIMIT = 3
+# S10: cluster-local parse-failure streak limit. Unlike the phase-level
+# streaks above, the parse streak resets per cluster (fresh in process()).
+PARSE_STREAK_LIMIT = 3
 
+# D2 (S4, 2026-11-20): /slots admission gate before each enrich_one call.
+# Wait arithmetic pinned by SOT F2: max 4 checks, 2s GET timeout, 30s sleeps
+# BETWEEN checks (no sleep after the 4th) = 4*2 + 3*30 = 98s. The 2s GET
+# timeout is a NEW calibration choice, not the 0.6s precedent
+# (routes_read.py:4165). Only the FIRST point pays the wait: the defer break
+# ends the phase (F2 hop), so it is not re-paid per cluster.
+SLOTS_GATE_TIMEOUT = 2
+SLOTS_GATE_CHECKS = 4
+SLOTS_GATE_SLEEP = 30
+
+
+class SlotBusy(RuntimeError):
+    """D2: the :8088 generation slot is busy, or /slots is unreachable/unparseable.
+
+    Carries error_class='slot_busy' (F1-a) so process()'s elif chain dispatches
+    it to the defer branch instead of the unclassified_error ELSE branch.
+    Raised by _slots_gate AFTER its per-check swallow wrapper (F1-d).
+    """
+
+    error_class = "slot_busy"
+
+
+def _slots_gate(url):
+    """D2 gate: proceed only when /slots shows an idle generation slot.
+
+    Runs per point INSIDE process()'s try before enrich_one (F1-c). Proceed
+    branch (SOT 4.2): body parses as a JSON list AND at least one slot has
+    is_processing false. Skip branch: timeout / connection-error / unparseable
+    / all-processing all read as busy; after SLOTS_GATE_CHECKS checks raise
+    SlotBusy -> the elif chain defers the phase (MODEL_UNAVAILABLE, slot_busy).
+    The per-check try/except swallows transport errors (no TimeoutError/URLError
+    escapes) but EXCLUDES SlotBusy, raised after the wrapper (F1-d). Re-checks
+    per pass: no permanent lockout (SOT 4.2 Q4).
+    """
+    base = url.split("/v1/")[0] if "/v1/" in url else url.rstrip("/").removesuffix("/v1")
+    slots_url = base.rstrip("/") + "/slots"
+    for attempt in range(SLOTS_GATE_CHECKS):
+        idle = False
+        try:
+            with _u.urlopen(slots_url, timeout=SLOTS_GATE_TIMEOUT) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8", "replace")
+            if 200 <= status < 300:
+                payload = json.loads(raw)
+                if isinstance(payload, list):
+                    idle = any(isinstance(s, dict) and s.get("is_processing") is False
+                               for s in payload)
+        except Exception:
+            idle = False  # timeout / refused / unparseable -> busy (skip branch)
+        if idle:
+            return  # proceed branch: an idle slot exists
+        if attempt < SLOTS_GATE_CHECKS - 1:
+            time.sleep(SLOTS_GATE_SLEEP)
+    raise SlotBusy("slot_busy: no idle slot after %d checks (~%ds)"
+                   % (SLOTS_GATE_CHECKS,
+                      SLOTS_GATE_CHECKS * SLOTS_GATE_TIMEOUT
+                      + (SLOTS_GATE_CHECKS - 1) * SLOTS_GATE_SLEEP))
 
 class ModelBackendDown(RuntimeError):
     """Consecutive model-call failures across clusters: stop the whole phase."""
@@ -387,9 +795,17 @@ def make_process_fn(url, clusters, job):
     def process(conn, cid):
         nonlocal consecutive_failures, silence_streak, slow_streak, unavail_streak, visible_streak
         cands = []
+        metadata_parked_points = []
         attempted = 0
         skipped_dead = 0
+        queued = 0
+        already_queued = 0
+        insert_conflict_terminal = 0
+        qid_conflict_anomaly = 0
         errors: list[str] = []
+        # S17: typed error data, parallel to `errors` (same loop, same
+        # order); each entry {error_class, excerpt, point_ref}.
+        error_entries: list[dict] = []
         paused = False
         deferred = {}
         yield_deferred = {}
@@ -400,6 +816,9 @@ def make_process_fn(url, clusters, job):
         # qpause_requested ngay duoi: break sach, cluster nay KHONG
         # mark_processed nen lan sau lam lai tu dau.
         cap_stop = False
+        parse_streak = 0
+        parse_stopped = False
+        subjects_dropped = 0
         for pid in clusters.get(cid, []):
             stop = wait_interactive_checkpoint(job, conn, cid)
             if stop:
@@ -441,8 +860,21 @@ def make_process_fn(url, clusters, job):
                 break
             attempted += 1
             failure = None
+            # S17: per-point error-entry parts, filled on the except path
+            # below; "" defaults keep the append site total (the same trust
+            # argument as `failure`: res is falsy only on that path).
+            error_class = ""
+            error_tail = ""
+            parked = False
+            # S13 (DEC-D5/DEC-E8): landing proof + supersede carriers,
+            # decided post-loop by the DEC-C30 chain; the supersede
+            # branch (S14) sets the carriers only when its INSERT lands.
+            landed = False
+            supersede_qid = None
+            supersede_seq = None
             try:
-                res = enrich_one(url, row["subject"], row["point"],
+                _slots_gate(url)  # D2 (F1-c): inside try, before enrich_one; raises SlotBusy
+                res, diagnostics = enrich_one(url, row["subject"], row["point"],
                                  row["evidence_snippet"], row["tags"], timeout=budget)
             except Exception as exc:
                 if stopped_by_cap(job, exc, from_cap):
@@ -451,15 +883,51 @@ def make_process_fn(url, clusters, job):
                             % (cid, pid, type(exc).__name__))
                     break
                 error_class = getattr(exc, "error_class", None) or _classify_error(exc)
-                try:
-                    from clm_lib.error_format import err_type_and_tail
-                    failure = err_type_and_tail(exc, 80)
-                except ImportError:
-                    failure = "%s: %s" % (type(exc).__name__, str(exc)[:80])
-                failure = "%s: %s" % (error_class, failure)
+                if isinstance(exc, ParseFailure):
+                    error_tail = exc.diagnostics["error_excerpt"]
+                    failure = "parse_failure: %s" % error_tail
+                else:
+                    try:
+                        from clm_lib.error_format import err_type_and_tail
+                        error_tail = err_type_and_tail(exc, 80)
+                    except ImportError:
+                        error_tail = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+                    failure = "%s: %s" % (error_class, error_tail)
                 job.log("enrich err id=%s %s" % (pid, failure))
                 res = None
-                if legacy_mode:
+                if error_class == "parse_failure":
+                    # S10: a typed parse failure keeps its own cluster-local
+                    # streak; it preserves every other streak and never
+                    # touches legacy counting. S12: EVERY parse failure
+                    # parks durably (receipt-before-skip); the streak
+                    # gates the BREAK only.
+                    parse_streak += 1
+                    verdict = ParkVerdict(
+                        kind="parse_failure",
+                        digest_inputs={"parser_version": PARSER_VERSION,
+                                       "prompt_or_schema_version": PROMPT_OR_SCHEMA_VERSION,
+                                       "model_fingerprint": _effective_model()},
+                        error_excerpt=exc.diagnostics["error_excerpt"],  # type: ignore[attr-defined]  # S10: error_class == "parse_failure" only for typed ParseFailure; a foreign spoof fails loud here (S10-O1).
+                        deciding_cluster=cid)
+                    park_point(conn, pid, verdict)
+                    parked = True
+                    if parse_streak >= PARSE_STREAK_LIMIT:
+                        parse_stopped = True
+                        metadata_parked_points.append(pid)
+                        break
+                elif error_class == "slot_busy":
+                    # D2 (F1-a/F1-b): SlotBusy carries error_class='slot_busy',
+                    # so it dispatches HERE, not to the unclassified_error ELSE
+                    # branch. This branch sits AFTER parse_failure and BEFORE
+                    # legacy_mode so it fires in legacy mode too. Zero streak
+                    # increments. No break here: the shared yield_deferred path
+                    # below appends one errors entry + one error_entries entry
+                    # (F3) and then breaks, ending the per-point loop; the
+                    # deferred cluster maps to cluster_paused -> rc=75 (F2 hop).
+                    yield_deferred = {"deferred": True,
+                                      "error_name": "MODEL_UNAVAILABLE",
+                                      "reason": "slot_busy"}
+                elif legacy_mode:
                     consecutive_failures += 1
                     if consecutive_failures >= MODEL_CONSECUTIVE_FAILURE_LIMIT:
                         job.log("MODEL_BACKEND_DOWN consecutive=%d at cluster %s id=%s last=%s -> stop phase"
@@ -505,6 +973,8 @@ def make_process_fn(url, clusters, job):
                             "%s streak=%d last=%s"
                             % (error_class, visible_streak, failure)) from exc
             else:
+                parse_streak = 0
+                subjects_dropped += diagnostics["subjects_dropped"]
                 if legacy_mode:
                     consecutive_failures = 0
                 else:
@@ -520,7 +990,20 @@ def make_process_fn(url, clusters, job):
             except Exception:
                 pass
             if not res:
-                errors.append(failure or "invalid_model_response")
+                if parked:
+                    metadata_parked_points.append(pid)
+                else:
+                    # res is falsy only on the except path, where failure is
+                    # always assigned a str (ParseFailure branch or else branch).
+                    errors.append(failure)  # type: ignore[reportArgumentType]
+                    # S17: built ALONGSIDE errors (never parsed from the
+                    # strings); the lists stay parallel in length/order.
+                    # Parked points enter neither. error_class comes from
+                    # the except path: a raised attr (envelope_error, set
+                    # by _post_chat) or _classify_error (DEC-B31/DEC-C24).
+                    error_entries.append({"error_class": error_class,
+                                          "excerpt": error_tail[:300],
+                                          "point_ref": pid})
                 if yield_deferred:
                     deferred.update(yield_deferred)
                     break
@@ -537,12 +1020,98 @@ def make_process_fn(url, clusters, job):
                     cap_stop = stop == "stopped_by_cap"
                     break
                 try:
-                    conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
+                    cursor = conn.execute("INSERT OR IGNORE INTO review_queue(queue_id,cluster_id,candidate_type,"
                                  "payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,?, 'pending', ?)",
                                  (qid, "metadata_enrich", "metadata_enrich", json.dumps(payload, ensure_ascii=False),
                                   json.dumps([row["raw_turn_id"]], ensure_ascii=False),
                                   datetime.now(timezone.utc).isoformat()))
+                    # S13: landing is PROVED, never assumed. rowcount 1 =
+                    # this run inserted the row; 0 = a conflicting row
+                    # already owns the qid (U-D1-B: rowcount verified
+                    # reliable on connect_writer cursors).
+                    landed = cursor.rowcount == 1
+                    outcome = None
+                    outcome_status = None
+                    outcome_target = None
+                    if not landed:
+                        # Conflict path only: re-SELECT the existing row
+                        # by qid, same transaction, BEFORE the per-point
+                        # commit. target_id is payload-based (DEC-B24);
+                        # the CAST normalizes TEXT-form values (DEC-E6).
+                        # The CASE guard keeps the SELECT total: bare
+                        # json_extract RAISES on malformed JSON (verified
+                        # on SQLite 3.53.1), which would lose the status
+                        # read and break DEC-F3's terminal+unparseable
+                        # overlap; guarded, an unparseable payload yields
+                        # a NULL target while the status stays readable.
+                        # The guard mirrors S14's seq-query predicate.
+                        existing = conn.execute(
+                            "SELECT status, CASE WHEN json_valid(payload_json) "
+                            "THEN CAST(json_extract(payload_json,'$.target_id') AS INTEGER) END "
+                            "FROM review_queue WHERE queue_id=?", (qid,)).fetchone()
+                        if existing is not None:
+                            outcome_status = existing[0]
+                            outcome_target = existing[1]
+                        # Status-routing table, plan order (DEC-F3): the
+                        # FIRST matching branch wins; a terminal status
+                        # routes to S14 even with an unparseable payload
+                        # or a differing payload target.
+                        if (outcome_status in ("pending", "applying", "applied")
+                                and outcome_target == pid):
+                            outcome = "already_queued"
+                        elif outcome_status in ("rejected", "auto_rejected", "quarantined"):
+                            outcome = "insert_conflict_terminal"
+                        else:
+                            # (iii) 'parked' on a candidate qid (namespace
+                            # violation, DEC-B52) or (iv) different
+                            # target / unparseable payload / other status.
+                            outcome = "qid_conflict_anomaly"
+                        if outcome == "insert_conflict_terminal":
+                            # S14: terminal-conflict disposition, anchored
+                            # inside the insert-before-commit window. The
+                            # supersede INSERT rides the per-point commit
+                            # below; the park branch commits immediately
+                            # via park_point.
+                            digest_inputs = {
+                                "parser_version": PARSER_VERSION,
+                                "prompt_or_schema_version": PROMPT_OR_SCHEMA_VERSION,
+                                "model_fingerprint": _effective_model()}
+                            disposition, supersede_qid, supersede_seq = _supersede_or_park(
+                                conn, pid, qid, payload, row["raw_turn_id"],
+                                digest_inputs, cid,
+                                {"candidates": len(cands), "attempted": attempted,
+                                 "errors": len(errors), "paused": paused,
+                                 "stopped_by_cap": cap_stop,
+                                 "skipped_dead": skipped_dead,
+                                 "parse_stopped": parse_stopped,
+                                 "subjects_dropped": subjects_dropped,
+                                 "metadata_parked_points": list(metadata_parked_points),
+                                 "metadata_parked_count": len(metadata_parked_points),
+                                 "queued": queued, "already_queued": already_queued,
+                                 "insert_conflict_terminal": insert_conflict_terminal,
+                                 "qid_conflict_anomaly": qid_conflict_anomaly})
+                            if disposition == "superseded":
+                                landed = True
+                            elif disposition == "parked":
+                                parked = True
                     conn.commit()
+                    # Count only the COMMITTED attempt: a WriterBusy
+                    # commit failure retries the loop and recomputes the
+                    # outcome, so counting here cannot double-count.
+                    # Routing and landing counts are INDEPENDENT (DEC-E9):
+                    # a supersede landing counts BOTH queued and
+                    # insert_conflict_terminal; a park disposition counts
+                    # the routing only.
+                    if landed:
+                        queued += 1
+                    if outcome == "already_queued":
+                        already_queued += 1
+                    elif outcome == "insert_conflict_terminal":
+                        insert_conflict_terminal += 1
+                    elif outcome == "qid_conflict_anomaly":
+                        qid_conflict_anomaly += 1
+                        job.log("qid_conflict_anomaly qid=%s status=%s existing_target=%s pid=%s"
+                                % (qid, outcome_status, outcome_target, pid))
                     break
                 except WriterBusy as exc:
                     conn.rollback()
@@ -559,11 +1128,24 @@ def make_process_fn(url, clusters, job):
                     if "locked" not in str(exc).casefold() or lock_attempt == 19:
                         raise
                     time.sleep(0.05 * (lock_attempt + 1))
+            # S13 (DEC-C30): post-lock-loop chain, plan order. No
+            # loop-control targeting the per-point loop appears inside
+            # the lock-attempt try; every decision is made here via flags.
             if paused or cap_stop or deferred:
                 break
-            cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
-                          "tags": res["tags"], "confidence": res["confidence"]})
-            job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
+            elif parked:
+                metadata_parked_points.append(pid)
+                continue
+            elif supersede_qid is not None:
+                cands.append({"queue_id": supersede_qid, "target_id": pid, "subjects": res["subjects"],
+                              "tags": res["tags"], "confidence": res["confidence"]})
+                continue
+            elif not landed:
+                continue
+            else:
+                cands.append({"queue_id": qid, "target_id": pid, "subjects": res["subjects"],
+                              "tags": res["tags"], "confidence": res["confidence"]})
+                job.log("enrich dp=%s -> %s conf=%.2f" % (pid, "/".join(res["subjects"]), res["confidence"]))
         if skipped_dead:
             job.log("cluster %s: skip %d diem da soft-delete" % (cid, skipped_dead))
         # Fix-B 2026-08-20: cluster loi KHONG con raise (raise -> run_clusters bat
@@ -574,12 +1156,32 @@ def make_process_fn(url, clusters, job):
             cluster_failed = ("MODEL_REQUEST_FAILURES attempted=%d errors=%d first=%s"
                               % (attempted, len(errors), errors[0]))
             job.log("cluster %s FAILED (di tiep): %s" % (cid, cluster_failed))
-        return cands, {"candidates": len(cands), "attempted": attempted,
-                       "errors": len(errors), "paused": paused,
-                       "stopped_by_cap": cap_stop,
-                       "skipped_dead": skipped_dead,
-                       "cluster_failed": cluster_failed, **deferred}
+        stats = {"candidates": len(cands), "attempted": attempted,
+                 "errors": len(errors), "paused": paused,
+                 "stopped_by_cap": cap_stop,
+                 "skipped_dead": skipped_dead,
+                 "cluster_failed": cluster_failed,
+                 "parse_stopped": parse_stopped,
+                 "subjects_dropped": subjects_dropped,
+                 "metadata_parked_points": metadata_parked_points,
+                 "metadata_parked_count": len(metadata_parked_points),
+                 "queued": queued,
+                 "already_queued": already_queued,
+                 "insert_conflict_terminal": insert_conflict_terminal,
+                 "qid_conflict_anomaly": qid_conflict_anomaly,
+                 "error_entries": error_entries,
+                 "error_kinds": sorted({e["error_class"] for e in error_entries}),
+                 **deferred}
+        if cap_stop:
+            # S16 (DEC-B58/DEC-C21): the cap-stop path used to drop the
+            # error record. Carry the suppressed COUNT unconditionally
+            # (even 0); absence of the key means no cap-stop.
+            stats["suppressed_errors"] = len(errors)
+        return cands, stats
     return process
+
+
+PROBE_TIMEOUT = 25  # D3 (S5 band a; P-A T_idle=0.734s, 2026-11-20): Stage-2 completion probe budget.
 
 
 def _model_ready(url, timeout=8):
@@ -595,13 +1197,16 @@ def _model_ready(url, timeout=8):
 
     Tra ve (ready: bool, reason: str). Dung /v1/models tren cung host:port voi
     url chat de khong doan sai endpoint.
+
+    D3 2026-11-20: Stage 2 (_model_generating) POST one real 2-token completion
+    to confirm generation, not just /v1/models liveness (PROBE_TIMEOUT, band a).
     """
     try:
         base = url.split("/v1/")[0] if "/v1/" in url else url.rstrip("/").removesuffix("/v1")
         probe = base.rstrip("/") + "/v1/models"
         with _u.urlopen(probe, timeout=timeout) as resp:
             if 200 <= getattr(resp, "status", 200) < 300:
-                return True, ""
+                return _model_generating(url)
             return False, "http_%s" % getattr(resp, "status", "?")
     except _ue.HTTPError as exc:
         detail = ""
@@ -616,6 +1221,46 @@ def _model_ready(url, timeout=8):
             return False, err_type_and_tail(exc, 120)
         except ImportError:
             return False, "%s: %s" % (type(exc).__name__, str(exc)[:120])
+
+
+def _model_generating(url):
+    """D3 Stage 2 (S5): one real completion to the chat endpoint. Pass = HTTP 200
+    AND body parses as JSON AND choices[0].message present (empty content passes).
+    Fail = timeout / non-2xx / envelope error -> (False, "model_not_generating: ...").
+    Stricter cousin of the wedge-watchdog ping (which never checks the envelope);
+    does NOT import ping() and does NOT enable the watchdog.
+    """
+    body = json.dumps({
+        "model": _effective_model(),
+        "messages": [{"role": "user", "content": "ok"}],
+        "max_tokens": 2,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }).encode("utf-8")
+    req = _u.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with _u.urlopen(req, timeout=PROBE_TIMEOUT) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", "replace")
+        if not (200 <= status < 300):
+            return False, "model_not_generating: http_%s" % status
+        try:
+            payload = json.loads(raw)
+        except Exception as exc:
+            return False, "model_not_generating: json_parse %s" % str(exc)[:80]
+        choices = payload.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict) and "message" in choices[0]:
+            return True, ""
+        return False, "model_not_generating: envelope_missing_choices_message"
+    except _ue.HTTPError as exc:
+        detail = ""
+        try:
+            detail = (exc.read() or b"")[:160].decode("utf-8", "replace")
+        except Exception:
+            pass
+        return False, "model_not_generating: http_%s %s" % (exc.code, detail.strip())
+    except Exception as exc:
+        return False, "model_not_generating: %s: %s" % (type(exc).__name__, str(exc)[:120])
 
 
 def _failure_payload(error_name, message, job, db):

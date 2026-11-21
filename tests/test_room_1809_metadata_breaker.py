@@ -2,9 +2,11 @@
 
 New mode (default): SILENCE/SLOW/UNAVAIL streaks yield a defer
 (MODEL_UNAVAILABLE) at their limits; VISIBLE streaks raise
-MetadataPhaseError; answers (valid, invalid/None, envelope) reset every
-streak. Legacy mode (QNIGHT_METADATA_BREAKER_CLASSIFY=0) keeps the
-pre-fix single counter and the ModelBackendDown raise.
+MetadataPhaseError; answers (valid, envelope) reset every streak.
+Parse failures (typed ParseFailure, S10) preserve every streak and
+accumulate their own cluster-local parse streak instead. Legacy mode
+(QNIGHT_METADATA_BREAKER_CLASSIFY=0) keeps the pre-fix single counter
+and the ModelBackendDown raise.
 
 Level A tests stub enrich_one via _answers with BARE exceptions (the
 fallback classifier routes them); T7 is Level B (urlopen seam, real
@@ -107,6 +109,11 @@ def _answers(monkeypatch, metadata, results):
         answer = next(answers)
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, dict):
+            # S10: enrich_one returns (result, diagnostics); the stub wraps
+            # dict answers in the success diagnostics shape.
+            return answer, {"parse_attempts": 1, "last_error": "",
+                            "subjects_dropped": 0, "error_excerpt": ""}
         return answer
 
     monkeypatch.setattr(metadata, "enrich_one", enrich)
@@ -201,19 +208,34 @@ def test_valid_answer_resets_streak(monkeypatch, metadata):
     assert not stats.get("deferred")
 
 
-# T3b: a None (unparseable content) answer resets every streak too.
-def test_invalid_answer_resets_streak(monkeypatch, metadata):
+# T3b (rewritten S10): a parse failure preserves every streak -- it is a
+# typed failure with its own cluster-local streak, not an answer. Five
+# slow failures + one parse failure + one more slow failure MUST defer
+# at SLOW = 6; had the parse failure reset the streak, no defer would fire.
+def test_parse_failure_preserves_streaks(monkeypatch, metadata):
+    def _parse_failure():
+        return metadata.ParseFailure({"parse_attempts": 2, "last_error": "parse_failure",
+                                      "subjects_dropped": 0, "error_excerpt": "not json"})
+
+    job = _Job()
     calls = _answers(monkeypatch, metadata, [
         TimeoutError("x"), TimeoutError("x"), TimeoutError("x"),
-        TimeoutError("x"), TimeoutError("x"), None,
-        TimeoutError("x"), TimeoutError("x"), TimeoutError("x"),
-        TimeoutError("x"), TimeoutError("x"),
+        TimeoutError("x"), TimeoutError("x"), _parse_failure(),
+        TimeoutError("x"),
     ])
-    process = metadata.make_process_fn(URL, {"a": list(range(1, 12))}, _Job())
-    with closing(_process_db(11)) as conn:
+    process = metadata.make_process_fn(URL, {"a": list(range(1, 8))}, job)
+    with closing(_process_db(7)) as conn:
         _, stats = process(conn, "a")
-    assert len(calls) == 11
-    assert not stats.get("deferred")
+    assert len(calls) == 7
+    assert stats["deferred"] is True
+    assert stats["error_name"] == "MODEL_UNAVAILABLE"
+    assert "timeout_deadline" in stats["reason"] and "streak=6" in stats["reason"]
+    # S12: the parse failure parks; only the 6 slow failures enter errors.
+    assert stats["errors"] == 6
+    assert stats["metadata_parked_points"] == [6]
+    assert stats["metadata_parked_count"] == 1
+    assert stats["parse_stopped"] is False
+    assert any("parse_failure: not json" in line for line in job.logs)
 
 
 # T3c: an envelope error (a received-but-garbage response, produced by

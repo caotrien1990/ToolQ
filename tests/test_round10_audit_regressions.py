@@ -100,7 +100,7 @@ def test_busy_embed_cannot_pin_next_lane_forever(resident, monkeypatch):
     assert len(calls) == 2 and all(not c.get("p5_only") for c in calls)
 
 
-@pytest.mark.parametrize("supplied", ["x" * 32, "", "wrong"])
+@pytest.mark.parametrize("supplied", ["x" * 32, "minted", "", "wrong"])
 def test_backend_switch_propagates_capability_without_weakening_guard(handler, monkeypatch, supplied):
     monkeypatch.setenv("CLM_QAGENT_CONTROL_ENABLED", "1")
     monkeypatch.setenv("CLM_QAGENT_CONTROL_TOKEN", "x" * 32)
@@ -110,10 +110,14 @@ def test_backend_switch_propagates_capability_without_weakening_guard(handler, m
         return {"ok": True, "provider": {"base_url": "https://example.invalid/v1"}}
     monkeypatch.setattr(routes, "_qagent_forward", forward)
     body = {"backend": "api", "model_id": "test", "api_key": "synthetic"}
-    result = routes.handle_qnight_backend(body, control_token=supplied)
-    assert result["ok"] is (supplied == "x" * 32)
-    assert any(m == "PUT" for m, _ in calls) is (supplied == "x" * 32)
-    assert (handler / "qsleep/ledger/qnight_backend.json").exists() is (supplied == "x" * 32)
+    monkeypatch.setattr(routes, "_control_capability", None)
+    routes.initialize_qagent_control()
+    allowed = supplied in ("minted", "x" * 32)
+    token = routes.qagent_control_token() if supplied == "minted" else supplied
+    result = routes.handle_qnight_backend(body, control_token=token)
+    assert result["ok"] is allowed
+    assert any(m == "PUT" for m, _ in calls) is allowed
+    assert (handler / "qsleep/ledger/qnight_backend.json").exists() is allowed
 
 
 def test_backend_switch_http_preserves_header_capability():

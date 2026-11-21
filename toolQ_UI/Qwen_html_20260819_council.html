@@ -525,7 +525,7 @@ html.rm *{animation:none!important;transition:none!important}
         <div id="askCtl" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 12px 0">
           <select class="inp" id="askBackendSel" title="Backend trả lời" style="width:auto;min-width:130px;flex:none">
             <option value="local" selected>Local Qwen</option>
-            <option value="auto">Auto (theo slot)</option>
+            <option value="auto">Auto</option>
             <option value="api">API · LTNAI</option>
             <option value="cli">CommandCode</option>
           </select>
@@ -533,6 +533,7 @@ html.rm *{animation:none!important;transition:none!important}
           <input class="inp" id="askTopK" type="number" value="16" min="1" max="32" title="Số nguồn ngữ cảnh (top_k)" style="width:72px;flex:none">
           <input class="inp" id="askModelIn" list="askModelList" placeholder="model id (khi API/CLI)" title="Model id theo Nhà cung cấp Cloud — chỉ khi backend API/CLI" autocomplete="off" style="width:auto;min-width:150px;flex:none;display:none">
           <datalist id="askModelList"></datalist>
+          <span class="sub" id="askProviderNote" role="status"></span>
           <input type="file" id="askImgFile" accept="image/*" multiple hidden>
           <button class="btn" id="askImgBtn" type="button" title="Đính ảnh cho câu hỏi (chỉ Local Qwen-VL đọc được)" style="height:36px;flex:none">📎 Ảnh</button>
           <div id="askImgChips" style="display:flex;gap:6px;flex-wrap:wrap"></div>
@@ -773,8 +774,9 @@ html.rm *{animation:none!important;transition:none!important}
   <div class="pghead rv" style="--i:0">
     <div><h1>Tác vụ đêm</h1><div class="cm">qnight — pipeline chắt lọc · chạy liên tục, không hẹn giờ</div></div>
     <div style="display:flex;gap:8px">
-      <span class="chip" id="ngBeApi" title="Backend qnight — click để chuyển API ↔ CLI" style="cursor:pointer">qnight: <b id="ngBeApiTxt">…</b></span>
-      <span class="chip" id="ngBeQs" title="Backend qsleep — click để chuyển API ↔ CLI" style="cursor:pointer">qsleep: <b id="ngBeQsTxt">…</b></span>
+      <span class="chip" id="ngBeApi" aria-disabled="true" title="Đang kiểm tra quyền điều khiển…" style="cursor:pointer">qnight: <b id="ngBeApiTxt">…</b></span>
+      <span class="chip" id="ngBeQs" aria-disabled="true" title="Đang kiểm tra quyền điều khiển…" style="cursor:pointer">qsleep: <b id="ngBeQsTxt">…</b></span>
+      <span class="sub" id="ngControlState" role="status">Đang kiểm tra quyền điều khiển…</span>
       <button class="btn" id="runNight" title="Khởi động pipeline QNight thật ngay bây giờ, bỏ qua QSleep và xóa trạng thái tạm dừng">▶ Chạy QNight ngay</button>
       <button class="btn" id="schedNight">⏾ Lịch chạy QNight</button>
     </div>
@@ -984,38 +986,35 @@ html.rm *{animation:none!important;transition:none!important}
       <input class="inp" id="ltHost" placeholder="https://api.ltnproxy.com/v1" autocomplete="off" spellcheck="false">
       <div class="flabel">api key</div>
       <div style="display:flex;gap:8px"><input class="inp" id="ltKey" type="password" placeholder="sk-…" style="flex:1"><button class="icobtn" id="eyeKey" title="Hiện/ẩn" aria-label="Hiện ẩn khoá"><svg class="i" viewBox="0 0 24 24"><path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg></button></div>
-      <div class="flabel">slot đích</div>
-      <select class="inp" id="provTarget">
-        <option value="qnight" selected>qnight · pipeline đêm</option>
-        <option value="qsleep">qsleep · chế độ nghỉ</option>
-      </select>
       <div class="flabel">model — gõ tay id hoặc chọn gợi ý từ catalog</div>
       <div style="display:flex;gap:8px">
         <input class="inp" id="provModelIn" list="provModelList" placeholder="gõ id model (vd: kimi-k3 · llama-3.1-70b…)" autocomplete="off" spellcheck="false" style="flex:1;padding-right:28px;background-image:url('data:image/svg+xml;utf8,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2210%22 height=%226%22 viewBox=%220 0 10 6%22><path d=%22M1 1l4 4 4-4%22 stroke=%22%238aa0c8%22 stroke-width=%221.5%22 fill=%22none%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/></svg>');background-repeat:no-repeat;background-position:right 8px center">
         <datalist id="provModelList"></datalist>
         <button class="icobtn" id="provModelReload" title="Nạp lại catalog /qagent_models" aria-label="Nạp lại catalog model"><svg class="i" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg></button>
       </div>
-      <div class="sub" id="provModelHint" hidden style="margin-top:6px;color:var(--amb);min-height:16px">id ngoài catalog — sẽ gửi thẳng /qagent</div>
-      <div class="flabel">model hiện tại của slot đang chọn</div>
+      <div class="sub" id="provModelHint" hidden style="margin-top:6px;color:var(--amb);min-height:16px">Id chưa có trong catalog đã tải.</div>
+      <div class="flabel">Model nhà cung cấp đã lưu</div>
       <div><span class="chip" id="provModelCur">chưa tải</span></div>
-      <div class="flabel">hai slot backend · click hàng để chuyển</div>
-      <table class="tbl">
-        <thead><tr><th>slot</th><th>backend</th><th>model hiện tại</th></tr></thead>
-        <tbody id="provSlots">
-          <tr><td colspan="3" style="color:var(--dim)">đang tải slot…</td></tr>
-        </tbody>
-      </table>
-      <div class="flabel">trạng thái</div>
+      <div class="flabel">Trạng thái</div>
       <div><span class="chip" id="provState">chưa tải</span></div>
-      <div style="display:flex;gap:10px;margin-top:18px">
-        <button class="btn pri" id="ltTest">⇄ Kiểm tra kết nối</button>
-        <button class="btn" id="ltSave">Lưu cấu hình</button>
+      <div class="sub" id="provDrift" role="status">Đang đối chiếu cấu hình…</div>
+      <div class="sub" id="provDormant"></div>
+      <div class="sub" id="provCircuit"></div>
+      <div class="sub" id="provControlState" role="status">Đang kiểm tra quyền điều khiển…</div>
+      <div style="display:flex;gap:10px;margin-top:12px">
+        <button class="btn" id="provUnlock" disabled>Mở khóa</button>
+        <button class="btn" id="provLock" disabled>Khóa</button>
+        <button class="btn" id="provRetry" disabled>Thử lại</button>
       </div>
-      <div class="sim" style="margin-top:12px">probe thật qua /qagent_probe — gọi mạng tới provider</div>
+      <div style="display:flex;gap:10px;margin-top:18px">
+        <button class="btn pri" id="ltTest" disabled>Kiểm tra kết nối</button>
+        <button class="btn" id="ltSave" disabled>Lưu cấu hình</button>
+      </div>
+      <p class="sub" id="provProbeHelp">Để kiểm tra cấu hình đã lưu, xóa trống cả endpoint, model và api key rồi bấm Kiểm tra. Khi còn giá trị, trường trống dùng giá trị đã lưu và phép thử không thay đổi bộ ngắt mạch. Xóa trống làm mất nội dung form hiện tại; tải lại trang để khôi phục.</p>
     </div>
     <div class="pnl">
-      <div style="padding:12px 16px;border-bottom:1px solid var(--line)"><h3>Bắt tay · log</h3></div>
-      <div id="ltLog" style="padding:14px 16px;font:11.5px var(--mono);color:var(--dim);min-height:200px;line-height:2">chưa chạy kiểm tra nào…</div>
+      <div style="padding:12px 16px;border-bottom:1px solid var(--line)"><h3>Kiểm tra · log</h3></div>
+      <div id="ltLog" style="padding:14px 16px;font:11.5px var(--mono);color:var(--dim);min-height:200px;line-height:2;white-space:pre-wrap">chưa chạy kiểm tra nào…</div>
     </div>
   </div>
 </section>
@@ -1138,11 +1137,11 @@ function savePrefs(p){try{localStorage.setItem('toolq.prefs',JSON.stringify(p));
 /* ═════════════════ API layer — mọi fetch đi qua đây ═════════════════ */
 const TQ={zones:[],zonesComputed:false,zonesStale:false,zonesCached:false,zonesActiveCount:null,zonesActComputed:false,zonesActWindowDays:null,pend:null,jobs:new Map(),lastEventId:null,svc:null};
 TQ.api={
-  async req(method,path,body,timeoutMs=30000,extSignal){
+  async req(method,path,body,timeoutMs=30000,extSignal,extraHeaders){
     const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),timeoutMs);
     if(extSignal){ if(extSignal.aborted)ctl.abort(); else extSignal.addEventListener('abort',()=>ctl.abort(),{once:true}); }
     try{
-      const opt={method,headers:{'Content-Type':'application/json'},signal:ctl.signal};
+      const opt={method,headers:{'Content-Type':'application/json',...extraHeaders},signal:ctl.signal};
       if(body!==undefined)opt.body=JSON.stringify(body);
       const r=await fetch(path,opt);
       const raw=await r.text();let j;let parseError=false;
@@ -1176,7 +1175,7 @@ TQ.api={
       throw{error:TQ.api.errorText(e),error_name:'NETWORK'};
     }finally{clearTimeout(to)}
   },
-  post(path,body,timeoutMs,extSignal){return TQ.api.req('POST',path,body,timeoutMs,extSignal)},
+  post(path,body,timeoutMs,extSignal,extraHeaders){return TQ.api.req('POST',path,body,timeoutMs,extSignal,extraHeaders)},
   get(path,timeoutMs){return TQ.api.req('GET',path,undefined,timeoutMs)},
   errorText(e){
     if(typeof e==='string'&&e)return e;
@@ -1276,6 +1275,7 @@ function startFx(id){
   if(['overview','model','diag'].includes(id))read('services',()=>refreshServices(true));
   if(id==='watch')read('watched',loadWatched);
   if(id==='provider')read('provider',loadProvider);
+  if(id==='ask')compareAskProvider();
   if(id==='overview'){drawSparkEmpty('#ovSpark');startModelPoll();}
   if(id==='model'){drawSparkEmpty('#mSpark');startModelPoll();}
   if(id==='diag')drawSparkEmpty('#rrSpark');
@@ -1929,7 +1929,7 @@ async function ask(q){
     $('#chatStatus').textContent='hoàn tất · '+dedupeSources(r.sources||[]).length+' nguồn · '+(r.elapsed_ms||0)+'ms'+(r.answer_kind==='truncated'?' · cụt':'');
   }catch(e){
     if(e&&(e.error_name==='ABORTED'||e.name==='AbortError')){$('#chatStatus').textContent='đã dừng';const pe=holder.querySelector('.pipe');if(pe)pe.outerHTML='<p class="cm">(đã dừng)</p>';}
-    else{ markDone(STEPS.length-1); const pe=holder.querySelector('.pipe'); if(pe)pe.outerHTML='<p style="color:var(--red)">✕ '+esc(TQ.api.err(e))+'</p>'+'<div class="cm" style="margin-top:8px">'+esc(e.hint||'kiểm tra backend trả lời (trang Backend) và dịch vụ model')+'</div>'; $('#chatStatus').textContent='lỗi truy xuất'; toast('Hỏi thất bại: '+TQ.api.err(e),'err'); }
+    else{ markDone(STEPS.length-1); const pe=holder.querySelector('.pipe'); if(pe)pe.outerHTML='<p style="color:var(--red)">✕ '+esc(TQ.api.err(e))+'</p>'+'<div class="cm" style="margin-top:8px">'+esc(e.hint||'kiểm tra backend trả lời và dịch vụ model')+'</div>'; $('#chatStatus').textContent='lỗi truy xuất'; toast('Hỏi thất bại: '+TQ.api.err(e),'err'); }
   }finally{ restore(); }
 }
 
@@ -2093,13 +2093,16 @@ function initAsk(){
     if(be==='cli')body.cli_model=(_mi&&_mi.value||'').trim();
     Object.assign(window.__askPref,body);
     try{
-      const r=await TQ.api.post('/ask_pref',body,15000);
+      const write=TQ.api.post('/ask_pref',body,15000);
+      prefWrites.add(write);
+      let r;try{r=await write;}finally{prefWrites.delete(write);}
       if(r&&r.ok&&version===_prefVersion){
         window.__askPref={api_model:r.api_model||'',cli_model:r.cli_model||'',last_backend:r.last_backend||be};
       }
     }catch(e){toast('Không lưu được lựa chọn model: '+TQ.api.err(e),'err')}
+    finally{compareAskProvider();}
   };
-  if(_bs)_bs.addEventListener('change',()=>{_tgModel();_saveModelPref();renderBe()});
+  if(_bs)_bs.addEventListener('change',()=>{_tgModel();_saveModelPref();compareAskProvider();renderBe()});
   if(_mi){
     _mi.addEventListener('input',()=>{
       ++_prefVersion;
@@ -2116,6 +2119,7 @@ function initAsk(){
         if(_bs&&['auto','local','api','cli'].includes(p.last_backend))_bs.value=p.last_backend;
         _tgModel();renderBe();
       }
+      compareAskProvider();
     }catch(e){toast('Không tải được lựa chọn model: '+TQ.api.err(e),'err')}
   })();
   (async()=>{
@@ -3329,25 +3333,27 @@ async function refreshServices(silent){
     const ml=$('#modelLoad');
     if(ml){ml.innerHTML=keys.map(k=>{const s=sv[k]||{};const loading=isLoading(s);
       const gw=(k==='qwen'||k==='qgen');
-      const unknown=gw&&s.upstream_ok===null;
+      const localOnly=k==='qwen'&&s.local_only===true;
+      const unknown=gw&&!localOnly&&s.upstream_ok===null;
       const split=gw&&s.upstream_ok!==undefined&&s.upstream_ok!==null;
       const staleMark=gw&&s.upstream_stale===true?' (dữ liệu cũ)':'';
       const dispName=k==='api'?'api (tự kiểm tra)':k;
-      const status=loading?'Đang nạp model':(unknown?'chưa rõ':(split?(s.ok?'Local: chạy · Upstream: ổn'+staleMark:'Local: chạy · Upstream: lỗi'+staleMark):(s.ok?'up':'down')));
+      const status=localOnly?'chạy tại chỗ · không có đầu nguồn':loading?'Đang nạp model':(unknown?'chưa rõ':(split?(s.ok?'Local: chạy · Upstream: ổn'+staleMark:'Local: chạy · Upstream: lỗi'+staleMark):(s.ok?'up':'down')));
       const tagClass=unknown?'amb':(s.ok?'blu':(loading?'amb':'red'));const width=unknown?'45':(s.ok?'100':(loading?'45':'8'));
       return '<div><div style="display:flex;justify-content:space-between;margin-bottom:5px"><span>'+esc(dispName)+'</span><span class="tag '+tagClass+'">'+esc(status)+'</span></div><div class="bar"><div class="fill'+(s.ok&&!unknown?'':' amb')+'" style="width:'+width+'%"></div></div></div>'}).join('')}
     // bảng chẩn đoán
     const tb=$('#diagSvc');
     if(tb){tb.innerHTML=keys.map(k=>{const s=sv[k]||{};const loading=isLoading(s);
       const gw=(k==='qwen'||k==='qgen');
-      const unknown=gw&&s.upstream_ok===null;
+      const localOnly=k==='qwen'&&s.local_only===true;
+      const unknown=gw&&!localOnly&&s.upstream_ok===null;
       const staleMark=gw&&s.upstream_stale===true?' (dữ liệu cũ)':'';
       const dispName=k==='api'?'api (tự kiểm tra)':k;
       const cell=loading?('<span style="color:var(--amb)">Đang nạp model'+(s.status?' · HTTP '+s.status:'')+(s.pid?' · PID '+s.pid:'')+'</span>')
-        :(unknown?'<span style="color:var(--dim)">Local: chạy · Upstream: chưa rõ</span>'
+        :(localOnly?'<span>chạy tại chỗ · không có đầu nguồn</span>':(unknown?'<span style="color:var(--dim)">Local: chạy · Upstream: chưa rõ</span>'
         :(s.ok?('<span>'+(s.model?esc(s.model):'up')+esc(staleMark)+'</span>')
         :((s.upstream_ok===false)?'<span style="color:var(--amb)">Local: chạy · Upstream: lỗi'+esc(staleMark)+(s.error?' — '+esc(svcErrText(s).slice(0,40)):'')+'</span>'
-        :(s.error?'<span style="color:var(--red)">'+esc(svcErrText(s).slice(0,60))+'</span>':'down'))));
+        :(s.error?'<span style="color:var(--red)">'+esc(svcErrText(s).slice(0,60))+'</span>':'down')))));
       return '<tr><td><i class="dot'+(unknown?'':(s.ok?' ok':' wr'))+'" style="display:inline-block;margin-right:8px"></i>'+esc(dispName)+'</td><td style="text-align:right">'+cell+'</td></tr>'}).join('')}
     if(!silent)toast('Đã làm mới: '+summary,ok===keys.length?'ok':'wr');
     return r;
@@ -3539,9 +3545,8 @@ function initGpu(){
   // Loaded on tab activation.
 }
 
-/* ═════════════════ NHÀ CUNG CẤP — qagent thật · 2 slot qnight/qsleep ═════════════════ */
-TQ.models=[]
-const TQ_TARGETS={qnight:'qnight · pipeline đêm',qsleep:'qsleep · chế độ nghỉ'}
+/* Provider setup uses one canonical configuration. */
+TQ.models=[];
 /* v4 · helper: hiện/ẩn hint "ngoài catalog" theo input#provModelIn so với TQ.models */
 function provModelRefreshHint(){
   const inp=$('#provModelIn'),hint=$('#provModelHint');if(!inp||!hint)return
@@ -3549,134 +3554,238 @@ function provModelRefreshHint(){
   hint.hidden=!v||(TQ.models||[]).includes(v)
   if(hint.hidden)return
   const hits=(TQ.models||[]).filter(function(m){return m.toLowerCase().endsWith('/'+v.toLowerCase())})
-  hint.textContent=hits.length===1
-    ?'id ngoài catalog — gợi ý khớp: '+hits[0]+' (Save sẽ tự dùng id này)'
-    :'id ngoài catalog — sẽ gửi thẳng /qagent'
+   hint.textContent=hits.length===1
+     ?'Gợi ý từ catalog: '+hits[0]+' — chọn đầy đủ id rồi Lưu.'
+     :'Id chưa có trong catalog đã tải. Kiểm tra kết nối để lấy kết quả từ nhà cung cấp.'
 }
 const PROV_DIRTY=new Set();let PROV_EDIT_VERSION=0;
-function paintCur(r){
-  const chip=$('#provModelCur')
-  const mid=(r&&r.ok&&r.model_id)||''
-  if(chip)chip.textContent=mid?mid+' · backend '+(r.backend||'?'):'chưa tải'
-  const inp=$('#provModelIn')
-  if(inp&&mid&&!PROV_DIRTY.has('provModelIn')){inp.value=mid;provModelRefreshHint()}
+const providerControl = (() => {
+  let token = '', epoch = 0, handshake = null, manual = false;
+  let phase = 'checking', message = '', circuit = {}, pending = false, unavailable = false;
+  function render() {
+    const open = phase === 'open', locked = phase === 'locked';
+    const labels = {checking:'Đang kiểm tra quyền điều khiển…', open:'Đã mở điều khiển',
+      locked:'Đã khóa điều khiển', off:'Người vận hành đã tắt điều khiển. Sau khi người vận hành bật lại và khởi động lại, bấm Thử lại.',
+      offline:'Không kết nối được với ToolQ.'};
+    $('#provControlState').textContent = [labels[phase], message].filter(Boolean).join(' · ');
+    $('#ltSave').disabled = $('#ltTest').disabled = !open || pending;
+    $('#provUnlock').disabled = !locked || unavailable || pending;
+    $('#provLock').disabled = !open || pending;
+    $('#provRetry').hidden = open || phase === 'checking';
+    $('#provRetry').disabled = pending;
+    const secs = circuit.cooldown_remaining_sec;
+    let hint = '';
+    if (phase !== 'offline' && circuit.state === 'open') {
+      if (secs == null) hint = open ? 'Lưu lại cấu hình hợp lệ để phục hồi nhà cung cấp.'
+        : locked ? 'Mở khóa rồi lưu lại' : '';
+      else hint = secs > 0 ? 'đang chờ, lần thử tiếp theo sau khi hết chờ sẽ tự kiểm tra lại · còn '+secs+' giây'
+        : 'thời gian chờ đã qua, lần thử tiếp theo sẽ tự kiểm tra lại — hãy hỏi lại ở tab Hỏi';
+    }
+    if (phase !== 'offline' && circuit.state === 'half_open') hint = 'Đang chờ kết quả lần thử. Nếu bị từ chối liên tục, nhờ người vận hành kiểm tra.';
+    if (storedRefusals >= 3) hint = 'Đã thử nhiều lần mà kết nối vẫn chưa mở — đường kết nối có thể đang kẹt; hãy lưu lại cấu hình hoặc nạp lại danh sách model, nếu vẫn không được thì nhờ người vận hành đặt lại ở tầng máy chủ.';
+    $('#provCircuit').textContent = hint;
+    const blockedReason = pending ? 'Đang xử lý yêu cầu điều khiển.' : $('#provControlState').textContent;
+    const night = $('#ngControlState');
+    if (night) night.textContent = open && !pending ? '' : blockedReason;
+    for (const id of ['#ngBeApi','#ngBeQs']) {
+      const chip=$(id); if (chip) {
+        chip.setAttribute('aria-disabled',String(!open || pending));
+        chip.title = open && !pending ? (chip.dataset.backendTitle || '') : blockedReason;
+      }
+    }
+  }
+  function failure(e) {
+    if (e.error_name === 'QAGENT_DOWN') unavailable = true;
+    if (phase !== 'off') {
+      if (e.control?.kill_switch || e.error_name === 'QAGENT_CONTROL_DISABLED') phase = 'off';
+      else if (e.error_name === 'NETWORK') phase = 'offline';
+      else phase = 'locked';
+    }
+    token = ''; epoch++; message = e.hint || TQ.api.err(e); render();
+  }
+  function degraded(e) {
+    if (e === null || typeof e !== 'object') e = {error_name: 'REQUEST_FAILED'};
+    if (!token) failure(e);
+    else { message = e.hint || TQ.api.err(e); render(); }
+  }
+  function status(r) {
+    unavailable = false; circuit = r.provider?.circuit || {};
+    if (r.control?.kill_switch) { epoch++; token=''; phase='off'; }
+    else if (!token) phase = 'locked';
+    else phase = 'open';
+    message=''; render();
+  }
+  async function unlock(explicit=false) {
+    if (explicit) manual=false;
+    if (manual || unavailable || phase==='off') return false;
+    if (token) return true;
+    if (handshake) return handshake;
+    const seq=++epoch;
+    phase='checking'; render();
+    const operation=(async()=>{
+      try {
+        const r = await TQ.api.get('/qagent_control_token',15000);
+        if (seq!==epoch) return false;
+        if (typeof r.control_token!=='string' || !r.control_token) throw {error_name:'BAD_RESPONSE',error:'Thiếu quyền điều khiển.'};
+        token=r.control_token; phase='open'; message=''; render(); return true;
+      } catch(e) { if (seq===epoch) failure(e); return false; }
+    })();
+    handshake=operation;
+    try {return await operation;} finally {if (handshake===operation) handshake=null;}
+  }
+  async function send(path, body, timeout, retry=true) {
+    if (!token && !await unlock()) throw {error_name:'CONTROL_LOCKED',error:$('#provControlState').textContent};
+    const used=token;
+    try {return await TQ.api.post(path,body,timeout,undefined,{'X-ToolQ-Control-Token':used});}
+    catch(e) {
+      if (e === null || typeof e !== 'object') e = {error_name: 'REQUEST_FAILED'};
+      if (e.error_name==='QAGENT_CONTROL_UNAUTHORIZED' && retry && !manual) {
+        if (used===token) {token=''; epoch++;}
+        if (await unlock()) return send(path,body,timeout,false);
+      }
+      if (e.error_name==='QAGENT_CONTROL_UNAUTHORIZED' || e.error_name==='QAGENT_CONTROL_DISABLED' ||
+          e.error_name==='HOST_NOT_ALLOWED' || e.error_name==='QAGENT_DOWN' || e.error_name==='NETWORK' ||
+          e.error_name==='BAD_RESPONSE' || /^HTTP_/.test(e.error_name)) failure(e);
+      else if (e.http_status===401 || e.http_status===403) failure(e);
+      else if (e.error_name==='TIMEOUT' && path!=='/qagent_save') failure(e);
+      throw e;
+    }
+  }
+  async function lock() {
+    if (!token || pending) return;
+    pending=true; render();
+    try {
+      await TQ.api.post('/qagent_control_lock',{},15000,undefined,{'X-ToolQ-Control-Token':token});
+      epoch++; token=''; manual=true; phase='locked'; message='';
+    } catch(e) {toast('Khóa thất bại: '+TQ.api.err(e),'err');}
+    finally {pending=false; render();}
+  }
+  return {render, status, failure, degraded, unlock, lock, send,
+    open:()=>phase==='open' && !pending, canStart:()=>!manual && !unavailable && phase!=='off',
+    offline:()=>phase==='offline', busy(value){pending=value;render();}};
+})();
+let providerReadVersion=0, providerCatalogVersion=0, prefReadVersion=0, storedRefusals=0;
+const prefWrites=new Set();
+async function compareAskProvider(){
+  const seq=++prefReadVersion, note=$('#askProviderNote'), selected=$('#askBackendSel')?.value;
+  if (!note) return;
+  if (!['api','cli'].includes(selected)){
+    if(note.dataset.backend)note.textContent='Chọn backend '+note.dataset.backend.toUpperCase()+' để chỉnh model trả lời đã lưu.';
+    return;
+  }
+  try {
+    while(prefWrites.size) await Promise.allSettled([...prefWrites]);
+    const [pref,status,marker]=await Promise.all([TQ.api.get('/ask_pref',15000),
+      TQ.api.post('/qagent_status',{},30000),TQ.api.post('/qnight_backend',{target:'qnight'},30000)]);
+    if(seq!==prefReadVersion || selected!==$('#askBackendSel').value) return;
+    const override=pref[selected+'_model'] || '', model=status.provider?.model || '';
+    const input=($('#askModelIn')?.value||'').trim();
+    const fallback=['api','cli'].includes(marker.backend)?(marker.model_id||''):'';
+    const effective=override || fallback, differs=effective && effective!==model && !(input && input===model);
+    note.dataset.backend=differs?selected:'';
+    note.textContent=differs ? 'Hỏi đang dùng '+effective+' thay cho model nhà cung cấp '+(model||'chưa đặt')+'. Sửa ô model trả lời nếu muốn dùng '+model+'.' : '';
+  } catch(e){if(seq===prefReadVersion) note.textContent='Chưa đối chiếu được model trả lời: '+TQ.api.err(e);}
 }
-function slotRow(t,r){
-  const selT=$('#provTarget')
-  const on=selT&&t===selT.value
-  return '<tr data-target="'+t+'" class="is-clickable"'+(on?' style="background:rgba(91,140,255,.07)"':'')+'>'
-    +'<td><i class="dot '+(r&&r.ok?'ok':'wr')+'" style="display:inline-block;margin-right:7px"></i>'+esc(TQ_TARGETS[t]||t)+'</td>'
-    +'<td><span class="tag '+(r&&r.backend==='api'?'blu':'dim')+'">'+esc((r&&r.backend)||'?')+'</span></td>'
-    +'<td style="color:var(--accB)">'+esc((r&&r.ok&&r.model_id)||'chưa đặt')+'</td></tr>'
-}
+
 async function loadModelCatalog(){
-  const dl=$('#provModelList');if(!dl)return []
-  try{
-    const r=await TQ.api.post('/qagent_models',{},30000)
-    if(!r.ok)throw r
-    const ms=Array.isArray(r.models)?r.models:[]
-    TQ.models=ms
-    dl.innerHTML=ms.map(m=>'<option value="'+esc(m)+'">'+esc(m)+'</option>').join('')
-    provModelRefreshHint()
-    return ms
-  }catch(e){
-    TQ.models=[];dl.innerHTML='';provModelRefreshHint()
-    toast('Không nạp được danh sách model: '+TQ.api.err(e),'err')
-    return []
+  const seq=++providerCatalogVersion;
+  try {
+    const r=await TQ.api.post('/qagent_models',{},30000);
+    if(seq!==providerCatalogVersion)return TQ.models;
+    if(!Array.isArray(r.models))throw {error_name:'BAD_RESPONSE',error:'Thiếu danh sách model.'};
+    TQ.models=r.models;
+  } catch(e){
+    if(seq!==providerCatalogVersion)return TQ.models;
+    toast('Không đọc được danh sách model: '+TQ.api.err(e),'err');
+    return TQ.models;
   }
+  const options=TQ.models.map(m=>'<option value="'+esc(m)+'"></option>').join('');
+  for(const id of ['#provModelList','#askModelList']) if($(id)) $(id).innerHTML=options;
+  provModelRefreshHint(); return TQ.models;
 }
-async function loadSlot(target){
-  try{
-    const r=await TQ.api.post('/qnight_backend',{target:target},30000)
-    if(!r.ok)throw r
-    if($('#provTarget').value===target)paintCur(r)
-    const tr=$('#provSlots tr[data-target="'+target+'"]')
-    if(tr)tr.outerHTML=slotRow(target,r)
-    return r
-  }catch(e){
-    const chip=$('#provModelCur')
-    if(chip)chip.textContent='lỗi: '+TQ.api.err(e)
-    return null
+async function refreshProvider(allowUnlock=true) {
+  const seq=++providerReadVersion;
+  const [s,m]=await Promise.allSettled([TQ.api.post('/qagent_status',{},30000),TQ.api.post('/qnight_backend',{target:'qnight'},30000)]);
+  if(seq!==providerReadVersion) return null;
+  if(s.status==='rejected'){
+    providerControl.degraded(s.reason);
+    $('#provState').textContent='Trạng thái nhà cung cấp chưa rõ';
+    $('#provDrift').textContent='Chưa đối chiếu được cấu hình.';
+    $('#provDormant').textContent='';
+    return null;
   }
+  const r=s.value,p=r.provider||{};
+  providerControl.status(r);
+  if(!PROV_DIRTY.has('ltHost')) $('#ltHost').value=p.base_url||'';
+  if(!PROV_DIRTY.has('provModelIn')) $('#provModelIn').value=p.model||'';
+  if(!PROV_DIRTY.has('ltKey')) $('#ltKey').value='';
+  $('#ltKey').placeholder=p.secret?.configured?'Đã lưu khóa '+(p.secret.fingerprint||'')+' · để trống để giữ':'Nhập API key';
+  $('#provModelCur').textContent=p.model||'Chưa đặt model';
+  $('#provState').textContent=(p.configured?'Đã cấu hình':'Chưa cấu hình')+' · '+(r.readiness||'chưa rõ');
+  $('#provDormant').textContent=r.dormant_unreadable?'Không đọc được cấu hình đã lưu':r.has_dormant_saved_config?'Đã lưu một cấu hình (không đang dùng)':'';
+  $('#provDrift').textContent=m.status==='rejected'?'Chưa đọc được cấu hình đang dùng: '+TQ.api.err(m.reason):
+    (m.value.model_id||'')===(p.model||'')?'Cấu hình đã lưu khớp với đang dùng':
+    'Model đã lưu: '+(p.model||'chưa đặt')+' · Model đang dùng: '+(m.value.model_id||'chưa đặt')+' · Backend: '+(m.value.backend||'chưa rõ');
+  provModelRefreshHint();
+  if(allowUnlock && providerControl.canStart()) await providerControl.unlock();
+  return p;
 }
-async function renderSlots(){
-  const ts=['qnight','qsleep']
-  const rs=await Promise.all(ts.map(t=>TQ.api.post('/qnight_backend',{target:t},30000).catch(e=>({ok:false,error:TQ.api.err(e)}))))
-  const tb=$('#provSlots')
-  if(tb)tb.innerHTML=ts.map((t,i)=>slotRow(t,rs[i])).join('')
-  const curT=$('#provTarget')?$('#provTarget').value:'qnight'
-  const i=ts.indexOf(curT)
-  paintCur(rs[i>=0?i:0])
-}
-async function loadProvider(){
-  uiRead('modelCatalog',loadModelCatalog);
-  try{
-    const r=await TQ.api.post('/qagent_status',{},30000)
-    if(!r.ok)throw r
-    const p=r.provider||{}
-    if(!PROV_DIRTY.has('ltHost'))$('#ltHost').value=p.base_url||''
-    const stat=$('#provState')
-    if(stat){stat.textContent=(p.configured?'đã cấu hình':'chưa cấu hình')+' · '+(r.readiness||'?')
-      stat.className='chip '+(r.readiness==='ready'?'':'red')}
-    if(!PROV_DIRTY.has('ltKey')&&p.secret&&p.secret.configured){$('#ltKey').value='';$('#ltKey').placeholder='key đã lưu (fingerprint '+(p.secret.fingerprint||'?')+') — để trống = giữ nguyên'}
-    await renderSlots()
-  }catch(e){toast('Không đọc được trạng thái qagent: '+TQ.api.err(e),'err')}
+async function loadProvider() {
+  await Promise.all([refreshProvider(),loadModelCatalog(),compareAskProvider()]);
 }
 function initProvider(){
-  ['ltHost','ltKey','provModelIn'].forEach(id=>$('#'+id).addEventListener('input',()=>{PROV_DIRTY.add(id);++PROV_EDIT_VERSION}));
-  $('#eyeKey').onclick=()=>{const k=$('#ltKey');k.type=k.type==='password'?'text':'password'}
-  const pmi=$('#provModelIn');if(pmi)pmi.addEventListener('input',provModelRefreshHint)
-  const pmr=$('#provModelReload');if(pmr)pmr.onclick=async()=>{
-    pmr.classList.add('spin');
-    try{const ms=await loadModelCatalog();toast(ms.length?'Đã nạp '+ms.length+' model vào catalog':'catalog trống',ms.length?'ok':'wr')}
-    finally{pmr.classList.remove('spin')}
-  }
-  $('#provTarget').onchange=()=>{PROV_DIRTY.delete('provModelIn');loadSlot($('#provTarget').value)}
-  $('#provSlots').addEventListener('click',e=>{
-    const tr=e.target.closest('tr[data-target]');if(!tr)return
-    const t=tr.dataset.target
-    $('#provTarget').value=t
-    PROV_DIRTY.delete('provModelIn')
-    loadSlot(t)
-  })
+  for (const id of ['ltHost','ltKey','provModelIn']) $('#'+id).addEventListener('input',()=>{
+    PROV_DIRTY.add(id); ++PROV_EDIT_VERSION; if(id==='provModelIn')provModelRefreshHint();
+  });
+  $('#eyeKey').onclick=()=>{const k=$('#ltKey'); k.type=k.type==='password'?'text':'password';};
+  $('#provUnlock').onclick=()=>providerControl.unlock(true);
+  $('#provLock').onclick=providerControl.lock;
+  $('#provRetry').onclick=()=>refreshProvider(providerControl.offline());
+  $('#provModelReload').onclick=loadModelCatalog;
+  providerControl.render();
   $('#ltSave').onclick=async()=>{
-    const target=$('#provTarget').value
-    const inp=$('#provModelIn')
-    let model=((inp&&inp.value)||'').trim()
-    if(!model){toast('Chưa nhập model id cho slot '+target,'err');if(inp)inp.focus();return}
-    if(!(TQ.models||[]).includes(model)){
-      const hits=(TQ.models||[]).filter(function(m){return m.toLowerCase().endsWith('/'+model.toLowerCase())})
-      if(hits.length===1){model=hits[0];if(inp)inp.value=model;toast('Dùng id catalog: '+model,'ok')}
-    }
-    const body={target:target,base_url:$('#ltHost').value.trim(),model:model}
-    const editVersion=PROV_EDIT_VERSION
-    const key=($('#ltKey').value||'').trim();if(key)body.key=key
-    const btn=$('#ltSave');btn.disabled=true
+    if(!providerControl.open()) return;
+    const input=$('#provModelIn'), host=$('#ltHost').value.trim(), key=$('#ltKey').value.trim();
+    let model=input.value.trim();
+    if(!model || !host){toast('Nhập endpoint và model trước khi lưu.','wr');return;}
+    // Send exactly what was entered; only the live provider catalog validates it.
+    const body={base_url:host,model}; if(key)body.key=key;
+    const version=PROV_EDIT_VERSION;
+    providerControl.busy(true);
     try{
-      const r=await TQ.api.post('/qagent_save',body,60000)
-      if(!r.ok)throw r
-      // Distill qnight/qsleep KEEP LOCAL: chi luu provider config (base_url/model/key),
-      // KHONG ep slot sang api. Ask (tab Hoi Thu Thu) chon backend=api se tu dung model provider nay.
-      toast('Da luu model provider cho slot '+target+' (distill van chay local; Ask co the chon API dung model nay)','ok')
-      if(editVersion===PROV_EDIT_VERSION)PROV_DIRTY.clear()
-      uiRead('provider',loadProvider)
-    }catch(e){toast('Lưu thất bại: '+TQ.api.err(e),'err',6000)}
-    finally{btn.disabled=false}
-  }
+      await providerControl.send('/qagent_save',body,250000);
+      if(version===PROV_EDIT_VERSION){PROV_DIRTY.clear();$('#ltKey').value='';}
+      await Promise.all([refreshProvider(false),loadModelCatalog(),compareAskProvider()]);
+      toast('Đã lưu nhà cung cấp. Lưu cấu hình không chuyển backend của pipeline.','ok');
+    }catch(e){
+      if(e.error_name==='TIMEOUT'){
+        const p=await refreshProvider(false);
+        const same=p && p.model===model && (p.base_url||'').replace(/\/+$/,'')===host.replace(/\/+$/,'');
+        toast(same?'Đã hết thời gian chờ. Model và endpoint đã khớp; chưa xác nhận lần lưu khóa.':'Chưa xác nhận đã lưu. Kiểm tra trạng thái trước khi thử lại.','wr',7000);
+      }else toast('Lưu thất bại: '+TQ.api.err(e),'err',6000);
+    }finally{providerControl.busy(false);}
+  };
   $('#ltTest').onclick=async()=>{
-    const log=$('#ltLog');log.innerHTML='→ POST /provider/probe (giá trị trên form) …'
-    const pbody={target:$('#provTarget').value,base_url:$('#ltHost').value.trim()}
-    const mi=$('#provModelIn');const mv=((mi&&mi.value)||'').trim();if(mv)pbody.model=mv
-    const fk=($('#ltKey').value||'').trim();if(fk)pbody.key=fk
-    try{const t0=performance.now()
-      const r=await TQ.api.post('/qagent_probe',pbody,240000)
-      const ms=Math.round(performance.now()-t0)
-      log.innerHTML+='<br>'+(r.ok?('← probe OK'+(r.candidate?' · candidate (chưa lưu)':'')):'← probe thất bại: '+esc(TQ.api.err(r)))+' · '+ms+'ms'
-      if(r.model)log.innerHTML+='<br><span style="color:var(--dim)">model='+esc(r.model)+' · base='+esc(r.base_url||'đã lưu')+'</span>'
-      toast(r.ok?'Handshake thành công với giá trị trên form':'Probe thất bại',r.ok?'ok':'err')}
-    catch(e){log.innerHTML+='<br>← '+esc(TQ.api.err(e));toast('Probe thất bại: '+TQ.api.err(e),'err')}
-  }
-  // Loaded on tab activation.
+    if(!providerControl.open())return;
+    const body={},log=$('#ltLog');
+    for(const [name,id] of [['base_url','ltHost'],['model','provModelIn'],['key','ltKey']]){
+      const value=$('#'+id).value.trim();if(value)body[name]=value;
+    }
+    const candidate=Object.keys(body).length>0, started=performance.now();
+    log.textContent='POST /qagent_probe';providerControl.busy(true);
+    try{
+      const r=await providerControl.send('/qagent_probe',body,245000);
+      if(!r.candidate && !candidate)storedRefusals=0;
+      log.textContent='Thành công · '+(r.candidate?'giá trị trên form':'cấu hình đã lưu')+' · '+(r.model||'')+' · '+Math.round(performance.now()-started)+' ms';
+      toast(r.candidate?'Kiểm tra thành công với giá trị đã nhập (field nào để trống thì lấy giá trị đã lưu)':'Kiểm tra thành công với cấu hình đã lưu','ok');
+    }catch(e){
+      if(!candidate && e.error_name==='CIRCUIT_OPEN')storedRefusals++;
+      const matches=Array.isArray(e.suffix_matches)?e.suffix_matches.slice(0,5):[];
+      const suffix=matches.map(id=>'Gần đúng: '+(body.model||'')+' → '+id+'; Lưu để dùng id catalog').join(String.fromCharCode(10));
+      log.textContent=TQ.api.err(e)+(suffix?String.fromCharCode(10)+suffix:'');
+      toast('Kiểm tra thất bại: '+log.textContent,'err');
+    }finally{providerControl.busy(false);}
+  };
 }
 
 function beLabel(){
@@ -4114,32 +4223,36 @@ async function loadBe(){
       NG_BE_CUR[target]=r.backend||null;
       txt.textContent=String(r.backend||'?').toUpperCase();
       txt.style.color=r.backend==='api'?'var(--accB)':r.backend==='cli'?'var(--amb)':'var(--ice)';
-      if(chip)chip.title='Backend '+target+': '+(r.backend||'?')+' · model '+(r.model_id||'—')
+      if(chip)chip.dataset.backendTitle='Backend '+target+': '+(r.backend||'?')+' · model '+(r.model_id||'—')
         +(r.api_base_url?' · '+r.api_base_url:'')
         +' · key '+(r.api_key_configured?'đã có':'THIẾU')+' — click để chuyển API ↔ CLI';
     }catch(e){
       NG_BE_CUR[target]=null;
       txt.textContent='—';txt.style.color='var(--dim)';
-      if(chip)chip.title='Không đọc được backend '+target+': '+TQ.api.err(e);
+      if(chip)chip.dataset.backendTitle='Không đọc được backend '+target+': '+TQ.api.err(e);
     }
   }
+  providerControl.render();
 }
 
-/* ═════════════ G10a · setBe — toggle api↔cli, confirm trước khi SET ═════════════ */
+/* Night uses the same page capability as provider setup. */
 async function setBe(target){
-  const cur=NG_BE_CUR[target];
-  const next=cur==='api'?'cli':'api'; /* local/chưa rõ → mặc định chuyển sang api */
-  if(!confirm('Chuyển backend '+target+' sang "'+next.toUpperCase()+'"?'
-    +'\n(hiện tại: '+(cur?String(cur).toUpperCase():'chưa rõ')+')\nPOST /qnight_backend SET-mode'))return;
+  if(!providerControl.open() && providerControl.canStart()) await refreshProvider();
+  if(!providerControl.open()){
+    toast($('#provControlState').textContent,'wr'); return;
+  }
+  const cur=NG_BE_CUR[target], next=cur==='api'?'cli':'api';
+  if(!confirm('Chuyển backend '+target+' sang '+next.toUpperCase()+'?'))return;
+  providerControl.busy(true);
   try{
-    const r=await TQ.api.post('/qnight_backend',{target,backend:next});
-    if(!r.ok)throw r;
-    toast('Backend '+target+' → '+String(r.backend||next).toUpperCase()+(r.note?' · '+r.note:''),'ok',5000);
-    ngPhaseStatus('ok','backend '+target+' → '+String(r.backend||next).toUpperCase());
+    const r=await providerControl.send('/qnight_backend',{target,backend:next},250000);
+    toast('Đã chuyển backend '+target+' sang '+r.backend+' · '+(r.model_id||''),'ok');
   }catch(e){
-    toast('Đổi backend '+target+' thất bại: '+TQ.api.err(e),'err',6000);
-    ngPhaseStatus('err','đổi backend '+target+': '+TQ.api.err(e));
-  }finally{loadBe()}
+    toast(e.error_name==='MODEL_ID_REQUIRED'?'Chưa có model đã lưu cho backend này. Nhập và lưu model tại Nhà cung cấp Cloud.':TQ.api.err(e),'err');
+  }finally{
+    providerControl.busy(false);
+    await loadBe(); providerControl.render();
+  }
 }
 
 /* ═════════════ G10b · runPhase — POST /qjobs/run {job} ═════════════ */

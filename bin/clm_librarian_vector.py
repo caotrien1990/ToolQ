@@ -26,6 +26,7 @@ from typing import Any
 from clm_text_integrity import low_signal_findings, vector_integrity_eligible
 from clm_lib.schema import ensure_schema, servable_point_sql
 from clm_lib.utf8_stdout import force_utf8_stdout
+from clm_lib.ask_planner import truncate_excerpt
 force_utf8_stdout()
 
 
@@ -533,8 +534,8 @@ def search(conn: sqlite3.Connection, query: str, top_k: int, threshold: float) -
                     "writer": row["writer"],
                     "project": row["project"],
                     "subject": row["subject"],
-                    "subtopic": clean_space(row["subtopic"] or "")[:180],
-                    "snippet": clean_space(row["chunk_text"] or "")[:500],
+                    "subtopic": truncate_excerpt(clean_space(row["subtopic"] or ""), 180),
+                    "snippet": truncate_excerpt(clean_space(row["chunk_text"] or ""), 500),
                     "source": f"{row['source_path']}:{row['source_line_start']}",
                     "mood": row["mood"],
                     "priority": row["priority"],

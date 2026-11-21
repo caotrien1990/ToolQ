@@ -87,6 +87,42 @@ class CloudNotAllowedForPipeline(RuntimeError):
         }
 
 
+class BackendConflictError(RuntimeError):
+    error_name = "BACKEND_CONFLICT"
+
+    def __init__(self, context, signals, target):
+        self.call_context = context
+        self.signals = list(signals)
+        self.target = target
+        super().__init__("Local backend conflicts with: " + ", ".join(self.signals))
+
+    def as_dict(self):
+        return {"error_name": self.error_name, "call_context": self.call_context,
+                "target": self.target, "backend_override": "local", "cloud_signals": self.signals}
+
+
+def backend_error_packet(exc):
+    def clearing_step(signal):
+        kind, _, source = signal.partition(":")
+        name = source.partition("=")[0]
+        if kind == "V1":
+            return f"Tắt cờ {name} trong cấu hình vận hành."
+        if kind == "V5":
+            return f"Đặt backend trong {name} về local."
+        if kind == "V3" or (kind == "V7" and name != "url_override"):
+            return f"Gỡ hoặc chỉnh {name} trong môi trường của tiến trình."
+        if kind == "V7":
+            return "Bỏ URL chỉ định hoặc dùng địa chỉ của model local."
+        if kind == "V2/V3/V4":
+            return (f"Bỏ {source} trong yêu cầu; kiểm tra mode cloud, "
+                    "QBACKEND và header X-QGen-Backend tại bên gọi.")
+        if signal == "resolved_cloud":
+            return "resolved_cloud: kiểm tra nguồn backend và URL có hiệu lực, rồi chọn local."
+        return f"Kiểm tra tín hiệu backend chưa nhận diện: {signal}."
+    return {"ok": False, "result": "error", **exc.as_dict(), "error": str(exc),
+            "hint": " ".join(clearing_step(sig) for sig in exc.signals)}
+
+
 def home(env=None):
     env = os.environ if env is None else env
     return Path(env.get("CLAUDE_MEM_HOME") or _DEFAULT_HOME)
@@ -223,6 +259,9 @@ def resolve_backend(call_context, target="qnight", backend_override="", url_over
 
     if cloud and not is_cloud_context(call_context):
         raise CloudNotAllowedForPipeline(call_context, signals, tgt)
+
+    if signals and ov == LOCAL_BACKEND:
+        raise BackendConflictError(call_context, signals, tgt)
 
     if not cloud:
         backend = LOCAL_BACKEND

@@ -165,6 +165,10 @@ def test_b21_preferences_defaults_partial_update_and_validation(tmp_path, initia
     if initial != "missing":
         target.parent.mkdir(parents=True)
         target.write_text("{" if initial == "invalid" else "[]", encoding="utf-8")
+        before = target.read_bytes()
+        refusal = ns["handle_ask_pref"]({"api_model": "replacement"})
+        assert refusal["error_name"] == "ASK_PREF_INVALID" and target.read_bytes() == before
+        return
     assert ns["handle_ask_pref"]({}) == dict(ok=True, result="ask_pref", api_model="", cli_model="", last_backend="auto")
     assert ns["handle_ask_pref"]({"api_model": "  api-v1 ", "last_backend": "bad"})["api_model"] == "api-v1"
     result = ns["handle_ask_pref"]({"cli_model": " cli-v2 ", "last_backend": "cli"})

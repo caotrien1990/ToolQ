@@ -26,6 +26,7 @@ if str(_build_dir) not in sys.path:
     sys.path.insert(0, str(_build_dir))
 
 from stop_conditions import check as check_stop
+from qsleep_attempt_trace import trace_stage, trace_headers  # noqa: E402
 from artifact_schemas import (
     _expand_grounded_ids,
     _grounding_keys,
@@ -395,6 +396,8 @@ def _api_prompt_with_context(prompt: str, task: dict, run_dir: Path) -> str:
         multiplier, base_tokens * multiplier, context)
 
 
+@trace_stage(lambda args: "model." + args["phase"],
+             endpoint=lambda args: os.environ.get("QSLEEP_MODEL_URL", "http://127.0.0.1:8090/v1/chat/completions"))
 def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     """Run API-selected model through the OpenAI-compatible qgen gateway."""
     import urllib.request
@@ -431,7 +434,7 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
         if remaining <= 0:
             raise TimeoutError('HTTP_REQUEST_DEADLINE')
         req = urllib.request.Request(_url, data=json.dumps(payload).encode('utf-8'),
-                                     headers=_hdr, method='POST')
+                                     headers={**_hdr, **trace_headers(attempt=_att + 1)}, method='POST')
         try:
             with urlopen_deadline(req, deadline) as resp:
                 raw = read_bounded(resp, deadline, 8 * 1024 * 1024, 'API_RESPONSE_INVALID')
@@ -1232,6 +1235,7 @@ def _repair_stalled(previous: dict, updated: dict, audit: dict) -> bool:
 # loop
 # ---------------------------------------------------------------------------
 
+@trace_stage('model_loop', failed_result=lambda result: result.get("status") != "audit_clean")
 def loop_until_clean(run_dir: Path, skill_dir: Path,
                      max_versions: int = 8, should_abort=None) -> dict:
     """Vong lap chinh:

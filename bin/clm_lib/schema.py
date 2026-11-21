@@ -398,6 +398,14 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 def _ids(values: Iterable[int] | None) -> list[int]:
     return sorted({int(value) for value in (values or ())})
 
+# S25 quarantine vocabulary (Phase A documentation; the operation itself is
+# Phase B, separately approved): actor 'quarantine_p1fix', reason
+# 'p1fix_nul_quarantine'. The reason MUST NOT contain 'chunk changed' (the
+# immediate-purge trigger, watcher :1216-1223). SC-6: a point is excluded
+# from enrichment iff tombstoned OR verify_status='quarantine' OR holding
+# a pending/applying/applied queue row OR holding a live parked row; a
+# 'quarantine_p1fix' tombstone is a verdict no code path may clear except
+# the approved restore procedure.
 def soft_delete_subtree(conn: sqlite3.Connection, raw_turn_ids: Iterable[int] | None = None, point_ids: Iterable[int] | None = None, *, actor: str, reason: str, chunk_ids: Iterable[int] | None = None, stamp: str | None = None, affected: dict[str, list[int]] | None = None) -> dict[str, int]:
     import json
 

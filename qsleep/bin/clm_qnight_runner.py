@@ -361,7 +361,13 @@ _CAP_GRACE_SEC = 300
 
 
 def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec: float = 14400):
-    """Watch progress while output is drained into bounded tails."""
+    """Watch progress while output is drained into bounded tails.
+
+    Return contract (S18): rc!=0 + a parseable FAILURE phase payload on
+    stdout -> the payload dict verbatim, annotated with ``_watchdog_rc``;
+    rc!=0 + a success payload or unparseable stdout -> today's ``err:``
+    string. A failure payload is one ``_phase_failed`` would fail.
+    """
     watchdog_started = time.monotonic()
     prog_file = os.path.join(ledger_dir, "%s_progress.json" % job_key)
     # Fix-AAB 2026-08-23: truyen budget xuong CHINH PHASE (QNIGHT_PHASE_MAX_SEC,
@@ -393,6 +399,19 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
             output = out.strip()
             err_tail_text = (err or out).strip()[-_CAPTURE_STDERR_LIMIT:]
             if rc != 0:
+                # S18 (DEC-C18/DEC-G4): strict predicate, standalone — strip
+                # + strict json.loads + dict + "ok" in payload + failure
+                # shape. Stricter than _parse_json: no brace extraction, so
+                # a truncated/embedded tail falls back to the err: string.
+                try:
+                    payload = json.loads(output)
+                except (TypeError, ValueError, RecursionError):
+                    payload = None
+                if (isinstance(payload, dict) and "ok" in payload
+                        and (payload.get("ok") is not True
+                             or payload.get("error") is not None)):
+                    payload["_watchdog_rc"] = rc
+                    return payload
                 return "err: exit=%s %s" % (rc, err_tail_text)
             return output or "ok: exit=0"
         try:
@@ -2900,7 +2919,9 @@ def main():
                                                                 "MODEL_UNAVAILABLE", "REVIEW_INGEST_DEADLINE")
                                or _defer_reason.startswith("DISK_PRESSURE")
                                or _defer_reason.startswith("BOOT_WRITER_STAGGER"))
-        if phase_result.get("deferred") and _is_admission_defer:
+        # DEC-A3 (rc-aware defer): a nonzero watchdog rc vetoes deferral.
+        if (phase_result.get("deferred") and _is_admission_defer
+                and phase_result.get("_watchdog_rc", 0) == 0):
             deferred_phases.append({"phase": name, "blocked_by": phase_result.get("blocked_by"),
                                     "reason": _defer_reason or None})
             _state({"running": True, "current": name + ":deferred", "done": done,

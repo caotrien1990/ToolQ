@@ -1564,6 +1564,29 @@ def semantic_search(
 # 5b. RRF (Reciprocal Rank Fusion) helper
 # ---------------------------------------------------------------------------
 
+def _askfix_s07_enabled() -> bool:
+    return str(os.environ.get("CLM_ASKFIX_S07", "0") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
+def _s07_presence_cmp_value(raw: object) -> float:
+    """S07: presence-aware comparison value for the :1615 tie-replacement.
+
+    Present = raw score is a finite int/float (bool excluded) -> float(raw).
+    Absent (missing key, None, non-numeric, NaN/inf) -> -inf, lower than any
+    present value including negative present scores.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return float("-inf")
+    if not math.isfinite(raw):
+        return float("-inf")
+    return float(raw)
+
+
 def rrf_fuse(
     *hit_lists: list[dict[str, object]],
     k: int = 60,
@@ -1601,7 +1624,13 @@ def rrf_fuse(
     for list_idx, hits in enumerate(hit_lists):
         weight = max(0.0, float(weights[list_idx]))
         label = str(labels[list_idx])
-        ranked = sorted(hits, key=lambda h: float(h.get("score", 0)), reverse=True)
+        if _askfix_s07_enabled():
+            ranked = sorted(
+                hits,
+                key=lambda h: (-float(h.get("score", 0)), int(h["id"])),
+            )
+        else:
+            ranked = sorted(hits, key=lambda h: float(h.get("score", 0)), reverse=True)
         for rank, hit in enumerate(ranked, start=1):
             hid = int(hit["id"])
             orig = float(hit.get("score") or 0.0)
@@ -1612,10 +1641,26 @@ def rrf_fuse(
             if hid not in best_orig or orig > best_orig[hid]:
                 best_orig[hid] = orig
             prev = hit_lookup.get(hid)
-            if prev is None or orig >= float(prev.get("score") or 0.0):
+            if _askfix_s07_enabled():
+                # S07: presence-aware strict-greater replacement. The
+                # collapsed `orig` erases the present/absent distinction,
+                # so compare the RAW score values: absent sorts below every
+                # present value (including negative present scores) and
+                # equal values keep the FIRST occurrence.
+                _cur_cmp = _s07_presence_cmp_value(hit.get("score"))
+                _prev_cmp = _s07_presence_cmp_value(
+                    prev.get("score") if prev is not None else None
+                )
+                if prev is None or _cur_cmp > _prev_cmp:
+                    hit_lookup[hid] = hit
+            elif prev is None or orig >= float(prev.get("score") or 0.0):
                 hit_lookup[hid] = hit
     fused = []
-    for hid, rrf_score in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True):
+    if _askfix_s07_enabled():
+        _fused_order = sorted(rrf_scores.items(), key=lambda x: (-x[1], x[0]))
+    else:
+        _fused_order = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
+    for hid, rrf_score in _fused_order:
         h = dict(hit_lookup[hid])
         h["rrf_score"] = round(rrf_score, 6)
         h["channel_ranks"] = channel_ranks.get(hid, {})

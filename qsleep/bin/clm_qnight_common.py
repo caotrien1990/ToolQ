@@ -796,7 +796,8 @@ class QNightJob:
         os.replace(temporary, path)
         return path
 
-    def write_failed_final(self, exc, completed_count):
+    def write_failed_final(self, exc, completed_count, counts=None,
+                           exception_excluded_clusters=0):
         stem = "%s-final-%s-%s" % (self.job, time.strftime("%Y%m%d-%H%M%S"), uuid.uuid4().hex)
         path = self.queue / (stem + ".jsonl")
         temporary = self.queue / (stem + ".tmp")
@@ -804,6 +805,14 @@ class QNightJob:
                   "error": "%s: %s" % (type(exc).__name__, exc),
                   "candidates": len(self.final_items),
                   "clusters_completed": completed_count}
+        if counts is not None:
+            # S19: marker v2 (DEC-A5) -- exception path only; direct
+            # callers passing no counts keep the old marker shape.
+            marker["marker_version"] = 2
+            marker["committed_queue_items"] = counts.get("committed_queue_items", 0)
+            marker["failed_cluster_committed"] = counts.get("failed_cluster_committed", 0)
+            marker["metadata_parked_count"] = counts.get("metadata_parked_count", 0)
+            marker["exception_excluded_clusters"] = exception_excluded_clusters
         with temporary.open("x", encoding="utf-8") as stream:
             for item in self.final_items:
                 stream.write(json.dumps(item, ensure_ascii=False) + "\n")
@@ -942,6 +951,27 @@ class QNightJob:
         i = paused = lease_busy = cap_hit = 0
         failed_clusters = []  # Fix-B3 2026-08-20: cluster loi model, ghi nhan roi di tiep
         deferred = {}
+        # S12: job-scope parked-point carriers, zeroed at entry (DEC-B33
+        # re-sited per DEC-C26). Concatenated/summed in cluster order below.
+        metadata_parked_points = []
+        metadata_parked_count = 0
+        # S16: job-scope cap-suppressed error count, zeroed at entry.
+        # Summed over cap-stopped clusters in cluster order below.
+        cap_suppressed_errors = 0
+        # S17: job-scope failed-cluster error accumulators, zeroed at entry.
+        # FAILED-CLUSTERS-ONLY: filled in the _cf arm below, over FULL lists.
+        error_histogram: dict[str, int] = {}
+        failed_error_total = 0
+        # S19: job-scope committed-count carriers, zeroed at entry
+        # (DEC-B34/B60(c)). Accumulated at the DEC-D12 site below;
+        # the failed subset follows the elif-chain precedence (a
+        # deferred/paused/cap cluster is not a failed cluster).
+        committed_queue_items = 0
+        failed_cluster_committed = 0
+        # S19: job-scope subjects_dropped carrier (DEC-D6). The result
+        # key rides only when some cluster reports it.
+        subjects_dropped_total = 0
+        subjects_dropped_reported = False
         completed_count = already_done
         initial_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         self.set_progress({"running": True, "job": self.job, "done": completed_count,
@@ -951,6 +981,7 @@ class QNightJob:
         self.log("%s start: %d clusters (%d already processed)" %
                  (self.job, total, already_done))
         current_cid = None
+        last_accumulated_cid = None
         try:
             for cid in cluster_ids:
                 if str(cid) in done:
@@ -995,6 +1026,27 @@ class QNightJob:
                 try:
                     cands, stats = process_fn(conn, cid)
                     stats = stats or {}
+                    # S12: parked carriers ride every cluster's stats
+                    # (success-shaped); .get keeps other jobs working.
+                    metadata_parked_points.extend(stats.get("metadata_parked_points") or [])
+                    metadata_parked_count += stats.get("metadata_parked_count") or 0
+                    # S19: committed/failed-subset/subjects accumulation
+                    # (DEC-D12) -- unconditional, before commit/rollback
+                    # and the elif chain: every returned cluster's
+                    # durable effects count, including cap/deferred/
+                    # paused clusters. The failed subset replicates
+                    # the elif precedence below: only a cluster the
+                    # _cf arm would claim counts as failed.
+                    _queued = stats.get("queued") or 0
+                    committed_queue_items += _queued
+                    if (not stats.get("deferred") and not stats.get("paused")
+                            and not stats.get("stopped_by_cap")
+                            and stats.get("cluster_failed")):
+                        failed_cluster_committed += _queued
+                    if "subjects_dropped" in stats:
+                        subjects_dropped_reported = True
+                        subjects_dropped_total += stats.get("subjects_dropped") or 0
+                    last_accumulated_cid = cid
                     if stats.get("cluster_failed") or stats.get("deferred"):
                         conn.rollback()
                     else:
@@ -1028,10 +1080,28 @@ class QNightJob:
                     elif stats.get("stopped_by_cap"):
                         cap_hit = 1
                         cluster_paused = True
+                        # S16: the cap branch reads the count ONLY here --
+                        # precedence (deferred > paused > cap) is the elif
+                        # order; .get keeps legacy producers contributing 0.
+                        cap_suppressed_errors += stats.get("suppressed_errors") or 0
                         self.log("time cap -> incomplete cluster %s" % cid)
                     elif _cf:
                         lease_outcome = "failed"
-                        failed_clusters.append({"cluster": str(cid), "error": str(_cf)[:300]})
+                        # S17: FAILED-CLUSTERS-ONLY accumulation over the
+                        # FULL per-cluster lists; the [:20]/10 caps bound
+                        # only the displayed entries, never these totals.
+                        _entries = stats.get("error_entries") or []
+                        for _ent in _entries:
+                            _kind = _ent["error_class"]
+                            error_histogram[_kind] = error_histogram.get(_kind, 0) + 1
+                        failed_error_total += len(_entries)
+                        _kinds = stats.get("error_kinds")
+                        if _kinds is None:
+                            _kinds = sorted({_ent["error_class"] for _ent in _entries})
+                        failed_clusters.append({"cluster": str(cid), "error": str(_cf)[:300],
+                                                "errors": _entries[:10],
+                                                "error_kinds": list(_kinds),
+                                                "errors_truncated": max(0, len(_entries) - 10)})
                     else:
                         if track_processed:
                             mark_processed(self.job, cid, stats, self.processed_path)
@@ -1076,7 +1146,19 @@ class QNightJob:
             self.log("%s FAILED cluster=%s: %s" %
                      (self.job, current_cid, error_text))
             try:
-                self.write_failed_final(exc, completed_count)
+                # S19: the marker carries the accumulated counts; the
+                # exclusion count is computed from current_cid vs
+                # last_accumulated_cid, not from the accumulators
+                # (DEC-C25/DEC-F5/DEC-G3). Computed inside this try so
+                # a failure here still cannot mask the original.
+                _excluded = (1 if current_cid is not None
+                             and current_cid != last_accumulated_cid else 0)
+                self.write_failed_final(
+                    exc, completed_count,
+                    counts={"committed_queue_items": committed_queue_items,
+                            "failed_cluster_committed": failed_cluster_committed,
+                            "metadata_parked_count": metadata_parked_count},
+                    exception_excluded_clusters=_excluded)
             except Exception as ff_exc:
                 self.log("%s write_failed_final failed: %s" % (self.job, ff_exc))
             raise
@@ -1110,7 +1192,9 @@ class QNightJob:
                   "completed": completed_count, "skipped_processed": already_done,
                   "candidates": len(self.final_items), "paused": bool(paused),
                   "lease_busy": lease_busy, "incomplete": incomplete,
-                  "finished": finished, "final": str(final_path)}
+                  "finished": finished, "final": str(final_path),
+                  "metadata_parked_points": metadata_parked_points,
+                  "metadata_parked_count": metadata_parked_count}
         if deferred:
             result.update(deferred)
         # Fix-AAB 2026-08-23: cap noi bo KHONG duoc bao "paused". Runner
@@ -1121,10 +1205,17 @@ class QNightJob:
         # stopped_by_cap de log/UI phan biet voi QPause that.
         if cap_hit:
             result["stopped_by_cap"] = True
+            # S16: CAP-HIT-ONLY emission; 0 when the cap fired at the loop
+            # head before any cluster ran (sum over zero cap-stopped clusters).
+            result["cap_suppressed_errors"] = cap_suppressed_errors
             result["cap_sec"] = self._max_sec
             result["clusters_left"] = max(0, total - completed_count)
         if failed_clusters:
             result["failed_clusters"] = failed_clusters[:20]
+            # S17: histogram/total over the FULL failed-cluster lists;
+            # present whenever failed_clusters is present.
+            result["error_histogram"] = dict(error_histogram)
+            result["failed_error_total"] = failed_error_total
             # Sprint 3 (defer precedence, plan section 2c): a deferred
             # result keeps error_name="MODEL_UNAVAILABLE"; only the
             # verdict name is guarded -- the list stays for accounting.
@@ -1135,6 +1226,21 @@ class QNightJob:
                                   failed_clusters[0].get("error", "")[:200]))
         if lease_busy:
             result["error_name"] = result.get("error_name") or "LEASE_BUSY"
+        # S19: committed-count carriage (DEC-B34) -- both keys ride
+        # only when this job landed queue items; non-metadata results
+        # (no `queued` stats) omit both. Consumers use .get.
+        if committed_queue_items > 0:
+            result["committed_queue_items"] = committed_queue_items
+            result["failed_cluster_committed"] = failed_cluster_committed
+        # S19: subjects_dropped carriage (DEC-D6) -- present whenever
+        # any cluster reported the key, else absent.
+        if subjects_dropped_reported:
+            result["subjects_dropped"] = subjects_dropped_total
+        # S19: failure-only passthrough (DEC-B60(b)) -- pinned
+        # immediately before the return, after ALL error_name
+        # assignments; the error_name vocabulary, no new values.
+        if not result["ok"]:
+            result["error_cause"] = result.get("error_name")
         return result
 
     def cleanup(self, release_after=False):

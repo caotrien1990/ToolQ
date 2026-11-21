@@ -526,7 +526,7 @@ def test_metric_gc_finalizer_is_reentrant_without_writer_deadlock(tmp_path):
     code = """import sys,gc
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from clm_lib import writer_admission as mod
+from clm_lib import writer_admission as mod, writer_telemetry as telemetry
 base=Path(sys.argv[2])
 gc.disable()
 a=mod.connect_writer(base/"a.db")
@@ -536,11 +536,11 @@ del a
 b=mod.connect_writer(base/"b.db")
 b.execute("CREATE TABLE x(a)")
 b.execute("BEGIN IMMEDIATE")
-original=mod.json.dumps
+original=telemetry.json.dumps
 def collecting(*args,**kwargs):
     gc.collect()
     return original(*args,**kwargs)
-mod.json.dumps=collecting
+telemetry.json.dumps=collecting
 b.commit()
 b.close()
 print("released",flush=True)

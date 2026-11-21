@@ -167,7 +167,9 @@ def _health_gate(tmp_path, old_text, *, owner=5555, newer=False, query_failed=Fa
 
     _copy_helper(tmp_path)
     target = tmp_path / "bin" / "Q_S_health_gate.ps1"
-    shutil.copy2(ROOT / "bin" / "Q_S_health_gate.ps1", target)
+    source = (ROOT / "bin" / "Q_S_health_gate.ps1").read_text(encoding="utf-8-sig")
+    target.write_text(source.replace("[Diagnostics.Stopwatch]::StartNew()", "(New-FixtureStopwatch)"),
+                      encoding="utf-8-sig")
     old_file = tmp_path / "q_s_oldpid.txt"
     if old_text is not None:
         old_file.write_text(old_text, encoding="ascii")
@@ -181,6 +183,11 @@ $script:seconds = 0
 $script:effects = __EFFECTS__
 $script:created = [datetime]::Parse('__CREATED__', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
 if ($script:created.Kind -ne [DateTimeKind]::Utc) { throw 'fixture CreationDate must be UTC' }
+function New-FixtureStopwatch {
+ $clock = [pscustomobject]@{ Origin = $script:seconds }
+ $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:seconds - $this.Origin) }
+ return $clock
+}
 function Get-Date {
     param($Format)
     $d = [datetime]::Parse('2026-09-28T12:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).AddSeconds($script:seconds)

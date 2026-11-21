@@ -44,7 +44,17 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 from urllib.parse import urlparse
 from contextlib import closing
-
+from clm_lib import handler_health
+from clm_lib.backend_guard import (
+    BackendConflictError, CloudNotAllowedForPipeline, backend_error_packet,
+)
+_HANDLER_RECORD_NOOP = False
+try:
+    _record_handler_error = handler_health.record
+except AttributeError:
+    _record_handler_error = lambda *args, **kwargs: None
+    print("HANDLER_HEALTH_RECORD_UNAVAILABLE module=clm_librarian_api error=record", file=sys.stderr)
+    _HANDLER_RECORD_NOOP = True
 # Process-local cloud gatekeeper circuit breaker. A single probe is admitted
 # after the open interval; concurrent requests keep using the local fallback.
 GATEKEEPER_CIRCUIT_FAILURE_THRESHOLD = 3
@@ -125,6 +135,7 @@ from clm_lib.cache import (
 from clm_lib.store import _connect_db_path, connect, connect_readonly
 from clm_lib.sql_identifiers import quote_ident_strict as quote_ident
 from clm_lib.schema import SCHEMA_VERSION, ensure_schema, servable_point_sql
+from clm_lib.ask_planner import askfix_s06_enabled, truncate_excerpt
 
 # STT-18: in-process observability for fail-open log_event. These let /health
 # reveal silent audit-logging failures without crashing the request path.
@@ -847,7 +858,7 @@ def _preview_samples(conn: sqlite3.Connection, targets: dict[str, list[int]], li
                     "id": int(r["id"]),
                     "raw_turn_id": r["raw_turn_id"],
                     "subject": r["subject"],
-                    "snippet": clean_space(r["chunk_text"])[:300],
+                    "snippet": truncate_excerpt(clean_space(r["chunk_text"]), 300),
                 }
             )
     raw_ids = targets.get("raw_turns") or []
@@ -863,7 +874,7 @@ def _preview_samples(conn: sqlite3.Connection, targets: dict[str, list[int]], li
                     "table": "raw_turns",
                     "id": int(r["id"]),
                     "writer": r["writer"],
-                    "snippet": (clean_space(r["user_prompt"])[:160] + " || " + clean_space(r["assistant_response"])[:160]),
+                    "snippet": (truncate_excerpt(clean_space(r["user_prompt"]), 160) + " || " + truncate_excerpt(clean_space(r["assistant_response"]), 160)),
                 }
             )
     return samples
@@ -901,6 +912,9 @@ from clm_lib.routes_read import (
 
 
 from clm_lib.routes_write import (
+    initialize_qagent_control,
+    qagent_control_token,
+    lock_qagent_control,
     handle_qagent_status,
     handle_qagent_models,
     handle_qagent_save,
@@ -1629,12 +1643,17 @@ def row_to_hit(row: sqlite3.Row, score: float, source: str) -> dict[str, Any]:
         "writer": row["writer"],
         "project": row["project"],
         "subject": row["subject"],
-        "subtopic": clean_space(row["subtopic"])[:180],
-        "snippet": clean_space(row["chunk_text"])[:700],
+        "subtopic": truncate_excerpt(clean_space(row["subtopic"]), 180),
+        "snippet": truncate_excerpt(clean_space(row["chunk_text"]), 700),
         "source_ref": f"{row['source_path']}:{row['source_line_start']}",
         "mood": row["mood"],
         "priority": int(row["priority"] or 1),
     }
+    # S12 carry-through (D-S12-1): row["id"] is the rag_chunks id on all
+    # three call paths (fts/vector/schema_hint_fast_path). Flag-off leaves
+    # the legacy shape byte-identical.
+    if _askfix_s12_enabled():
+        hit["chunk_id"] = int(row["id"])
     keys = set(row.keys())
     if "zone" in keys and row["zone"]:
         hit["zone"] = row["zone"]
@@ -1684,6 +1703,8 @@ def _clean_evidence(text: Any, limit: int = 500) -> str:
     cleaned = cleaned.replace("\\n", " ").replace("\\t", " ").replace('\\"', '"')
     cleaned = re.sub(r"`{1,3}", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if askfix_s06_enabled():
+        return truncate_excerpt(cleaned, limit)
     if len(cleaned) <= limit:
         return cleaned
     cut = cleaned[:limit + 1]
@@ -1708,7 +1729,7 @@ def _one_sentence(text: Any, fallback: Any = "") -> str:
     if not src:
         src = clean_space(fallback)
     match = re.search(r"^(.{1,180}?[.!?])(?:\s|$)", src)
-    return (match.group(1) if match else src[:180]).strip()
+    return (match.group(1) if match else truncate_excerpt(src, 180)).strip()
 
 
 def _source_friendly(source_ref: Any, writer: Any = None) -> str:
@@ -1989,8 +2010,44 @@ def register_subzone(conn: sqlite3.Connection, zone: str | None, subzone: str | 
         return
 
 
+def _askfix_s03_enabled() -> bool:
+    """S03 fold flag (CLM_ASKFIX_S03, default off). Same truthy set as
+    routes_read._env_flag: 1/true/on/yes (case-insensitive)."""
+    raw = str(os.environ.get("CLM_ASKFIX_S03", "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
+def _askfix_s12_enabled() -> bool:
+    """S12 identity flag (CLM_ASKFIX_S12, default off). Same truthy set as
+    routes_read._env_flag: 1/true/on/yes (case-insensitive)."""
+    raw = str(os.environ.get("CLM_ASKFIX_S12", "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
+def _askfix_s15_enabled() -> bool:
+    """S15 provenance/numbering flag (CLM_ASKFIX_S15, default off). Same
+    truthy set as routes_read._env_flag: 1/true/on/yes
+    (case-insensitive). Retirement: remove the flag + the gated branches
+    ONLY after G3b PASS + coordinator disposition + full gate with the
+    flag removed (S08/S11 convention)."""
+    raw = str(os.environ.get("CLM_ASKFIX_S15", "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
+def _askfix_s11_enabled() -> bool:
+    """S11 latest-cap flag (CLM_ASKFIX_S11, default off). Same truthy set as
+    routes_read._env_flag: 1/true/on/yes (case-insensitive)."""
+    raw = str(os.environ.get("CLM_ASKFIX_S11", "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
 def requested_zones(body: dict[str, Any]) -> list[str]:
-    raw = body.get("zone") or body.get("zones")
+    # S03 fold (D13): the requested_zones key is honored as a fallback
+    # when the legacy zone/zones keys yield nothing. Flag-gated; flag
+    # off (or key absent) leaves the legacy chain byte-identical.
+    raw = body.get("zone") or body.get("zones") or (
+        body.get("requested_zones") if _askfix_s03_enabled() else None
+    )
     if raw is None:
         return []
     values = raw if isinstance(raw, (list, tuple, set)) else [raw]
@@ -2358,6 +2415,50 @@ def _upsert_zone_index(conn: sqlite3.Connection, raw_turn_id: int, zone: str, su
     )
 
 
+def resolve_existing_zones(
+    conn: sqlite3.Connection, zones: list[str] | None
+) -> tuple[list[str], list[str], int | None]:
+    """Split requested zones into (kept, dropped, null_zone_rows) by the
+    raw_turns existence predicate (S03/D13; method in the S03 Step-0
+    record).
+
+    A zone EXISTS iff raw_turns holds a row whose zone equals it AND whose
+    zone was explicitly recorded: rows carrying the schema-default pair
+    (zone 'Z3', source_type 'manual') do not count, and NULL-zone rows
+    count for no zone (their count is returned for the run record). The
+    raw table wins over zone_index by construction: the index is never
+    consulted here.
+
+    Fail-safe: ANY error (stub conn, missing table) returns the requested
+    zones unchanged with no drops, so a predicate failure never loses
+    results. Callers MUST NOT treat a None null count as zero.
+    """
+    wanted = [str(z) for z in (zones or [])]
+    try:
+        null_rows = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM raw_turns WHERE zone IS NULL"
+            ).fetchone()[0]
+        )
+        if not wanted:
+            return [], [], null_rows
+        ph = ",".join("?" * len(wanted))
+        found = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT zone FROM raw_turns WHERE zone IN (" + ph + ") "
+                "AND NOT (zone = 'Z3' AND source_type = 'manual') "
+                "GROUP BY zone",
+                wanted,
+            ).fetchall()
+        }
+    except Exception:
+        return list(zones or []), [], None
+    kept = [z for z in wanted if z in found]
+    dropped = [z for z in wanted if z not in found]
+    return kept, dropped, null_rows
+
+
 def filter_hits_by_zone(
     conn: sqlite3.Connection,
     hits: list[dict[str, Any]],
@@ -2370,6 +2471,15 @@ def filter_hits_by_zone(
     subzones = subzones or []
     if not hits:
         return hits
+    if _askfix_s03_enabled():
+        # S03 fold (D13): drop zones that do not exist in raw_turns
+        # (explicit-only predicate; see resolve_existing_zones). The
+        # helper fails safe to the requested zones, so a predicate
+        # failure never loses results. If every zone is dropped, the
+        # no-filter early return below serves hits unfiltered: a
+        # nonexistent zone is NOT folded (plan rule), it must not
+        # silently empty results.
+        zones = resolve_existing_zones(conn, zones)[0]
     if not (zones or subzones or tracks or corpus_view):
         return hits
     raw_ids = sorted({int(hit.get("raw_turn_id") or 0) for hit in hits if hit.get("raw_turn_id")})
@@ -2391,6 +2501,36 @@ def filter_hits_by_zone(
                 int(r[0])
                 for r in conn.execute(f"SELECT raw_turn_id FROM zone_index WHERE {where}", params).fetchall()
             }
+            # S15(a): one source of truth for a chunk's zone. A raw with
+            # NO zone_index rows at all was never indexed; its only zone
+            # signal is raw_turns.zone, which both label paths already
+            # use (add_zone_metadata fallback, enrich gap-fill). Admit
+            # it iff raw_turns.zone matches a pinned zone. A raw WITH
+            # rows but all retired (zero live) is NEVER admitted here:
+            # every line retired means never served, no fallback. A
+            # never-indexed raw carries no subzone, so it cannot satisfy
+            # a subzone pin -- fail closed (not admitted). Bounded to the
+            # raw_ids in play, never a whole-table scan. Flag-off keeps
+            # the legacy behavior byte-identical.
+            if _askfix_s15_enabled() and not subzones:
+                indexed_among = {
+                    int(r[0])
+                    for r in conn.execute(
+                        f"SELECT raw_turn_id FROM zone_index WHERE raw_turn_id IN ({raw_ph}) GROUP BY raw_turn_id",
+                        raw_ids,
+                    ).fetchall()
+                }
+                never_ids = [r for r in raw_ids if r not in indexed_among]
+                if never_ids:
+                    nph = ",".join("?" * len(never_ids))
+                    zph = ",".join("?" * len(zones))
+                    allowed |= {
+                        int(r[0])
+                        for r in conn.execute(
+                            f"SELECT id FROM raw_turns WHERE id IN ({nph}) AND zone IN ({zph})",
+                            (*never_ids, *zones),
+                        ).fetchall()
+                    }
         else:
             allowed = set(raw_ids)
         # SQ-2 track law, applied only when the caller names a track
@@ -2478,14 +2618,14 @@ def raw_latest_responses_query(
     hits = []
     for row in rows:
         snippet = (
-            f"User prompt: {clean_space(row['user_prompt'])[:260]} "
-            f"Assistant response: {clean_space(row['assistant_response'])[:900]}"
+            f"User prompt: {truncate_excerpt(clean_space(row['user_prompt']), 260)} "
+            f"Assistant response: {truncate_excerpt(clean_space(row['assistant_response']), 900)}"
         )
         hits.append(
             {
                 "id": int(row["id"]),
                 "raw_turn_id": int(row["id"]),
-                "score": 1.0,
+                "score": 0.5 if _askfix_s11_enabled() else 1.0,  # S11 cap: contract §1.4 degenerate 0.5 (was fabricated 1.0)
                 "source": "raw_latest_responses",
                 "writer": row["writer"],
                 "project": row["project"],
@@ -2494,7 +2634,7 @@ def raw_latest_responses_query(
                 "snippet": snippet,
                 "source_ref": f"{row['source_path']}:{row['source_line_start']}",
                 "mood": "neutral",
-                "priority": 20,
+                "priority": 1 if _askfix_s11_enabled() else 20,  # S11 cap: schema default 1 (was 20)
                 "session_id": row["session_id"],
                 "turn_index": int(row["turn_index"]),
                 "assistant_timestamp": row["assistant_timestamp"],
@@ -2872,6 +3012,12 @@ import re as _re_zone_name
 
 
 
+_PROVIDER_CONTROL_POST = frozenset(
+    prefix + route for prefix in ("", "/api")
+    for route in ("/qagent_save", "/qagent_probe", "/qagent_mode", "/qnight_backend")
+) | {"/qagent_control_lock"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "clm-librarian-api/0.1"
     protocol_version = "HTTP/1.1"
@@ -2989,6 +3135,40 @@ class Handler(BaseHTTPRequestHandler):
         return parsed
 
     _HOST_ALLOWED = {"127.0.0.1", "localhost", "::1"}
+
+    def _control_origin_ok(self) -> bool:
+        """The browser capability is valid only on the actual loopback listener."""
+        from urllib.parse import urlsplit
+        address = self.server.server_address
+        if not isinstance(address, tuple) or len(address) < 2:
+            return False
+        bound_host, port = address[:2]
+        if bound_host not in self._HOST_ALLOWED or self.client_address[0] not in self._HOST_ALLOWED:
+            return False
+        # Validate the request authority even when the general Host guard is disabled.
+        origins = self.headers.get_all("Origin", [])
+        hosts = self.headers.get_all("Host", [])
+        sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if len(hosts) != 1 or len(origins) > 1 or len(sites) > 1:
+            return False
+        if sites and sites[0].strip().lower() != "same-origin":
+            return False
+        try:
+            authority = urlsplit("http://" + hosts[0].strip())
+            if (authority.hostname not in self._HOST_ALLOWED or (authority.port or 80) != port
+                    or authority.username is not None or authority.password is not None
+                    or any(c in hosts[0] for c in "/?#@")):
+                return False
+            if not origins:
+                return bool(sites)
+            origin = origins[0].strip()
+            parsed = urlsplit(origin)
+            return (parsed.scheme == "http" and parsed.hostname == authority.hostname
+                    and parsed.port == port and parsed.username is None and parsed.password is None
+                    and not parsed.path and not parsed.query and not parsed.fragment
+                    and "?" not in origin and "#" not in origin)
+        except ValueError:
+            return False
 
     def _host_ok(self) -> bool:
         # H3 fix (2026-07-12 stress-test): DNS-rebinding / cross-origin guard.
@@ -3146,6 +3326,7 @@ class Handler(BaseHTTPRequestHandler):
             "local_ok": local_ok,
             "status": status,
             "url": url,
+            "upstream_present": "upstream_ok" in payload,
             "upstream_ok": upstream_ok,
             "upstream_stale": upstream_stale,
             "upstream_last_check_ts": payload.get("upstream_last_check_ts"),
@@ -3224,6 +3405,8 @@ class Handler(BaseHTTPRequestHandler):
             qwen_gw = self._probe_gateway_health(8088)
             if qwen_gw.get("local_ok"):
                 qwen_tile.update({
+                    "local_only": owner_state == "ready" and local_state == "ready"
+                                  and qwen_gw.get("upstream_present") is False,
                     "upstream_ok": qwen_gw.get("upstream_ok"),
                     "upstream_stale": qwen_gw.get("upstream_stale"),
                     "upstream_error_class": qwen_gw.get("upstream_error_class"),
@@ -3289,10 +3472,13 @@ class Handler(BaseHTTPRequestHandler):
         if ui_v7_html is None:
             self._send(404, {"ok": False, "error": "UI asset not found", "error_name": "UI_ASSET_NOT_FOUND"})
             return
-        self._write_response(200, ui_v7_html, "text/html; charset=utf-8", {"Cache-Control": "no-cache"})
+        self._write_response(200, ui_v7_html, "text/html; charset=utf-8", {
+            "Cache-Control": "no-cache", "Content-Security-Policy": "frame-ancestors 'none'",
+        })
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        dispatch_reached = False
         try:
             if not self._host_ok():
                 self._send(403, {
@@ -3300,6 +3486,14 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "forbidden host (loopback only)",
                     "error_name": "HOST_NOT_ALLOWED",
                 })
+                return
+            dispatch_reached = True
+            if path == "/qagent_control_token":
+                if not self._control_origin_ok():
+                    self._send(403, {"ok": False, "error_name": "HOST_NOT_ALLOWED"})
+                    return
+                raw = json.dumps({"ok": True, "control_token": qagent_control_token()}).encode()
+                self._write_response(200, raw, "application/json; charset=utf-8", {"Cache-Control": "no-store"})
                 return
             if path in ("/", "/ui", "/ui/v7"):
                 self._serve_ui_v7()
@@ -3326,6 +3520,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/help":
                 self._send(200, handle_help())
                 return
+            if path in ("/review_ingest/outcome", "/api/review_ingest/outcome"):
+                from urllib.parse import parse_qs
+                from clm_lib.review_outcomes import OutcomeStore, send_outcome
+                params = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                if (len(params) != 1 or not set(params) <= {"client_key", "defer_id"}
+                        or any(len(values) != 1 for values in params.values())):
+                    self._send(400, {"ok": False, "error_name": "INVALID_OUTCOME_HANDLE"})
+                    return
+                handles = {key: values[0] for key, values in params.items()}
+                send_outcome(self, OutcomeStore(HOME).get(**handles))
+                return
             if path in ("/ingest_status", "/api/ingest_status"):
                 from urllib.parse import parse_qs
                 qs = parse_qs(urlparse(self.path).query)
@@ -3349,6 +3554,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.close_connection = True
             log_event(exception_event("request_error", exc, path=path, method="GET"))
+            if dispatch_reached:
+                _record_handler_error(path, type(exc).__name__, degraded=False)
             self._send(500, {"ok": False, "result": "error", "error": "internal_server_error",
                              "error_name": type(exc).__name__})
 
@@ -3558,7 +3765,12 @@ class Handler(BaseHTTPRequestHandler):
             elif isinstance(exc, _sock.timeout):
                 error_name = "ASK_LOCAL_BUDGET_EXCEEDED" if deadline_expired.is_set() or str(exc) == "ASK_LOCAL_BUDGET_EXCEEDED" else "ASK_LOCAL_IDLE_TIMEOUT"
             from clm_lib.error_format import err_type_and_tail
-            _emit("error", {"error_name": error_name, "error": err_type_and_tail(exc, 500)})
+            from clm_lib.backend_guard import BackendConflictError, backend_error_packet
+            if isinstance(exc, BackendConflictError):
+                error_name = exc.error_name
+                _emit("error", backend_error_packet(exc))
+            else:
+                _emit("error", {"error_name": error_name, "error": err_type_and_tail(exc, 500)})
             _emit("done", {"ok": False, "result": "error", "error_name": error_name})
         finally:
             if deadline_timer is not None:
@@ -3608,6 +3820,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "route": path,
                                  "retry_after_ms": int(_rl_retry_after * 1000)})
                 return
+        dispatch_reached = False
         try:
             # /ask and /ask_stream can carry base64 images -> larger body cap.
             _max_body = MAX_ASK_BODY_BYTES if path in ("/ask", "/api/ask", "/ask_stream", "/api/ask_stream") else MAX_BODY_BYTES
@@ -3624,6 +3837,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, {"ok": False, "result": "degraded",
                                  "error": "audit persistence unavailable; request not executed",
                                  "error_name": "AUDIT_UNAVAILABLE"})
+                return
+            if self.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site" and path in _PROVIDER_CONTROL_POST:
+                self._send(403, {"ok": False, "error_name": "HOST_NOT_ALLOWED"})
+                return
+            dispatch_reached = True
+            if path == "/qagent_control_lock":
+                self._send(200, lock_qagent_control(self.headers.get("X-ToolQ-Control-Token", "")))
                 return
             if path in ("/pre_search", "/api/pre_search"):
                 from clm_lib.interactive_hold import InteractiveHold
@@ -3785,7 +4005,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, handle_ask_pref(body))
                 return
             if path in ("/review_ingest", "/api/review_ingest"):
-                self._send(200, handle_review_ingest(body))
+                from clm_lib.review_outcomes import send_outcome
+                send_outcome(self, handle_review_ingest(body))
                 return
             if path in ("/review_list", "/api/review_list"):
                 self._send(200, handle_review_list(body))
@@ -3888,6 +4109,9 @@ class Handler(BaseHTTPRequestHandler):
             self._log_client_disconnect(exc)
             return
         except Exception as exc:
+            if isinstance(exc, (BackendConflictError, CloudNotAllowedForPipeline)):
+                self._send(409, backend_error_packet(exc))
+                return
             log_event(exception_event(
                 "request_error",
                 exc,
@@ -3904,9 +4128,13 @@ class Handler(BaseHTTPRequestHandler):
             elif isinstance(exc, ValueError):
                 status = 400
                 public_error = str(exc)
+                if dispatch_reached:
+                    _record_handler_error(path, type(exc).__name__, degraded=False)
             else:
                 status = 500
                 public_error = "internal_server_error"
+                if dispatch_reached:
+                    _record_handler_error(path, type(exc).__name__, degraded=False)
             error_packet = {
                 "ok": False,
                 "result": "error",
@@ -4042,6 +4270,8 @@ def main() -> int:
     database_status = _prepare_startup_database()
     from clm_lib.p3_ask_adapter import install_trusted_p3_ask_adapter
     P3_ASK_ADAPTER = install_trusted_p3_ask_adapter()
+    # A UI capability may only be issued to a same-origin page on loopback.
+    initialize_qagent_control()
     httpd = ToolQHTTPServer((DEFAULT_HOST, DEFAULT_PORT), Handler)
     refresh_stop = threading.Event()
     refresh_thread = None

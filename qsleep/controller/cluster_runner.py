@@ -18,6 +18,7 @@ from datetime import datetime
 from http.client import HTTPConnection
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from qsleep_attempt_trace import trace_stage, trace_headers
 
 
 def _configure_stdout() -> None:
@@ -50,6 +51,7 @@ assert len(REQUIRED_REPORT_KEYS) == 19, f"Expected 19 keys, got {len(REQUIRED_RE
 
 # ── HTTP call ──────────────────────────────────────────────────────────
 
+@trace_stage("cluster_report", endpoint=lambda args: args["url"])
 def call_machine_cluster_report(query: str,
                                 agent_id: str = "comc",
                                 url: str = Q_BACKEND_URL,
@@ -83,7 +85,7 @@ def call_machine_cluster_report(query: str,
         url,
         data=payload,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **trace_headers()},
     )
     deadline = time.monotonic() + float(timeout)
     with urlopen_deadline(req, deadline) as resp:

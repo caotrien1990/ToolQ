@@ -93,12 +93,14 @@ def test_wait_clear_returns_immediately_when_idle(tmp_path):
     assert slept == []
 
 
-def test_wait_clear_stops_after_release(tmp_path):
+def test_wait_clear_stops_after_release(tmp_path, monkeypatch):
     gate = _gate(tmp_path)
     hid = hold("ask", gate)
-    ticks = {"n": 0}
+    ticks = {"n": 0, "elapsed": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: ticks["elapsed"])
 
     def _sleep(_s):
+        ticks["elapsed"] += _s
         ticks["n"] += 1
         if ticks["n"] >= 2:
             release(hid, gate)
@@ -130,13 +132,15 @@ def test_qpause_requested_ignores_interactive_gate(tmp_path):
     assert qpause_requested(pause)
 
 
-def test_wait_interactive_hold_does_not_create_pause_file(tmp_path):
+def test_wait_interactive_hold_does_not_create_pause_file(tmp_path, monkeypatch):
     gate = _gate(tmp_path)
     pause = tmp_path / "qnight_pause.json"
     hid = hold("query", gate)
-    ticks = {"n": 0}
+    ticks = {"n": 0, "elapsed": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: ticks["elapsed"])
 
     def _sleep(_s):
+        ticks["elapsed"] += _s
         ticks["n"] += 1
         if ticks["n"] >= 1:
             release(hid, gate)
@@ -149,12 +153,14 @@ def test_wait_interactive_hold_does_not_create_pause_file(tmp_path):
     assert not interactive_gate_active(gate)
 
 
-def test_wait_clear_unbounded_until_release(tmp_path):
+def test_wait_clear_unbounded_until_release(tmp_path, monkeypatch):
     gate = _gate(tmp_path)
     hid = hold("ask", gate)
-    ticks = {"n": 0}
+    ticks = {"n": 0, "elapsed": 0.0}
+    monkeypatch.setattr(time, "monotonic", lambda: ticks["elapsed"])
 
     def _sleep(_s):
+        ticks["elapsed"] += _s
         ticks["n"] += 1
         if ticks["n"] >= 3:
             release(hid, gate)

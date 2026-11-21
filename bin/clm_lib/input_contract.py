@@ -19,6 +19,10 @@ from typing import Any
 PARSER_VERSION = "input_contract_v1"
 ACTIVE_STATES = ("queued", "claimed", "running")
 
+# S22 (DEC-C37): guarded BOM-less UTF-16 heuristic calibration.
+UTF16_INTERLEAVE_THRESHOLD = 0.5
+UTF16_SAMPLE_PREFIX_LEN = 4096
+
 # Watcher already accepts these; API historically rejected pdf/image.
 # This registry is the single source both ingresses must consult.
 _CAPABILITIES: tuple[tuple[str, str, str, str, str], ...] = (
@@ -107,11 +111,13 @@ class Capability:
 
 @dataclass(frozen=True)
 class DetectedText:
-    encoding: str
-    language: str
+    encoding: str | None
+    language: str | None
     text: str
     bom: bool
     replaced: bool
+    refused: bool = False
+    reason: str | None = None
 
 
 class IngestConflict(Exception):
@@ -158,26 +164,82 @@ def _now() -> str:
 def detect_encoding_and_language(raw: bytes) -> DetectedText:
     """Detect encoding + BCP-47 without silent errors='replace' as success.
 
-    Order: BOM, utf-8 strict, utf-16, cp1258, latin-1 last-resort flagged.
+    Ladder (S22, DEC-B54): BOM, utf-8 strict, guarded BOM-less UTF-16
+    heuristic, cp1252, REFUSE. A guess rung whose decoded text bears
+    NUL falls through to the next rung (D-S22-1: NUL is the misdecode
+    signal -- BOM-less UTF-16LE bytes decode under UTF-8 strict as
+    NUL-interleaved text, so a refuse at the UTF-8 rung would make the
+    heuristic unreachable); the terminal rung refuses. The BOM rung is
+    authoritative and exempt (the incident file's genuine ANSI content
+    must decode). Other CONTROL_CHARS in honestly decoded text are
+    content, policed downstream (S1/S3/S9) -- never a decode refusal.
     """
-    bom = False
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-        enc = "utf-16"
-        bom = True
-        text = raw.decode("utf-16")
-        return DetectedText(enc, _guess_bcp47(text), text, bom, False)
-    if raw.startswith(b"\xef\xbb\xbf"):
-        bom = True
-        text = raw.decode("utf-8-sig")
-        return DetectedText("utf-8", _guess_bcp47(text), text, bom, False)
-    for enc in ("utf-8", "utf-16", "cp1258"):
         try:
-            text = raw.decode(enc)
-            return DetectedText(enc, _guess_bcp47(text), text, False, False)
+            text = raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return DetectedText(None, None, "", False, False, True, "undecodable")
+        return DetectedText("utf-16", _guess_bcp47(text), text, True, False)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return DetectedText(None, None, "", False, False, True, "undecodable")
+        return DetectedText("utf-8", _guess_bcp47(text), text, True, False)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and not _bears_nul(text):
+        return DetectedText("utf-8", _guess_bcp47(text), text, False, False)
+    heuristic = _guarded_utf16(raw)
+    if heuristic is not None:
+        encoding, heur_text = heuristic
+        if not _bears_nul(heur_text):
+            return DetectedText(encoding, _guess_bcp47(heur_text), heur_text, False, False)
+    try:
+        text = raw.decode("cp1252")
+    except UnicodeDecodeError:
+        return DetectedText(None, None, "", False, False, True, "undecodable")
+    if _bears_nul(text):
+        return DetectedText(None, None, "", False, False, True, "control_chars")
+    return DetectedText("cp1252", _guess_bcp47(text), text, False, False)
+
+
+def _bears_nul(text: str) -> bool:
+    """NUL is the decoder's misdecode signal (D-S22-1): the NUL member
+    of S1's CONTROL_CHARS, checked as a literal -- no import needed."""
+    return "\x00" in text
+
+
+def _guarded_utf16(raw: bytes) -> tuple[str, str] | None:
+    """Guarded BOM-less UTF-16 heuristic (DEC-B54(b)/(f), DEC-C37).
+
+    Requires even length, a NUL-interleave ratio above
+    UTF16_INTERLEAVE_THRESHOLD over the sampled prefix, and a
+    successful strict decode. Returns (encoding, text) or None.
+    """
+    if len(raw) % 2 != 0:
+        return None
+    prefix = raw[:UTF16_SAMPLE_PREFIX_LEN]
+    odd = prefix[1::2]
+    even = prefix[0::2]
+    ratio_le = odd.count(0) / len(odd) if odd else 0.0
+    ratio_be = even.count(0) / len(even) if even else 0.0
+    candidates: list[tuple[str, float]] = []
+    if ratio_le > UTF16_INTERLEAVE_THRESHOLD:
+        candidates.append(("utf-16-le", ratio_le))
+    if ratio_be > UTF16_INTERLEAVE_THRESHOLD:
+        candidates.append(("utf-16-be", ratio_be))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[1], item[0] == "utf-16-be"))
+    for encoding, _ratio in candidates:
+        try:
+            return (encoding, raw.decode(encoding))
         except UnicodeDecodeError:
             continue
-    text = raw.decode("latin-1")
-    return DetectedText("latin-1", _guess_bcp47(text), text, False, True)
+    return None
 
 
 def _guess_bcp47(text: str) -> str:

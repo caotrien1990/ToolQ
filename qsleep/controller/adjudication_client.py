@@ -17,6 +17,7 @@ from http.client import HTTPConnection
 from typing import Any, Dict
 from urllib import request
 from urllib.error import HTTPError, URLError
+from qsleep_attempt_trace import trace_stage, trace_headers
 
 from _http_deadline import (
     install_begin_deadline,  # pyright: ignore[reportAttributeAccessIssue]  # shim re-export gap
@@ -39,6 +40,9 @@ def _configure_stdout() -> None:
 
 _configure_stdout()
 
+@trace_stage("adjudication",
+             endpoint=lambda args: args["base_url"].rstrip("/") + "/librarian_adjudication",
+             failed_result=lambda result: result.get("ok") is not True)
 def adjudicate(
     machine_report: dict,
     candidate: dict,
@@ -138,7 +142,7 @@ def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
     deadline = time.monotonic() + float(timeout)
     if not url.startswith("http://127.0.0.1:") and not url.startswith("http://localhost:"):
         req = request.Request(url, data=body,
-                             headers={"Content-Type": "application/json"},
+                             headers={"Content-Type": "application/json", **trace_headers()},
                              method="POST")
         with urlopen_deadline(req, deadline, urlopen=request.urlopen) as resp:
             data = read_bounded(resp, deadline, ADJ_BODY_LIMIT, "ADJ_RESPONSE_INVALID")
@@ -177,7 +181,7 @@ def _ka_post_json(url: str, body: bytes, timeout: float) -> Dict[str, Any]:
             conn.request("POST", path, body=body,
                          headers={"Content-Type": "application/json",
                                   "Content-Length": str(len(body)),
-                                  "Connection": "keep-alive"})
+                                  "Connection": "keep-alive", **trace_headers()})
             resp = conn.getresponse()
             try:
                 data = read_bounded(resp, deadline, ADJ_BODY_LIMIT, "ADJ_RESPONSE_INVALID")

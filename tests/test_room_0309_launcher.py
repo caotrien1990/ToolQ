@@ -12,11 +12,14 @@ SOURCE = Path(__file__).resolve().parents[1] / "bin/clm_librarian_api_runner.ps1
 QUERY_FAILURE_MODES = {"query-initial", "query-recheck", "query-after-kill", "query-never-clears"}
 
 
-def run_launcher(tmp_path, mode):
+def run_launcher(tmp_path, mode, *, wall_rate=1):
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin/clm_librarian_api.py").write_text("# inert fixture", encoding="utf-8")
     runner = tmp_path / "bin/clm_librarian_api_runner.ps1"
-    runner.write_text(SOURCE.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
+    # Virtualize only the clock constructor; keep every production branch intact.
+    source_text = SOURCE.read_text(encoding="utf-8-sig").replace(
+        "[Diagnostics.Stopwatch]::StartNew()", "(New-FixtureStopwatch)")
+    runner.write_text(source_text, encoding="utf-8-sig")
     identity = SOURCE.with_name("clm_port_identity.ps1")
     if identity.exists():
         (tmp_path / "bin/clm_port_identity.ps1").write_text(identity.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
@@ -27,6 +30,11 @@ $ErrorActionPreference='Stop'
 $env:CLAUDE_MEM_HOME='ROOT'
 $script:started=$false;$script:killed=$false
 $script:probes=0;$script:identityReads=0;$script:seconds=0.0
+function New-FixtureStopwatch {
+ $clock = [pscustomobject]@{ Origin = $script:seconds }
+ $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:seconds - $this.Origin) }
+ return $clock
+}
 function Get-Command { [pscustomobject]@{Source='fake-python.exe'} }
 # WHY: runner probes process liveness before forced termination; never query a real PID.
 function Get-Process {
@@ -133,12 +141,12 @@ function Start-Sleep {
 }
 function Get-Date {
  param($Format)
- $d=[datetime]::Parse('2026-09-06T00:00:00Z').AddSeconds($script:seconds)
+ $d=[datetime]::Parse('2026-09-06T00:00:00Z').AddSeconds($script:seconds * WALL_RATE)
  if($Format){return $d.ToString($Format)}; return $d
 }
 . 'SOURCE'
 exit $LASTEXITCODE
-""".replace("ROOT", root).replace("SOURCE", source).replace("MODE", mode)
+""".replace("ROOT", root).replace("SOURCE", source).replace("MODE", mode).replace("WALL_RATE", str(wall_rate))
     path = tmp_path / "test.ps1"
     path.write_text(script, encoding="utf-8-sig")
     env = {k: v for k, v in os.environ.items()
@@ -208,7 +216,7 @@ def test_launcher_never_truncates_fixed_redirect_logs(tmp_path):
 def test_launcher_uses_fixed_90_second_readiness_fence():
     source = SOURCE.read_text(encoding="utf-8-sig")
     assert "$StartupTimeoutSeconds = 90" in source
-    assert "AddSeconds($StartupTimeoutSeconds)" in source
+    assert "$startupClock.Elapsed.TotalSeconds -lt $StartupTimeoutSeconds" in source
     assert "AddSeconds(25)" not in source
     assert "readiness timeout=${StartupTimeoutSeconds}s" in source
 
@@ -284,7 +292,7 @@ def test_unready_child_kill_is_stubbed_and_targets_only_the_child(tmp_path):
 def test_launcher_uses_fixed_90_second_listener_recovery_window():
     source = SOURCE.read_text(encoding="utf-8-sig")
     assert "$RecoveryTimeoutSeconds = 90" in source
-    assert "AddSeconds($RecoveryTimeoutSeconds)" in source
+    assert "$recoveryClock.Elapsed.TotalSeconds -lt $RecoveryTimeoutSeconds" in source
 
 
 def test_shared_identity_keeps_supervisor_model_and_generation_contract(tmp_path):

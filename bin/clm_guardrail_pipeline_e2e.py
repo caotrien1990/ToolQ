@@ -31,6 +31,7 @@ import json
 import os
 import sys
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -117,7 +118,7 @@ def read_json(path: Path) -> dict[str, Any]:
 
 def run_child(label: str, argv: list[str]) -> dict[str, Any]:
     """Run a child script via subprocess. Deterministic, captures everything."""
-    start = datetime.now(timezone.utc)
+    start = time.monotonic()
     try:
         proc = subprocess.run(
             argv,
@@ -128,8 +129,7 @@ def run_child(label: str, argv: list[str]) -> dict[str, Any]:
         )
     except FileNotFoundError as exc:
         raise PipelineError(f"{label}_executable_not_found:{exc}")
-    end = datetime.now(timezone.utc)
-    duration = round((end - start).total_seconds(), 4)
+    duration = round(time.monotonic() - start, 4)
     record = {
         "label": label,
         "command": argv,
@@ -365,7 +365,7 @@ def write_integrated_run_meta(path: Path, v: dict[str, Any], child_records: list
 
 def orchestrate(args: argparse.Namespace) -> dict[str, Any]:
     started = utc_now()
-    t0 = datetime.now(timezone.utc)
+    t0 = time.monotonic()
 
     phase5a = Path(args.phase5a_script)
     phase5b = Path(args.phase5b_script)
@@ -413,7 +413,7 @@ def orchestrate(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     finished = utc_now()
-    total_duration = round((datetime.now(timezone.utc) - t0).total_seconds(), 4)
+    total_duration = round(time.monotonic() - t0, 4)
 
     write_integrated_run_meta(
         work_dir / "integrated-run_meta.json", v, child_records,

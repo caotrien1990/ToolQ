@@ -71,6 +71,25 @@ class HTTPLegacyRetrieval:
                 "candidates": len(data.get("hits") or [])}
 
 
+def truncate_snippet(text: Any, limit: int) -> str:
+    """S06: lazy shim to the single choke-point in clm_lib.ask_planner.
+
+    q_agent must not import clm_lib at module level (python -m q_agent runs
+    with only the repo root on sys.path); the bin/ import is resolved lazily
+    here, mirroring q_agent/fallback.py. The truncation RULE lives only in
+    ask_planner.truncate_excerpt; this is import plumbing.
+    """
+    import sys
+    from pathlib import Path
+
+    bin_dir = str(Path(__file__).resolve().parents[1] / "bin")
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    from clm_lib.ask_planner import truncate_excerpt
+
+    return truncate_excerpt(text, limit)
+
+
 def build_evidence(hits: list[dict[str, Any]], *, max_items: int = 8,
                    budget_chars: int = 6000) -> list[dict[str, Any]]:
     """Dedupe by chunk, keep best-scored, respect a character budget.
@@ -83,7 +102,7 @@ def build_evidence(hits: list[dict[str, Any]], *, max_items: int = 8,
         cid = hit["chunk_id"]
         if cid in seen or not hit.get("snippet"):
             continue
-        snippet = hit["snippet"][:1200]
+        snippet = truncate_snippet(hit["snippet"], 1200)
         if used + len(snippet) > budget_chars and packet:
             break
         seen.add(cid)

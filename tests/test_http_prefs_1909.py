@@ -59,6 +59,10 @@ def test_pref_defaults_preserve_existing_contract(pref, initial):
     ns, pf = pref
     if initial is not None:
         pf.write_text(initial, encoding="utf-8")
+    if initial is not None:
+        result = ns["handle_ask_pref"]({})
+        assert result["ok"] is False and "ask_pref.json" in result["error"]
+        return
     assert ns["handle_ask_pref"]({}) == {
         "ok": True, "result": "ask_pref", "api_model": "", "cli_model": "", "last_backend": "auto"
     }
@@ -71,14 +75,14 @@ def test_pref_partial_merge_and_unknown_fields(pref):
     assert result == {"ok": True, "result": "ask_pref_saved",
                       "api_model": "new", "cli_model": "keep", "last_backend": "local"}
     assert json.loads(pf.read_text()) == {"api_model": "new", "cli_model": "keep", "last_backend": "local"}
-    assert list(pf.parent.iterdir()) == [pf]
+    assert set(pf.parent.iterdir()) == {pf, pf.with_suffix(".json.bak")}
 
 
 def test_concurrent_disjoint_pref_updates_are_not_lost(pref, monkeypatch):
     ns, pf = pref
     pf.write_text(json.dumps({"api_model": "", "cli_model": "", "last_backend": "auto"}))
     first_read, second_reached, first_done = (threading.Event() for _ in range(3))
-    original_read = Path.read_text
+    original_read = Path.read_bytes
     results, failures = {}, []
 
     # Observe entry before the real lock acquisition. On old source with no lock,
@@ -110,7 +114,7 @@ def test_concurrent_disjoint_pref_updates_are_not_lost(pref, monkeypatch):
                 assert first_done.wait(5), "first request failed to finish"
         return value
 
-    monkeypatch.setattr(Path, "read_text", controlled_read)
+    monkeypatch.setattr(Path, "read_bytes", controlled_read)
 
     def run(name, payload):
         try:
@@ -132,7 +136,7 @@ def test_concurrent_disjoint_pref_updates_are_not_lost(pref, monkeypatch):
     assert not failures
     assert results["first"]["ok"] and results["second"]["ok"], results
     assert json.loads(pf.read_text()) == {"api_model": "A", "cli_model": "B", "last_backend": "auto"}
-    assert list(pf.parent.iterdir()) == [pf]
+    assert set(pf.parent.iterdir()) == {pf, pf.with_suffix(".json.bak")}
 
 
 @pytest.mark.parametrize("failure", ["replace", "fsync"])

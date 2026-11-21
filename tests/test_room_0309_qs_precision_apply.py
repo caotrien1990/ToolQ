@@ -76,7 +76,9 @@ def test_prepare_idempotency_then_atomic_publish_and_replay(tmp_path):
     first = A.publish(con,batch)
     assert first["point_ids"] == [1,2]
     assert A.publish(con,batch) == first
-    assert A.point(con,1)["migration_batch_id"] == batch
+    # p1fix S5 (pinned-behavior change #3): publish no longer stamps the
+    # batch id — the row keeps its original stamp.
+    assert A.point(con,1)["migration_batch_id"] == "before"
     assert len(con.execute("SELECT event_id FROM qs_apply_events WHERE event='published'").fetchall()) == 1
     con.close()
 
@@ -209,7 +211,8 @@ A.assess_and_recover(con,sys.argv[2],json.loads(sys.argv[3]))
     result=A.assess_and_recover(con,batch,basis(.6))
     assert result["recovered_ids"]==[1,2]
     assert len(result["changes"])==2
-    assert result["changes"][0]["before"]["migration_batch_id"]==batch
+    # p1fix S5: "before" is the post-publish stamp (original, unstamped).
+    assert result["changes"][0]["before"]["migration_batch_id"]=="before"
     assert result["changes"][0]["after"]["migration_batch_id"]=="before"
     con.close()
 

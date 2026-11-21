@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 from .input_contract import detect_encoding_and_language, resolve_capability
 from .error_format import err_type_and_tail
+from clm_text_integrity import CONTROL_CHARS
 
 # Design: input_requests has no partial UNIQUE active-identity index.
 # BEGIN IMMEDIATE serializes producers; stream_key selects the latest revision.
@@ -77,7 +78,7 @@ def normalize(body: dict[str, Any], snapshot: bytes | None = None) -> dict[str, 
         if capability.kind in {"image","pdf"} or path.suffix.lower() in {".pdf",".png",".jpg",".jpeg",".gif",".webp",".bmp"}:
             raise ValueError("INPUT_LOCAL_PARSER_UNAVAILABLE: PDF/OCR parser required; no fabricated text")
         detected = detect_encoding_and_language(snapshot)
-        if detected.replaced or "\x00" in detected.text:
+        if detected.refused or detected.replaced or "\x00" in detected.text:
             raise ValueError("INPUT_DECODE_REJECTED")
         result.update(source_type="file", path=str(path), content=detected.text,
                       encoding=detected.encoding, language=detected.language,
@@ -109,6 +110,8 @@ def normalize(body: dict[str, Any], snapshot: bytes | None = None) -> dict[str, 
             raise ValueError("INPUT_OPERATIONAL_HEARTBEAT")
     from clm_librarian_capture import redact
     result["content"], result["redacted"] = redact(result["content"])
+    if any(ch in CONTROL_CHARS for ch in result["content"]):
+        raise ValueError("INPUT_DECODE_REJECTED")
     result["content_sha256"] = hashlib.sha256(result["content"].encode("utf-8")).hexdigest()
     if Path(source_path).suffix.lower() in {".py", ".js", ".jsx", ".ts", ".tsx"} or kind == "code":
         from .symbol_chunker import symbol_chunk_enabled, chunk_source

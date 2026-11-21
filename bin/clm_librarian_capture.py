@@ -21,7 +21,13 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-from clm_text_integrity import IntegrityFinding, integrity_findings
+from clm_text_integrity import (
+    CONTROL_CHARS,
+    IntegrityFinding,
+    SCAN_DEPTH_EXCEEDED,
+    integrity_findings,
+    string_leaves,
+)
 from clm_lib.schema import ensure_schema, soft_delete_subtree
 
 
@@ -322,6 +328,27 @@ def decode_source_line(raw_line: bytes) -> tuple[str, list[dict[str, Any]]]:
     return text, [finding.to_dict() for finding in findings]
 
 
+def _leaf_scan_reason_code(value: Any) -> str | None:
+    """Single-slot reason code (DEC-B17) for a parsed JSON value's string leaves.
+
+    Scans with S1's string_leaves (iterative, depth cap 100). Precedence:
+    NUL present -> "nul_byte_present"; C0/DEL-only -> "control_char_present";
+    depth exceedance with no definite corruption seen -> "scan_depth_exceeded".
+    Returns None when the value is clean. A definite corruption code wins over
+    exceedance: the sentinel means the scan stopped early, and a NUL/control
+    leaf already observed is the stronger evidence.
+    """
+    seen_control = False
+    for _path, leaf in string_leaves(value):
+        if leaf is SCAN_DEPTH_EXCEEDED:
+            return "control_char_present" if seen_control else "scan_depth_exceeded"
+        if "\x00" in leaf:
+            return "nul_byte_present"
+        if any(ch in CONTROL_CHARS for ch in leaf):
+            seen_control = True
+    return "control_char_present" if seen_control else None
+
+
 def parse_jsonl(
     path: Path,
     start_offset: int = 0,
@@ -340,9 +367,23 @@ def parse_jsonl(
             if not line:
                 continue
             try:
-                yield line_no, json.loads(line)
+                event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if findings is not None:
+                reason_code = _leaf_scan_reason_code(event)
+                if reason_code is not None:
+                    findings.append(
+                        IntegrityFinding(
+                            finding_type="encoding_integrity",
+                            severity="high",
+                            disposition="quarantine",
+                            reason_code=reason_code,
+                            field="source_line",
+                        ).to_dict()
+                        | {"source_path": str(path), "source_line": line_no}
+                    )
+            yield line_no, event
 
 
 def parse_claude(

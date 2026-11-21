@@ -212,6 +212,7 @@ def main():
         return
     done = fail = 0
     started = time.time()
+    started_mono = time.monotonic()
     # Fix-AAA 2026-08-22: tran thoi gian cho mot lan bm25. Mac dinh 3600s (1h) -
     # du de an ~74 diem o 48.7s/diem ma khong chiem :8088 ca dem. Backlog
     # 471336 diem thi bm25 la SLICE vinh vien, khong bao gio la mot phase "xong",
@@ -251,7 +252,7 @@ def main():
                 _stop_reason = "paused"
                 _log("QPause -> stop bm25 sau %d item" % (done + fail))
                 break
-            if time.time() - started > _max_sec:
+            if time.monotonic() - started_mono > _max_sec:
                 _stop_reason = "time_cap_%ds" % _max_sec
                 _log("time cap %ds -> stop bm25 sau %d item" % (_max_sec, done + fail))
                 break
@@ -278,7 +279,7 @@ def main():
         remaining = conn.execute("SELECT COUNT(*) FROM distilled_points WHERE assist_score IS NULL").fetchone()[0]
         conn.close()
         _log("BM25-assist DONE: scored=%d fail=%d remaining_null=%d stop=%s (%.1fs)"
-             % (done, fail, remaining, _stop_reason, time.time() - started))
+             % (done, fail, remaining, _stop_reason, time.monotonic() - started_mono))
         _progress({"running": False, "job": "bm25", "done": done, "fail": fail, "total": total,
                    "pct": round(100.0 * (done + fail) / total, 1) if total else 100.0,
                    "remaining_null": remaining, "stop_reason": _stop_reason,

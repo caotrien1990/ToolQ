@@ -31,9 +31,9 @@ def test_null_and_malformed_review_payload_cannot_hide_backlog(tmp_path):
     db = tmp_path / "m.db"
     with sqlite3.connect(db) as conn:
         conn.executescript("""
-            CREATE TABLE distilled_points(id INTEGER, confidence REAL,tags TEXT,subject TEXT,deleted_at TEXT);
+            CREATE TABLE distilled_points(id INTEGER, confidence REAL,tags TEXT,subject TEXT,deleted_at TEXT,verify_status TEXT);
             CREATE TABLE review_queue(candidate_type TEXT,status TEXT,payload_json TEXT);
-            INSERT INTO distilled_points VALUES(1,0.5,'[]','general',NULL);
+            INSERT INTO distilled_points VALUES(1,0.5,'[]','general',NULL,NULL);
             INSERT INTO review_queue VALUES('metadata_enrich','pending','{}');
         """)
     assert m.count_metadata_remaining(str(db)) == 1
@@ -64,7 +64,7 @@ def test_metadata_values_cannot_be_character_lists_or_nonfinite(monkeypatch, con
     payload = {"subjects": ["bugfix/debug"], "tags": "abcdef",
                "aliases": "memory", "confidence": confidence}
     monkeypatch.setattr(m, "_fetch_with_transient_retry", lambda *a, **kw: json.dumps(payload))
-    result = m.enrich_one("http://unused", "invalid-old-subject", "point", "", "")
+    result, _diagnostics = m.enrich_one("http://unused", "invalid-old-subject", "point", "", "")
     assert result["tags"] == []
     assert result["aliases"] == []
     assert result["confidence"] == 0.6
@@ -76,7 +76,8 @@ def test_metadata_values_cannot_be_character_lists_or_nonfinite(monkeypatch, con
 def test_invalid_attempt_config_still_makes_one_bounded_request(monkeypatch, attempts):
     monkeypatch.setenv("QNIGHT_ENRICH_ATTEMPTS", attempts)
     monkeypatch.setattr(m, "_post_chat", lambda *a: '{"subjects":["bugfix/debug"]}')
-    assert m.enrich_one("http://unused", "", "point", "", "") is not None
+    result, _diagnostics = m.enrich_one("http://unused", "", "point", "", "")
+    assert result is not None
 
 
 def test_transport_retries_share_one_deadline(monkeypatch):
@@ -172,8 +173,10 @@ def _no_pause(signal):
 
 
 def _enrich_ok(*args, **kwargs):
-    return {"subjects": ["bugfix/debug", "mcp-config"],
-            "tags": ["qid"], "aliases": [], "confidence": 0.8}
+    return ({"subjects": ["bugfix/debug", "mcp-config"],
+             "tags": ["qid"], "aliases": [], "confidence": 0.8},
+            {"parse_attempts": 1, "last_error": "",
+             "subjects_dropped": 0, "error_excerpt": ""})
 
 
 def test_same_pid_enrich_reuses_queue_id_across_milliseconds(monkeypatch):
@@ -212,13 +215,19 @@ def test_same_pid_enrich_reuses_queue_id_across_milliseconds(monkeypatch):
     process = m.make_process_fn("http://unused", {"meta-b0": [7]}, _MetaJob())
     first, _stats = process(conn, "meta-b0")
     clock[0] = 1000.5
-    second, _more = process(conn, "meta-b0")
+    second, more = process(conn, "meta-b0")
     rows = conn.execute("SELECT queue_id FROM review_queue ORDER BY queue_id").fetchall()
     assert len(rows) == 1
     qid = rows[0]["queue_id"]
     assert qid == "metadata_enrich__dp_7"
     assert [item["queue_id"] for item in first] == [qid]
-    assert [item["queue_id"] for item in second] == [qid]
+    # S13 pinned-behavior change #2: the second call's INSERT conflicts
+    # with the first call's pending row (same target) -> already_queued,
+    # zero finals. The old assertion pinned the phantom (append without
+    # proof of landing).
+    assert [item["queue_id"] for item in second] == []
+    assert more["already_queued"] == 1
+    assert more["queued"] == 0
     conn.close()
 
 
@@ -242,19 +251,20 @@ def _pending_db(tmp_path, reviews):
     db = tmp_path / "p.db"
     with sqlite3.connect(db) as conn:
         conn.executescript("""
-            CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, confidence REAL,tags TEXT,subject TEXT,deleted_at TEXT);
+            CREATE TABLE distilled_points(id INTEGER PRIMARY KEY, confidence REAL,tags TEXT,subject TEXT,deleted_at TEXT,verify_status TEXT);
             CREATE TABLE review_queue(candidate_type TEXT,status TEXT,payload_json TEXT);
         """)
-        conn.executemany("INSERT INTO distilled_points VALUES(?,0.5,'[]','general',NULL)",
+        conn.executemany("INSERT INTO distilled_points VALUES(?,0.5,'[]','general',NULL,NULL)",
                          [(i,) for i in range(1, 6)])
         conn.executemany("INSERT INTO review_queue VALUES('metadata_enrich',?,?)", reviews)
     return db
 
 
-def _pending_ids(db, predicate):
+def _pending_ids(db, predicate, params=()):
     with closing(sqlite3.connect(db)) as conn:
         return [r[0] for r in conn.execute(
-            "SELECT dp.id FROM distilled_points dp WHERE " + predicate + " ORDER BY dp.id")]
+            "SELECT dp.id FROM distilled_points dp WHERE " + predicate + " ORDER BY dp.id",
+            params)]
 
 
 def test_pending_rewrite_selects_exactly_what_the_correlated_form_did(tmp_path):
@@ -270,7 +280,7 @@ def test_pending_rewrite_selects_exactly_what_the_correlated_form_did(tmp_path):
         ("rejected", '{"target_id": 4}'),
     ])
     assert _pending_ids(db, _OLD_CORRELATED_PENDING) == [3, 4, 5]
-    assert _pending_ids(db, m._METADATA_PENDING) == [3, 4, 5]
+    assert _pending_ids(db, m._METADATA_PENDING, m._METADATA_PENDING_PARAMS) == [3, 4, 5]
     assert m.count_metadata_remaining(str(db)) == 3
     assert m.build_clusters(str(db), 20) == {"meta-b0": [5, 4, 3]}
 
@@ -282,13 +292,14 @@ def test_pending_plan_is_not_correlated(tmp_path):
     silently."""
     db = _pending_db(tmp_path, [("pending", '{"target_id": 1}')])
 
-    def plan(predicate):
+    def plan(predicate, params=()):
         with closing(sqlite3.connect(db)) as conn:
             return " | ".join(str(r[-1]) for r in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT dp.id FROM distilled_points dp WHERE " + predicate))
+                "EXPLAIN QUERY PLAN SELECT dp.id FROM distilled_points dp WHERE " + predicate,
+                params))
 
     assert "CORRELATED" in plan(_OLD_CORRELATED_PENDING)
-    assert "CORRELATED" not in plan(m._METADATA_PENDING)
+    assert "CORRELATED" not in plan(m._METADATA_PENDING, m._METADATA_PENDING_PARAMS)
 
 
 def test_resident_has_work_asks_the_same_question_as_p1(tmp_path, monkeypatch):

@@ -87,6 +87,30 @@ async function services() {
   assert(faces['null'] !== faces['false'] && faces['null'] !== faces['true'] && faces['false'] !== faces['true'], 'T-16 three faces must differ');
   assert(!faces['null'].includes('Upstream: ổn'), 'T-16 null must not claim ổn');
 
+  // DQ-1: upstream_ok false/true -> split faces, row-scoped. Completes the
+  // 7-face matrix; the other 5 faces live in .cjs L283-298.
+  for (const [name, val] of [['false', false], ['true', true]]) {
+    const cc = svcContext();
+    cc.ctl.payload = svcPayload(sv => { sv.qwen.upstream_ok = val; sv.qgen.upstream_ok = val; if (val === false) { sv.qwen.ok = false; sv.qgen.ok = false; sv.qwen.error = 'upstream down'; } else { sv.qwen.model = 'qwen-test.gguf'; } });
+    await vm.runInContext('refreshServices(true)', cc.s);
+    const panel = cc.boxes['#modelLoad'].innerHTML.split('<span>qwen</span>')[1].split('<span>bge</span>')[0];
+    const row = cc.boxes['#diagSvc'].innerHTML.split('<tr>').find(v => v.includes('</i>qwen</td>'));
+    if (val === false) {
+      assert(panel.includes('Local: chạy · Upstream: lỗi'), 'DQ-1 false panel: ' + panel);
+      assert(panel.includes('width:8%'), 'DQ-1 false panel width: ' + panel);
+      assert(panel.includes('class="tag red"'), 'DQ-1 false panel tag: ' + panel);
+      assert(row.includes('Local: chạy · Upstream: lỗi'), 'DQ-1 false row: ' + row);
+      assert(row.includes('upstream down'), 'DQ-1 false row error: ' + row);
+      assert(row.includes('class="dot wr"'), 'DQ-1 false row dot: ' + row);
+    } else {
+      assert(panel.includes('Local: chạy · Upstream: ổn'), 'DQ-1 true panel: ' + panel);
+      assert(panel.includes('width:100%'), 'DQ-1 true panel width: ' + panel);
+      assert(panel.includes('class="tag blu"'), 'DQ-1 true panel tag: ' + panel);
+      assert(row.includes('qwen-test.gguf'), 'DQ-1 true row model: ' + row);
+      assert(row.includes('class="dot ok"'), 'DQ-1 true row dot: ' + row);
+    }
+  }
+
   // T-17: upstream_stale true vs false -> visibly different verdict
   const st = svcContext();
   st.ctl.payload = svcPayload(sv => { sv.qwen.upstream_stale = true; });
@@ -249,5 +273,5 @@ function cadence() {
   assert.equal(calls, 2, 'T-19 no services refresh while off the overview tab');
 }
 
-(async () => { await services(); tps(); cadence(); console.log('PASS: pkg3 T-15/T-16/T-17/T-39 services, T-28/T-42 throughput, T-19 cadence'); })()
+(async () => { await services(); tps(); cadence(); console.log('PASS: pkg3 T-15/T-16/T-17/T-39 services, DQ-1 split faces, T-28/T-42 throughput, T-19 cadence'); })()
   .catch(e => { console.error(e && e.stack || e); process.exit(1); });

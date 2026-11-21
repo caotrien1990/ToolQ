@@ -20,7 +20,7 @@ from .errors import (CIRCUIT_OPEN, PROVIDER_AUTH_FAILED, PROVIDER_MODEL_MISSING,
                      PROVIDER_RATE_LIMITED, PROVIDER_UNAVAILABLE, QAgentError,
                      SECRET_NOT_CONFIGURED, CONFIG_INVALID, VALIDATION_FAILED)
 from .provider import ProviderService
-from .retrieval import HTTPLegacyRetrieval, build_evidence
+from .retrieval import HTTPLegacyRetrieval, build_evidence, truncate_snippet
 
 _MARKER_RE = re.compile(r"\[(\d{1,2})\]")
 _NO_ANSWER_HINTS = ("không đủ", "khong du", "not enough context", "no relevant context",
@@ -89,7 +89,7 @@ class AnswerService:
             "source_id": by_n[n]["source_id"],
             "chunk_id": by_n[n]["chunk_id"],
             "source_ref": by_n[n].get("source_ref", ""),
-            "quote": by_n[n]["quote"][:300],
+            "quote": truncate_snippet(by_n[n]["quote"], 300),
             "score": by_n[n]["score"],
         } for n in used]
         return {"status": status, "used": used, "invalid": invalid,

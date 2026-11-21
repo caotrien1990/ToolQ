@@ -97,7 +97,9 @@ def test_vision_timeout_respects_remaining_run_budget_and_closes(monkeypatch):
     calls = []
     monkeypatch.setattr(watcher, "RUN_MAX_SEC", 100)
     monkeypatch.setattr(watcher, "_RUN_T0", 0)
-    monkeypatch.setattr(watcher.time, "time", lambda: 99)
+    # Run budgets use elapsed time; UTC must not decide the HTTP timeout.
+    monkeypatch.setattr(watcher, "time", SimpleNamespace(
+        time=lambda: 1_000_000., monotonic=lambda: 99.))
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: calls.append(timeout) or response)
     assert watcher._vision_describe(b"png","prompt") == "description"
     assert calls == [1]

@@ -116,8 +116,8 @@ def teardown_model_server(ledger_dir: str) -> bool:
     try:
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                        capture_output=True, text=True, timeout=10)
-        t0 = time.time()
-        while time.time() - t0 < 8:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 8:
             if not _pid_alive(pid):
                 break
             time.sleep(1)

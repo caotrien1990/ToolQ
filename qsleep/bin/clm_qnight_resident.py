@@ -212,11 +212,12 @@ def has_work():
     khong" phai co MOT matcher. LIMIT 1: chi can biet co/khong, khong can dem.
     """
     try:
-        from clm_qtask_metadata import _METADATA_PENDING
+        from clm_qtask_metadata import _METADATA_PENDING, _METADATA_PENDING_PARAMS
         c = sqlite3.connect(DB, timeout=20)
         try:
             row = c.execute("SELECT 1 FROM distilled_points dp WHERE "
-                            + _METADATA_PENDING + " LIMIT 1").fetchone()
+                            + _METADATA_PENDING + " LIMIT 1",
+                            _METADATA_PENDING_PARAMS).fetchone()
         finally:
             c.close()
         return row is not None

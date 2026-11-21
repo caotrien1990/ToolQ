@@ -16,6 +16,14 @@ import json
 import os
 import sqlite3
 import sys
+from clm_lib import handler_health
+_HANDLER_RECORD_NOOP = False
+try:
+    _record_handler_error = handler_health.record
+except AttributeError:
+    _record_handler_error = lambda *args, **kwargs: None
+    print("HANDLER_HEALTH_RECORD_UNAVAILABLE module=routes_write error=record", file=sys.stderr)
+    _HANDLER_RECORD_NOOP = True
 import tempfile
 import threading
 import time
@@ -29,6 +37,7 @@ if str(_BIN) not in sys.path:
 from clm_librarian_capture import redact as _redact_secrets
 from clm_lib.schema import soft_delete_subtree
 from clm_lib.error_format import err_type_and_tail
+from clm_text_integrity import CONTROL_CHARS, SCAN_DEPTH_EXCEEDED, string_leaves
 
 
 BUILTIN_ZONES = frozenset({"Z1", "Z2", "Z3", "Z4"})
@@ -946,6 +955,9 @@ def _handle_ingest_path_legacy(body: dict[str, Any], *, _validated_file: dict[st
         content = str(body.get("content") or "")
         if not content:
             return _structured_ingest_error("content required", "MissingField")
+        from clm_text_integrity import validate_text_integrity
+        if not validate_text_integrity(content).ok:
+            return _structured_ingest_error("content refused by text-integrity guard", "TEXT_INTEGRITY_REFUSED")
         source_path = clean_space(body.get("source_path") or "manual_text") or "manual_text"
         project = clean_space(body.get("project") or "manual_text") or "manual_text"
         db_path = db_target
@@ -1436,6 +1448,60 @@ def _begin_immediate_with_retry(conn: Any) -> None:
     conn.execute("BEGIN IMMEDIATE")
 
 
+
+def _leaf_byte_failure(value: Any) -> tuple[str, tuple[Any, ...]] | None:
+    """First byte-check failure in a parsed value's string leaves, else None.
+
+    Same precedence as S7's single-slot rule: a definite corruption code wins
+    over depth exceedance (the sentinel reports scan-incompleteness, not
+    content). Returns (code, leaf path) for the deciding leaf.
+    """
+    seen_control: tuple[Any, ...] | None = None
+    for path, leaf in string_leaves(value):
+        if leaf is SCAN_DEPTH_EXCEEDED:
+            if seen_control is not None:
+                return ("control_char_present", seen_control)
+            return ("scan_depth_exceeded", path)
+        if "\x00" in leaf:
+            return ("nul_byte_present", path)
+        if seen_control is None and any(ch in CONTROL_CHARS for ch in leaf):
+            seen_control = path
+    if seen_control is not None:
+        return ("control_char_present", seen_control)
+    return None
+
+
+def _check_payload_bytes(payload: dict[str, Any]) -> None:
+    """Byte-check a parsed apply payload (S8 gate b). Raises ValueError with
+    the DEC-B22 code-leading message on the first failure."""
+    failure = _leaf_byte_failure(payload)
+    if failure is not None:
+        code, leaf_path = failure
+        detail = ".".join(str(part) for part in leaf_path)[:120]
+        raise ValueError(f"{code}:{detail}")
+
+
+def _invalid_payload_exit(
+    conn: sqlite3.Connection, qid: str, message: str
+) -> dict[str, Any]:
+    """Shared INVALID_PAYLOAD exit (DEC-D9, built by S8, adopted by S15).
+
+    NO ROLLBACK before the terminal UPDATE: the claim's decided_* values are
+    kept (status-only UPDATE, guarded by status='applying'). Rowcount 0 means
+    the row left 'applying' under us -> ROLLBACK + NON-TERMINAL return.
+    """
+    cur = conn.execute(
+        "UPDATE review_queue SET status='rejected' WHERE queue_id=? AND status='applying'",
+        (qid,),
+    )
+    if cur.rowcount == 0:
+        conn.rollback()
+        return {"ok": False, "result": "error", "error_name": "INVALID_PAYLOAD", "error": message}
+    conn.commit()
+    return {"ok": False, "result": "error", "error_name": "INVALID_PAYLOAD",
+            "error": message, "terminal": True, "status": "rejected"}
+
+
 def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
     """P2 APPLY (human-gated): duyet 1 candidate -> INSERT distilled_point (verify_status='human_approved').
     FK-safe: raw_turn_id = source_ref dau tien ton tai trong raw_turns (khong thi tu choi). Reversible.
@@ -1481,6 +1547,18 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
             payload = json.loads(row[3] or "{}")
             if not isinstance(payload, dict):
                 raise ValueError("candidate payload must be an object")
+            try:
+                _check_payload_bytes(payload)
+            except ValueError as exc:
+                if row[2] == "metadata_enrich":
+                    return _invalid_payload_exit(conn, qid, str(exc))
+                code = str(exc).split(":", 1)[0]
+                conn.execute("UPDATE review_queue SET status='quarantined', decided_at=?, decided_by=? WHERE queue_id=?",
+                             (datetime.now(timezone.utc).isoformat(), actor, qid))
+                conn.commit()
+                _apply_log("QUARANTINED %s %s" % (qid, code))
+                return {"ok": False, "result": "error", "error_name": code,
+                        "error": str(exc), "terminal": True, "status": "quarantined"}
             for key in ("confidence", "suggested_confidence"):
                 value = payload.get(key)
                 if value is not None:
@@ -1523,8 +1601,9 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError("target_id must be a positive integer")
                 payload["target_id"] = value
         except (TypeError, ValueError, OverflowError) as exc:
-            conn.rollback()
-            return {"ok": False, "result": "error", "error_name": "INVALID_PAYLOAD", "error": str(exc)[:200]}
+            # S15 (SC-1): deterministic validation failures terminate via the
+            # shared exit (DEC-D9); no rollback before the terminal UPDATE.
+            return _invalid_payload_exit(conn, qid, str(exc)[:200])
         # --- P1 metadata_enrich: UPDATE existing point + propagate rag_chunks + FTS (bypass raw-turn anchor) ---
         if row[2] == "metadata_enrich":
             tid = payload.get("target_id")
@@ -1544,13 +1623,24 @@ def handle_review_apply(body: dict[str, Any]) -> dict[str, Any]:
                 return {'ok': False, 'result': 'error', 'error_name': 'TARGET_NOT_FOUND',
                         'error': 'metadata target_id missing/deleted', 'terminal': True,
                         'status': 'rejected'}
+            # S25 (Phase A, D-S25-1): a quarantine-stamped live point must
+            # NOT be applied-over. Terminal refusal, TARGET_NOT_FOUND shape.
+            _stamp = conn.execute(
+                "SELECT verify_status FROM distilled_points WHERE id=?", (tid,)).fetchone()
+            if _stamp is not None and _stamp[0] == "quarantine":
+                conn.execute('UPDATE review_queue SET status=? WHERE queue_id=?', ('rejected', qid))
+                conn.commit()
+                return {'ok': False, 'result': 'error', 'error_name': 'POINT_QUARANTINED',
+                        'error': 'metadata target_id quarantined', 'terminal': True,
+                        'status': 'rejected'}
             required = {"distilled_points": {"suggested_subjects", "aliases"},
                         "rag_chunks": {"aliases_json"}}
             if any(not columns.issubset({r[1] for r in conn.execute(f"PRAGMA table_info({table})")})
                    for table, columns in required.items()):
                 conn.rollback()
                 return {"ok": False, "result": "error", "error_name": "SCHEMA_OUTDATED",
-                        "error": "required metadata columns are missing"}
+                        "error": "required metadata columns are missing",
+                        "schema_outdated": True}
             new_subject = str(subs[0]) if subs else None
             tags_js = json.dumps(tags, ensure_ascii=False) if tags else None
             aliases_js = json.dumps(aliases, ensure_ascii=False) if aliases else None
@@ -1939,13 +2029,19 @@ def _load_qsleep_module(rel: str, name: str) -> Any:
         if key in _QSLEEP_MODULES:
             return _QSLEEP_MODULES[key]
         path = Path(__file__).resolve().parents[2] / rel
+        if not path.is_file():
+            raise ImportError(f"Cannot load QSleep module: {rel}")
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load QSleep module: {rel}")
         module = importlib.util.module_from_spec(spec)
         previous_path = list(sys.path)
         try:
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                exc._qsave_exec_phase = True
+                raise
         finally:
             sys.path[:] = previous_path
         _QSLEEP_MODULES[key] = module
@@ -2050,6 +2146,11 @@ def _load_lease_manager():
     return _load_qsleep_module(
         "qsleep/ledger/lease_manager.py", "_qpause_lease_manager",
     ).LeaseManager
+
+def _state_io():
+    """Load the qsleep state_io module via the cached file loader."""
+    # M8: provider-used state_io functions never import clm_lib.runlock.
+    return _load_qsleep_module("qsleep/state_io.py", "_qn_state_io")
 
 def handle_ops_qpause(body: dict[str, Any]) -> dict[str, Any]:
     """Pause writers, stop the model, then rollback only proven lease owners."""
@@ -2287,6 +2388,9 @@ def handle_qjobs_resume(body):
         return {**launched, "result": "qwake_signal", "resumed": existed,
                 "wake_queued": True, "resume_token": token}
     except Exception as exc:
+        from clm_lib.backend_guard import CloudNotAllowedForPipeline
+        if isinstance(exc, CloudNotAllowedForPipeline):
+            return {"ok": False, "result": "error", **exc.as_dict(), "error": str(exc)}
         return {"ok": False, "result": "error", "error": err_type_and_tail(exc, 160)}
 
 def _qnight_pause_path():
@@ -2328,6 +2432,7 @@ def _apply_all_generation_mismatch(body):
             "rejected": 0,
             "gated_out": 0,
             "failed": 0,
+            "schema_outdated": 0,
             "total": 0,
             "error": "apply_all requires generation (or server_generation)",
         }
@@ -2341,11 +2446,12 @@ def _apply_all_generation_mismatch(body):
         "skipped": "generation_mismatch",
         "generation": str(live),
         "offered_generation": str(offered),
-        "applied": 0,
-        "rejected": 0,
-        "gated_out": 0,
-        "failed": 0,
-        "total": 0,
+            "applied": 0,
+            "rejected": 0,
+            "gated_out": 0,
+            "failed": 0,
+            "schema_outdated": 0,
+            "total": 0,
         "error": "body/server generation does not match live generation",
     }
 
@@ -2371,6 +2477,7 @@ def handle_qjobs_apply_all(body):
             "rejected": 0,
             "gated_out": 0,
             "failed": 0,
+            "schema_outdated": 0,
             "total": 0,
             "error": "qnight_pause.json present; apply_all refused",
         }
@@ -2386,7 +2493,7 @@ def handle_qjobs_apply_all(body):
     except Exception:
         limit = 2000
     gated = ct == "redistill_candidate"
-    total = applied = rejected = gated_out = failed = 0
+    total = applied = rejected = gated_out = failed = schema_outdated = 0
 
     def busy_exception(exc):
         import sqlite3
@@ -2489,6 +2596,7 @@ def handle_qjobs_apply_all(body):
                     'rejected': 0,
                     'gated_out': 0,
                     'failed': 0,
+                    'schema_outdated': 0,
                     'total': total,
                     'error': 'qnight_pause.json present before auto_reject write; rejects left pending',
                 }
@@ -2498,6 +2606,7 @@ def handle_qjobs_apply_all(body):
                 gen_rej['rejected'] = 0
                 gen_rej['gated_out'] = 0
                 gen_rej['failed'] = 0
+                gen_rej['schema_outdated'] = 0
                 gen_rej['total'] = total
                 return gen_rej
             rconn = None
@@ -2530,7 +2639,7 @@ def handle_qjobs_apply_all(body):
                     rconn.close()
     else:
         to_apply = [row[0] for row in rows]
-    applied = rejected = 0
+    applied = rejected = schema_outdated = 0
     failed = scoring_failed
     _apply_log('apply_all START type=%s total=%d gated_out=%d to_apply=%d'
                % (ct, total, gated_out, len(to_apply)))
@@ -2546,6 +2655,7 @@ def handle_qjobs_apply_all(body):
                 'rejected': rejected,
                 'gated_out': gated_out,
                 'failed': failed,
+                'schema_outdated': schema_outdated,
                 'total': total,
                 'error': 'qnight_pause.json present mid-batch; remaining not applied',
             }
@@ -2555,6 +2665,7 @@ def handle_qjobs_apply_all(body):
             gen_mid['rejected'] = rejected
             gen_mid['gated_out'] = gated_out
             gen_mid['failed'] = failed
+            gen_mid['schema_outdated'] = schema_outdated
             gen_mid['total'] = total
             return gen_mid
         original = snapshots[qid]
@@ -2569,6 +2680,11 @@ def handle_qjobs_apply_all(body):
             res = {'ok': False, 'error_name': type(exc).__name__}
         if not isinstance(res, dict):
             res = {'ok': False, 'error_name': 'INVALID_APPLY_RESPONSE'}
+        # S15 (DEC-B28/C43): additive schema-outdated signal; the counting
+        # chain below is unchanged.
+        if res.get('schema_outdated'):
+            schema_outdated += 1
+            _apply_log('SCHEMA_OUTDATED %s' % qid)
         if res.get('ok') is False and res.get('error_name') in (
                 'WRITER_BUSY', 'WriterBusy', 'QNightApplyActive', 'SQLITE_BUSY', 'SQLITE_LOCKED'):
             return defer(res.get('reason') or res.get('error') or res['error_name'])
@@ -2586,7 +2702,7 @@ def handle_qjobs_apply_all(body):
                % (ct, applied, rejected, gated_out, failed))
     result = {'ok': ok, 'result': 'apply_all', 'candidate_type': ct,
               'applied': applied, 'rejected': rejected, 'gated_out': gated_out,
-              'failed': failed, 'total': total}
+              'failed': failed, 'total': total, 'schema_outdated': schema_outdated}
     if failed:
         result.update({'error_name': 'APPLY_ALL_FAILED',
                        'error': 'one or more candidates remain retryable failures'})
@@ -2981,59 +3097,221 @@ def _qagent_forward(method: str, path: str, payload=None, timeout: float = 180.0
                       headers={"Content-Type": "application/json"}, method=method)
     try:
         with _ur.urlopen(req, timeout=timeout) as resp:
-            return _json.loads(resp.read().decode("utf-8"))
+            raw = resp.read()
+        try:
+            reply = _json.loads(raw.decode("utf-8"))
+        except (ValueError, RuntimeError):
+            return {"ok": False, "error_name": "QAGENT_BAD_RESPONSE",
+                    "error": "Provider returned a body that could not be decoded"}
     except _ue.HTTPError as exc:
         try:
-            return _json.loads(exc.read().decode("utf-8", "replace"))
+            return _qagent_envelope(_json.loads(exc.read().decode("utf-8", "replace")))
         except Exception:
             return {"ok": False, "error": f"q_agent HTTP {exc.code}",
                     "error_name": "QAGENT_HTTP_ERROR"}
+        finally:
+            exc.close()
     except Exception as exc:
         return {"ok": False, "error_name": "QAGENT_DOWN",
                 "error": f"Q Agent (127.0.0.1:8092) khong chay: {type(exc).__name__}",
                 "hint": "Chay qsleep/bin/start_qagent.bat (hoac Q_S.bat) roi thu lai."}
+    return _qagent_envelope(reply)
+
+
+def _qagent_envelope(reply):
+    if not isinstance(reply, dict):
+        return {"ok": False, "error_name": "QAGENT_BAD_RESPONSE", "error": "Provider returned a non-object response"}
+    if reply.get("ok") is False:
+        error = reply.get("error")
+        if isinstance(error, dict) and isinstance(error.get("code"), str):
+            reply.setdefault("error_name", error["code"])
+            details = error.get("details")
+            if isinstance(details, dict) and isinstance(details.get("suffix_matches"), list):
+                reply.setdefault("suffix_matches", details["suffix_matches"])
+    return reply
+
+
+def _dormant_provider_state(home):
+    state_io = _state_io()
+    state = home / "q_agent" / "state"
+    files = [(home / "qsleep" / "ledger" / "qsleep_backend.json", ("model", "backend")),
+             (state / "config.qsleep.json", ("model", "base_url")),
+             (state / "ltnai.qsleep.secret.meta.json", ("fingerprint",))]
+    present = unreadable = False
+    for path, fields in files:
+        try:
+            with state_io._open_json_reader(path) as stream:
+                item = json.load(stream)
+            if not isinstance(item, dict):
+                raise ValueError("invalid saved config")
+            present |= any(bool(str(item.get(k) or "").strip()) for k in fields
+                           if k != "backend" or item.get(k) not in ("local", ""))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            unreadable = True
+    return {"has_dormant_saved_config": present or unreadable, "dormant_unreadable": unreadable}
 
 
 def handle_qagent_status(body):
-    return _qagent_forward("GET", "/api/v2/status")
+    reply = _qagent_forward("GET", "/api/v2/status")
+    if isinstance(reply, dict):
+        if reply.get("ok"):
+            try:
+                _bind_api_globals()
+                reply.update(_dormant_provider_state(HOME))
+            except Exception as exc:
+                _record_handler_error("/qagent_status", type(exc).__name__, degraded=True)
+                reply["dormant_state_unknown"] = True
+        reply["control"] = {"kill_switch": _control_disabled()}
+    return reply
 
 
 def handle_qagent_models(body):
     return _qagent_forward("GET", "/api/v2/provider/models")
 
 
-def _qagent_control_refusal(control_token: str = "") -> dict[str, Any] | None:
-    """Disabled unless the operator enables control and provisions a header token.
+_control_capability: str | None = None
+_control_lock = threading.RLock()
 
-    A JSON body, Host header, or caller-supplied localhost claim is never authority.
-    Internal callers without this capability also fail closed.
-    """
+
+def initialize_qagent_control() -> None:
+    """Mint before the HTTP socket is bound, or abort startup."""
+    import secrets
+    global _control_capability
+    with _control_lock:
+        fresh = secrets.token_urlsafe(32)
+        if not fresh:
+            raise RuntimeError("empty provider control capability")
+        _control_capability = fresh
+
+
+def qagent_control_token() -> str:
+    with _control_lock:
+        if not _control_capability:
+            raise RuntimeError("provider control was not initialized")
+        return _control_capability
+
+
+def _control_disabled() -> bool:
+    # An in-process writer of this switch would also have to rotate the token.
+    return os.environ.get("CLM_QAGENT_CONTROL_ENABLED", "").strip() == "0"
+
+
+def _qagent_control_refusal(control_token: str = "") -> dict[str, Any] | None:
+    """Only a header capability authorizes mutation. Body and peer claims do not."""
     import hmac
-    expected = os.environ.get("CLM_QAGENT_CONTROL_TOKEN", "")
-    enabled = os.environ.get("CLM_QAGENT_CONTROL_ENABLED", "").strip() == "1"
-    if not enabled or len(expected) < 32:
+    if _control_disabled():
         return {"ok": False, "result": "error", "error_name": "QAGENT_CONTROL_DISABLED",
-                "error": "Qagent controls are disabled; operator configuration is required."}
-    if (not isinstance(control_token, str) or len(control_token) > 4096
-            or not hmac.compare_digest(control_token.encode("utf-8"), expected.encode("utf-8"))):
-        return {"ok": False, "result": "error", "error_name": "QAGENT_CONTROL_UNAUTHORIZED",
-                "error": "A valid X-ToolQ-Control-Token header is required."}
-    return None
+                "error": "Provider control is disabled by the operator."}
+    if isinstance(control_token, str) and 0 < len(control_token) <= 4096:
+        supplied = control_token.encode("utf-8", "surrogatepass")
+        with _control_lock:
+            if _control_capability and hmac.compare_digest(supplied, _control_capability.encode()):
+                return None
+        expected = os.environ.get("CLM_QAGENT_CONTROL_TOKEN", "")
+        if (os.environ.get("CLM_QAGENT_CONTROL_ENABLED", "").strip() == "1"
+                and len(expected) >= 32 and hmac.compare_digest(supplied, expected.encode())):
+            return None
+    return {"ok": False, "result": "error", "error_name": "QAGENT_CONTROL_UNAUTHORIZED",
+            "error": "A valid X-ToolQ-Control-Token header is required."}
+
+
+def lock_qagent_control(control_token: str) -> dict:
+    with _control_lock:
+        refusal = _qagent_control_refusal(control_token)
+        if refusal is not None:
+            return refusal
+        initialize_qagent_control()
+        return {"ok": True}
+
+
+_provider_settings_lock = threading.RLock()
+
+
+class _ProviderMarkerError(ValueError):
+    def __init__(self, path, committed=False):
+        super().__init__(path.name)
+        self.committed = committed
+
+    def packet(self):
+        return {"ok": False, "error_name": "PROVIDER_MARKER_ERROR", "file": str(self),
+                "store_committed": self.committed,
+                "error": f"Could not update {self}. " + ("Provider was saved. Retry to synchronize."
+                         if self.committed else "Provider was not changed.")}
+
+
+def _read_provider_marker(path):
+    try:
+        state_io = _state_io()
+        with state_io._open_json_reader(path) as stream:
+            value = json.load(stream)
+        if not isinstance(value, dict):
+            raise ValueError("expected a JSON object")
+        return value
+    except FileNotFoundError as exc:
+        if getattr(exc, "_qsave_exec_phase", False) == True: raise
+        return {}
+    except (OSError, ValueError, RecursionError, ImportError) as exc:
+        if getattr(exc, "_qsave_exec_phase", False) == True: raise
+        raise _ProviderMarkerError(path) from exc
+
+
+def _provider_markers(ledger, target):
+    names = [_QSLEEP_BACKEND_FILE] if target == "qsleep" else [_QNIGHT_BACKEND_FILE, _QGEN_BACKEND_FILE]
+    return {ledger / name: _read_provider_marker(ledger / name) for name in names}
+
+
+def _publish_provider_markers(markers, fields, *, store_committed):
+    # The provider trial may take minutes. Preserve fields published during that wait.
+    try:
+        latest = {path: _read_provider_marker(path) for path in markers}
+    except _ProviderMarkerError as exc:
+        exc.committed = store_committed
+        raise
+    for path, current in latest.items():
+        if all(current.get(k) == v for k, v in fields.items()):
+            continue
+        try:
+            _write_pipeline_marker(path, {**current, **fields})
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
+            if getattr(exc, "_qsave_exec_phase", False) == True: raise
+            raise _ProviderMarkerError(path, store_committed) from exc
+
+
+def _provider_put(target, base, model, key):
+    payload = {"target": target, "base_url": base, "model": model}
+    if key and str(key).strip():
+        payload["key"] = str(key).strip()
+    return _qagent_forward("PUT", "/api/v2/provider/config", payload, timeout=240)
 
 
 def handle_qagent_save(body, *, control_token=""):
     refusal = _qagent_control_refusal(control_token)
     if refusal is not None:
         return refusal
-    payload = {"base_url": (body.get("base_url") or "").strip(),
-               "model": (body.get("model") or "").strip()}
-    key = (body.get("key") or "").strip()
-    if key:
-        payload["key"] = key  # bo trong = giu key cu (write-only)
-    target = (body.get("target") or "").strip().lower()
-    if target:
-        payload["target"] = target
-    return _qagent_forward("PUT", "/api/v2/provider/config", payload, timeout=240)
+    target = str(body.get("target") or "qnight").strip().lower()
+    if target not in ("qnight", "qsleep"):
+        return {"ok": False, "error_name": "WRONG_ARGUMENTS", "error": "Unknown provider target"}
+    model = str(body.get("model") or "").strip()
+    base = str(body.get("base_url") or "").strip()
+    _bind_api_globals()
+    with _provider_settings_lock:
+        # A queued Save can outlive a manual lock/rotation in another tab.
+        refusal = _qagent_control_refusal(control_token)
+        if refusal is not None:
+            return refusal
+        try:
+            markers = _provider_markers(HOME / "qsleep" / "ledger", target)
+            saved = _provider_put(target, base, model, body.get("key"))
+            if saved.get("ok"):
+                if model:
+                    _publish_provider_markers(markers, {"model": model}, store_committed=True)
+                saved["target"] = target
+            return saved
+        except _ProviderMarkerError as exc:
+            _record_handler_error("/qagent_save", "PROVIDER_MARKER_ERROR", degraded=exc.committed, committed=exc.committed)
+            return exc.packet()
 
 
 def handle_qagent_probe(body, *, control_token=""):
@@ -3042,14 +3320,18 @@ def handle_qagent_probe(body, *, control_token=""):
         return refusal
     payload = {}
     if isinstance(body, dict):
-        target = str(body.get('target') or '').strip().lower()
-        if target in ('qnight', 'qsleep'):
-            payload['target'] = target
+        target = str(body.get('target') or 'qnight').strip().lower() or 'qnight'
+        if target not in ('qnight', 'qsleep'):
+            return {"ok": False, "error_name": "WRONG_ARGUMENTS", "error": "Unknown provider target"}
+        payload['target'] = target
         for field in ('base_url', 'model', 'key'):
             val = str(body.get(field) or '').strip()
             if val:
                 payload[field] = val
-    return _qagent_forward('POST', '/api/v2/provider/probe', payload, timeout=240)
+    reply = _qagent_forward('POST', '/api/v2/provider/probe', payload, timeout=240)
+    if isinstance(reply, dict):
+        reply["target"] = payload.get("target", "qnight")
+    return reply
 
 
 def handle_qagent_mode(body, *, control_token=""):
@@ -3112,10 +3394,8 @@ _GEN_GATEWAY_URL = "http://127.0.0.1:8090/v1/chat/completions"
 _LOCAL_QWEN_URL = "http://127.0.0.1:8088/v1/chat/completions"
 
 def _write_pipeline_marker(path, payload):
-    import json as _j
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(_j.dumps(payload, ensure_ascii=False), encoding='utf-8')
-    os.replace(tmp, path)
+    state_io = _state_io()
+    state_io.atomic_write_json(path, payload)
 
 
 def _read_pipeline_config(target: str) -> dict:
@@ -3133,6 +3413,8 @@ def _read_pipeline_config(target: str) -> dict:
     model = str(data.get("model") or "").strip()
     if backend not in ("local", "api", "cli"):
         backend = ""
+    backend_source = name if backend else "_fallback"
+    model_source = name if model else None
     # Migrate old installs: backend lived in qnight_backend, model in qgen_backend.
     # Q3-3 (write side): same cloud-only guard as routes_read. A missing or corrupt
     # backend file used to resolve to "local", pointing QNight/QSleep generation at the
@@ -3145,7 +3427,9 @@ def _read_pipeline_config(target: str) -> dict:
     if not backend and target == "qsleep":
         try:
             old = _j.loads((led / _QNIGHT_BACKEND_FILE).read_text(encoding="utf-8"))
-            backend = str(old.get("backend") or _fallback).strip().lower()
+            inherited = str(old.get("backend") or "").strip().lower()
+            if inherited in ("local", "api", "cli"):
+                backend, backend_source = inherited, _QNIGHT_BACKEND_FILE
         except Exception:
             backend = _fallback
     if not backend:
@@ -3154,9 +3438,11 @@ def _read_pipeline_config(target: str) -> dict:
         try:
             old = _j.loads((led / _QGEN_BACKEND_FILE).read_text(encoding="utf-8"))
             model = str(old.get("model") or "").strip()
+            if model:
+                model_source = _QGEN_BACKEND_FILE
         except Exception:
             pass
-    return {"backend": backend, "model": model}
+    return {"backend": backend, "model": model, "backend_source": backend_source, "model_source": model_source}
 
 
 def _read_qgen_model(default: str = "") -> str:
@@ -3194,7 +3480,19 @@ def _qnight_spawn_env() -> tuple:
 def handle_qnight_backend(body, *, control_token=""):
     """Get/set independent backend config. target=qnight (P1-P5) or qsleep."""
     _bind_api_globals()
-    import json as _j
+    # Each marker is published atomically. Readers can use the last complete
+    # marker while a competing Save waits for its upstream provider trial.
+    if not isinstance(body, dict) or not body.get("backend"):
+        return _pipeline_backend(body, control_token)
+    with _provider_settings_lock:
+        try:
+            return _pipeline_backend(body, control_token)
+        except _ProviderMarkerError as exc:
+            _record_handler_error("/qnight_backend", "PROVIDER_MARKER_ERROR", degraded=exc.committed, committed=exc.committed)
+            return exc.packet()
+
+
+def _pipeline_backend(body, control_token):
     led = HOME / "qsleep" / "ledger"
     target = str((body or {}).get("target") or "qnight").strip().lower() if isinstance(body, dict) else "qnight"
     if target not in ("qnight", "qsleep"):
@@ -3205,35 +3503,37 @@ def handle_qnight_backend(body, *, control_token=""):
         if backend not in ("local", "api", "cli"):
             return {"ok": False, "result": "error", "error_name": "WRONG_ARGUMENTS",
                     "error": "backend phai la local|api|cli"}
-        model = str(body.get("model_id") or body.get("cc_model") or "").strip()
-        if backend in ("api", "cli") and not model:
-            return {"ok": False, "result": "error", "error_name": "MODEL_ID_REQUIRED",
-                    "error": "model_id is required for api/cli"}
         if backend == "api":
-            provider_status = _qagent_forward(
-                'GET', '/api/v2/provider/config?target=' + target)
-            provider = provider_status.get('provider') if isinstance(provider_status, dict) else {}
-            if not isinstance(provider, dict):
-                provider = {}
-            base_url = str(body.get('base_url') or provider.get('base_url') or '').strip()
-            if not base_url:
-                return {"ok": False, "result": "error", "error_name": "BASE_URL_REQUIRED",
-                        "error": "LTNAI provider base URL is not configured"}
-            save_body = {"base_url": base_url, "model": model, "target": target}
-            api_key = str(body.get("api_key") or "").strip()
-            if api_key:
-                save_body["key"] = api_key
-            saved = handle_qagent_save(save_body, control_token=control_token)
+            refusal = _qagent_control_refusal(control_token)
+            if refusal is not None:
+                return refusal
+        model = str(body.get("model_id") or body.get("cc_model") or "").strip()
+        if not model and backend in ("api", "cli"):
+            resolved = _read_pipeline_config(target)
+            model = resolved["model"]
+            model_source = resolved["model_source"]
+        else:
+            model_source = "request" if model else None
+        if backend in ("api", "cli") and not model:
+            return {"ok": False, "error_name": "MODEL_ID_REQUIRED", "error": "model_id is required for api/cli"}
+        markers = _provider_markers(led, target)
+        if backend == "api":
+            refusal = _qagent_control_refusal(control_token)
+            if refusal is not None:
+                return refusal
+            provider_status = _qagent_forward("GET", "/api/v2/provider/config?target=" + target)
+            if not provider_status.get("ok"):
+                return provider_status
+            provider = provider_status.get("provider") or {}
+            base = str(body.get("base_url") or provider.get("base_url") or "").strip()
+            if not base:
+                return {"ok": False, "error_name": "BASE_URL_REQUIRED", "error": "Provider base URL is required"}
+            saved = _provider_put(target, base, model, body.get("api_key"))
             if not saved.get("ok"):
                 return saved
-        led.mkdir(parents=True, exist_ok=True)
         stamp = now_iso() if "now_iso" in globals() else ""
-        filename = _QSLEEP_BACKEND_FILE if target == "qsleep" else _QNIGHT_BACKEND_FILE
-        marker = {'backend': backend, 'model': model, 'updated_at': stamp}
-        _write_pipeline_marker(led / filename, marker)
-        if target == 'qnight':
-            # qgen owns Ask/heartbeat/gateway fallback and follows qnight only.
-            _write_pipeline_marker(led / _QGEN_BACKEND_FILE, dict(marker))
+        _publish_provider_markers(markers, {"backend": backend, "model": model, "updated_at": stamp},
+                                  store_committed=backend == "api")
         note = {"local": "Qwen local :8088",
                 "api": "API %s via :8090" % model,
                 "cli": "CommandCode %s via :8090" % model}[backend]
@@ -3241,7 +3541,7 @@ def handle_qnight_backend(body, *, control_token=""):
                 "backend": backend, "model_id": model or None,
                 "cc_model": model if backend == "cli" else None,
                 "model_url": _GEN_GATEWAY_URL if backend in ("api", "cli") else _LOCAL_QWEN_URL,
-                "note": note}
+                "note": note, "model_source": model_source, "backend_source": "request"}
     cfg = _read_pipeline_config(target)
     backend, model = cfg["backend"], cfg["model"]
     provider_cfg = {}
@@ -3260,6 +3560,7 @@ def handle_qnight_backend(body, *, control_token=""):
     return {"ok": True, "result": "pipeline_backend", "target": target,
             "backend": backend, "model_id": model or None,
             "cc_model": model if backend == "cli" else None,
+            "model_source": cfg["model_source"], "backend_source": cfg["backend_source"],
             "api_base_url": provider_cfg.get("base_url", ""),
             "api_key_configured": bool((provider_cfg.get("secret") or {}).get("configured")),
              "gen_gateway_8090_up": gw_ok, "options": ["local", "api", "cli"]}
@@ -3269,49 +3570,35 @@ _ASK_PREF_LOCK = threading.RLock()
 
 
 def handle_ask_pref(body):
-    """Get/set saved Ask models under the singleton server's shared thread lock."""
+    """Get/set Ask models under the singleton server's shared thread lock."""
     _bind_api_globals()
     import json as _j
+    from clm_lib.ask_prefs import AskPrefInvalid, publish_bytes, read_ask_pref
     from clm_lib.error_format import err_type_and_tail
 
-    led = HOME / "qsleep" / "ledger"
-    pf = led / "ask_pref.json"
-    # GET and POST share the complete transaction, including partial updates.
+    pf = HOME / "qsleep" / "ledger" / "ask_pref.json"
     with _ASK_PREF_LOCK:
-        cur = {"api_model": "", "cli_model": "", "last_backend": "auto"}
         try:
-            _d = _j.loads(pf.read_text(encoding="utf-8"))
-            if isinstance(_d, dict):
-                cur.update({k: _d.get(k, cur[k]) for k in cur})
-        except Exception:
-            pass
-        if isinstance(body, dict) and any(k in body for k in ("api_model", "cli_model", "last_backend")):
-            if "api_model" in body:
-                cur["api_model"] = str(body.get("api_model") or "").strip()
-            if "cli_model" in body:
-                cur["cli_model"] = str(body.get("cli_model") or "").strip()
-            if body.get("last_backend") in ("auto", "local", "api", "cli"):
-                cur["last_backend"] = body["last_backend"]
-            tmp = None
-            try:
-                led.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=led,
-                    prefix=".ask_pref.", suffix=".tmp", delete=False,
-                ) as stream:
-                    tmp = Path(stream.name)
-                    stream.write(_j.dumps(cur, ensure_ascii=False))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(tmp, pf)
-                tmp = None
-            except Exception as exc:
-                return {"ok": False, "result": "error", "error_name": type(exc).__name__, "error": err_type_and_tail(exc, 160)}
-            finally:
-                if tmp is not None:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except OSError:
-                        pass  # Preserve the original persistence error.
-            return {"ok": True, "result": "ask_pref_saved", **cur}
-        return {"ok": True, "result": "ask_pref", **cur}
+            previous, saved = read_ask_pref(pf)
+        except AskPrefInvalid as exc:
+            return {"ok": False, "result": "error", "error_name": "ASK_PREF_INVALID",
+                    "error": err_type_and_tail(exc, 160)}
+        cur = {"api_model": "", "cli_model": "", "last_backend": "auto"}
+        cur.update({key: saved[key] for key in cur if key in saved})
+        if not isinstance(body, dict) or not any(key in body for key in cur):
+            return {"ok": True, "result": "ask_pref", **cur}
+        for key in ("api_model", "cli_model"):
+            if key in body:
+                cur[key] = str(body[key] or "").strip()
+        if body.get("last_backend") in ("auto", "local", "api", "cli"):
+            cur["last_backend"] = body["last_backend"]
+        try:
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            content = _j.dumps(cur, ensure_ascii=False).encode("utf-8")
+            if previous is not None:
+                publish_bytes(pf.with_suffix(".json.bak"), previous)
+            publish_bytes(pf, content)
+        except Exception as exc:
+            return {"ok": False, "result": "error", "error_name": type(exc).__name__,
+                    "file": pf.name, "error": err_type_and_tail(exc, 160)}
+        return {"ok": True, "result": "ask_pref_saved", **cur}

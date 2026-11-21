@@ -13,6 +13,9 @@ import pytest
 
 def methods():
     from clm_text_integrity import utf8_roundtrip_ok
+    from clm_lib.backend_guard import (
+        BackendConflictError, CloudNotAllowedForPipeline, backend_error_packet,
+    )
     path = Path(__file__).resolve().parents[1] / "bin" / "clm_librarian_api.py"
     tree = ast.parse(path.read_text(encoding="utf-8-sig"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Handler")
@@ -22,7 +25,12 @@ def methods():
           "PayloadTooLargeError": type("PayloadTooLargeError", (ValueError,), {}),
           "UnsupportedMediaTypeError": type("UnsupportedMediaTypeError", (ValueError,), {}),
           "exception_event": lambda *a, **kw: {}, "log_event": lambda e: None,
-          "utf8_roundtrip_ok": utf8_roundtrip_ok}
+          "_log_event_with_timeout": lambda *a, **kw: "saved",
+          "_record_handler_error": lambda *a, **kw: None,
+          "utf8_roundtrip_ok": utf8_roundtrip_ok,
+          "BackendConflictError": BackendConflictError,
+          "CloudNotAllowedForPipeline": CloudNotAllowedForPipeline,
+          "backend_error_packet": backend_error_packet}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), ns)
     return ns
 
@@ -183,3 +191,75 @@ def test_read_json_depth_returns_clean_body_or_value_error(depth, was_closing):
             value = value[0]
         assert value == "\ufffd"
         assert obj.close_connection is was_closing
+
+
+def _api_module():
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
+    import clm_librarian_api
+    return clm_librarian_api
+
+
+def test_ingest_rate_limit_stops_before_body_read(monkeypatch):
+    api = _api_module()
+    from clm_lib import rate_limit
+    monkeypatch.setattr(rate_limit, "check_ingest_limit", lambda ip, path: (False, 0.25))
+
+    obj = object.__new__(api.Handler)
+    obj.path = "/capture"
+    obj.client_address = ("127.0.0.1", 1234)
+    obj.headers = Message()
+    obj.close_connection = False
+    sent = []
+    obj._host_ok = lambda: True
+    obj._send = lambda status, payload: sent.append((status, payload))
+
+    class BodyReadReached(BaseException):
+        pass
+
+    def forbidden_read(*args):
+        raise BodyReadReached()
+
+    obj._read_json = forbidden_read
+    try:
+        api.Handler.do_POST(obj)
+    except BodyReadReached:
+        pytest.fail("rate-limited POST read its body after sending 429")
+    assert sent[0][0] == 429 and sent[0][1]["error_name"] == "RATE_LIMITED"
+
+
+def test_post_backend_conflict_uses_hoisted_import(monkeypatch):
+    import builtins
+
+    api = _api_module()
+    from clm_lib.backend_guard import (
+        BackendConflictError, CloudNotAllowedForPipeline, backend_error_packet,
+    )
+    assert api.BackendConflictError is BackendConflictError
+    assert api.CloudNotAllowedForPipeline is CloudNotAllowedForPipeline
+    assert api.backend_error_packet is backend_error_packet
+
+    exc = BackendConflictError("ask", ["V3:QBACKEND=cloud"], "ask")
+    expected = backend_error_packet(exc)
+    monkeypatch.setattr(api, "_log_event_with_timeout", lambda *args, **kwargs: "saved")
+    monkeypatch.setattr(api, "handle_qwen_feedback",
+                        lambda body: (_ for _ in ()).throw(exc))
+    obj = object.__new__(api.Handler)
+    obj.path = "/qwen_feedback"
+    obj.client_address = ("127.0.0.1", 1234)
+    obj.headers = Message()
+    obj.close_connection = False
+    obj._host_ok = lambda: True
+    obj._read_json = lambda *args: {}
+    sent = []
+    obj._send = lambda status, payload: sent.append((status, payload))
+
+    real_import = builtins.__import__
+    def forbid_lazy_backend_guard(name, *args, **kwargs):
+        if name == "clm_lib.backend_guard":
+            raise ImportError("backend_guard import attempted inside exception handler")
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", forbid_lazy_backend_guard)
+
+    api.Handler.do_POST(obj)
+    assert sent[-1] == (409, expected)

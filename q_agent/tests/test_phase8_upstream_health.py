@@ -254,7 +254,7 @@ class TestUpstreamProbeCache(unittest.TestCase):
         svc._run_upstream_probe_once()
         with svc._upstream_lock:
             # Backdate the probe cache beyond the 90s stale threshold.
-            svc._upstream_state["upstream_last_check_ts"] = time.time() - 200.0
+            svc._upstream_checked_mono = time.monotonic() - 200.0
         snap = svc._upstream_snapshot()
         self.assertTrue(snap["upstream_stale"])
 

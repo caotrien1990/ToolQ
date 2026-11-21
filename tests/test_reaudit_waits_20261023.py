@@ -1,4 +1,6 @@
 """WHY: a live interactive lease must not trap a scheduling tick or exceed a poll budget."""
+from types import SimpleNamespace
+
 import pytest
 from clm_lib import interactive_hold as hold
 from test_qnight_admission_resident import resident  # noqa: F401
@@ -16,8 +18,14 @@ def test_resident_returns_to_scheduler_during_interactive(resident, monkeypatch)
 def test_bounded_poll_does_not_oversleep_deadline(monkeypatch):
     monkeypatch.setattr(hold, "active", lambda *a: True)
     monkeypatch.setattr(hold, "_poll", lambda: .5)
-    sleeps = []
-    assert hold.wait_clear(max_wait=.03, sleep_fn=sleeps.append) == pytest.approx(.03)
+    sleeps, elapsed = [], [0.]
+    # Sleep and its elapsed clock must share one seam; a no-op sleep otherwise
+    # spins against the real OS clock and tests scheduler jitter instead.
+    monkeypatch.setattr(hold, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    def sleep(seconds):
+        sleeps.append(seconds)
+        elapsed[0] += seconds
+    assert hold.wait_clear(max_wait=.03, sleep_fn=sleep) == pytest.approx(.03)
     assert sleeps == [pytest.approx(.03)]
 
 

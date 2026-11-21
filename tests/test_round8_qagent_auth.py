@@ -1,4 +1,4 @@
-"""Privileged qagent relays require an out-of-band token, never a JSON claim."""
+"""Privileged qagent relays require a header capability, never a JSON claim."""
 import ast
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,18 +10,24 @@ from clm_lib import routes_write as routes
 HANDLERS = ["handle_qagent_save", "handle_qagent_probe", "handle_qagent_mode"]
 
 @pytest.mark.parametrize("handler", HANDLERS)
-def test_disabled_by_default_before_any_side_effect(monkeypatch, handler):
-    monkeypatch.delenv("CLM_QAGENT_CONTROL_ENABLED", raising=False)
+@pytest.mark.parametrize("setting,expected", [
+    (" 0 ", "QAGENT_CONTROL_DISABLED"), (None, "QAGENT_CONTROL_UNAUTHORIZED"),
+])
+def test_control_refused_before_any_side_effect(monkeypatch, handler, setting, expected):
+    if setting is None:
+        monkeypatch.delenv("CLM_QAGENT_CONTROL_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("CLM_QAGENT_CONTROL_ENABLED", setting)
     def forbidden(*a, **k):
         pytest.fail("unauthorized request reached a side effect")
     monkeypatch.setattr(routes, "_qagent_forward", forbidden)
     monkeypatch.setattr(routes, "_bind_api_globals", forbidden)
     result = getattr(routes, handler)({"mode":"cloud","base_url":"https://untrusted.invalid",
                                       "key":"synthetic","authorized":True,"control_token":"forged"})
-    assert result["error_name"] == "QAGENT_CONTROL_DISABLED"
+    assert result["error_name"] == expected
 
 @pytest.mark.parametrize("handler", HANDLERS)
-@pytest.mark.parametrize("supplied", ["", "wrong", "x" * 33, "\u2603"])
+@pytest.mark.parametrize("supplied", ["", "wrong", "x" * 33, "\u2603", None, "x" * 4097])
 def test_enabled_still_requires_real_token(monkeypatch, handler, supplied):
     monkeypatch.setenv("CLM_QAGENT_CONTROL_ENABLED", "1")
     monkeypatch.setenv("CLM_QAGENT_CONTROL_TOKEN", "x" * 32)
@@ -30,17 +36,26 @@ def test_enabled_still_requires_real_token(monkeypatch, handler, supplied):
     result = getattr(routes, handler)({"mode":"cloud"}, control_token=supplied)
     assert result["error_name"] == "QAGENT_CONTROL_UNAUTHORIZED"
 
-def test_config_without_strong_token_stays_disabled(monkeypatch):
+def test_weak_env_token_disables_only_env_branch(monkeypatch):
     monkeypatch.setenv("CLM_QAGENT_CONTROL_ENABLED", "1")
     monkeypatch.setenv("CLM_QAGENT_CONTROL_TOKEN", "short")
-    assert routes.handle_qagent_save({}, control_token="short")["error_name"] == "QAGENT_CONTROL_DISABLED"
+    refusal = routes._qagent_control_refusal("short")
+    assert refusal and refusal["error_name"] == "QAGENT_CONTROL_UNAUTHORIZED"
+    monkeypatch.setattr(routes, "_control_capability", None)
+    routes.initialize_qagent_control()
+    assert routes._qagent_control_refusal(routes.qagent_control_token()) is None
 
-def test_explicit_enable_and_correct_token_preserve_control(monkeypatch):
+@pytest.mark.parametrize("use_minted", [False, True])
+def test_explicit_enable_and_correct_token_preserve_control(monkeypatch, tmp_path, use_minted):
+    monkeypatch.setattr(routes, "_bind_api_globals", lambda: None)
+    monkeypatch.setattr(routes, "HOME", tmp_path, raising=False)
+    monkeypatch.setattr(routes, "_control_capability", None)
+    routes.initialize_qagent_control()
     monkeypatch.setenv("CLM_QAGENT_CONTROL_ENABLED", "1")
     monkeypatch.setenv("CLM_QAGENT_CONTROL_TOKEN", "x" * 32)
     calls = []
     monkeypatch.setattr(routes, "_qagent_forward", lambda *a, **k: calls.append((a,k)) or {"ok":True})
-    assert routes.handle_qagent_save({"model":"test"}, control_token="x"*32)["ok"]
+    assert routes.handle_qagent_save({"model":"test"}, control_token=routes.qagent_control_token() if use_minted else "x"*32)["ok"]
     assert calls[0][0][0] == "PUT"
 
 @pytest.mark.parametrize("prefix", ["", "/api"])
@@ -52,9 +67,9 @@ def test_http_alias_uses_header_not_body_or_remote_address(monkeypatch, prefix, 
     node = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
                 and isinstance(n.test, ast.Compare) and any(
                     isinstance(v, ast.Constant) and v.value == "/qagent_"+name for v in ast.walk(n.test)))
-    fn = ast.FunctionDef(name="dispatch", args=ast.arguments(posonlyargs=[],args=[
-        ast.arg(arg="self"),ast.arg(arg="path"),ast.arg(arg="body")],kwonlyargs=[],kw_defaults=[],defaults=[]),
-        body=[node],decorator_list=[])
+    fn = ast.parse("def dispatch(self, path, body): pass").body[0]
+    assert isinstance(fn, ast.FunctionDef)
+    fn.body = [node]
     module = ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[]))
     received = []
     ns: dict[str, Any] = {"handle_qagent_"+name: lambda body, **kw: received.append(kw) or {"ok":False}}

@@ -361,6 +361,20 @@ def main():
         print(json.dumps({"ok": False, "job": "rerank", "error_name": "JOB_RUNNING",
                           "error": "job_running:%s" % busy}))
         return 1
+    if os.environ.get("CLM_RERANK_CACHE_FROZEN", "").strip().lower() in (
+        "1", "true", "on", "yes",
+    ):
+        # S13/J3 Sprint 3 freeze (P0-11 writer switch, PHẢI-DỰNG):
+        # stop the writer's cache-writing role while frozen. The job
+        # exits ok without ranking or writing any rerank_cache row, so
+        # a job cycle under freeze writes 0 new rows (verify per rev13
+        # step (4): DB + job log). Default (unset/0) = writer live.
+        # Reversal = unset the flag; no code removal.
+        print(json.dumps({"ok": True, "job": "rerank", "ranked": 0,
+                          "note": "rerank_cache frozen: writer stopped "
+                          "(CLM_RERANK_CACHE_FROZEN=1)"},
+                         ensure_ascii=False))
+        return 0
     clusters, query_audit = load_query_clusters_snapshot(
         args.query, args.limit_queries, max_log_bytes=args.max_log_bytes
     )

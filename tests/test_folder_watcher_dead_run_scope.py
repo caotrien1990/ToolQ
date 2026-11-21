@@ -58,7 +58,7 @@ def scope_env(watcher, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     conn.commit()
 
     def run(folder: Path, zone: str) -> dict:
-        watcher._RUN_T0 = time.time()
+        watcher._RUN_T0 = time.monotonic()
         row = (str(folder), str(db_path), zone, None, 1, None, None, None)
         return watcher.watch_folder(
             conn, row, False, main_db_path=watcher.Path(str(db_path))

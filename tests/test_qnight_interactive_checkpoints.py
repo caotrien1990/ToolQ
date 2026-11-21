@@ -76,8 +76,10 @@ def work(tmp_path, monkeypatch):
 
 
 def enriched():
-    return {"subjects": ["general-session-memory", "clau-mem/librarian"],
-            "tags": ["test"], "aliases": [], "confidence": .8}
+    return ({"subjects": ["general-session-memory", "clau-mem/librarian"],
+             "tags": ["test"], "aliases": [], "confidence": .8},
+            {"parse_attempts": 1, "last_error": "",
+             "subjects_dropped": 0, "error_excerpt": ""})
 
 
 def test_metadata_hold_between_records_blocks_next_model(work, monkeypatch):

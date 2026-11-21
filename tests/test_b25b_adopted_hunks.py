@@ -199,12 +199,13 @@ def test_cap_started_uses_spawn_not_loop_start(tmp_path, monkeypatch):
     monkeypatch.setenv("QNIGHT_PHASE_SPAWNED_AT", repr(500.0))
     monkeypatch.setattr(common, "_proc_alive", lambda pid: True)
     monkeypatch.setattr(common, "process_create_time", lambda pid: 1000.0)
+    monkeypatch.setattr(common.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(common.time, "monotonic", lambda: 2000.0)
     job = _job(tmp_path)
     assert job._spawned_at == 500.0
-    monkeypatch.setattr(common.time, "time", lambda: 1000.0)
     _run_empty(job)
-    # started=1000 (loop entry) vs spawn 500: the cap counts from the earlier mark.
-    assert job._cap_started == 500.0
+    # 500s of pre-loop work is charged, using a local monotonic origin.
+    assert job._cap_started == 1500.0
 
 
 def test_cap_started_is_the_loop_start_without_a_spawn_mark(tmp_path, monkeypatch):
@@ -214,9 +215,9 @@ def test_cap_started_is_the_loop_start_without_a_spawn_mark(tmp_path, monkeypatc
     monkeypatch.setattr(common, "process_create_time", lambda pid: 1000.0)
     job = _job(tmp_path)
     assert job._spawned_at is None
-    monkeypatch.setattr(common.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(common.time, "monotonic", lambda: 2000.0)
     _run_empty(job)
-    assert job._cap_started == 1000.0
+    assert job._cap_started == 2000.0
 
 
 # -- runner: producer retry kind wins over reason text (#44) -----------------

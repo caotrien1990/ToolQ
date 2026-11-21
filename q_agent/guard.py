@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import threading
+import time
 from typing import Any
 
 from .errors import GUARD_TOKEN_EXPIRED, GUARD_TOKEN_INVALID, QAgentError
@@ -49,14 +50,18 @@ class OperationGuard:
             "impact": impact,
         }
         ph = plan_hash(plan)
+        expires_mono = time.monotonic() + self.ttl_sec
         expires = _utc_now() + datetime.timedelta(seconds=self.ttl_sec)
         exp_iso = expires.isoformat(timespec="seconds")
-        token = self._sign(f"{ph}|{action}|{expected_state_version}|{exp_iso}")
+        # A plan may be requested again within one second. Its old confirmation
+        # must stay consumed/expired; each issuance needs an independent identity.
+        nonce = os.urandom(16).hex()
+        token = self._sign(f"{ph}|{action}|{expected_state_version}|{exp_iso}|{nonce}")
         with self._lock:
             self._issued[hashlib.sha256(token.encode()).hexdigest()] = {
                 "plan_hash": ph, "action": action,
                 "expected_state_version": int(expected_state_version),
-                "expires": expires, "used": False,
+                "expires": expires, "expires_mono": expires_mono, "used": False,
             }
         return {"plan": plan, "plan_hash": ph,
                 "confirmation_token": token, "expires_at": exp_iso}
@@ -75,7 +80,7 @@ class OperationGuard:
                                   "unknown confirmation token (restart or never issued)")
             if rec["used"]:
                 raise QAgentError(GUARD_TOKEN_INVALID, "confirmation token already used")
-            if _utc_now() > rec["expires"]:
+            if time.monotonic() > rec["expires_mono"]:
                 raise QAgentError(GUARD_TOKEN_EXPIRED, "confirmation token expired")
             if rec["action"] != action:
                 raise QAgentError(GUARD_TOKEN_INVALID,
@@ -92,9 +97,9 @@ class OperationGuard:
             return {"validated": True, "plan_hash": ph, "action": action}
 
     def sweep_expired(self) -> int:
-        now = _utc_now()
+        now = time.monotonic()
         with self._lock:
-            stale = [k for k, v in self._issued.items() if v["expires"] < now or v["used"]]
+            stale = [k for k, v in self._issued.items() if v["expires_mono"] < now or v["used"]]
             for k in stale:
                 self._issued.pop(k, None)
         return len(stale)
