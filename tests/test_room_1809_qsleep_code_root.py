@@ -254,8 +254,11 @@ def test_resident_post_dedup_runs_install_dedup(monkeypatch, isolated, tmp_path)
         monkeypatch, "clm_lib.error_format_b13b",
         ROOT / "bin" / "clm_lib" / "error_format.py",
     )
-    expected = "post-dedup err: " + error_format.err_type_and_tail(
-        subprocess.CalledProcessError(1, calls[0][0]), 80)
+    # Fix 1b/4 format: pid + rc/errno/winerror + bounded dedup stderr fields, budget 200.
+    expected = ("post-dedup err pid=%d rc=1 errno=None winerror=None dedup_stderr_bytes=0"
+                " dedup_stderr_truncated=False dedup_stderr_tail='': %s"
+                % (os.getpid(), error_format.err_type_and_tail(
+                    subprocess.CalledProcessError(1, calls[0][0]), 200)))
     assert logs == [expected]
     assert resident.RUNNER == QBIN / "clm_qnight_runner.py"
     assert _home_entries(home) == []

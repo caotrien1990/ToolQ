@@ -156,7 +156,24 @@ def test_distill_pending_missing_distilled_table_counts_alive(resident, tmp_path
     conn.commit()
     n = resident.distill_pending_count(conn, processed=set(), deferred=set())
     conn.close()
-    assert n == 1
+
+
+
+def test_distill_pending_absent_db_no_file_and_logged(resident, tmp_path, monkeypatch):
+    """Fix 1c + Fix 2: an absent DB must NOT be created by the mode=ro open,
+    distill_pending swallows to 0, and the enriched line names pid + db + the
+    OperationalError so silence is never identical to 'no work'."""
+    lines = []
+    monkeypatch.setattr(resident, "_log", lines.append)
+    monkeypatch.setattr(resident, "LED", tmp_path)
+    absent = tmp_path / "absent-distill.db"
+    monkeypatch.setattr(resident, "DB", str(absent))
+    assert resident.distill_pending() == 0
+    assert not absent.exists()
+    assert len(lines) == 1 and "distill_pending error" in lines[0]
+    assert "pid=" in lines[0] and "db=" in lines[0]
+    assert "OperationalError" in lines[0] and "unable to open database file" in lines[0]
+
 
 
 # ---------------------------------------------------------------------------

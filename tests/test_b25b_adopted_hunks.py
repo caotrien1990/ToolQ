@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -311,12 +312,15 @@ def test_summary_diagnostics_empty_summary_falls_back():
     assert resident._summary_diagnostics({"ok": True}) == "no_failure_fields"
 
 
-def test_run_post_dedup_returns_bool(tmp_path, monkeypatch):
+def test_run_post_dedup_returns_bool(tmp_path, monkeypatch):
+    logs = []
+    monkeypatch.setattr(resident, "_log", logs.append)
     # check=True turns a nonzero dedup rc into CalledProcessError -> False
     def run_fails(*a, **k):
         raise subprocess.CalledProcessError(1, a[0] if a else "dedup")
     monkeypatch.setattr(subprocess, "run", run_fails)
-    assert resident._run_post_dedup() is False
+    assert resident._run_post_dedup() is False
+    assert len(logs) == 1 and logs[0].startswith("post-dedup err")
 
     # dedup ok but the apply_all POST fails -> False (an exception is not success)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Completed(returncode=0))
@@ -325,7 +329,104 @@ def test_run_post_dedup_returns_bool(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise OSError("no service")
     monkeypatch.setattr(hd, "urlopen_deadline", boom)
+    assert resident._run_post_dedup() is False
+    assert len(logs) == 2 and all(line.startswith("post-dedup err") for line in logs)
+
+
+def test_run_post_dedup_keeps_stderr_tail(monkeypatch):
+    # Fix 4: dedup stderr survives as a bounded tail on the error line.
+    logs = []
+    monkeypatch.setattr(resident, "_log", logs.append)
+    import re as _re
+    traceback_tail = "Traceback (most recent call last):\n  File \"clm_qtask_dedup.py\", line 683, in build_clusters\nRuntimeError: boom-test\n"
+
+    def run_writes(cmd, **kwargs):
+        kwargs["stderr"].write(traceback_tail.encode("utf-8"))
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(subprocess, "run", run_writes)
     assert resident._run_post_dedup() is False
+    assert len(logs) == 1
+    line = logs[0]
+    assert "RuntimeError: boom-test" in line
+    assert "dedup_stderr_truncated=False" in line
+    assert "rc=1" in line
+    m = _re.search(r"dedup_stderr_bytes=(\d+)", line)
+    assert m and int(m.group(1)) == len(traceback_tail.encode("utf-8"))
+
+
+def test_run_post_dedup_bounds_long_stderr(monkeypatch):
+    # Fix 4 bound: 100 KiB of stderr -> only the last 2048 bytes kept, flagged.
+    logs = []
+    monkeypatch.setattr(resident, "_log", logs.append)
+
+    def run_writes(cmd, **kwargs):
+        kwargs["stderr"].write(b"x" * (100 * 1024 - 25) + b"\nRuntimeError: boom-test\n")
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(subprocess, "run", run_writes)
+    assert resident._run_post_dedup() is False
+    assert len(logs) == 1
+    line = logs[0]
+    assert "dedup_stderr_truncated=True" in line
+    assert "dedup_stderr_bytes=102400" in line
+    assert "RuntimeError: boom-test" in line
+
+
+def test_run_post_dedup_survives_timeout_with_partial_tail(monkeypatch):
+    # Fix 4 finally: a TimeoutExpired still leaves the partial tail readable.
+    logs = []
+    monkeypatch.setattr(resident, "_log", logs.append)
+
+    def run_times_out(cmd, **kwargs):
+        kwargs["stderr"].write(b"partial words before timeout\n")
+        raise subprocess.TimeoutExpired(cmd, 1800)
+    monkeypatch.setattr(subprocess, "run", run_times_out)
+    assert resident._run_post_dedup() is False
+    assert len(logs) == 1
+    assert "partial words before timeout" in logs[0]
+    assert "TimeoutExpired" in logs[0]
+
+
+def test_resident_start_lines_anchor_pid_and_date(monkeypatch, tmp_path):
+    # Fix 1d/1d-once: both start paths log pid + full date stamp + mode token,
+    # so an error line's pid= can be attributed from the log alone.
+    logs = []
+    monkeypatch.setattr(resident, "_log", logs.append)
+    monkeypatch.setattr(resident, "LED", tmp_path)
+    monkeypatch.setattr(resident, "LOCK", tmp_path / "qnight_resident.lock")
+    monkeypatch.setattr(resident, "PAUSE", tmp_path / "qnight_pause.json")
+    monkeypatch.setattr(resident, "SESSION_PAUSE", tmp_path / "qnight_session_pause.json")
+    monkeypatch.setattr(resident, "QSLOCK", tmp_path / "qsleep.lock")
+    monkeypatch.setattr(resident, "STATE", tmp_path / "qnight_state.json")
+    monkeypatch.setattr(resident, "DB", str(tmp_path / "librarian.db"))
+    monkeypatch.setattr(resident, "qsleep_active", lambda: False)
+    monkeypatch.setattr(resident, "has_work", lambda: False)
+    monkeypatch.setattr(resident, "distill_pending", lambda: 0)
+    monkeypatch.setattr(resident, "p5_coverage_pending", lambda: False)
+    monkeypatch.setattr(resident, "singleton", lambda: True)
+
+    # --once arm: the branch returns the cycle result, so the stub must answer, not raise.
+    monkeypatch.setattr(resident, "_cycle_with_backoff", lambda: "idle")
+    monkeypatch.setattr(sys, "argv", ["clm_qnight_resident.py", "--once"])
+    assert resident.main() == 0
+    assert len(logs) == 1
+    line = logs[0]
+    assert "qnight resident start pid=%d" % os.getpid() in line
+    assert "mode=once" in line
+    assert time.strftime("%Y-%m-%d") in line
+
+    # daemon arm: the anchor lands before the loop; KeyboardInterrupt escapes the
+    # except-Exception guard, which is why the assertion is on the ONE logged start line.
+    logs.clear()
+    monkeypatch.setattr(sys, "argv", ["clm_qnight_resident.py"])
+
+    def boom(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(resident, "_cycle_with_backoff", boom)
+    with pytest.raises(KeyboardInterrupt):
+        resident.main()
+    assert len(logs) == 1
+    line = logs[0]
+    assert "qnight resident start pid=%d" % os.getpid() in line
 
 
 def test_qsleep_active_reclaims_dead_session_claim(tmp_path, monkeypatch):

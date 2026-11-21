@@ -397,6 +397,8 @@ def test_has_work_agrees_with_clause(metadata, monkeypatch, tmp_path):
     it agrees with count_metadata_remaining in every park state, and
     keeps its swallow-False behaviour on a genuine error."""
     resident = _module("_s12_resident", "qsleep/bin/clm_qnight_resident.py")
+    lines = []
+    monkeypatch.setattr(resident, "_log", lines.append)
     db = _file_db(tmp_path, "haswork.db", 1)
     monkeypatch.setattr(resident, "DB", str(db))
     assert resident.has_work() is True
@@ -426,6 +428,17 @@ def test_has_work_agrees_with_clause(metadata, monkeypatch, tmp_path):
     sqlite3.connect(empty).close()
     monkeypatch.setattr(resident, "DB", str(empty))
     assert resident.has_work() is False
+    assert len(lines) == 1 and "has_work error" in lines[0] and "pid=" in lines[0] and "db=" in lines[0]
+    # Fix 2 (mode=ro): an absent DB must NOT be created by the read-only open,
+    # and the swallow stays False -- with the enriched trace tying Fix 1a to Fix 2.
+    lines2 = []
+    monkeypatch.setattr(resident, "_log", lines2.append)
+    absent = tmp_path / "absent-haswork.db"
+    monkeypatch.setattr(resident, "DB", str(absent))
+    assert resident.has_work() is False
+    assert not absent.exists()
+    assert len(lines2) == 1 and "has_work error" in lines2[0]
+    assert "unable to open database file" in lines2[0]
 
 
 def _load_routes(db_path, log):

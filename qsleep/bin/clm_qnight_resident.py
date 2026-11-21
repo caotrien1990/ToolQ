@@ -213,7 +213,8 @@ def has_work():
     """
     try:
         from clm_qtask_metadata import _METADATA_PENDING, _METADATA_PENDING_PARAMS
-        c = sqlite3.connect(DB, timeout=20)
+        uri = Path(DB).resolve().as_uri() + "?mode=ro"
+        c = sqlite3.connect(uri, uri=True, timeout=20)
         try:
             row = c.execute("SELECT 1 FROM distilled_points dp WHERE "
                             + _METADATA_PENDING + " LIMIT 1",
@@ -222,7 +223,7 @@ def has_work():
             c.close()
         return row is not None
     except Exception as exc:
-        _log("has_work error -> False: %s: %s" % (type(exc).__name__, exc))
+        _log("has_work error pid=%d db=%s: %s: %s" % (os.getpid(), DB, type(exc).__name__, exc))
         return False
 
 
@@ -315,12 +316,14 @@ def distill_pending():
                             pass
                 except Exception:
                     continue
-        c = sqlite3.connect(DB, timeout=20)
+        uri = Path(DB).resolve().as_uri() + "?mode=ro"
+        c = sqlite3.connect(uri, uri=True, timeout=20)
         try:
             return distill_pending_count(c, deferred=deferred)
         finally:
             c.close()
-    except Exception:
+    except Exception as exc:
+        _log("distill_pending error pid=%d db=%s: %s: %s" % (os.getpid(), DB, type(exc).__name__, exc))
         return 0
 
 
@@ -443,12 +446,25 @@ def _run_post_dedup():
     output are merged in the same cycle. The in-pass P2 runs BEFORE qsleep, so it would
     otherwise lag one pass. Pure hash/token dedup (--no-llm) — no LLM/proxy dependency,
     incremental keyset scan (only new clusters)."""
+    dedup_err = ""  # [4]
+    dedup_err_truncated = False  # [4]
+    dedup_err_bytes = 0  # [4]
     try:
-        subprocess.run([PY, str(RUNNER.parent / "clm_qtask_dedup.py"),
-                        "--no-llm", "--limit", "3000"],
-                       cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        import tempfile  # [4] local import, inside try so an import failure still returns False
+        with tempfile.TemporaryFile(mode="w+b") as err_f:  # [4] stderr to a temp file, not DEVNULL
+            try:
+                subprocess.run([PY, str(RUNNER.parent / "clm_qtask_dedup.py"),
+                                "--no-llm", "--limit", "3000"],
+                               cwd=str(RUNNER.parent), env=dict(os.environ), timeout=1800, check=True,
+                               stdout=subprocess.DEVNULL, stderr=err_f,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+            finally:
+                # [4] finally, not after run(): a TimeoutExpired still leaves a tail to read.
+                err_f.seek(0, 2)
+                dedup_err_bytes = err_f.tell()
+                err_f.seek(max(0, dedup_err_bytes - 2048))
+                dedup_err = err_f.read().decode("utf-8", "replace")
+                dedup_err_truncated = dedup_err_bytes > 2048
         import urllib.request
         from _http_deadline import read_bounded, urlopen_deadline
         b = json.dumps({"candidate_type": "dedup_merge", "limit": 5000, "generation": _live_apply_generation()}).encode()
@@ -462,9 +478,14 @@ def _run_post_dedup():
     except Exception as e:
         try:
             from clm_lib.error_format import err_type_and_tail
-            _log("post-dedup err: %s" % err_type_and_tail(e, 80))
+            reason = getattr(e, "reason", e)  # [1b] URLError wraps the OSError in .reason
+            errno = getattr(reason, "errno", None)  # [1b]
+            winerror = getattr(reason, "winerror", None)  # [1b]
+            _log("post-dedup err pid=%d rc=%s errno=%s winerror=%s dedup_stderr_bytes=%d dedup_stderr_truncated=%s dedup_stderr_tail=%r: %s"  # [1b]+[4]
+                 % (os.getpid(), getattr(e, "returncode", None), errno, winerror,
+                    dedup_err_bytes, dedup_err_truncated, dedup_err, err_type_and_tail(e, 200)))
         except ImportError:
-            _log("post-dedup err: %s" % str(e)[:80])
+            _log("post-dedup err pid=%d: %s" % (os.getpid(), str(e)[:200]))
         return False
 
 
@@ -762,6 +783,7 @@ def _log_job_wait():
 
 def main():
     if "--once" in sys.argv:
+        _log("qnight resident start pid=%d at %s mode=once (poll %ss, qsleep_max %s)" % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S"), POLL, QSLEEP_MAX))
         cycle_result = _cycle_with_backoff()
         print(json.dumps({"cycle": cycle_result, "qsleep_active": qsleep_active(),
                           "has_work": has_work(), "distill_pending": distill_pending(),
@@ -770,7 +792,7 @@ def main():
     if not singleton():
         print("another qnight resident running; exit")
         return
-    _log("qnight resident start (poll %ss, qsleep_max %s)" % (POLL, QSLEEP_MAX))
+    _log("qnight resident start pid=%d at %s mode=daemon (poll %ss, qsleep_max %s)" % (os.getpid(), time.strftime("%Y-%m-%d %H:%M:%S"), POLL, QSLEEP_MAX))
     try:
         while True:
             try:

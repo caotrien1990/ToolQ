@@ -3270,10 +3270,25 @@ def _publish_provider_markers(markers, fields, *, store_committed):
         exc.committed = store_committed
         raise
     for path, current in latest.items():
-        if all(current.get(k) == v for k, v in fields.items()):
+        effective = dict(fields)
+        # CHECK-4: never publish model:"" - an empty incoming model preserves the
+        # stored one (the Save path's `if model:` guard, moved to the choke point).
+        if "model" in effective and not str(effective["model"] or "").strip():
+            stored = str(current.get("model") or "").strip()
+            if stored:
+                effective["model"] = stored
+            else:
+                effective.pop("model")  # never write a blank model
+        if all(current.get(k) == v for k, v in effective.items()):
             continue
+        if "updated_at" in effective:
+            # A no-op SET keeps marker bytes; only a missing/blank stamp is healed.
+            meaningful = {k: v for k, v in effective.items() if k != "updated_at"}
+            if (all(current.get(k) == v for k, v in meaningful.items())
+                    and str(current.get("updated_at") or "").strip()):
+                continue
         try:
-            _write_pipeline_marker(path, {**current, **fields})
+            _write_pipeline_marker(path, {**current, **effective})
         except (OSError, ValueError, RuntimeError, ImportError) as exc:
             if getattr(exc, "_qsave_exec_phase", False) == True: raise
             raise _ProviderMarkerError(path, store_committed) from exc
@@ -3398,6 +3413,37 @@ def _write_pipeline_marker(path, payload):
     state_io.atomic_write_json(path, payload)
 
 
+def now_iso() -> str:
+    """CHECK-4: real UTC ISO-8601 stamp for SET publishes.
+
+    The old `now_iso() if "now_iso" in globals() else ""` never bound now_iso
+    server-side (0 definitions in api/routes_write), so every SET stamped "".
+    A local definition keeps the stamp real even when _bind_api_globals is a
+    fixture no-op; equivalent to the bound module's utc_now (api.py:250),
+    normalised to the runner's Z format.
+    """
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _probe_local_model() -> str:
+    """CHECK-4: resolve the served model from local llama.cpp :8088 (runner pattern)."""
+    try:
+        import urllib.request as _ur
+        url = _LOCAL_QWEN_URL.rsplit("/chat/completions", 1)[0] + "/models"
+        with _ur.urlopen(url, timeout=3) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8"))
+        entries = data.get("data") or data.get("models") or []
+        if entries and isinstance(entries[0], dict):
+            first = entries[0]
+            meta = first.get("meta") if isinstance(first.get("meta"), dict) else {}
+            return str(first.get("model") or first.get("name") or first.get("id")
+                       or meta.get("model") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _read_pipeline_config(target: str) -> dict:
     """Read independent QNight or QSleep config, with migration-safe fallbacks."""
     import json as _j
@@ -3503,7 +3549,11 @@ def _pipeline_backend(body, control_token):
         if backend not in ("local", "api", "cli"):
             return {"ok": False, "result": "error", "error_name": "WRONG_ARGUMENTS",
                     "error": "backend phai la local|api|cli"}
-        if backend == "api":
+        # CHECK-4 section 4.2: local SETs mutate markers too - gate them like api.
+        # cli stays token-free (test-pinned: test_provider_ui_markers.py:86,
+        # test_round10_audit_regressions.py:134); the UI setBe toggle only
+        # switches api<->cli and always sends the token.
+        if backend in ("api", "local"):
             refusal = _qagent_control_refusal(control_token)
             if refusal is not None:
                 return refusal
@@ -3517,6 +3567,20 @@ def _pipeline_backend(body, control_token):
         if backend in ("api", "cli") and not model:
             return {"ok": False, "error_name": "MODEL_ID_REQUIRED", "error": "model_id is required for api/cli"}
         markers = _provider_markers(led, target)
+        if backend == "local" and not model:
+            # CHECK-4: a model-less local SET uses the stored marker model; with
+            # none stored, probe :8088; never fall through to a blank publish.
+            for path, current in markers.items():
+                stored = str(current.get("model") or "").strip()
+                if stored:
+                    model, model_source = stored, path.name
+                    break
+            if not model:
+                model = _probe_local_model()
+                model_source = "local_probe" if model else None
+            if not model:
+                return {"ok": False, "error_name": "MODEL_ID_REQUIRED",
+                        "error": "model_id is required: no stored model and the local probe is unresolved"}
         if backend == "api":
             refusal = _qagent_control_refusal(control_token)
             if refusal is not None:
@@ -3531,7 +3595,7 @@ def _pipeline_backend(body, control_token):
             saved = _provider_put(target, base, model, body.get("api_key"))
             if not saved.get("ok"):
                 return saved
-        stamp = now_iso() if "now_iso" in globals() else ""
+        stamp = now_iso()
         _publish_provider_markers(markers, {"backend": backend, "model": model, "updated_at": stamp},
                                   store_committed=backend == "api")
         note = {"local": "Qwen local :8088",

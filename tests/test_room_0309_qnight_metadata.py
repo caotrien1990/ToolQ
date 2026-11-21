@@ -307,6 +307,7 @@ def test_resident_has_work_asks_the_same_question_as_p1(tmp_path, monkeypatch):
     one '{}' payload put NULL into its NOT IN list, so it reported no metadata
     work while p1 still saw backlog. It must answer with p1's matcher."""
     resident = module("_room_resident", "qsleep/bin/clm_qnight_resident.py")
+    monkeypatch.setattr(resident, "_log", lambda m: None)
     db = _pending_db(tmp_path, [("pending", '{}')] + [
         ("pending", '{"target_id": %d}' % i) for i in range(1, 5)])
     monkeypatch.setattr(resident, "DB", str(db))

@@ -1655,7 +1655,10 @@ def _read_pipeline_config(target: str, persist_migration: bool = False) -> dict:
             cfg["model_fingerprint"] = data["model_fingerprint"]
 
     canonical_changed = any(data.get(key) != value for key, value in cfg.items())
-    if persist_migration and (canonical_changed or migrated_from):
+    # CHECK-4: never persist the "unresolved-local" sentinel (:8088 down) into
+    # the marker; the runtime view still carries it and the heal path stays.
+    sentinel_pending = backend == "local" and str(cfg.get("model") or "") == "unresolved-local"
+    if persist_migration and (canonical_changed or migrated_from) and not sentinel_pending:
         payload = dict(data)
         payload.update(cfg)
         payload["updated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

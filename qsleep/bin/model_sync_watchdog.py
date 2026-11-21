@@ -84,6 +84,11 @@ def _sync_slot(src_file, marker_file, cfg_file, slot, actions):
     model = str(src.get('model') or '').strip()
     if backend not in VALID_BACKENDS:
         raise ValueError('%s source has invalid backend: %r' % (slot, backend))
+    if backend == 'local' and not model:
+        # CHECK-4: a blank local source model is corruption - never propagate it
+        # to qgen or re-stamp it. api/cli blanks keep the fail-loud raise below.
+        actions.append('%s:skip-blank-model' % slot)
+        return
     if backend in ('api', 'cli') and not model:
         raise ValueError('%s source requires a model for backend=%s' % (slot, backend))
 
