@@ -151,15 +151,15 @@ def _purge_stop_reason() -> str | None:
 def _step_budget_exhausted() -> bool:
     """FW v15 §7: the inner-page budget check for purge/collapse-rescan loops.
 
-    _budget_exhausted() reads RUN_MAX_SEC against _RUN_T0, which is stamped at
-    IMPORT (:76). Job 3 starts its purge only AFTER the qnight wait (up to 1800s),
-    so the legacy clock is already spent by then and a plain _budget_exhausted()
-    would cut step 5 and the S7 rebuild rescan at row one. Inside Job 3 the purge
-    owns the clock (_PURGE_T0 + CLM_PURGE_MAX_SEC), so dispatch on it; outside Job
-    3 (_PURGE_T0 is None: monolith, Job 1, Job 2) the legacy guard is unchanged.
+    Inside Job 3 the purge owns the clock, so delegate to _purge_stop_reason() and
+    honour BOTH watches - the 120s sub-budget (purge_deadline) and the 300s outer
+    net. Reading only the outer net, as the pre-fix body did, let a site trusting
+    this helper alone pass its window (the pairing at :1903/:1925/:3115/:3148 gave
+    the rest). Outside Job 3 the legacy guard stands: _RUN_T0 (:76) is stamped at
+    import, already spent by the qnight wait, so it would cut the rescan at row 1.
     """
     if _PURGE_T0 is not None:
-        return _purge_budget_exhausted()
+        return _purge_stop_reason() is not None
     return _budget_exhausted()
 
 

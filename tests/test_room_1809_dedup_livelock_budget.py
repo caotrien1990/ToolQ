@@ -382,6 +382,7 @@ def test_metadata_uncapped_job_gets_the_full_per_call_budget(meta, monkeypatch):
         seen.append(timeout)
         return _ENRICHED, _SUCCESS_DIAGNOSTICS
     monkeypatch.setattr(m, "enrich_one", enrich)
+    monkeypatch.setattr(m, "_slots_gate", lambda url: None)
     _meta_run(meta, _CapJob())
     assert seen == [120.0]
 
@@ -433,6 +434,7 @@ def test_metadata_per_call_timeout_below_cap_still_blames_the_cluster(meta, monk
     def expire(*a, **kw):
         raise TimeoutError("metadata enrichment deadline exceeded")
     monkeypatch.setattr(m, "enrich_one", expire)
+    monkeypatch.setattr(m, "_slots_gate", lambda url: None)
     _, stats = _meta_run(meta, _CapJob(100000, 100))
     assert stats["stopped_by_cap"] is False
     assert stats["cluster_failed"].startswith("MODEL_REQUEST_FAILURES")

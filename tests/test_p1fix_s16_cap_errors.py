@@ -177,6 +177,7 @@ def _run_cluster(metadata, monkeypatch, answers, cap_after=None, pause_after=Non
     """Drive the real worker process() over 6 points; return (stats, calls)."""
     job = _Job()
     calls = _answers(monkeypatch, metadata, answers)
+    monkeypatch.setattr(metadata, "_slots_gate", lambda url: None)
     if cap_after is not None:
         job.cap_hook = lambda: len(calls) >= cap_after
     if pause_after is not None:
@@ -224,6 +225,7 @@ def test_cap_stop_precedence_deferred_paused_clean_failed_do_not_set_key(
     assert stats_d.get("deferred") is True
     assert stats_d["stopped_by_cap"] is False
     assert "suppressed_errors" not in stats_d
+    assert "timeout_deadline" in stats_d["reason"]
 
     # Paused: QPause after 2 errors; the cluster pauses, never caps.
     stats_p, _ = _run_cluster(

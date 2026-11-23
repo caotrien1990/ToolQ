@@ -1,32 +1,41 @@
 """FW v15 §7 audit D.2 - the collapse rescan shares Job 3's purge clock, so it
 must honour the sub-budget, and Job 3 must hand the chunk loop its own window.
 
-WHY (the defect, not a paraphrase of the fix): _step_budget_exhausted() (:151)
-dispatches to _purge_budget_exhausted() whenever _PURGE_T0 is set, and that
-predicate only ever compares against the OUTER CLM_PURGE_MAX_SEC net - it never
-looks at purge_deadline. Both rescan loops in _collapse_rescan called it ALONE,
-while the step-5 chunk loop (:1903/:1925) calls it PAIRED with _purge_stop_reason().
-A slow rebuild therefore burned the whole 300s on the same _PURGE_T0 the purge
-reads afterwards, and run_maintenance_purges stopped at chunk 0 having deleted
-nothing.
+WHY (the defect D.2 closed, and the residual it left behind): _step_budget_exhausted()
+(:151) dispatched to _purge_budget_exhausted() whenever _PURGE_T0 was set, and that
+predicate only ever compared against the OUTER CLM_PURGE_MAX_SEC net - it never looked
+at purge_deadline. Both rescan loops in _collapse_rescan called it ALONE while the
+step-5 chunk loop (:1903/:1925) called it PAIRED with _purge_stop_reason(), so a slow
+rebuild burned the whole 300s on the same _PURGE_T0 the purge reads afterwards, and
+run_maintenance_purges stopped at chunk 0 having deleted nothing. D.2 paired the two
+loops; the residual was that the predicate itself still ignored the sub-budget, so a
+third caller trusting it alone would repeat the defect. Gates 7-8 close that residual:
+inside Job 3 the helper now delegates to _purge_stop_reason() and honours both watches.
 
-Six gates, in file order. The four that need the patch (1, 2, 4, 6) go RED on a
-textual revert of the three code hunks; the two that simulate the pre-fix state
-by construction (3, 5) stay GREEN on BOTH versions - which is what makes them
-the red half of the pair. They pin behaviour that must not change, so the green
-gates cannot be explained away as a clock that was simply armed:
+Nine gates. Classes stated honestly; red-before was re-measured on this final gate text
+(a revert of :162 alone, whole file: 3 failed / 6 passed). Gates 1, 2, 4 and 6 needed
+the D.2 patch and go RED on a textual revert of its three hunks; gates 3 and 9 pin
+behaviour that must not change and stay GREEN on BOTH versions, which is what makes
+them the red half of the pair - the green gates cannot then be explained away as a
+clock that was simply armed; gates 5, 7 and 8 all went RED on the unpatched predicate
+and are GREEN after. Gate 5 is the control that shows HOW the delegation works: pre-
+fix the helper kept its own outer watch, so blinding _purge_stop_reason() still bounded
+the walk at 300s; post-fix it delegates, so that same blinding removes ALL bounding.
   1. the per-file rescan check  -> the walk stops at the 120s sub-budget, not at 300s
   2. the between-folders check  -> same rule between roots, so a second folder is
      never entered on an expired window
   3. the symptom at the purge end -> a chunk loop handed an already-expired
-     sub-budget drains ZERO rows. Holds before AND after the patch: it locks
-     _purge_stop_reason() ordering, not the fix.
+     sub-budget drains ZERO rows; locks _purge_stop_reason() ordering, not a fix
   4. the fix end-to-end -> Job 3 re-arms the window after the rebuild, so a cycle
-     containing a slow rescan still deletes real rows.
-  5. red control, the bare pre-fix check -> neutralise _purge_stop_reason() and
-     the same 30-file root walks all 30 and reaches the 300s outer net.
+     containing a slow rescan still deletes real rows
+  5. control, blind the shared purge predicate -> nothing bounds the walk, so all 30
+     files are visited and the rescan COMPLETES (inverted by the delegation)
   6. red control, the paired check WITHOUT the re-arm -> the rescan is bounded
-     and the purge still deletes zero rows, so the re-arm is the load-bearing half.
+     and the purge still deletes zero rows, so the re-arm is the load-bearing half
+  7. the helper with NO paired check -> it stops at the sub-budget (RED pre-delegation)
+  8. helper == pair at every reachable purge state -> the 4 call sites do not move,
+     and the outer label stays shadowed by purge_deadline exactly as :144-147 orders it
+  9. the legacy guard -> outside Job 3 the helper still ignores purge_deadline
 """
 import argparse
 import json
@@ -294,13 +303,17 @@ def _stub_job3(monkeypatch, mod, home, db):
 
 
 def test_without_the_paired_check_the_rescan_burns_the_outer_net(purge_clock, monkeypatch):
-    # WHY red control 1 - the defect as it stood. Neutralising _purge_stop_reason()
-    # makes the paired check inert, which is exactly the pre-fix call site: a bare
-    # _step_budget_exhausted(), and that predicate never reads purge_deadline
-    # (:135-139). The same 30-file root gate 1 cuts at 12 files now runs all 30 and
-    # reaches the 300s net, so anything purging behind it inherits an exhausted
-    # clock. Without this control the green gates only prove the clock was armed;
-    # with it they prove WHICH check did the bounding.
+    # WHY red-before AND a control - it blinds the SHARED purge predicate, the single
+    # place the bounding now lives. Pre-fix the helper delegated to _purge_budget_
+    # exhausted() (:135-139), which watches the OUTER net directly, so this stub left
+    # the walk bounded at 300s and the gate went RED right here. Post-fix the helper
+    # keeps no independent clock of its own: blinding the predicate removes BOTH
+    # halves, so the same 30-file root that gate 1 cuts at 12 files now walks all 30
+    # and COMPLETES. That is exactly what the fix does - it puts every purge-side stop
+    # in one predicate - and gate 8 is what protects the four call sites. The D.2 name
+    # is kept deliberately, since the close-out report cites it, even though "burns
+    # the outer net" now describes the PRE-fix blinded one: blinded, the walk passes
+    # the net entirely. What this gate pins is WHERE the bounding lives, and that
     mod, db, clock, home = purge_clock
     conn = sqlite3.connect(db)
     try:
@@ -309,9 +322,11 @@ def test_without_the_paired_check_the_rescan_burns_the_outer_net(purge_clock, mo
         _tick_walk(monkeypatch, mod, clock)
         monkeypatch.setattr(mod, "_purge_stop_reason", lambda: None)
         record, rp = _record(mod)
-        assert mod._collapse_rescan(conn, record, rp, Path(db)) is False
-        assert len(_visited(mod)) == 30, "the sub-budget was invisible to the walk"
-        assert clock[0] >= BASE + OUTER, "the bare check must have reached the outer net"
+        assert mod._collapse_rescan(conn, record, rp, Path(db)) is True, \
+            "with the shared predicate blinded, nothing bounds the walk"
+        assert len(_visited(mod)) == 30, "the walk did not visit every file"
+        assert clock[0] >= BASE + OUTER, "the walk stopped short of the outer net"
+        assert record.get("rescan_completed") is True, "the record was not marked done"
     finally:
         conn.close()
 
@@ -350,3 +365,70 @@ def test_without_the_rearm_a_slow_rescan_leaves_the_purge_at_zero(
     assert out["purge_stats"].get("hard_purged", 0) == 0
     assert out["stopped_early"] == "purge_deadline"
     assert _live_dead_rows(db) == 1, "rows were deleted on an expired window"
+
+
+def test_step_budget_exhausted_honours_the_sub_budget(purge_clock, monkeypatch):
+    # WHY gate 7 - the residual debt D.2 left open. The four rescan gates prove the
+    # WALK stops at 120s, but each reaches that through the PAIRED check at
+    # WALK stops at 120s, but each reaches that through the PAIRED check at
+    # :1903/:1925/:3115/:3148. Pre-fix, called ALONE the helper read only the OUTER
+    # net: it delegated to _purge_budget_exhausted() (:135-139), which never touched
+    # This gate drives the helper directly with no paired check in sight, and it
+    # went RED on the unpatched predicate: "the sub-budget is invisible to the
+    # helper alone". Note what is NOT asserted here: once purge_deadline is armed
+    # at all, _purge_stop_reason() (:144-145) returns "purge_deadline" before it
+    # ever consults the outer net (:146-147), and :4593 clamps the re-arm to
+    # _PURGE_T0 + CLM_PURGE_MAX_SEC - so the "purge_budget_exhausted" label is
+    # unreachable inside Job 3 and gate 8 is what pins that instead.
+    mod, db, clock, home = purge_clock
+    _job3_clock(monkeypatch, mod, clock)
+    assert mod._step_budget_exhausted() is False, "the window just opened"
+    clock[0] = BASE + SUB_BUDGET - 0.001
+    assert mod._step_budget_exhausted() is False, "one ms inside the window"
+    clock[0] = BASE + SUB_BUDGET
+    assert mod._purge_stop_reason() == "purge_deadline"
+    assert mod._step_budget_exhausted() is True, "the sub-budget is invisible to the helper alone"
+    clock[0] = BASE + OUTER
+    assert mod._step_budget_exhausted() is True, "still stopped, and still on the sub-budget"
+    assert mod._purge_stop_reason() == "purge_deadline", "the outer label stays shadowed"
+
+
+def test_helper_alone_equals_the_paired_check_at_every_reachable_purge_state(
+        purge_clock, monkeypatch):
+    # WHY gate 8 - the proof that the four existing call sites do not move. Every
+    # state Job 3 can actually reach (_PURGE_T0 and purge_deadline are armed and
+    # cleared as a pair: :4555-4556, :4568-4569, :4618-4619, :4651-4652) is sampled
+    # on both sides of both deadlines. If the helper agrees with the paired check
+    # everywhere, collapsing the pair to a bare helper changes nothing - and the
+    # sites that KEEP the pair keep it for the reason string alone, since :1904/
+    # :1926 still need _purge_stop_reason() for the value, not for the decision.
+    mod, db, clock, home = purge_clock
+    _job3_clock(monkeypatch, mod, clock)
+    for off in (0.0, SUB_BUDGET - 0.001, SUB_BUDGET, OUTER - 0.001, OUTER, OUTER + 1.0):
+        clock[0] = BASE + off
+        alone = mod._step_budget_exhausted()
+        paired = alone or mod._purge_stop_reason() is not None
+        assert alone == (off >= SUB_BUDGET), "offset %s: helper disagrees with the sub-budget" % off
+        assert paired == alone, "offset %s: the pair diverged from the helper" % off
+
+
+def test_legacy_guard_untouched_when_the_purge_clock_is_absent(purge_clock, monkeypatch):
+    # WHY gate 9 - GREEN on both versions, like gate 3: it pins behaviour that
+    # must not change. Outside Job 3 (_PURGE_T0 is None: monolith, Job 1, Job 2) the
+    # helper must still dispatch straight to _budget_exhausted() and must NOT start
+    # reading purge_deadline. A stray expired window is built here even though
+    # production cannot reach it - the two globals are armed and cleared as a pair -
+    # precisely to show the dispatch ignores it. _RUN_T0 is pinned so the legacy
+    # clock is measurable instead of inheriting the import stamp at :76.
+    mod, db, clock, home = purge_clock
+    monkeypatch.setattr(mod, "_PURGE_T0", None)
+    monkeypatch.setattr(mod, "purge_deadline", BASE - 1.0)
+    monkeypatch.setattr(mod, "_RUN_T0", BASE)
+    monkeypatch.setattr(mod, "RUN_MAX_SEC", 50.0)
+    assert mod._purge_stop_reason() is not None, "the stray window really is expired"
+    clock[0] = BASE + 10.0
+    assert mod._budget_exhausted() is False, "the legacy clock is 40s short of its cap"
+    assert mod._step_budget_exhausted() is False, "the stray window must not bound the monolith"
+    clock[0] = BASE + 50.0
+    assert mod._budget_exhausted() is True, "the legacy cap must be reachable"
+    assert mod._step_budget_exhausted() is True, "the legacy guard must still fire"
