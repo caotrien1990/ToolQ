@@ -97,12 +97,11 @@ def _dir_size_bytes(directory):
 # DB helpers
 # ---------------------------------------------------------------------------
 
-def _connect(db_path):
-    # Snapshot never creates or writes a database; its lock-wait policy is 60s.
-    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=60.0)
+def _connect(db_path, *, busy_ms=60000):
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True,
+                           timeout=busy_ms / 1000)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=60000")
         conn.execute("PRAGMA query_only=ON")
         return conn
     except Exception:
@@ -159,7 +158,7 @@ def collect_db(conn):
     return db
 
 
-def collect_coverage(conn):
+def collect_coverage(conn, *, db_counts=None):
     """Unknown counts remain null; never turn a failed query into zero coverage."""
     def count(sql):
         try:
@@ -168,7 +167,12 @@ def collect_coverage(conn):
             return None
     def pct(n, total):
         return round(n / total * 100, 2) if n is not None and total is not None and total > 0 else None
-    total_chunks = count("SELECT COUNT(*) FROM rag_chunks")
+    def total(table):
+        if db_counts is not None and table in db_counts:
+            return db_counts[table]["rowcount"]
+        return count("SELECT COUNT(*) FROM " + table)
+
+    total_chunks = total("rag_chunks")
     # Materialize only IDs: rowid-ordered joins otherwise scan large text pages
     # despite needing no payload columns. INTERSECT keeps duplicate/orphan semantics.
     vector_count = count("WITH chunks AS MATERIALIZED (SELECT id FROM rag_chunks) "
@@ -182,7 +186,7 @@ def collect_coverage(conn):
                              "INTERSECT SELECT id FROM chunks)")
         vector_source = "vector_chunks" if vector_count is not None else None
         degraded.append("semantic_vector_coverage_unavailable")
-    total_points = count("SELECT COUNT(*) FROM distilled_points")
+    total_points = total("distilled_points")
     verified = count("SELECT COUNT(*) FROM distilled_points WHERE verify_status IS NOT NULL AND verify_status NOT IN ('','pending')")
     return {"vector_pct": pct(vector_count, total_chunks), "verify_pct": pct(verified, total_points),
             "_total_chunks": total_chunks, "_vector_chunks": vector_count,
@@ -487,32 +491,99 @@ def collect_cleanliness():
 # Main
 # ---------------------------------------------------------------------------
 
+def _count_unknown(value):
+    if isinstance(value, dict):
+        return sum(_count_unknown(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_count_unknown(item) for item in value)
+    return int(value is None)
+
+
 def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
                   lock_samples=None, instrumented_writers=None, deadline=None,
-                  scan_filesystem=True):
+                  scan_filesystem=True, diagnostics=None):
     """Consistent SQL snapshot; no endpoint or process probe unless requested."""
-    conn = _connect(db_path)
-    snapshot_at = _now_iso()
-    try:
-        if deadline is not None:
-            # Collectors may map missing schema to unknown; the outer deadline
-            # check must still reject interruption instead of publishing '+0'.
-            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            conn.execute("PRAGMA busy_timeout=%d" % min(60000, remaining_ms))
-            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-        # All SQL metrics use one consistent read snapshot, never a writer transaction.
-        conn.execute("BEGIN")
-        database = collect_db(conn)
-        coverage = collect_coverage(conn)
-        quality = collect_quality(conn)
-        dimensions = collect_dimensions(conn)
-        orphan = collect_orphans(conn)
-        review = collect_review(conn)
-        context = collect_context(conn)
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics["site"] = "sql_snapshot_acquire"
+    timings = diagnostics.setdefault("collectors", {})
+
+    def check_deadline():
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
+
+    degraded: list[str] = []
+
+    def collect(name, fn, conn, remaining_steps, **kwargs):
+        diagnostics["collector"] = name
+        started = time.monotonic()
+        value = None
+        slice_end = None
+        state = {"slice": False}
+        if deadline is not None:
+            job_deadline = deadline
+            # Equal share of the remaining window; unused time rolls forward.
+            # A collector that overruns its share is interrupted and stays
+            # unknown (its sqlite3.Error handling is pinned behavior), instead
+            # of consuming the whole job budget like the old review scan did.
+            slice_end = min(job_deadline, started + max(0.5, (job_deadline - started) / remaining_steps))
+            end = slice_end
+
+            def handler():
+                now = time.monotonic()
+                if now >= end:
+                    state["slice"] = now < job_deadline
+                    return 1
+                return 0
+
+            conn.set_progress_handler(handler, 1000)
+        try:
+            value = fn(conn, **kwargs)
+            check_deadline()
+            return value
+        finally:
+            if deadline is not None:
+                final_deadline = deadline
+                conn.set_progress_handler(lambda: int(time.monotonic() >= final_deadline), 1000)
+            entry = {"elapsed_seconds": time.monotonic() - started,
+                     "none_count": _count_unknown(value) if value is not None else None}
+            if slice_end is not None and state["slice"]:
+                entry["budget_slice_exceeded"] = True
+                degraded.append(name + "_budget_exhausted")
+            timings[name] = entry
+
+    acquired_started = time.monotonic()
+    # One busy wait may use at most 15% of remaining time, capped at 5s.
+    busy_ms = 60000 if deadline is None else min(5000, max(0, int((deadline - acquired_started) * 150)))
+    diagnostics["busy_timeout_ms"] = busy_ms
+    conn = None
+    try:
+        try:
+            check_deadline()
+            conn = _connect(db_path, busy_ms=busy_ms)
+            if deadline is not None:
+                conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            conn.execute("BEGIN")
+            # BEGIN is deferred. The first read acquires the snapshot lock.
+            conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        finally:
+            # sqlite3 exposes no busy-handler timing. This bounds acquisition wait.
+            diagnostics["lock_wait_upper_bound_seconds"] = time.monotonic() - acquired_started
+        snapshot_at = _now_iso()
+        diagnostics["site"] = "sql_collectors"
+        check_deadline()
+        database = collect("db", collect_db, conn, 7)
+        coverage = collect("coverage", collect_coverage, conn, 6, db_counts=database)
+        quality = collect("quality", collect_quality, conn, 5)
+        dimensions = collect("dimensions", collect_dimensions, conn, 4)
+        orphan = collect("orphan", collect_orphans, conn, 3)
+        review = collect("review", collect_review, conn, 2)
+        context = collect("context", collect_context, conn, 1)
+        diagnostics.pop("collector", None)
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
+    diagnostics["site"] = "snapshot_metadata"
     try:
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(TOOLQ_ROOT),
                                        text=True, timeout=10, stderr=subprocess.DEVNULL).strip()
@@ -521,6 +592,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
     dirty = _git_dirty_count(TOOLQ_ROOT)
     runtime = collect_runtime() if probe_runtime else {}
     health = runtime.get("librarian_8082", {})
+    diagnostics["degraded"] = degraded
     return {
         "schema_version": 12, "measurement_contract": "S2.3-R4",
         "ts_utc": snapshot_at, "timezone": "UTC", "run_id": run_id or uuid.uuid4().hex,
@@ -531,6 +603,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         "db": database, "coverage": coverage, "quality": quality, "orphan": orphan,
         "review": review,
         **dimensions,
+        "degraded": list(dimensions.get("degraded", [])) + degraded,
         "context": context, "lock": collect_lock(lock_samples, instrumented_writers),
         "latency": {name: {"samples_count": 0, "p50": None, "p95": None, "p99": None}
                     for name in ("pre_search", "query", "ask")},
@@ -544,7 +617,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         },
     }
 
-def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=60.0):
+def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=60.0, diagnostics=None):
     """Periodic SQL-only producer, independent of generative P3/post-dedup.
 
     A SQLite read transaction pins one committed epoch without blocking WAL
@@ -559,12 +632,24 @@ def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=60.0):
         raise ValueError("METRICS_OUTPUT_IS_DATABASE")
     started = time.monotonic()
     deadline = started + budget_sec
-    metrics = build_metrics(db_path, deadline=deadline, scan_filesystem=False)
+    if diagnostics is None:
+        diagnostics = {}
+    try:
+        return _publish_readonly_snapshot(db_path, out, started, deadline, diagnostics)
+    finally:
+        diagnostics["elapsed_seconds"] = time.monotonic() - started
+
+
+def _publish_readonly_snapshot(db_path, out, started, deadline, diagnostics):
+    metrics = build_metrics(db_path, deadline=deadline, scan_filesystem=False,
+                            diagnostics=diagnostics)
+    diagnostics["site"] = "snapshot_validate"
     if any(type(metrics["db"].get(t, {}).get("rowcount")) is not int
            for t in ("raw_turns", "distilled_points", "rag_chunks")):
         raise ValueError("METRICS_CORE_COUNTS_UNAVAILABLE")
     metrics.update(producer="scheduled_readonly", consistency="sqlite_read_transaction",
                    duration_seconds=time.monotonic() - started)
+    diagnostics["site"] = "snapshot_publish"
     raw = json.dumps(metrics, ensure_ascii=False, allow_nan=False).encode("utf-8")
     out.parent.mkdir(parents=True, exist_ok=True)
     pending = out.with_name(out.name + "." + uuid.uuid4().hex + ".pending")
@@ -604,11 +689,13 @@ def main():
     if args.scheduled_readonly:
         if args.probe_runtime:
             parser.error("--scheduled-readonly cannot probe runtime")
+        diagnostics = {"site": "snapshot_config"}
         try:
-            result = refresh_readonly_snapshot(args.db, args.out)
+            result = refresh_readonly_snapshot(args.db, args.out, diagnostics=diagnostics)
         except Exception as exc:
             print(json.dumps({"status": "FAILED", "executed": False,
-                              "error_name": type(exc).__name__, "error": str(exc)}))
+                              "error_name": type(exc).__name__, "error": str(exc),
+                              "diagnostics": diagnostics}))
             raise SystemExit(1) from exc
         print(json.dumps(result))
         return

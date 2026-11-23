@@ -41,10 +41,27 @@ def stamp_age_seconds(stamp: Any, now: datetime | None = None) -> float | None:
     return ((now or datetime.now(timezone.utc)) - parsed).total_seconds()
 
 
+def _journal_mode_from_header(db_path: Path) -> str | None:
+    """Report the file format without opening a SQLite connection."""
+    try:
+        with db_path.open("rb") as handle:
+            header = handle.read(20)
+    except OSError:
+        return None
+    if len(header) != 20 or header[:16] != b"SQLite format 3\x00":
+        return None
+    versions = header[18:20]
+    if versions == b"\x02\x02":
+        return "wal"
+    if versions == b"\x01\x01":
+        return "rollback"
+    return None
+
+
 def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
     """Only the scheduled snapshot is read; opening a UI tab never scans SQL."""
     result: dict[str, Any] = {"ok": True, "result": "observability", "read_only": True,
-        "status": "unknown", "stale": True, "generated_at": None, "observed_at": utc_now(),
+        "status": "unknown", "stale": True, "generated_at": None, "observed_at": utc_now(), "journal_mode": _journal_mode_from_header(home / "librarian.db"),
         "counts": {}, "coverage": {}, "quality": {}, "review": {}, "zones": [],
         "source_breakdown": [], "contamination": {}, "degraded": []}
     try:
