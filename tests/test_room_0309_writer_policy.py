@@ -23,7 +23,7 @@ def function(rel, name):
 CASES = [
     ("qsleep/bin/clm_qnight_common.py", "run_clusters", "conn"),
     ("bin/clm_folder_watcher.py", "watch_folder", "folder_db"),
-    ("bin/clm_folder_watcher.py", "main", "purge_conn"),
+    ("bin/clm_folder_watcher.py", "run_purge_job", "purge_conn"),  # FW v15 SS7: purge left main()
     ("bin/clm_folder_watcher.py", "main", "conn"),
     ("bin/clm_librarian_capture.py", "main", "conn"),
     ("bin/clm_librarian_distill.py", "main", "conn"),
@@ -55,10 +55,23 @@ def test_writer_open_and_effective_timeout(rel,name,variable,tmp_path):
     from clm_lib.writer_admission import connect_writer as real_writer
     def writer_connect(*a, **kw):
         calls.append(kw.get("timeout", 5))
+        # FW v15 SS3.7 fencing is not this test's subject: what it pins is the 60s
+        # writer policy of the open. There is no lease here, and connect_writer fails
+        # fast on lock_name-without-lease_identity, so the fencing kwargs are dropped
+        # and the real 60s policy is still exercised end to end. The commit-time fence
+        # itself is pinned in tests/test_fw_writer_fencing.py, added with this upgrade
+        # (at 7d46791 no test referenced lease_identity at all).
+        kw.pop("lock_name", None); kw.pop("lease_identity", None)
         return real_writer(*a, **kw)
     env: dict[str,Any]={"sqlite3":SimpleNamespace(connect=connect),"Path":Path,
         "connect_writer":writer_connect, "uri":path.resolve().as_uri()+"?mode=rw",
         "self":SimpleNamespace(db=str(path), job="metadata"), "args":SimpleNamespace(db=path,dry_run=False),
+        # FW v15 SS3.7: the fenced opens read these two names, so they must resolve
+        # in the isolated exec. _ACTIVE_LEASE is a module global defined at import
+        # time (clm_folder_watcher.py:83); "lease" is the Job 3 local the purge open
+        # references. The values do not matter to the pin - the writer_connect stub
+        # above strips the fencing kwargs - they only have to exist.
+        "_ACTIVE_LEASE":None, "lease":SimpleNamespace(identity=None),
         "db_path":path,"DB":str(path),"mode":"rw","dry_run":False,"readonly":False,"target":str(path)}
     code=ast.fix_missing_locations(ast.Module(body=[opening,settings[0]],type_ignores=[]))
     exec(compile(code,str(SOURCE/rel),"exec"),env)

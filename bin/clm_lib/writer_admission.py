@@ -71,6 +71,13 @@ class WriterBusy(sqlite3.OperationalError):
     sqlite_errorname = "SQLITE_BUSY"
 
 
+class FencingError(RuntimeError):
+    """FW v15 §3.7: lease identity no longer names the lock at commit time.
+
+    Deliberately NOT a sqlite3.DatabaseError: _run's retry loop must never
+    replay a fenced commit. The rejected holder logs and exits.
+    """
+
 def _check_interactive_gate(path: Path, deadline: float) -> None:
     """Treat a Windows sharing conflict as admission contention, before any SQL."""
     from . import interactive_hold as gate
@@ -253,11 +260,15 @@ class WriterConnection(sqlite3.Connection):
     SQLITE_BUSY is never replayed here, nor is a partial executemany/script.
     """
 
-    def _configure(self, database: Path | None, writer: str, timeout: float):
+    def _configure(self, database: Path | None, writer: str, timeout: float,
+                   *, lock_name: str | None = None, lease_identity=None):
         self._creator_thread = threading.get_ident()
         self._database = database
         self._writer = writer
         self._timeout = timeout
+        # FW v15 §3.7: lease identity captured at acquisition; checked in commit().
+        self._lease_lock_name = lock_name
+        self._lease_identity = tuple(lease_identity) if lease_identity is not None else None
         self._slot: _Slot | None = None
         self._claim = "transaction:" + uuid.uuid4().hex
         self._need_admission = False
@@ -451,6 +462,21 @@ class WriterConnection(sqlite3.Connection):
 
     def commit(self):
         self._check_thread()
+        # FW v15 §3.7 fencing: BEFORE _run (whose retry only covers
+        # sqlite3.DatabaseError), verify the lock file still names our
+        # capture-at-acquisition lease identity. Mismatch/missing/unreadable
+        # -> rollback + FencingError; the rejected holder logs and exits.
+        if self._lease_lock_name is not None:
+            from clm_lib.runlock import _lock_path, _read_lock_identity
+            ident = _read_lock_identity(_lock_path(self._lease_lock_name))
+            if ident != self._lease_identity:
+                try:
+                    sqlite3.Connection.rollback(self)
+                except sqlite3.Error:
+                    pass
+                raise FencingError(
+                    f"WRITER_LEASE_FENCED writer={self._writer} "
+                    f"lock={self._lease_lock_name} expected={self._lease_identity} found={ident}")
         try:
             return self._run(lambda: sqlite3.Connection.commit(self))
         finally:
@@ -515,8 +541,16 @@ class WriterConnection(sqlite3.Connection):
         return super().blobopen(table, column, row, readonly=readonly, name=name)
 
 
-def connect_writer(database, timeout=60., *, writer="writer", uri=False, **kwargs) -> WriterConnection:
-    """Explicit factory for writer entrypoints; no global monkeypatch of sqlite3."""
+def connect_writer(database, timeout=60., *, writer="writer", uri=False,
+                   lock_name: str | None = None, lease_identity=None, **kwargs) -> WriterConnection:
+    """Explicit factory for writer entrypoints; no global monkeypatch of sqlite3.
+
+    FW v15 §3.7: lock_name opts the connection into commit-time lease fencing;
+    lease_identity is the (pid, epoch) captured at lock acquisition. lock_name
+    without lease_identity fails fast here -- never a silently unfenced writer.
+    """
+    if lock_name is not None and lease_identity is None:
+        raise ValueError("connect_writer: lock_name requires lease_identity (FW §3.7)")
     timeout = float(timeout)
     if not math.isfinite(timeout) or timeout < 0:
         raise ValueError("writer timeout must be finite and nonnegative")
@@ -553,7 +587,8 @@ def connect_writer(database, timeout=60., *, writer="writer", uri=False, **kwarg
     conn = sqlite3.connect(database, timeout=timeout, uri=uri, factory=WriterConnection,
                            cached_statements=0, check_same_thread=False, **kwargs)
     try:
-        conn._configure(resolved, str(writer), timeout)
+        conn._configure(resolved, str(writer), timeout,
+                        lock_name=lock_name, lease_identity=lease_identity)
         return conn
     except BaseException:
         sqlite3.Connection.close(conn)

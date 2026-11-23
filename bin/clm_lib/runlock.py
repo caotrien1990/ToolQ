@@ -468,6 +468,211 @@ def acquire_singleton_lock(name: str, stale_after_s: int = STALE_AFTER_S, *,
     _audit(name, "ACQUIRED")
     return path
 
+# --- FW v15 §3: heartbeat lease (plan §3.1-§3.7) ------------------------------
+# acquire_singleton_lock stays UNCHANGED for legacy callers. The lease variant
+# adds a heartbeat sidecar + daemon-thread renewal + stale-heartbeat takeover,
+# and a guarded release that only unlinks a lock still naming OUR (pid, epoch).
+# Fencing (writer_admission.FencingError at commit time) is the sole safety
+# guarantee for takeover; O_EXCL below only narrows the race.
+LEASE_HEARTBEAT_INTERVAL_S = 15.0
+LEASE_STALE_AFTER_S = 30.0
+
+
+def _lease_sidecar_path(name: str) -> str:
+    # bin\ of the same root as _LOCK_DIR (locks\ lives beside bin\).
+    root = os.path.dirname(_LOCK_DIR)
+    bindir = os.path.join(root, "bin")
+    try:
+        os.makedirs(bindir, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(bindir, f"folder_watcher_heartbeat_{name}.json")
+
+
+def _atomic_json_write(path: str, obj: dict) -> None:
+    """Full-file temp+rename; single writer per sidecar, never read-modify-write."""
+    import json as _json
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        _json.dump(obj, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _read_lock_identity(path: str):
+    """(pid, epoch) from a lock file, or None when unreadable/unparseable."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            parts = fh.read().split("|", 1)
+            pid = int(parts[0])
+            epoch = int(parts[1]) if len(parts) > 1 else None
+    except (OSError, ValueError):
+        return None
+    return (pid, epoch)
+
+
+class SingletonLease:
+    """Owned lock + heartbeat sidecar + renewal thread (§3.2-§3.4).
+
+    is_alive(): our (pid, epoch) still names the lock file. check_lease():
+    is_alive AND no heartbeat-write failure was recorded. A False from either
+    at a job check point is FATAL: commit outstanding work, then exit.
+    """
+
+    def __init__(self, name: str, lock_path: str, pid: int, epoch: int):
+        import threading
+        self.name = name
+        self.lock_path = lock_path
+        self.heartbeat_path = _lease_sidecar_path(name)
+        self.identity = (pid, epoch)
+        self._lease_error: str | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.sidecar_write_failed = 0
+
+    def _write_heartbeat(self) -> None:
+        _atomic_json_write(self.heartbeat_path,
+                           {"pid": self.identity[0], "epoch": self.identity[1],
+                            "heartbeat_at": time.time()})
+
+    def start_heartbeat(self) -> None:
+        import threading
+        # Initial heartbeat written by the MAIN thread before the daemon starts,
+        # so a contender reading the sidecar immediately sees our identity.
+        try:
+            self._write_heartbeat()
+        except OSError as exc:
+            self.sidecar_write_failed += 1
+            self._lease_error = f"heartbeat initial write failed: {exc}"
+        self._thread = threading.Thread(target=self._renew_loop, daemon=True,
+                                        name=f"lease-heartbeat-{self.name}")
+        self._thread.start()
+
+    def _renew_loop(self) -> None:
+        # IH precedent, with the FW difference: a failure sets _lease_error,
+        # logs, and KEEPS LOOPING (retry every interval). This thread only
+        # writes the heartbeat file -- never the lock, DB, or a connection.
+        while not self._stop.wait(LEASE_HEARTBEAT_INTERVAL_S):
+            try:
+                self._write_heartbeat()
+            except OSError as exc:
+                self.sidecar_write_failed += 1
+                self._lease_error = f"heartbeat write failed: {exc}"
+                _audit(self.name, f"LEASE heartbeat-write-failed {type(exc).__name__}")
+
+    def is_alive(self) -> bool:
+        ident = _read_lock_identity(self.lock_path)
+        return ident is not None and ident[0] == self.identity[0] and ident[1] == self.identity[1]
+
+    def check_lease(self) -> bool:
+        return self._lease_error is None and self.is_alive()
+
+    @property
+    def lease_error(self) -> str | None:
+        return self._lease_error
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(1.0)
+            if self._thread.is_alive():
+                _audit(self.name, "LEASE heartbeat-thread join timeout; unlinking anyway")
+        self._guarded_unlink(self.lock_path)
+        self._guarded_unlink(self.heartbeat_path)
+
+    def _guarded_unlink(self, path: str) -> None:
+        # Read + compare (pid, epoch) before unlink: never delete a successor's
+        # lock/heartbeat. The heartbeat sidecar carries JSON, not "pid|epoch".
+        try:
+            if path == self.lock_path:
+                ident = _read_lock_identity(path)
+                mine = ident is not None and ident[0] == self.identity[0] and ident[1] == self.identity[1]
+            else:
+                import json as _json
+                with open(path, encoding="utf-8") as fh:
+                    obj = _json.load(fh)
+                mine = obj.get("pid") == self.identity[0] and obj.get("epoch") == self.identity[1]
+            if mine:
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            _audit(self.name, f"LEASE guarded-unlink skipped {type(exc).__name__}")
+
+
+def acquire_singleton_lock_with_lease(name: str) -> SingletonLease | None:
+    """§3.1/§3.3: lease acquisition. Lock file format "<pid>|<epoch>" unchanged.
+
+    reclaim_tree is UNSET here: an unreadable/corrupt lock counts as missing
+    (lock_pid=0 path below). Parseable lock -> birth-probe FIRST; dead holder ->
+    takeover. Live holder -> sidecar heartbeat_at stale > 30s permits takeover,
+    but ONLY after validating the sidecar's (pid, epoch) equals the lock's;
+    missing/mismatched sidecar -> birth-probe-only (alive holder = yield).
+    Takeover never plain-overwrites: re-read + compare + unlink + O_EXCL.
+    """
+    path = _lock_path(name)
+    try:
+        if os.path.exists(path):
+            ident = _read_lock_identity(path)
+            lock_pid, lock_epoch = ident if ident is not None else (0, None)
+            alive = _lock_holder_alive(lock_pid, lock_epoch) if lock_pid else False
+            takeover_reason = None
+            if not alive:
+                takeover_reason = "dead_pid" if lock_pid else "corrupt_lock"
+            else:
+                # Live holder: only a VALIDATED stale heartbeat authorizes takeover.
+                hb = None
+                try:
+                    import json as _json
+                    with open(_lease_sidecar_path(name), encoding="utf-8") as fh:
+                        hb = _json.load(fh)
+                except (OSError, ValueError):
+                    hb = None
+                if (isinstance(hb, dict) and hb.get("pid") == lock_pid
+                        and hb.get("epoch") == lock_epoch):
+                    # heartbeat_at is absent/null on a sidecar written before the
+                    # first beat, and float(None) is a TypeError the except below
+                    # would swallow; guarding the read keeps the stale check
+                    # explicit instead of relying on the exception path.
+                    hb_at = hb.get("heartbeat_at")
+                    stale = None
+                    if hb_at is not None:
+                        try:
+                            stale = time.time() - float(hb_at)
+                        except (TypeError, ValueError):
+                            stale = None
+                    if stale is not None and stale > LEASE_STALE_AFTER_S:
+                        takeover_reason = f"stale_heartbeat {int(stale)}s"
+                if takeover_reason is None:
+                    _audit(name, f"SKIP lease live-holder pid={lock_pid} (no validated stale heartbeat)")
+                    return None
+            # Re-read guard (mirrors the legacy dead branch): the file may have
+            # been replaced between our read and the unlink.
+            cur = _read_lock_identity(path)
+            if cur is None:
+                pass  # vanished or corrupt -> O_EXCL below decides
+            elif cur != (lock_pid, lock_epoch):
+                _audit(name, f"SKIP lease lock replaced pid={cur[0]}")
+                return None
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            _audit(name, f"RECLAIM lease pid={lock_pid} reason={takeover_reason}")
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        epoch = int(time.time())
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"{os.getpid()}|{epoch}")
+    except FileExistsError:
+        _audit(name, "SKIP lease lost-race")
+        return None
+    except OSError as exc:
+        _audit(name, f"FAIL-CLOSED lease {type(exc).__name__}: {exc}")
+        raise
+    lease = SingletonLease(name, path, os.getpid(), epoch)
+    lease.start_heartbeat()
+    atexit.register(lease.stop)
+    _audit(name, "ACQUIRED lease")
+    return lease
 
 # Fix-O 2026-08-21: hai HE KHOA khong thay nhau -> "tuan tu" chi dung ben trong
 # qnight. Do that: p5_embed pass 20260821T00:34 bao errors=15 'database is locked'.

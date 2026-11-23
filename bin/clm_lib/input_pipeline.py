@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS input_requests(
 CREATE INDEX IF NOT EXISTS input_requests_identity ON input_requests(identity);
 CREATE INDEX IF NOT EXISTS input_requests_stream ON input_requests(stream_key);
 CREATE INDEX IF NOT EXISTS input_requests_pending ON input_requests(state,created_at);
+-- FW v15 §7: reaper scan (state,updated_at) + collapse rebuild bound; clone provision only.
+CREATE INDEX IF NOT EXISTS idx_input_requests_state_updated_at ON input_requests(state,updated_at);
 """
 MAX_BYTES = 5 * 1024 * 1024
 MAX_FILES = 1000
@@ -125,7 +127,10 @@ def normalize(body: dict[str, Any], snapshot: bytes | None = None) -> dict[str, 
             result["code_graph"] = {"symbols": [s.as_dict() for s in symbols], "edges": [e.as_dict() for e in edges]}
     # Persist only known ingress fields, excluding action/owner/job controls.
     allowed={"source_type","original_source_type","source_path","path","content","zone","subzone",
-             "project","session_id","source_sha256","encoding","language","redacted","symbol_chunks","code_graph","writer","content_sha256"}
+             "project","session_id","source_sha256","encoding","language","redacted","symbol_chunks","code_graph","writer","content_sha256",
+             # FW v15 §5/§7: per-inventory-pass stamp; survives normalize so the
+             # collapse enumeration (json_extract(body_json,'$.pass_id')) can see it.
+             "pass_id"}
     return {k:v for k,v in result.items() if k in allowed}
 
 def status(conn: sqlite3.Connection, job_id: str) -> dict[str, Any]:

@@ -1,6 +1,5 @@
 # pyright: reportArgumentType=false, reportOptionalMemberAccess=false
 """A deferred pass must never trigger post-dedup or open a watcher DB."""
-import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -55,40 +54,58 @@ def test_deferred_cycle_never_runs_post_dedup(resident, monkeypatch, distill):
 
 
 @pytest.mark.parametrize("blocker", ["embed(pid=47996)", "probe_unknown", None])
-def test_watcher_purge_admission_precedes_database_open(blocker, capsys, monkeypatch):
-    # Execute the actual admission prefix, ending at sqlite.connect. No live DB.
-    path = ROOT / "bin/clm_folder_watcher.py"
-    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
-    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-    slot = next(n for n in ast.walk(main)
-                if isinstance(n, ast.If) and ast.unparse(n.test) == "_plock is not None")
-    index = next(i for i, n in enumerate(slot.body)
-                 if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "purge_conn" for t in n.targets))
-    # Parsing supplies the AST fields required by the running Python version.
-    compiled = ast.parse("def probe():\n    pass\n")
-    fn = compiled.body[0]
-    assert isinstance(fn, ast.FunctionDef)
-    fn.body = slot.body[:index + 1]
-    ast.fix_missing_locations(compiled)
+def test_watcher_purge_admission_precedes_database_open(blocker, capsys, monkeypatch, tmp_path):
+    # WHY (unchanged): admission must precede the DB open, and a blocked cycle
+    # must return 0 with blocked_by WITHOUT opening a writer connection.
+    # FW v15 §7 moved the purge out of main() into Job 3, so the admission is
+    # now the folder_watcher_purge LEASE + the qnight wait-then-skip gate. This
+    # drives run_purge_job's REAL prefix (the old main() _plock block is gone).
+    import os
+    from test_folder_watcher_regressions import load_watcher
+    import clm_lib.runlock as locks
+    from clm_lib import writer_admission
+    mod = load_watcher()
     calls = []
+
+    class _Lease:
+        name = "folder_watcher_purge"
+        lock_path = str(tmp_path / "purge.lock")
+        identity = (os.getpid(), 1)
+
+        def check_lease(self):
+            return True
+
+        def stop(self):
+            calls.append("stop")
+
+    monkeypatch.setattr(locks, "acquire_singleton_lock_with_lease",
+                        lambda name: calls.append(name) or _Lease())
+    monkeypatch.setattr(locks, "qnight_phase_running", lambda: blocker)
+    monkeypatch.setattr(mod, "_verify_own_singleton_lock", lambda path: True)
+    monkeypatch.setattr(mod, "_read_purge_state", lambda: {})
+    monkeypatch.setattr(mod, "_write_purge_state", lambda state: None)
+    monkeypatch.setattr(mod, "_load_purge_cursor", lambda: None)
+    monkeypatch.setattr(mod, "_resume_purge_cursor_from_collapses", lambda: None)
+    monkeypatch.setattr(mod, "_finish_run", lambda summary, db: None)
+    # No real waiting in a unit test: the wait budget is 0, so a blocked phase
+    # goes straight to the SKIP branch (never "purge anyway").
+    monkeypatch.setattr(mod, "PURGE_QNIGHT_WAIT_MAX_SEC", 0.0)
+    monkeypatch.setattr(mod, "PURGE_QNIGHT_POLL_SEC", 0.0)
+
     def connect(*a, **k):
         calls.append("connect")
-        return object()
-    from clm_lib import writer_admission
+        raise RuntimeError("PROBE_STOP_AFTER_ADMISSION")
+
     monkeypatch.setattr(writer_admission, "connect_writer", connect)
-    ns = {"foreign_writer_running": lambda job: calls.append(job) or blocker,
-          "sqlite3": SimpleNamespace(connect=connect), "args": SimpleNamespace(db="isolated"),
-          # WHY: this admission test assumes an active (not expired) yield.
-          "_yield_lock_dir": None,
-          "_yield_expiry_state": lambda _: (True, {}),
-          "json": json}
-    exec(compile(compiled, str(path), "exec"), ns)
-    result = ns["probe"]()
-    assert calls[0] == "folder_watcher_purge"
+    args = SimpleNamespace(db=str(tmp_path / "isolated.db"))
     if blocker is not None:
-        assert result == 0 and calls == ["folder_watcher_purge"]
+        assert mod.run_purge_job(args) == 0
+        assert calls[0] == "folder_watcher_purge"
+        assert "connect" not in calls, "a qnight-blocked purge must not open the DB"
         assert json.loads(capsys.readouterr().out)["blocked_by"] == blocker
     else:
+        with pytest.raises(RuntimeError, match="PROBE_STOP_AFTER_ADMISSION"):
+            mod.run_purge_job(args)
         assert calls == ["folder_watcher_purge", "connect"]
 
 

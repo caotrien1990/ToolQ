@@ -12,11 +12,17 @@ watcher = load_watcher()
 
 
 @pytest.fixture(autouse=True)
-def vision_guard(monkeypatch):
+def vision_guard(monkeypatch, tmp_path):
     monkeypatch.setattr(watcher, "VISION_INGEST_ENABLED", True)
     monkeypatch.setattr(watcher, "VISION_PDF_AUGMENT_MODE", "off")
     monkeypatch.setattr(watcher, "RUN_MAX_SEC", 0)
     monkeypatch.setattr(watcher, "_VISION_FAILURES", 0, raising=False)
+    # 9.2 instruments _vision_describe with a per-call vision_sec log line, and
+    # _append_watcher_log falls back to the MAIN_DB-side log file when _HERE is
+    # untouched - which for a loaded module is the LIVE install tree. Redirect it
+    # (same isolation test_ingest_watcher_reliability.py:75 already does), or every
+    # vision unit test appends to the production watcher log.
+    monkeypatch.setattr(watcher, "_WATCHER_LOG", tmp_path / "watcher.log")
 
 
 def pdf_modules(monkeypatch, texts):
@@ -91,31 +97,88 @@ def test_vision_off_keeps_existing_text_only_contract(monkeypatch):
     assert watcher._read_pdf_text("fake.pdf") == "[trang 2]\ntext"
 
 
-def test_vision_timeout_respects_remaining_run_budget_and_closes(monkeypatch):
+def test_vision_floor_defers_when_remaining_below_60s(monkeypatch):
+    # WHY (plan 9.2, 'Vision-call floor', R2 S9(a)): with < 60s left, starting a
+    # call guarantees a timeout, so the file is deferred instead - NO request and
+    # NO breaker strike. HEAD pinned the old shape (timeout=min(300, remaining),
+    # i.e. a 1s request); that mechanism is what 9.2 removes.
     import urllib.request
     response = io.BytesIO(b'{"choices":[{"message":{"content":"description"}}]}')
     calls = []
     monkeypatch.setattr(watcher, "RUN_MAX_SEC", 100)
     monkeypatch.setattr(watcher, "_RUN_T0", 0)
-    # Run budgets use elapsed time; UTC must not decide the HTTP timeout.
     monkeypatch.setattr(watcher, "time", SimpleNamespace(
         time=lambda: 1_000_000., monotonic=lambda: 99.))
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: calls.append(timeout) or response)
+    assert watcher._vision_describe(b"png","prompt") is None
+    assert calls == []
+    assert watcher._VISION_FAILURES == 0
+    assert not response.closed  # never handed to urlopen, so never opened
+
+
+def test_vision_timeout_is_capped_at_180s_and_by_remaining(monkeypatch):
+    # WHY (plan 9.2): timeout = min(180s, remaining), not min(300s, remaining).
+    # Above the cap the 180s bound applies; below it the remaining budget does.
+    import urllib.request
+    body = b'{"choices":[{"message":{"content":"description"}}]}'
+    calls = []
+    opened = []
+
+    def fake_urlopen(req, timeout):
+        calls.append(timeout)
+        # A fresh handle per call: _vision_describe consumes it in a with-block,
+        # so the second call cannot reuse the closed first response.
+        response = io.BytesIO(body)
+        opened.append(response)
+        return response
+
+    monkeypatch.setattr(watcher, "RUN_MAX_SEC", 300)
+    monkeypatch.setattr(watcher, "_RUN_T0", 0)
+    monkeypatch.setattr(watcher, "time", SimpleNamespace(
+        time=lambda: 1_000_000., monotonic=lambda: 0.))
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     assert watcher._vision_describe(b"png","prompt") == "description"
-    assert calls == [1]
-    assert response.closed
+    assert calls == [180.0]
+    assert opened[0].closed
+    monkeypatch.setattr(watcher, "time", SimpleNamespace(
+        time=lambda: 1_000_000., monotonic=lambda: 180.))  # remaining = 120s
+    assert watcher._vision_describe(b"png","prompt") == "description"
+    assert calls == [180.0, 120.0]
 
 
-def test_vision_circuit_stops_repeated_failing_network(monkeypatch):
+def test_vision_timeout_never_strikes_the_breaker(monkeypatch):
+    # WHY (plan 9.2, 'Timeout behavior'): a client-side timeout is NOT a breaker
+    # strike - a slow-but-healthy backend must not be tripped off. The per-file
+    # strike rule in _read_pdf_text/_read_image_file owns the timeout signal
+    # instead, so ten timeouts in a row still reach the network ten times.
     import urllib.request
     calls = []
     def fail(*a, **kw):
         calls.append(True)
         raise TimeoutError("offline")
     monkeypatch.setattr(urllib.request, "urlopen", fail)
+    outcome = {"timed_out": False}
+    for _ in range(10):
+        assert watcher._vision_describe(b"png","prompt", outcome=outcome) is None
+    assert len(calls) == 10
+    assert outcome["timed_out"] is True
+    assert watcher._VISION_FAILURES == 0
+
+
+def test_vision_transport_error_stops_repeated_failing_network(monkeypatch):
+    # WHY: the breaker itself still has to work. Refused/DNS (a URLError whose
+    # reason is NOT a timeout) IS a strike, so the fourth call is never made.
+    import urllib.request
+    from urllib.error import URLError
+    calls = []
+    def fail(*a, **kw):
+        calls.append(True)
+        raise URLError(ConnectionRefusedError("refused"))
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
     for _ in range(10):
         assert watcher._vision_describe(b"png","prompt") is None
     assert len(calls) == 3
+    assert watcher._VISION_FAILURES == 3
 
 
 def test_vision_response_read_is_bounded_and_closed(monkeypatch):

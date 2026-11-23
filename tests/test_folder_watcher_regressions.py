@@ -482,3 +482,58 @@ def test_incomplete_inventory_never_deletes_existing_rows(
     assert result["ttl_purged"] == 0
     assert result["errors"] == ["injected stat error; inventory incomplete"]
     assert [row["id"] for row in live_rows(conn, path)] == [original_id]
+
+
+def test_hard_purge_dead_paginates_per_branch_cursor(watcher_db, tmp_path, monkeypatch):
+    # WHY (FW v15 SS7): hard_purge_dead used to materialise the whole dead-id set
+    # (two unbounded SELECTs + sorted(set(dead))) and delete it in ONE savepoint.
+    # It is now a cursor/LIMIT walk: each of the two deleted_reason branches carries
+    # its OWN cursor key ('hard_purge_dead:<branch>'), saved AFTER that chunk's
+    # commit, and reset to 0 once the branch drains. The cursor is the only thing
+    # that makes a bounded purge resumable, so all three behaviours are pinned here.
+    #
+    # EVIDENCE (2026-11-22, my own purge probe -- NOT the live task, which still
+    # runs pre-v15 code with no cursor machinery at all): the first run of the
+    # chunked walk died on 'ValueError: not enough values to unpack' inside the
+    # branch loop (4 targets against 3-tuples), the driver caught it, labelled the
+    # step and moved on, and the purge cursor that run wrote held ONLY 'reconcile:*'
+    # keys. A silent half-purge. pyright found the same defect statically; this test
+    # is the runtime gate that it cannot come back unnoticed.
+    watcher, conn, db_path = watcher_db
+    for i in range(5):
+        conn.execute(
+            "INSERT INTO raw_turns(content_hash, status, deleted_at, deleted_reason, created_at) "
+            "VALUES(?,?,?,?,?)",
+            ("h%d" % i, "deleted", "2026-01-01T00:00:00+00:00",
+             "chunk changed", "2026-01-01T00:00:00+00:00"))
+    conn.commit()
+    assert conn.execute("SELECT COUNT(*) FROM raw_turns").fetchone()[0] == 5
+
+    monkeypatch.setattr(watcher, "_PURGE_CHUNK", 2)  # force more than one page
+    monkeypatch.setattr(watcher, "_PURGE_CHUNK", 2)  # force more than one page
+    # _save_purge_cursor writes through _HERE / purge_cursor.json; redirect it to the
+    # test's own tmp dir (same isolation test_fw_job_dispatch.py:128 does) so a unit
+    # test cannot overwrite the live purge cursor.
+    monkeypatch.setattr(watcher, "_HERE", tmp_path / "isolated")
+    (tmp_path / "isolated").mkdir()
+    saved: list = []
+    watcher._PURGE_CURSOR["hard_purge_dead:changed"] = 2  # resume after id 2
+    real_save = watcher._save_purge_cursor
+    try:
+        def capture(step: str, last_id: int) -> None:
+            saved.append((step, last_id))
+            real_save(step, last_id)
+        monkeypatch.setattr(watcher, "_save_purge_cursor", capture)
+        out = watcher.hard_purge_dead(conn)
+    finally:
+        watcher._PURGE_CURSOR.pop("hard_purge_dead:changed", None)
+        watcher._PURGE_CURSOR.pop("hard_purge_dead:grace", None)
+
+    # two pages of 2 + 1 rows, then the drain reset; the grace branch sees no
+    # matching row so it only ever writes its reset.
+    assert saved == [("hard_purge_dead:changed", 4), ("hard_purge_dead:changed", 5),
+                     ("hard_purge_dead:changed", 0), ("hard_purge_dead:grace", 0)], saved
+    assert out.get("raw_turns") == 3, out          # ids 3, 4, 5 -- the cursor held
+    assert conn.execute("SELECT COUNT(*) FROM raw_turns").fetchone()[0] == 2
+    assert out.get("total") == 3, out
+    assert "stopped_early" not in out and not out.get("errors"), out

@@ -33,6 +33,9 @@ from clm_lib.schema import ensure_schema, soft_delete_subtree
 from clm_lib.code_classifier import classify_record, is_code_dump
 from clm_lib.error_format import err_type_and_tail
 from clm_lib.input_contract import detect_encoding_and_language
+# FW v15 §3.7: commit-time fencing exception (module-level; except clauses
+# in watch_folder / main / _commit_file_batch reference it at runtime).
+from clm_lib.writer_admission import FencingError
 
 MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
 ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
@@ -72,6 +75,163 @@ except (TypeError, ValueError, OverflowError):
     RUN_MAX_SEC = 300.0
 _RUN_T0 = time.monotonic()
 _VISION_FAILURES = 0
+
+# --- FW v15: job separation + lease + budgets --------------------------------
+# §2: --job {inventory,processor,purge}; no --job keeps the legacy monolith.
+_JOB_TAG = "monolith"
+# §3: the active SingletonLease for this process (None in legacy/dry-run mode).
+_ACTIVE_LEASE = None
+# §3.6: sidecar write failures are counted and surfaced, never fatal by themselves.
+_SIDECAR_WRITE_FAILED = 0
+# §3.4: walk deadline for Job 1 — true hold 240s + one slice (<=270s).
+_WALK_DEADLINE = None
+# §5: Job 2 batch-claim deadline (240s); reaper runs between batches.
+_BATCH_CLAIM_DEADLINE = None
+# §7: Job 3 own budget — separate constant + clock; _budget_exhausted() cannot serve it.
+try:
+    CLM_PURGE_MAX_SEC = float(os.environ.get("CLM_PURGE_MAX_SEC") or 300)
+    if not (-float("inf") < CLM_PURGE_MAX_SEC < float("inf")):
+        CLM_PURGE_MAX_SEC = 300.0
+except (TypeError, ValueError, OverflowError):
+    CLM_PURGE_MAX_SEC = 300.0
+_PURGE_T0 = None  # set AFTER the qnight wait (coordinator decision D2)
+purge_deadline = None  # start + min(120s, 40% CLM_PURGE_MAX_SEC); chunk sub-budget
+_PURGE_CURSOR: dict[str, int] = {}  # {step_name: last_processed_id}, per-step id spaces
+# §5: Job 1 pass accounting (inventory mode only).
+_PASS_ID = None
+_PASS_ITEM_COUNT = 0
+_PASS_REJECTED_COUNT = 0
+# §5 step-4 rescan mode: cancelled items bypass the manifest diff; every visited
+# path is appended line-delimited to the collapse record visited file.
+_RESCAN_CANCELLED: dict[str, dict] = {}  # normcase(source_path) -> job body
+_RESCAN_VISITED_PATH = None
+_RESCAN_PASS_ID = None  # collapse-<pass_id>-<epoch>, minted once per attempt
+# §8/w_07:42-48: CLM_TEST_WEDGE_SLEEP_SEC is read ONLY when --test-wedge is on
+# the command line. Without the flag the env var is never read, never acted on;
+# Task Scheduler definitions never pass the flag, so a stray machine-env value
+# cannot wedge a scheduled run. Armed in main() right after parse_args.
+_TEST_WEDGE_ARMED = False
+_TEST_WEDGE_SEC = 0.0
+
+# FW v15 §9.2: per-cycle, per-file vision strike record — processing-run memory,
+# reset at each processing cycle start (never shared with Job 1).
+_VISION_FILE_STRIKES: dict[str, dict] = {}
+
+
+def _reset_vision_strikes() -> None:
+    _VISION_FILE_STRIKES.clear()
+class _LeaseLostError(BaseException):
+    """FW v15 §3.7: fatal lease signal — crosses every `except Exception`."""
+
+
+def _walk_deadline_exceeded() -> bool:
+    return _WALK_DEADLINE is not None and time.monotonic() >= _WALK_DEADLINE
+
+
+def _batch_claim_deadline_exceeded() -> bool:
+    return _BATCH_CLAIM_DEADLINE is not None and time.monotonic() >= _BATCH_CLAIM_DEADLINE
+
+
+def _purge_budget_exhausted() -> bool:
+    """§7: Job 3 outer budget. Reads CLM_PURGE_MAX_SEC + _PURGE_T0, no args."""
+    if _PURGE_T0 is None:
+        return False
+    return CLM_PURGE_MAX_SEC > 0 and (time.monotonic() - _PURGE_T0) >= CLM_PURGE_MAX_SEC
+
+
+def _purge_stop_reason() -> str | None:
+    """§7 two checks: sub-budget (expected stop) OR total (safety net)."""
+    if purge_deadline is not None and time.monotonic() >= purge_deadline:
+        return "purge_deadline"
+    if _purge_budget_exhausted():
+        return "purge_budget_exhausted"
+    return None
+
+
+def _step_budget_exhausted() -> bool:
+    """FW v15 §7: the inner-page budget check for purge/collapse-rescan loops.
+
+    _budget_exhausted() reads RUN_MAX_SEC against _RUN_T0, which is stamped at
+    IMPORT (:76). Job 3 starts its purge only AFTER the qnight wait (up to 1800s),
+    so the legacy clock is already spent by then and a plain _budget_exhausted()
+    would cut step 5 and the S7 rebuild rescan at row one. Inside Job 3 the purge
+    owns the clock (_PURGE_T0 + CLM_PURGE_MAX_SEC), so dispatch on it; outside Job
+    3 (_PURGE_T0 is None: monolith, Job 1, Job 2) the legacy guard is unchanged.
+    """
+    if _PURGE_T0 is not None:
+        return _purge_budget_exhausted()
+    return _budget_exhausted()
+
+
+def _save_purge_cursor(step: str, last_id: int) -> None:
+    """§7: commit-then-save, always. temp+rename; failure counts, never fatal."""
+    global _SIDECAR_WRITE_FAILED
+    _PURGE_CURSOR[step] = int(last_id)
+    path = _HERE / "purge_cursor.json"
+    try:
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(_PURGE_CURSOR, fh)
+        os.replace(tmp, path)
+    except OSError:
+        _SIDECAR_WRITE_FAILED += 1
+
+
+def _load_purge_cursor() -> None:
+    """§7: corrupt cursor file -> log + treat-as-absent (cursor file ONLY)."""
+    global _PURGE_CURSOR
+    path = _HERE / "purge_cursor.json"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        if isinstance(obj, dict):
+            _PURGE_CURSOR = {str(k): int(v) for k, v in obj.items()}
+    except FileNotFoundError:
+        _PURGE_CURSOR = {}
+    except (OSError, ValueError, TypeError):
+        _append_watcher_log("purge_cursor corrupt; treating as absent")
+        _PURGE_CURSOR = {}
+
+
+def _checkpoint(phase: str, last_file: str) -> None:
+    """§3.6: progress sidecar, main-thread-only, temp+rename; fail -> counter."""
+    global _SIDECAR_WRITE_FAILED
+    if _ACTIVE_LEASE is None:
+        return
+    path = _HERE / f"folder_watcher_progress_{_ACTIVE_LEASE.name}.json"
+    try:
+        obj = {"pid": _ACTIVE_LEASE.identity[0], "epoch": _ACTIVE_LEASE.identity[1],
+               "phase": phase, "last_file": last_file,
+               "files_done": _PASS_ITEM_COUNT,
+               "last_commit_at": time.time()}
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        _SIDECAR_WRITE_FAILED += 1
+
+
+def _write_progress_sidecar(phase: str, last_file: str = "") -> None:
+    _checkpoint(phase, last_file)
+
+
+def _finish_run(summary: dict, db_path) -> None:
+    """§3.6/§7: bin\\last_run.json via temp+rename; carries job tag + failures."""
+    global _SIDECAR_WRITE_FAILED
+    try:
+        obj = dict(summary)
+        obj["job"] = _JOB_TAG
+        obj["sidecar_write_failed"] = _SIDECAR_WRITE_FAILED
+        obj["finished_at"] = time.time()
+        path = Path(db_path or MAIN_DB).parent / "bin" / "last_run.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        _SIDECAR_WRITE_FAILED += 1
 
 
 def _budget_exhausted() -> bool:
@@ -435,21 +595,45 @@ def _content_digest(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -> str | None:
+def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png",
+                     outcome: dict | None = None) -> str | None:
     """Describe an image via the local Qwen-VL server (mmproj on :8088).
 
     OpenAI typed-content + base64 data URI (verified format). enable_thinking is
     forced off or the thinking block eats the token budget and content is empty.
     Best-effort: any failure (vision off, server down, no mmproj) returns None so
     the caller skips the file — never blocks the folder scan.
+
+    FW v15 §9.2: timeout cap min(180s, remaining); remaining < 60s -> defer with
+    NO call and NO failure count. `outcome` is a caller-owned out-param record,
+    set True ONLY on a client-side timeout (TimeoutError/socket.timeout as
+    exc.reason, or raised directly) — never on refused/DNS/HTTPError/guard-trip.
+    The caller MUST pass a FRESH {'timed_out': False} dict per call. A timeout
+    does NOT increment _VISION_FAILURES (the per-file strike rule handles a
+    consistently-slow backend); HTTPError and non-timeout URLError DO.
     """
     global _VISION_FAILURES
+    # FW v15 §3.2 check point: _vision_describe entry. One decode is 40-90s per
+    # page, so the lease is verified BEFORE the call, never only after it.
+    if _ACTIVE_LEASE is not None and not _ACTIVE_LEASE.check_lease():
+        raise _LeaseLostError("folder_watcher lease lost before vision call")
     if not VISION_INGEST_ENABLED or _budget_exhausted() or _VISION_FAILURES >= 3:
         return None
+    remaining = (RUN_MAX_SEC - (time.monotonic() - _RUN_T0)) if RUN_MAX_SEC > 0 else 180.0
+    if remaining < 60.0:
+        # §9.2 floor: never start a call that will time out; defer cleanly.
+        return None
+    t0 = time.monotonic()
+    # The imports are hoisted OUT of the try block: the `except HTTPError` /
+    # `except URLError` / socket.timeout handlers below span the whole block, so
+    # names bound inside it are only conditionally bound. They are stdlib, and
+    # the early returns above (vision off / budget / breaker / the 9.2 floor)
+    # are what keep them lazy when vision is disabled.
+    import base64 as _b64
+    import socket
+    import urllib.request as _ur
+    from urllib.error import HTTPError, URLError
     try:
-        import base64 as _b64
-        import urllib.request as _ur
-        from urllib.error import HTTPError
         b64 = _b64.b64encode(image_bytes).decode("ascii")
         payload = {
             "model": "qwen-local",
@@ -462,7 +646,7 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -
         }
         req = _ur.Request(VISION_URL, data=json.dumps(payload).encode("utf-8"),
                           headers={"Content-Type": "application/json"}, method="POST")
-        timeout = min(300.0, max(0.001, RUN_MAX_SEC - (time.monotonic() - _RUN_T0))) if RUN_MAX_SEC > 0 else 300.0
+        timeout = min(180.0, remaining)
         try:
             with _ur.urlopen(req, timeout=timeout) as response:
                 raw = response.read(4 * 1024 * 1024 + 1)
@@ -477,9 +661,28 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png") -
         if not isinstance(text, str) or not text.strip():
             raise ValueError("vision response lacks text")
         return text.strip()
+    except HTTPError:
+        # Backend alive but errored (4xx/5xx): counts toward the breaker.
+        _VISION_FAILURES += 1
+        return None
+    except URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            if outcome is not None:
+                outcome["timed_out"] = True
+            return None  # timeout: NOT a breaker strike (§9.2)
+        _VISION_FAILURES += 1  # refused / DNS / other transport error
+        return None
+    except (TimeoutError,):
+        if outcome is not None:
+            outcome["timed_out"] = True
+        return None
     except Exception:
         _VISION_FAILURES += 1
         return None
+    finally:
+        # §12 instrumentation: per-page vision time (the FW log had ZERO such
+        # lines; the 180s cap is a starting value pending this measurement).
+        _append_watcher_log("vision_sec=%.3f" % (time.monotonic() - t0))
 
 
 def _read_pdf_text(path: str) -> str | None:
@@ -490,6 +693,11 @@ def _read_pdf_text(path: str) -> str | None:
     CLM_VISION_INGEST=1; otherwise they are skipped. A decode failure or budget
     exhaustion returns None for the whole file, preserving its last complete copy.
     """
+    global _VISION_FAILURES
+    # FW v15 §9.2: entry time IS the file-start time (one call per file).
+    file_t0 = time.monotonic()
+    _attempted = 0
+    _timed_out = 0
     try:
         import importlib
         _pypdf = importlib.import_module("pypdf")
@@ -538,6 +746,11 @@ def _read_pdf_text(path: str) -> str | None:
             if _with_text:
                 augment_this_file = (_short / _with_text) >= VISION_PDF_AUGMENT_AUTO_RATIO
         for i, txt in enumerate(page_texts, 1):
+            # FW v15 §9.2: per-file 300s wall-clock budget, checked BETWEEN pages.
+            # A page STARTED before the deadline may run past it (one in-flight
+            # POST <=180s). Deadline reached -> defer remaining pages, not fail.
+            if time.monotonic() - file_t0 >= 300.0:
+                return None
             if _budget_exhausted():
                 return None
             if txt:
@@ -550,12 +763,17 @@ def _read_pdf_text(path: str) -> str | None:
                     if png is None:
                         return None
                     if png is not None:
+                        outcome = {"timed_out": False}
                         desc = _vision_describe(
                             png,
                             "Đây là một trang trong tài liệu thiết kế/cẩm nang. Phần chữ "
                             "đã được trích riêng, hãy TẬP TRUNG mô tả phần đồ họa: hình "
                             "ảnh, logo, biểu đồ, bố cục, màu sắc — bằng tiếng Việt, ngắn gọn.",
+                            outcome=outcome,
                         )
+                        _attempted += 1
+                        if outcome["timed_out"]:
+                            _timed_out += 1
                         if not desc or _budget_exhausted():
                             return None
                         parts.append("[trang %d · vision]\n%s" % (i, desc))
@@ -566,11 +784,16 @@ def _read_pdf_text(path: str) -> str | None:
             png = _render(i - 1)
             if png is None:
                 return None
+            outcome = {"timed_out": False}
             desc = _vision_describe(
                 png,
                 "Đây là một trang tài liệu dạng ảnh/scan. Trích xuất toàn bộ chữ đọc được "
                 "và mô tả ngắn gọn hình ảnh/bố cục bằng tiếng Việt.",
+                outcome=outcome,
             )
+            _attempted += 1
+            if outcome["timed_out"]:
+                _timed_out += 1
             if not desc or _budget_exhausted():
                 return None
             parts.append("[trang %d]\n%s" % (i, desc))
@@ -580,6 +803,14 @@ def _read_pdf_text(path: str) -> str | None:
     except Exception:
         return None
     finally:
+        # FW v15 §9.2: strike evaluated WHENEVER the file ends — including the
+        # `not desc` abort exits, which never reach a natural file end. Every
+        # ATTEMPTED vision call timed out (>=1 attempt) -> ONE strike toward the
+        # 3-strike breaker; zero-attempt files (floor/guard) never count.
+        if _attempted:
+            _VISION_FILE_STRIKES[path] = {"attempted": _attempted, "timed_out": _timed_out}
+            if _timed_out == _attempted:
+                _VISION_FAILURES += 1
         for resource in (_doc, reader):
             close = getattr(resource, "close", None)
             if callable(close):
@@ -600,12 +831,19 @@ def _read_image_file(path: str) -> str | None:
         return None
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     mime = "image/jpeg" if ext in ("jpg", "jpeg") else "image/%s" % (ext or "png")
+    # FW v15 §9.2: an image is a single-call "file". Fresh out-param per call;
+    # a timed-out image counts as ONE per-file strike (never from `not desc`).
+    outcome = {"timed_out": False}
     desc = _vision_describe(
         data,
         "Mô tả nội dung ảnh này bằng tiếng Việt: trích mọi chữ đọc được và mô tả "
         "ngắn gọn hình ảnh/biểu đồ/bố cục.",
         mime=mime,
+        outcome=outcome,
     )
+    if outcome["timed_out"]:
+        global _VISION_FAILURES
+        _VISION_FAILURES += 1
     if not desc:
         return None
     return "[ảnh] %s\n%s" % (os.path.basename(path), desc)
@@ -708,55 +946,10 @@ def _verify_own_singleton_lock(path: str) -> bool:
     return claimed_pid == os.getpid()
 
 
-def _yield_expiry_state(lock_dir: str) -> tuple[bool, dict]:
-    """Bounded-yield decision for a busy foreign writer.
-
-    Returns (keep_yielding, log_fields). keep_yielding stays True while the
-    continuous yield streak is under CLM_WATCHER_YIELD_MAX_SEC (default 7200s);
-    once expired it returns False and the caller falls through to run anyway.
-    A stamp file records when the current streak started; _clear_yield_stamp()
-    resets it when no writer is busy.
-
-    Note: CLM_WATCHER_YIELD_MAX_SEC=0 means "expire immediately" (never yield),
-    not infinite yield - "0" is truthy as a string so `or 7200` keeps it.
-    Same semantics as the original Fix-O.
-    """
-    try:
-        _ymax = float(os.environ.get("CLM_WATCHER_YIELD_MAX_SEC") or 7200)
-    except (TypeError, ValueError):
-        _ymax = 7200.0
-    _stamp = os.path.join(lock_dir, "folder_watcher_yield_since")
-    _since = None
-    try:
-        with open(_stamp, encoding="utf-8") as _fh:
-            _since = float(_fh.read().strip())
-    except (OSError, ValueError):
-        _since = None
-    _now = time.time()
-    if _since is None or _now - _since > 24 * 3600:
-        _since = _now
-        try:
-            with open(_stamp, "w", encoding="utf-8") as _fh:
-                _fh.write("%d" % int(_since))
-        except OSError:
-            pass
-    _yielded_for = _now - _since
-    _fields = {"yielded_for_sec": int(_yielded_for),
-               "yield_max_sec": int(_ymax)}
-    if _yielded_for < _ymax:
-        _fields["yielded"] = True
-        return True, _fields
-    _fields["yield_expired"] = True
-    return False, _fields
-
-
-def _clear_yield_stamp(lock_dir: str) -> None:
-    """Drop the yield-streak stamp; the next busy period starts fresh."""
-    try:
-        os.unlink(os.path.join(lock_dir, "folder_watcher_yield_since"))
-    except OSError:
-        pass
-
+# FW v15 §3.5 (E8b): _yield_expiry_state + _clear_yield_stamp and the
+# folder_watcher_yield_since stamp are deleted together with the call sites
+# that used them. The heartbeat lease (§3.2/§3.3) replaces the 2h bounded-yield
+# escape hatch: yield while the heartbeat is fresh, take over once it is stale.
 
 def _build_file_state(rows, root: str | None = None) -> dict[str, str]:
     """Build {source_path: digest} from ordered (source_path, chunk) rows.
@@ -1102,11 +1295,19 @@ def ingest_file(
     from clm_lib.input_contract import contract_enabled
     if contract_enabled():
         from clm_lib.input_pipeline import submit
-        result = submit(conn, {"source_type": "file", "path": path, "zone": zone,
-                               "subzone": subzone, "project": project, "writer": writer},
+        body = {"source_type": "file", "path": path, "zone": zone,
+                "subzone": subzone, "project": project, "writer": writer}
+        if _PASS_ID is not None:
+            body["pass_id"] = _PASS_ID
+        result = submit(conn, body,
                         snapshot=content.encode("utf-8") if content is not None else None)
         if not result["ok"]:
             raise ValueError(result["error"])
+        if _PASS_ID is not None and not result.get("duplicate"):
+            global _PASS_ITEM_COUNT, _PASS_REJECTED_COUNT
+            _PASS_ITEM_COUNT += 1
+            if result.get("state") == "rejected":
+                _PASS_REJECTED_COUNT += 1
         return 0  # Caller commits this transaction; contract job is still queued.
     if content is None:
         content = _read_file(path)
@@ -1180,6 +1381,48 @@ def ingest_file(
     return inserted
 
 
+_PURGE_CHUNK = 500  # FW v15 §7: N=500 for steps 1-4; step 5 keeps RT_BATCH=2000.
+
+
+def _purge_chunk_helpers(conn: sqlite3.Connection, stats: dict):
+    """Shared per-chunk machinery for the chunked purges (FW v15 §7).
+
+    _del swallows ONLY "no such table/column" (optional tables absent on this
+    schema); an FK/lock failure PROPAGATES so the chunk savepoint rolls back
+    just that chunk. _finish_chunk RELEASEs the savepoint (isolation), commits
+    (durability), THEN saves the per-step id cursor — commit-then-save, always.
+    """
+    def _bump(key: str, n) -> None:
+        if n and n > 0:
+            stats[key] = stats.get(key, 0) + n
+
+    def _batches(ids: list[int], size: int = 400):
+        for i in range(0, len(ids), size):
+            yield ids[i:i + size]
+
+    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
+        if not ids:
+            return
+        for part in _batches(ids):
+            qm = ",".join("?" * len(part))
+            try:
+                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
+                _bump(key or tbl, cur.rowcount)
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc) and "no such column" not in str(exc):
+                    raise
+
+    def _finish_chunk(sp: str, step: str, last_id: int) -> None:
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+        conn.commit()
+        _save_purge_cursor(step, last_id)
+
+    def _abort_chunk(sp: str) -> None:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+        conn.execute(f"RELEASE SAVEPOINT {sp}")
+
+    return _bump, _batches, _del, _finish_chunk, _abort_chunk
+
 def hard_purge_dead(conn: sqlite3.Connection, missing_grace_days: int | None = None) -> dict:
     """Hard-DELETE row da soft-delete (toolQ = thu thu tra loi + backup memory ngan).
 
@@ -1203,103 +1446,108 @@ def hard_purge_dead(conn: sqlite3.Connection, missing_grace_days: int | None = N
             missing_grace_days = 5
     missing_cutoff = f"-{int(missing_grace_days)} days"
     stats: dict[str, int] = {}
-    try:
-        # REPLACE/stale: purge ngay (bat ky deleted_at nao).
-        dead = [int(r[0]) for r in conn.execute(
-            "SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL "
-            "AND deleted_reason LIKE '%chunk changed%'").fetchall()]
-        # MISSING/khac: chi purge khi da qua grace ngay.
-        dead += [int(r[0]) for r in conn.execute(
-            "SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL "
-            "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
-            "AND datetime(deleted_at) < datetime('now', ?)", (missing_cutoff,)).fetchall()]
-    except sqlite3.OperationalError:
-        return {"total": 0}
-    dead = sorted(set(dead))
-    if not dead:
-        return {"total": 0}
-
-    def _bump(key: str, n: int) -> None:
-        if n and n > 0:
-            stats[key] = stats.get(key, 0) + n
-
-    def _batches(ids: list[int], size: int = 400):
-        for i in range(0, len(ids), size):
-            yield ids[i:i + size]
-
-    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
-        """DELETE tbl WHERE col IN ids, theo batch; bo qua bang/cot khong ton tai."""
-        for part in _batches(ids):
-            qm = ",".join("?" * len(part))
+    _bump, _batches, _del, _finish_chunk, _abort_chunk = _purge_chunk_helpers(conn, stats)
+    # FW v15 §7: cursor/LIMIT pagination replaces the two unbounded SELECTs +
+    # sorted(set(dead)). ALL original predicates are carried into each branch
+    # unchanged; the two deleted_reason branches are disjoint, so per-branch id
+    # cursors are a pure pagination of the original query. Branch "changed" runs
+    # to completion first, then "grace"; each chunk gets its own savepoint
+    # (FK isolation), a commit (durability), then the per-step cursor save.
+    branches = (
+        ("changed", "SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL "
+         "AND deleted_reason LIKE '%chunk changed%'", ()),
+        ("grace", "SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL "
+         "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
+         "AND datetime(deleted_at) < datetime('now', ?)", (missing_cutoff,)),
+    )
+    stopped_early: str | None = None
+    for bname, sql, params in branches:
+        ckey = "hard_purge_dead:" + bname
+        cursor = int(_PURGE_CURSOR.get(ckey, 0))
+        while True:
+            stopped_early = _purge_stop_reason()
+            if stopped_early is not None:
+                break
             try:
-                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
-                _bump(key or tbl, cur.rowcount)
-            except sqlite3.OperationalError:
-                return
-
-    conn.execute("SAVEPOINT folder_watcher_hard_purge")
-    try:
-        # 0) Thu id derived se bi xoa, de don grandchild truoc.
-        point_ids: list[int] = []
-        chunk_ids: list[int] = []
-        for part in _batches(dead):
-            qm = ",".join("?" * len(part))
+                dead = [int(r[0]) for r in conn.execute(
+                    sql + " AND id > ? ORDER BY id LIMIT ?",
+                    (*params, cursor, _PURGE_CHUNK)).fetchall()]
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc) or "no such column" in str(exc):
+                    break  # schema absent: nothing to purge
+                raise
+            if not dead:
+                _save_purge_cursor(ckey, 0)  # branch drained: restart fresh next cycle
+                break
+            conn.execute("SAVEPOINT folder_watcher_hard_purge")
             try:
-                point_ids += [int(r[0]) for r in conn.execute(
-                    f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({qm})", part)]
-            except sqlite3.OperationalError:
-                pass
-            try:
-                chunk_ids += [int(r[0]) for r in conn.execute(
-                    f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({qm})", part)]
-            except sqlite3.OperationalError:
-                pass
-        if point_ids:
-            for part in _batches(sorted(set(point_ids))):
-                qm = ",".join("?" * len(part))
+                # 0) Thu id derived se bi xoa, de don grandchild truoc.
+                point_ids: list[int] = []
+                chunk_ids: list[int] = []
+                qm = ",".join("?" * len(dead))
                 try:
-                    chunk_ids += [int(r[0]) for r in conn.execute(
-                        f"SELECT id FROM rag_chunks WHERE point_id IN ({qm})", part)]
+                    point_ids += [int(r[0]) for r in conn.execute(
+                        f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({qm})", dead)]
                 except sqlite3.OperationalError:
                     pass
-        point_ids = sorted(set(point_ids))
-        chunk_ids = sorted(set(chunk_ids))
+                try:
+                    chunk_ids += [int(r[0]) for r in conn.execute(
+                        f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({qm})", dead)]
+                except sqlite3.OperationalError:
+                    pass
+                if point_ids:
+                    for part in _batches(sorted(set(point_ids))):
+                        pqm = ",".join("?" * len(part))
+                        try:
+                            chunk_ids += [int(r[0]) for r in conn.execute(
+                                f"SELECT id FROM rag_chunks WHERE point_id IN ({pqm})", part)]
+                        except sqlite3.OperationalError:
+                            pass
+                point_ids = sorted(set(point_ids))
+                chunk_ids = sorted(set(chunk_ids))
 
-        # 1) Grandchild cua rag_chunks: vector_chunks* (chunk_id) + FTS.
-        if chunk_ids:
-            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
-                _del(tbl, "chunk_id", chunk_ids)
-            _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+                # 1) Grandchild cua rag_chunks: vector_chunks* (chunk_id) + FTS.
+                if chunk_ids:
+                    for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                        _del(tbl, "chunk_id", chunk_ids)
+                    _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
 
-        # 2) Con cua distilled_points (point_id / distilled_point_id).
-        if point_ids:
-            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
-                        "memory_tags"):
-                _del(tbl, "point_id", point_ids)
-            for tbl in ("qwen_semantic_scores", "query_feedback"):
-                _del(tbl, "distilled_point_id", point_ids)
+                # 2) Con cua distilled_points (point_id / distilled_point_id).
+                if point_ids:
+                    for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                                "memory_tags"):
+                        _del(tbl, "point_id", point_ids)
+                    for tbl in ("qwen_semantic_scores", "query_feedback"):
+                        _del(tbl, "distilled_point_id", point_ids)
 
-        # 3) Con truc tiep cua raw_turns (raw_turn_id).
-        for tbl in ("vector_chunks", "vector_chunks_v2", "memory_tags", "zone_index"):
-            _del(tbl, "raw_turn_id", dead)
+                # 3) Con truc tiep cua raw_turns (raw_turn_id).
+                for tbl in ("vector_chunks", "vector_chunks_v2", "memory_tags", "zone_index"):
+                    _del(tbl, "raw_turn_id", dead)
 
-        # 4) rag_chunks roi distilled_points (parent cua nhom tren).
-        if chunk_ids:
-            _del("rag_chunks", "id", chunk_ids)
-        _del("rag_chunks", "raw_turn_id", dead)
-        if point_ids:
-            _del("distilled_points", "id", point_ids)
-        _del("distilled_points", "raw_turn_id", dead)
+                # 4) rag_chunks roi distilled_points (parent cua nhom tren).
+                if chunk_ids:
+                    _del("rag_chunks", "id", chunk_ids)
+                _del("rag_chunks", "raw_turn_id", dead)
+                if point_ids:
+                    _del("distilled_points", "id", point_ids)
+                _del("distilled_points", "raw_turn_id", dead)
 
-        # 5) Cuoi cung: raw_turns.
-        _del("raw_turns", "id", dead)
-        conn.execute("RELEASE SAVEPOINT folder_watcher_hard_purge")
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_hard_purge")
-        conn.execute("RELEASE SAVEPOINT folder_watcher_hard_purge")
-        raise
-    stats["total"] = stats.get("raw_turns", 0)
-    return stats
+                # 5) Cuoi cung: raw_turns.
+                _del("raw_turns", "id", dead)
+                _finish_chunk("folder_watcher_hard_purge", ckey, dead[-1])
+            except Exception as exc:
+                _abort_chunk("folder_watcher_hard_purge")
+                _append_watcher_log("hard_purge_dead chunk failed: " + err_type_and_tail(exc, 120))
+                stopped_early = "chunk_failed"
+                break
+            cursor = dead[-1]
+        if stopped_early is not None:
+            break
+    out: dict[str, int | str] = dict(stats)
+    out["total"] = stats.get("raw_turns", 0)
+    if stopped_early is not None:
+        out["stopped_early"] = stopped_early
+    return out
 
 
 def hard_purge_skipped_derived(conn: sqlite3.Connection) -> dict:
@@ -1327,87 +1575,85 @@ def hard_purge_skipped_derived(conn: sqlite3.Connection) -> dict:
     foreign_keys=ON (F026); nguoc thu tu se 'FOREIGN KEY constraint failed'.
     """
     stats: dict[str, int] = {}
-    try:
-        skipped = [int(r[0]) for r in conn.execute(
-            "SELECT id FROM raw_turns WHERE status='skipped' AND deleted_at IS NULL"
-        ).fetchall()]
-    except sqlite3.OperationalError:
-        return {"total": 0}
-    if not skipped:
-        return {"total": 0}
-
-    def _bump(key: str, n: int) -> None:
-        if n and n > 0:
-            stats[key] = stats.get(key, 0) + n
-
-    def _batches(ids: list[int], size: int = 400):
-        for i in range(0, len(ids), size):
-            yield ids[i:i + size]
-
-    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
-        for part in _batches(ids):
-            qm = ",".join("?" * len(part))
-            try:
-                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
-                _bump(key or tbl, cur.rowcount)
-            except sqlite3.OperationalError:
-                return
-
-    conn.execute("SAVEPOINT folder_watcher_purge_skipped")
-    try:
-        point_ids: list[int] = []
-        chunk_ids: list[int] = []
-        for part in _batches(skipped):
-            qm = ",".join("?" * len(part))
+    _bump, _batches, _del, _finish_chunk, _abort_chunk = _purge_chunk_helpers(conn, stats)
+    # FW v15 §7: chunked pagination, predicate unchanged. raw_turns rows are KEPT
+    # (the content_hash tombstone stops re-ingest churn), so this step saves its
+    # own per-step id cursor — a chunk whose derived rows are already gone commits
+    # zero deletes but still advances the cursor.
+    step = "hard_purge_skipped_derived"
+    cursor = int(_PURGE_CURSOR.get(step, 0))
+    stopped_early: str | None = None
+    while True:
+        stopped_early = _purge_stop_reason()
+        if stopped_early is not None:
+            break
+        try:
+            skipped = [int(r[0]) for r in conn.execute(
+                "SELECT id FROM raw_turns WHERE status='skipped' AND deleted_at IS NULL "
+                "AND id > ? ORDER BY id LIMIT ?", (cursor, _PURGE_CHUNK)).fetchall()]
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc) or "no such column" in str(exc):
+                break
+            raise
+        if not skipped:
+            _save_purge_cursor(step, 0)
+            break
+        conn.execute("SAVEPOINT folder_watcher_purge_skipped")
+        try:
+            point_ids: list[int] = []
+            chunk_ids: list[int] = []
+            qm = ",".join("?" * len(skipped))
             try:
                 point_ids += [int(r[0]) for r in conn.execute(
-                    f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({qm})", part)]
+                    f"SELECT id FROM distilled_points WHERE raw_turn_id IN ({qm})", skipped)]
             except sqlite3.OperationalError:
                 pass
             try:
                 chunk_ids += [int(r[0]) for r in conn.execute(
-                    f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({qm})", part)]
+                    f"SELECT id FROM rag_chunks WHERE raw_turn_id IN ({qm})", skipped)]
             except sqlite3.OperationalError:
                 pass
-        if point_ids:
-            for part in _batches(sorted(set(point_ids))):
-                qm = ",".join("?" * len(part))
-                try:
-                    chunk_ids += [int(r[0]) for r in conn.execute(
-                        f"SELECT id FROM rag_chunks WHERE point_id IN ({qm})", part)]
-                except sqlite3.OperationalError:
-                    pass
-        point_ids = sorted(set(point_ids))
-        chunk_ids = sorted(set(chunk_ids))
-        if not point_ids and not chunk_ids:
-            conn.execute("RELEASE SAVEPOINT folder_watcher_purge_skipped")
-            return {"total": 0}
+            if point_ids:
+                for part in _batches(sorted(set(point_ids))):
+                    pqm = ",".join("?" * len(part))
+                    try:
+                        chunk_ids += [int(r[0]) for r in conn.execute(
+                            f"SELECT id FROM rag_chunks WHERE point_id IN ({pqm})", part)]
+                    except sqlite3.OperationalError:
+                        pass
+            point_ids = sorted(set(point_ids))
+            chunk_ids = sorted(set(chunk_ids))
 
-        if chunk_ids:
-            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
-                _del(tbl, "chunk_id", chunk_ids)
-            _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
-        if point_ids:
-            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
-                        "memory_tags"):
-                _del(tbl, "point_id", point_ids)
-            for tbl in ("qwen_semantic_scores", "query_feedback"):
-                _del(tbl, "distilled_point_id", point_ids)
-        for tbl in ("vector_chunks", "vector_chunks_v2", "memory_tags"):
-            _del(tbl, "raw_turn_id", skipped)
-        if chunk_ids:
-            _del("rag_chunks", "id", chunk_ids)
-        _del("rag_chunks", "raw_turn_id", skipped)
-        if point_ids:
-            _del("distilled_points", "id", point_ids)
-        _del("distilled_points", "raw_turn_id", skipped)
-        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_skipped")
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_skipped")
-        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_skipped")
-        raise
-    stats["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
-    return stats
+            if chunk_ids:
+                for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                    _del(tbl, "chunk_id", chunk_ids)
+                _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+            if point_ids:
+                for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                            "memory_tags"):
+                    _del(tbl, "point_id", point_ids)
+                for tbl in ("qwen_semantic_scores", "query_feedback"):
+                    _del(tbl, "distilled_point_id", point_ids)
+            for tbl in ("vector_chunks", "vector_chunks_v2", "memory_tags"):
+                _del(tbl, "raw_turn_id", skipped)
+            if chunk_ids:
+                _del("rag_chunks", "id", chunk_ids)
+            _del("rag_chunks", "raw_turn_id", skipped)
+            if point_ids:
+                _del("distilled_points", "id", point_ids)
+            _del("distilled_points", "raw_turn_id", skipped)
+            _finish_chunk("folder_watcher_purge_skipped", step, skipped[-1])
+        except Exception as exc:
+            _abort_chunk("folder_watcher_purge_skipped")
+            _append_watcher_log("hard_purge_skipped_derived chunk failed: " + err_type_and_tail(exc, 120))
+            stopped_early = "chunk_failed"
+            break
+        cursor = skipped[-1]
+    out: dict[str, int | str] = dict(stats)
+    out["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
+    if stopped_early is not None:
+        out["stopped_early"] = stopped_early
+    return out
 
 
 def hard_purge_orphan_soft_deleted(conn: sqlite3.Connection,
@@ -1443,82 +1689,90 @@ def hard_purge_orphan_soft_deleted(conn: sqlite3.Connection,
             grace_days = 5
     cutoff = f"-{int(grace_days)} days"
     stats: dict[str, int] = {}
-
-    def _bump(key: str, n: int) -> None:
-        if n and n > 0:
-            stats[key] = stats.get(key, 0) + n
-
-    def _batches(ids: list[int], size: int = 400):
-        for i in range(0, len(ids), size):
-            yield ids[i:i + size]
-
-    def _del(tbl: str, col: str, ids: list[int], key: str | None = None) -> None:
-        if not ids:
-            return
-        for part in _batches(ids):
-            qm = ",".join("?" * len(part))
-            try:
-                cur = conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", part)
-                _bump(key or tbl, cur.rowcount)
-            except sqlite3.OperationalError:
-                return
-
+    _bump, _batches, _del, _finish_chunk, _abort_chunk = _purge_chunk_helpers(conn, stats)
     _orphan = (" AND {t}.deleted_at IS NOT NULL"
                " AND ({t}.deleted_by IS NULL OR {t}.deleted_by <> 'folder_watcher')"
                " AND datetime({t}.deleted_at) < datetime('now', ?)")
-    try:
-        chunk_ids = [int(r[0]) for r in conn.execute(
-            "SELECT ch.id FROM rag_chunks ch JOIN raw_turns rt ON rt.id=ch.raw_turn_id "
-            "WHERE rt.deleted_at IS NULL" + _orphan.format(t="ch"), (cutoff,)).fetchall()]
-        point_ids = [int(r[0]) for r in conn.execute(
-            "SELECT dp.id FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
-            "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp"), (cutoff,)).fetchall()]
-    except sqlite3.OperationalError:
-        return {"total": 0}
-    if not chunk_ids and not point_ids:
-        return {"total": 0}
-
-    # FK guard: giu lai point nao con mot rag_chunks khac (khong nam trong
-    # chunk_ids) tro vao - xoa no se lam FK constraint failed va rollback ca lo.
-    if point_ids:
-        cset = set(chunk_ids)
-        pset = set(point_ids)
-        keep: set[int] = set()
-        for part in _batches(sorted(pset)):
-            qm = ",".join("?" * len(part))
-            try:
-                for pid, cid in conn.execute(
-                        f"SELECT point_id, id FROM rag_chunks WHERE point_id IN ({qm})", part):
-                    if pid is not None and int(cid) not in cset:
-                        keep.add(int(pid))
-            except sqlite3.OperationalError:
-                keep |= pset
+    # FW v15 §7: chunked pagination, predicates unchanged. Chunks retire first,
+    # then points: a point whose ONLY chunks were chunk-orphans is retired once
+    # those chunks are gone (a later cycle), and the FK keep-guard below still
+    # holds every point referenced by a chunk outside this chunk.
+    stopped_early: str | None = None
+    phases = (
+        ("chunks", "hard_purge_orphan:chunks",
+         "SELECT ch.id FROM rag_chunks ch JOIN raw_turns rt ON rt.id=ch.raw_turn_id "
+         "WHERE rt.deleted_at IS NULL" + _orphan.format(t="ch")),
+        ("points", "hard_purge_orphan:points",
+         "SELECT dp.id FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+         "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp")),
+    )
+    for pname, ckey, sql in phases:
+        cursor = int(_PURGE_CURSOR.get(ckey, 0))
+        while True:
+            stopped_early = _purge_stop_reason()
+            if stopped_early is not None:
                 break
-        point_ids = sorted(pset - keep)
-        if keep:
-            stats["points_kept_referenced"] = len(keep)
-
-    conn.execute("SAVEPOINT folder_watcher_purge_orphan")
-    try:
-        if chunk_ids:
-            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
-                _del(tbl, "chunk_id", chunk_ids)
-            _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
-            _del("rag_chunks", "id", chunk_ids)
-        if point_ids:
-            for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
-                        "memory_tags"):
-                _del(tbl, "point_id", point_ids)
-            for tbl in ("qwen_semantic_scores", "query_feedback"):
-                _del(tbl, "distilled_point_id", point_ids)
-            _del("distilled_points", "id", point_ids)
-        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_orphan")
-    except Exception:
-        conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_purge_orphan")
-        conn.execute("RELEASE SAVEPOINT folder_watcher_purge_orphan")
-        raise
-    stats["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
-    return stats
+            try:
+                ids = [int(r[0]) for r in conn.execute(
+                    sql + " AND {t}.id > ? ORDER BY {t}.id LIMIT ?".format(
+                        t=("ch" if pname == "chunks" else "dp")),
+                    (cutoff, cursor, _PURGE_CHUNK)).fetchall()]
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc) or "no such column" in str(exc):
+                    break
+                raise
+            if not ids:
+                _save_purge_cursor(ckey, 0)
+                break
+            chunk_ids = ids if pname == "chunks" else []
+            point_ids = list(ids) if pname == "points" else []
+            # FK guard: giu lai point nao con mot rag_chunks khac (khong nam trong
+            # chunk_ids) tro vao - xoa no se lam FK constraint failed.
+            if point_ids:
+                cset = set(chunk_ids)
+                pset = set(point_ids)
+                keep: set[int] = set()
+                for part in _batches(sorted(pset)):
+                    qm = ",".join("?" * len(part))
+                    try:
+                        for pid, cid in conn.execute(
+                                f"SELECT point_id, id FROM rag_chunks WHERE point_id IN ({qm})", part):
+                            if pid is not None and int(cid) not in cset:
+                                keep.add(int(pid))
+                    except sqlite3.OperationalError:
+                        keep |= pset
+                        break
+                point_ids = sorted(pset - keep)
+                if keep:
+                    stats["points_kept_referenced"] = stats.get("points_kept_referenced", 0) + len(keep)
+            conn.execute("SAVEPOINT folder_watcher_purge_orphan")
+            try:
+                if chunk_ids:
+                    for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic"):
+                        _del(tbl, "chunk_id", chunk_ids)
+                    _del("rag_chunks_fts", "rowid", chunk_ids, key="rag_chunks_fts")
+                    _del("rag_chunks", "id", chunk_ids)
+                if point_ids:
+                    for tbl in ("vector_chunks", "vector_chunks_v2", "vector_chunks_semantic",
+                                "memory_tags"):
+                        _del(tbl, "point_id", point_ids)
+                    for tbl in ("qwen_semantic_scores", "query_feedback"):
+                        _del(tbl, "distilled_point_id", point_ids)
+                    _del("distilled_points", "id", point_ids)
+                _finish_chunk("folder_watcher_purge_orphan", ckey, ids[-1])
+            except Exception as exc:
+                _abort_chunk("folder_watcher_purge_orphan")
+                _append_watcher_log("hard_purge_orphan chunk failed: " + err_type_and_tail(exc, 120))
+                stopped_early = "chunk_failed"
+                break
+            cursor = ids[-1]
+        if stopped_early is not None:
+            break
+    out: dict[str, int | str] = dict(stats)
+    out["total"] = stats.get("rag_chunks", 0) + stats.get("distilled_points", 0)
+    if stopped_early is not None:
+        out["stopped_early"] = stopped_early
+    return out
 
 
 def hard_purge_dead_run_derived(conn: sqlite3.Connection) -> dict:
@@ -1588,14 +1842,6 @@ def hard_purge_dead_run_derived(conn: sqlite3.Connection) -> dict:
         if n:
             stats[key] = stats.get(key, 0) + n
 
-    try:
-        rt_ids = [int(r[0]) for r in conn.execute(
-            "SELECT rt.id FROM raw_turns rt WHERE " + _where, _pats).fetchall()]
-    except sqlite3.OperationalError:
-        return {"total": 0}
-    if not rt_ids:
-        return {"total": 0}
-
     def _ids_for(tbl: str, rt_part: list[int]) -> list[int]:
         """Live derived ids for ONE batch of raw_turn ids (Fix-7b: per-batch, so the
         selection no longer materialises 191k ids before the first delete)."""
@@ -1652,7 +1898,33 @@ def hard_purge_dead_run_derived(conn: sqlite3.Connection) -> dict:
     #
     # FK order trong tung lo van la leaf -> root (F026), khong doi.
     RT_BATCH = 2000
-    for rt_part in _batches(rt_ids, RT_BATCH):
+    last_id: int | None = None
+    while True:
+        if _step_budget_exhausted() or _purge_stop_reason() is not None:
+            stopped_early = _purge_stop_reason() or "budget_exhausted"
+            break
+        # Limit the input page as well as output, even when matches are sparse.
+        after = " WHERE id > ?" if last_id is not None else ""
+        params = [last_id, RT_BATCH] if last_id is not None else [RT_BATCH]
+        try:
+            page = conn.execute(
+                "WITH page AS MATERIALIZED (SELECT id, source_type, deleted_at, source_path"
+                " FROM raw_turns" + after + " ORDER BY id LIMIT ?) "
+                "SELECT rt.id, (" + _where + ") FROM page rt ORDER BY rt.id",
+                [*params, *_pats]).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc) and "no such column" not in str(exc):
+                stopped_early = err_type_and_tail(exc, 80)
+            break
+        if not page:
+            break
+        last_id = int(page[-1][0])
+        rt_part = [int(row[0]) for row in page if row[1]]
+        if not rt_part:
+            continue
+        if _step_budget_exhausted() or _purge_stop_reason() is not None:
+            stopped_early = _purge_stop_reason() or "budget_exhausted"
+            break
         # Snapshot de rollback counter cung voi rollback DB (xem except ben duoi).
         _snap = dict(stats)
         chunk_ids = _ids_for("rag_chunks", rt_part)
@@ -1729,73 +2001,174 @@ def reconcile_orphans(conn: sqlite3.Connection, reason: str = "folder_watcher: o
     """
     now = utc_now()
     stats: dict[str, int] = {}
-    # Count with a SELECT rather than trusting cur.rowcount: on the first live run the
-    # UPDATEs retired 6762 + 6761 + 190 rows while rowcount reported 0, which would have
-    # made every sweep look like a no-op in the scan stats.
+    stopped_early: str | None = None
+    # FW v15 §7: chunked pagination per table — no COUNT-then-unbounded-UPDATE.
+    # Each chunk selects at most _PURGE_CHUNK matching ids (ORDER BY id, id >
+    # cursor), marks them in its own savepoint, commits, then saves the per-table
+    # id cursor. The count is len(selected ids), NOT cur.rowcount: on the first
+    # live run the UPDATEs retired 6762 + 6761 + 190 rows while rowcount reported
+    # 0 (kept from the original comment). Idempotent: marked rows no longer match.
     for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2"):
-        try:
-            n = conn.execute(
-                f"SELECT COUNT(*) FROM {tbl} WHERE deleted_at IS NULL AND raw_turn_id IN "
-                f"(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)").fetchone()[0]
-            if n:
+        ckey = "reconcile:" + tbl
+        cursor = int(_PURGE_CURSOR.get(ckey, 0))
+        while True:
+            stopped_early = _purge_stop_reason()
+            if stopped_early is not None:
+                break
+            try:
+                ids = [int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM {tbl} WHERE deleted_at IS NULL AND raw_turn_id IN "
+                    f"(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL) "
+                    f"AND id > ? ORDER BY id LIMIT ?", (cursor, _PURGE_CHUNK)).fetchall()]
+            except sqlite3.OperationalError:
+                stats.setdefault(tbl, 0)  # table or column absent on this schema version
+                break
+            if not ids:
+                _save_purge_cursor(ckey, 0)
+                break
+            conn.execute("SAVEPOINT folder_watcher_reconcile")
+            try:
+                qm = ",".join("?" * len(ids))
                 conn.execute(
                     f"UPDATE {tbl} SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
-                    f"WHERE deleted_at IS NULL AND raw_turn_id IN "
-                    f"(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)",
-                    (now, reason),
-                )
-            stats[tbl] = int(n or 0)
-        except sqlite3.OperationalError:
-            stats[tbl] = 0  # table or column absent on this schema version
+                    f"WHERE id IN ({qm})", (now, reason, *ids))
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                conn.commit()
+            except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_reconcile")
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                _append_watcher_log("reconcile chunk failed (" + tbl + "): " + err_type_and_tail(exc, 120))
+                stopped_early = "chunk_failed"
+                break
+            stats[tbl] = stats.get(tbl, 0) + len(ids)
+            cursor = ids[-1]
+            _save_purge_cursor(ckey, cursor)
+        if stopped_early is not None:
+            break
     # rag_indexed drift guard: orphan tombstone above marks the distilled_point but
-    # leaves rag_indexed=1 in place. If this dp is later revived without its chunk
-    # (partial revive_derived run, manual SQL UPDATE, or a chunk deleted by a
-    # non-folder_watcher actor), the coverage gate flags it as
-    # `rag_indexed=1 + live dp + no live chunk` drift. Reset the flag here, in the
-    # same transaction, so revive must always go through the index path to flip it
-    # back to 1 (which requires a fresh chunk write).
-    try:
-        conn.execute(
-            "UPDATE distilled_points SET rag_indexed=0 "
-            "WHERE rag_indexed != 0 AND deleted_at IS NOT NULL AND raw_turn_id IN "
-            "(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)"
-        )
-    except sqlite3.OperationalError:
-        pass  # rag_indexed column absent on older schema
-    try:
-        n = conn.execute(
-            "SELECT COUNT(*) FROM vector_chunks_semantic WHERE deleted_at IS NULL AND chunk_id IN "
-            "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL)").fetchone()[0]
-        if n:
-            conn.execute(
-                "UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
-                "WHERE deleted_at IS NULL AND chunk_id IN "
-                "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL)",
-                (now, reason),
-            )
-        stats["vector_chunks_semantic"] = int(n or 0)
-    except sqlite3.OperationalError:
-        stats["vector_chunks_semantic"] = 0
-    try:
-        conn.execute(
-            "DELETE FROM zone_index WHERE raw_turn_id IN "
-            "(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL)")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        conn.execute(
-            "DELETE FROM rag_chunks_fts WHERE rowid IN "
-            "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL)")
-    except sqlite3.OperationalError:
-        pass
-    stats["total"] = sum(v for k, v in stats.items() if k != "total")
-    if int(stats.get("total") or 0) > 0:
+    # leaves rag_indexed=1 in place. Reset the flag here, chunked, same protocol.
+    if stopped_early is None:
+        ckey = "reconcile:rag_indexed"
+        cursor = int(_PURGE_CURSOR.get(ckey, 0))
+        while True:
+            stopped_early = _purge_stop_reason()
+            if stopped_early is not None:
+                break
+            try:
+                ids = [int(r[0]) for r in conn.execute(
+                    "SELECT id FROM distilled_points WHERE rag_indexed != 0 "
+                    "AND deleted_at IS NOT NULL AND raw_turn_id IN "
+                    "(SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL) "
+                    "AND id > ? ORDER BY id LIMIT ?", (cursor, _PURGE_CHUNK)).fetchall()]
+            except sqlite3.OperationalError:
+                break  # rag_indexed column absent on older schema
+            if not ids:
+                _save_purge_cursor(ckey, 0)
+                break
+            conn.execute("SAVEPOINT folder_watcher_reconcile")
+            try:
+                qm = ",".join("?" * len(ids))
+                conn.execute(f"UPDATE distilled_points SET rag_indexed=0 WHERE id IN ({qm})", ids)
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                conn.commit()
+            except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_reconcile")
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                _append_watcher_log("reconcile rag_indexed chunk failed: " + err_type_and_tail(exc, 120))
+                stopped_early = "chunk_failed"
+                break
+            cursor = ids[-1]
+            _save_purge_cursor(ckey, cursor)
+    # vector_chunks_semantic: same chunked mark, keyed by the semantic row id.
+    if stopped_early is None:
+        ckey = "reconcile:vector_chunks_semantic"
+        cursor = int(_PURGE_CURSOR.get(ckey, 0))
+        while True:
+            stopped_early = _purge_stop_reason()
+            if stopped_early is not None:
+                break
+            try:
+                ids = [int(r[0]) for r in conn.execute(
+                    "SELECT id FROM vector_chunks_semantic WHERE deleted_at IS NULL AND chunk_id IN "
+                    "(SELECT id FROM rag_chunks WHERE deleted_at IS NOT NULL) "
+                    "AND id > ? ORDER BY id LIMIT ?", (cursor, _PURGE_CHUNK)).fetchall()]
+            except sqlite3.OperationalError:
+                stats.setdefault("vector_chunks_semantic", 0)
+                break
+            if not ids:
+                _save_purge_cursor(ckey, 0)
+                break
+            conn.execute("SAVEPOINT folder_watcher_reconcile")
+            try:
+                qm = ",".join("?" * len(ids))
+                conn.execute(
+                    "UPDATE vector_chunks_semantic SET deleted_at=?, deleted_by='folder_watcher', deleted_reason=? "
+                    f"WHERE id IN ({qm})", (now, reason, *ids))
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                conn.commit()
+            except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_reconcile")
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                _append_watcher_log("reconcile semantic chunk failed: " + err_type_and_tail(exc, 120))
+                stopped_early = "chunk_failed"
+                break
+            stats["vector_chunks_semantic"] = stats.get("vector_chunks_semantic", 0) + len(ids)
+            cursor = ids[-1]
+            _save_purge_cursor(ckey, cursor)
+    # zone_index / rag_chunks_fts: chunked DELETEs. The PARENT rows persist after
+    # the child delete, so the cursor must advance to the last parent id of the
+    # page (not by a fixed id increment, which would re-select the same parents).
+    for tbl, col, parent in (("zone_index", "raw_turn_id", "raw_turns"),
+                             ("rag_chunks_fts", "rowid", "rag_chunks")):
+        if stopped_early is not None:
+            break
+        ckey = "reconcile:" + tbl
+        cursor = int(_PURGE_CURSOR.get(ckey, 0))
+        while True:
+            stopped_early = _purge_stop_reason()
+            if stopped_early is not None:
+                break
+            try:
+                page = [int(r[0]) for r in conn.execute(
+                    f"SELECT id FROM {parent} WHERE deleted_at IS NOT NULL "
+                    f"AND id > ? ORDER BY id LIMIT ?", (cursor, _PURGE_CHUNK)).fetchall()]
+            except sqlite3.OperationalError:
+                break
+            if not page:
+                _save_purge_cursor(ckey, 0)
+                break
+            conn.execute("SAVEPOINT folder_watcher_reconcile")
+            try:
+                qm = ",".join("?" * len(page))
+                conn.execute(f"DELETE FROM {tbl} WHERE {col} IN ({qm})", page)
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                conn.commit()
+            except sqlite3.OperationalError:
+                conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_reconcile")
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                break  # fts/zone table absent on this schema version
+            except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT folder_watcher_reconcile")
+                conn.execute("RELEASE SAVEPOINT folder_watcher_reconcile")
+                _append_watcher_log("reconcile delete chunk failed (" + tbl + "): " + err_type_and_tail(exc, 120))
+                stopped_early = "chunk_failed"
+                break
+            cursor = page[-1]
+            _save_purge_cursor(ckey, cursor)
+    # FW v15 fix: stopped_early is a STRING, so it cannot go into
+    # stats: dict[str, int]. Same widening HEAD already used for
+    # hard_purge_dead_run_derived (fw_740dc08.py:1711).
+    out: dict[str, int | str] = dict(stats)
+    out["total"] = sum(v for k, v in stats.items() if k != "total")
+    if int(out["total"] or 0) > 0:
         try:
             from clm_semantic_embed import invalidate_live_rows_cache
             invalidate_live_rows_cache()
         except Exception:
             pass
-    return stats
+    if stopped_early is not None:
+        out["stopped_early"] = stopped_early
+    return out
 
 
 def revive_derived(conn: sqlite3.Connection, raw_turn_id: int) -> int:
@@ -2350,26 +2723,802 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
         ("orphan_derived_purged", hard_purge_orphan_soft_deleted, "hard_purge_orphan"),
         ("dead_run_derived_purged", hard_purge_dead_run_derived, "hard_purge_dead_run"),
     )
-    for key, fn, label in steps:
+    for index, (key, fn, label) in enumerate(steps):
+        # FW v15 §7: Job 3 runs on its OWN budget (CLM_PURGE_MAX_SEC/_PURGE_T0),
+        # not the scan budget. _PURGE_T0 is None outside Job 3, so the monolith
+        # path keeps the legacy _budget_exhausted() guard.
+        stop = _purge_stop_reason() if _PURGE_T0 is not None else (
+            "budget_exhausted" if _budget_exhausted() else None)
+        if stop is not None:
+            stats["stopped_early"] = stop
+            break
         try:
-            stats[key] = fn(conn).get("total", 0)
+            result = fn(conn)
+            # Step 5 already commits each page. The other steps commit per chunk
+            # (FW v15 §7); this release covers any trailing no-op transaction.
+            if index < 4:
+                conn.commit()
+            stats[key] = result.get("total", 0)
+            if result.get("stopped_early"):
+                stats["stopped_early"] = result["stopped_early"]
         except Exception as exc:
+            if conn.in_transaction:
+                conn.rollback()
             stats[key] = 0
             stats["errors"].append(label + ": " + err_type_and_tail(exc, 120))
     return stats
+
+
+# --- FW v15 S5: Job 2 - processor (bounded consumer) --------------------------
+# Plan: fw_plan_split/w_04.txt (S5, plan lines 116-120) + w_05.txt (S6, queue
+# contract). Batch-pop loop over input_pipeline.run_job (no batch-pop API
+# exists), two-phase reaper between batches every 2 scans, per-pass queue
+# collapse (Q_max=256) with a durable collapse record + on-disk visited set.
+#
+# API EVIDENCE (live source verified 2026-11-22; file:line -> signature):
+#   bin/clm_lib/input_pipeline.py:145 -> submit(conn, body, *, snapshot=None) -> dict
+#   bin/clm_lib/input_pipeline.py:173 -> transition(conn, job_id, action) -> dict
+#       mapping at :175 = {"cancel": ("queued","cancelled"), "retry": ("failed","queued")}
+#   bin/clm_lib/input_pipeline.py:184 -> run_job(conn, job_id, consume) -> dict
+#       ONE job per call; requires idle connection (:187-188); commits internally
+#   bin/clm_lib/input_pipeline.py:229 -> recover_job(conn, job_id, owner, *, now=None)
+#       -> 'failed' + INPUT_OWNER_ABANDONED (:251-252); idle required (:238-239)
+#   bin/clm_lib/input_pipeline.py:37  -> RECOVERY_GRACE_SECONDS = 300.0
+#   bin/clm_lib/input_pipeline.py:21-33 -> input_requests SCHEMA; indexes
+#       input_requests_pending(state,created_at) :30,
+#       idx_input_requests_state_updated_at :32 (clone-provisioned, no runtime DDL)
+#   bin/clm_lib/input_pipeline.py:129-134 -> normalize() allowed set includes "pass_id" (:133)
+#   bin/clm_lib/input_pipeline.py:163-165 -> dedup early-return carries duplicate=True
+#   bin/clm_lib/runlock.py:513 -> class SingletonLease (.name :523, .identity :526,
+#       .check_lease() :566)
+#   bin/clm_lib/runlock.py:602 -> acquire_singleton_lock_with_lease(name) -> SingletonLease|None
+#       (acquisition belongs to the caller/main; the reaper REUSES the identity)
+#   bin/clm_lib/writer_admission.py:544 -> connect_writer(database, timeout=60., *,
+#       writer="writer", uri=False, lock_name=None, lease_identity=None, **kwargs)
+#   bin/clm_lib/writer_admission.py:74 -> class FencingError(RuntimeError)
+#   bin/clm_lib/writer_admission.py:463-479 -> commit-time lease fence
+#   bin/clm_lib/routes_write.py:878 -> _handle_ingest_path_legacy(body, *,
+#       _validated_file, _job_conn, _db_target)
+#   bin/clm_folder_watcher.py:28 -> _HERE (bin\); :40 -> MAIN_DB
+#   bin/clm_folder_watcher.py:81-108 -> _JOB_TAG, _ACTIVE_LEASE, _SIDECAR_WRITE_FAILED,
+#       _BATCH_CLAIM_DEADLINE, _RESCAN_CANCELLED/_RESCAN_VISITED_PATH/_RESCAN_PASS_ID
+#   bin/clm_folder_watcher.py:115 -> _reset_vision_strikes(); :117 -> _LeaseLostError
+#   bin/clm_folder_watcher.py:125 -> _batch_claim_deadline_exceeded(); :216 -> _budget_exhausted()
+#   bin/clm_folder_watcher.py:175 -> _checkpoint(phase, last_file); :198 -> _finish_run(summary, db_path)
+#   bin/clm_folder_watcher.py:465,568 -> walk_files(root, recursive=True, scan_errors=None,
+#       filtered_out=None, *, cursor=None) yields (str(path), mtime, size)
+#   bin/clm_folder_watcher.py:2740-2746 -> consume idiom (snapshot + _handle_ingest_path_legacy)
+#   bin/clm_folder_watcher.py:3410 -> PRAGMA busy_timeout idiom; :3475-3478 -> watched_folders SELECT
+#   bin/clm_folder_watcher.py:3646 -> _append_watcher_log(detail, db_path=None)
+#   bin/clm_folder_watcher.py:34 -> err_type_and_tail (clm_lib.error_format)
+# Host module imports already present (clm_folder_watcher.py:11-21): json, os,
+# sqlite3, time, Path. This block adds no new top-level import.
+
+# S5 batch bound: 64 jobs per batch (w_04:45, starting value, re-tuned in S12).
+PROCESSOR_BATCH_SIZE = 64
+# S5 batch-level claim deadline: 240s true hold (host comment :88); in-flight
+# jobs finish after the deadline - the loop stops only BETWEEN claims.
+PROCESSOR_BATCH_CLAIM_SECONDS = 240.0
+# S5 reaper grace: now-300s cutoff (w_04:19) == input_pipeline.RECOVERY_GRACE_SECONDS
+# (input_pipeline.py:37); local constant so the reaper reads one pinned value.
+REAPER_GRACE_SECONDS = 300.0
+# S5 retry phase: attempt<3 IN THE WHERE CLAUSE, ORDER BY updated_at ASC LIMIT 100
+# (w_04:20-22). attempt>=3 stays 'failed' with its error = the dead-letter marking.
+REAPER_MAX_ATTEMPTS = 3
+REAPER_RETRY_LIMIT = 100
+# S5 reaper fail-fast: 5s busy_timeout, NOT the FW's 60s (w_04:27-29); a wedged
+# writer-holder blocks BEGIN IMMEDIATE -> log the block, retry next cycle.
+REAPER_BUSY_TIMEOUT_MS = 5000
+# Reaper cadence: BETWEEN batches, every 2 scans (task hard requirement 2).
+REAPER_EVERY_N_SCANS = 2
+# S5 collapse trigger: PER-INVENTORY-PASS item_count > Q_max=256 (w_04:49-52).
+# Borrowed from CGraph; MUST be re-tuned against measured per-file cost (S12).
+# Total queue depth (the chronic ~2500-2708 backlog) NEVER fires the collapse.
+COLLAPSE_Q_MAX = 256
+# Rescan cursor checkpoint cadence. The plan pins temp+rename cursor updates
+# "as the rescan walks" (w_04:161-162) but gives no per-file frequency; a
+# per-file rewrite of the full record is O(files x record_size). Every 256
+# files + every folder boundary bounds the re-walk window; re-walked covered
+# items are dedup no-ops (input_pipeline.py:163-165).
+RESCAN_CURSOR_CHECKPOINT_FILES = 256
+# FW v15 §6 (sec_05:128): bounded durable queue. The producer BLOCKS at the
+# high-water mark - it never drops and never sheds to a fallback ("deferred
+# files retried, never silently dropped", §13.4). Two thresholds, not one, so
+# the gate cannot flap. Starting values; §12 re-tunes them against measurement.
+QUEUE_MAX_ITEMS = 10000
+QUEUE_HIGH_WATER = 0.80
+QUEUE_LOW_WATER = 0.40
+# Depth poll cadence while Job 1 waits for space (plan 128: "polls the queue
+# depth every 30s"). Each poll also checks _budget_exhausted().
+QUEUE_POLL_SEC = 30.0
+
+
+def _pass_marker_path(pass_id) -> Path:
+    # S5 pass-completion marker bin\pass_<pass_id>.json (w_04:80-83).
+    return _HERE / ("pass_%s.json" % pass_id)
+
+
+def _collapse_record_path(pass_id) -> Path:
+    # S5 durable collapse record bin\collapse_<pass_id>.json (w_04:122,180-182).
+    return _HERE / ("collapse_%s.json" % pass_id)
+
+
+def _collapse_visited_path(pass_id) -> Path:
+    # S5 visited set is a SEPARATE line-delimited file - never inside the JSON
+    # record, never a RAM set (w_04:182-185, R2 N2 two-files/two-formats).
+    return _HERE / ("collapse_%s.visited" % pass_id)
+
+
+def _read_sidecar_json(path: Path) -> dict | None:
+    """Read a JSON sidecar; absent -> None, corrupt/unreadable -> log + None."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        return obj if isinstance(obj, dict) else None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        _append_watcher_log("sidecar unreadable: " + str(path))
+        return None
+
+
+def _write_collapse_record(record: dict, path: Path) -> bool:
+    """temp+rename, host idiom (_save_purge_cursor :145-156). False = not durable."""
+    global _SIDECAR_WRITE_FAILED
+    try:
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        _SIDECAR_WRITE_FAILED += 1
+        _append_watcher_log("collapse record write failed: " + str(path))
+        return False
+
+
+def _list_open_collapse_records() -> list[tuple[int, Path, dict]]:
+    """Resume-first scan (w_04:153-158): record EXISTENCE alone is the predicate.
+
+    Sorted oldest pass_id first. The glob matches live records only: quarantined
+    forms (collapse_<id>.json.corrupt-*) and .tmp sidecars do not match *.json
+    with a parseable int stem.
+    """
+    out: list[tuple[int, Path, dict]] = []
+    for path in _HERE.glob("collapse_*.json"):
+        try:
+            pid = int(path.stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        obj = _read_sidecar_json(path)
+        if not isinstance(obj, dict) or "cancelled" not in obj:
+            # NOTE: quarantine rename (.corrupt-*) is the S7 rebuild path, not
+            # Job 2's; log and leave the file for that path (see OPEN QUESTIONS).
+            _append_watcher_log("collapse record unreadable; left for quarantine rebuild: " + str(path))
+            continue
+        out.append((pid, path, obj))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _newest_completed_marker(skip_pass_ids: set[int]) -> tuple[int, dict] | None:
+    """Newest COMPLETED pass marker wins (w_04:84-85); a pass with NO marker is
+    still running/crashed and is never counted (w_04:99-101). Markers whose
+    pass_id has an in-progress collapse record are skipped (w_04:91-92)."""
+    best: tuple[int, dict] | None = None
+    for path in _HERE.glob("pass_*.json"):
+        try:
+            pid = int(path.stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if pid in skip_pass_ids:
+            continue
+        obj = _read_sidecar_json(path)
+        if obj is None:
+            continue
+        try:
+            int(obj["item_count"])
+        except (KeyError, TypeError, ValueError):
+            _append_watcher_log("pass marker missing item_count; skipped: " + str(path))
+            continue
+        if best is None or pid > best[0]:
+            best = (pid, obj)
+    return best
+
+
+def _pass_state_tallies(conn: sqlite3.Connection, pass_id) -> dict[str, int]:
+    """Per-pass terminal-state tallies for the cancel identity (w_04:70-76).
+    'rejected' is absent here by construction: a rejected submission's body_json
+    carries no pass_id, so rejected_count MUST come from the marker (N2)."""
+    rows = conn.execute(
+        "SELECT state, COUNT(*) FROM input_requests "
+        "WHERE json_extract(body_json, '$.pass_id') = ? GROUP BY state",
+        (pass_id,)).fetchall()
+    return {str(row[0]): int(row[1]) for row in rows}
+
+
+def _enumerate_pass_jobs(conn: sqlite3.Connection, pass_id, state: str) -> list[dict]:
+    """The S5 enumeration query (w_04:73-74,108-109): json_extract pass_id value
+    test + state filter. Resubmit body fields (subzone/project/writer) are read
+    from body_json NOW and persisted in the record, so a resume never re-derives
+    the cancelled set (w_04:160-161)."""
+    rows = conn.execute(
+        "SELECT job_id, source_path, zone, body_json FROM input_requests "
+        "WHERE json_extract(body_json, '$.pass_id') = ? AND state = ? "
+        "ORDER BY created_at ASC", (pass_id, state)).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        try:
+            body = json.loads(row[3]) if row[3] else {}
+        except ValueError:
+            body = {}
+        out.append({"job_id": row[0], "source_path": row[1], "zone": row[2],
+                    "subzone": body.get("subzone"), "project": body.get("project"),
+                    "writer": body.get("writer") or "A"})
+    return out
+
+
+def _rederive_cancelled_jobs(conn: sqlite3.Connection, pass_id, completed_at: float) -> list[dict]:
+    """No-record re-fire re-derivation (w_04:124-131) with the S7 rebuild bound
+    updated_at >= completed_at (w_04:81; completed_at is float epoch seconds,
+    same unit as updated_at).
+    # NOTE: the full S7 text was not in the provided split; the bound and the
+    # value-test selection are cited from w_04 itself (see OPEN QUESTIONS)."""
+    rows = conn.execute(
+        "SELECT job_id, source_path, zone, body_json FROM input_requests "
+        "WHERE json_extract(body_json, '$.pass_id') = ? AND state = 'cancelled' "
+        "AND updated_at >= ? ORDER BY created_at ASC", (pass_id, completed_at)).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        try:
+            body = json.loads(row[3]) if row[3] else {}
+        except ValueError:
+            body = {}
+        out.append({"job_id": row[0], "source_path": row[1], "zone": row[2],
+                    "subzone": body.get("subzone"), "project": body.get("project"),
+                    "writer": body.get("writer") or "A"})
+    return out
+
+
+def _mint_resubmit_pass_id(record: dict, record_path: Path) -> str | None:
+    """collapse-<pass_id>-<epoch>, minted ONCE per attempt at the FIRST
+    re-submission, stored in the record, shared by steps 4+6 across resumed
+    cycles (w_04:138-144). The string namespace is disjoint from Job 1's bare
+    int pass_ids, so the enumeration value test can never select these jobs.
+    None = record write failed; caller must defer (durability before submit)."""
+    existing = record.get("resubmit_pass_id")
+    if existing:
+        return str(existing)
+    rpid = "collapse-%s-%d" % (record["pass_id"], int(time.time()))
+    record["resubmit_pass_id"] = rpid
+    if not _write_collapse_record(record, record_path):
+        record["resubmit_pass_id"] = None
+        return None
+    return rpid
+
+
+def _resubmit_item(conn: sqlite3.Connection, entry: dict, resubmit_pass_id: str) -> dict:
+    """A cancelled job cannot be retried - transition has NO cancelled->queued
+    path (input_pipeline.py:175) - so re-queueing is a NEW submit with a new
+    job_id for the same stream_key (w_04:117-119). Dedup makes a second
+    submission a no-op (input_pipeline.py:163-165)."""
+    from clm_lib import input_pipeline
+    body = {"source_type": "file", "path": entry["source_path"], "zone": entry["zone"],
+            "subzone": entry.get("subzone"), "project": entry.get("project"),
+            "writer": entry.get("writer") or "A", "pass_id": resubmit_pass_id}
+    result = input_pipeline.submit(conn, body)
+    conn.commit()  # host idiom: submit then commit (_process_contract_file :2731-2732)
+    return result
+
+
+def _collapse_start(conn: sqlite3.Connection, pass_id, marker: dict) -> dict | None:
+    """Step 3 (w_04:120-132): record FIRST, then cancel queued-only.
+
+    No-record re-fire: re-derive the cancelled set via the rebuild bound; rows
+    found -> rebuild the record and re-enter at step 4 (never re-cancel). ZERO
+    rows -> run the normal collapse from step 3 with a fresh record; the S7
+    zero-row no-op belongs ONLY to the quarantine path (w_04:129-132, N11)."""
+    record_path = _collapse_record_path(pass_id)
+    completed_at = float(marker.get("completed_at") or 0.0)
+    rederived = _rederive_cancelled_jobs(conn, pass_id, completed_at)
+    if rederived:
+        record = {"pass_id": pass_id, "created_at": time.time(),
+                  "item_count": int(marker["item_count"]),
+                  "rejected_count": int(marker.get("rejected_count") or 0),
+                  "cancelled": rederived, "newly_cancelled": 0,
+                  "rescan_cursor": {}, "rescan_completed": False,
+                  "resubmit_pass_id": None}
+        if not _write_collapse_record(record, record_path):
+            return None
+        _append_watcher_log("collapse re-fire: rebuilt record from %d cancelled rows; resuming at step 4" % len(rederived))
+        return record
+    queued = _enumerate_pass_jobs(conn, pass_id, "queued")
+    tallies = _pass_state_tallies(conn, pass_id)
+    item_count = int(marker["item_count"])
+    rejected_count = int(marker.get("rejected_count") or 0)
+    # Identity (w_04:70-76): newly-cancelled = item_count - running - done
+    # - failed - rejected_count(marker) - already-cancelled. The enumeration
+    # selects state='queued' ONLY, so already-cancelled jobs are never re-cancelled.
+    expected = (item_count - tallies.get("running", 0) - tallies.get("done", 0)
+                - tallies.get("failed", 0) - rejected_count - tallies.get("cancelled", 0))
+    record = {"pass_id": pass_id, "created_at": time.time(),
+              "item_count": item_count, "rejected_count": rejected_count,
+              "cancelled": queued, "newly_cancelled": len(queued),
+              "expected_newly_cancelled": expected,
+              "rescan_cursor": {}, "rescan_completed": False,
+              "resubmit_pass_id": None}
+    # Record is durable BEFORE the first transition(..., "cancel") (w_04:122-124).
+    if not _write_collapse_record(record, record_path):
+        return None
+    if len(queued) != expected:
+        _append_watcher_log("collapse identity mismatch pass_id=%s enumerated=%d expected=%d tallies=%s"
+                            % (pass_id, len(queued), expected, json.dumps(tallies, ensure_ascii=False)))
+    from clm_lib import input_pipeline
+    for entry in queued:
+        try:
+            input_pipeline.transition(conn, entry["job_id"], "cancel")
+        except ValueError as exc:
+            # INPUT_STATE_CONFLICT: raced out of 'queued' between enumerate and
+            # cancel (running jobs cannot be cancelled). Leave it; it is not a
+            # queued item any more and the tallies/identity log carries the drift.
+            _append_watcher_log("collapse cancel conflict job_id=%s: %s" % (entry["job_id"], exc))
+    conn.commit()
+    return record
+
+
+def _collapse_rescan(conn: sqlite3.Connection, record: dict, record_path: Path,
+                     db_path: Path) -> bool:
+    """Step 4 (w_04:132-136): full rescan of the affected zones, RESUME from the
+    stored cursor (w_04:176-179). Visited paths append to the on-disk visited
+    file AS IT WALKS; covered cancelled items are re-submitted here with the
+    attempt's resubmit_pass_id (manifest diff bypassed for cancelled items
+    only); non-cancelled files submit NOTHING. Returns rescan_completed.
+    # NOTE: the host defines _RESCAN_* globals (:106-108) but no live walk-side
+    # consumer exists yet; this walker IS that consumer, built on walk_files
+    # (:465) directly - run_folder_slices returns counts, not paths (w_04:167-169)."""
+    global _RESCAN_CANCELLED, _RESCAN_VISITED_PATH, _RESCAN_PASS_ID
+    pass_id = record["pass_id"]
+    visited_path = _collapse_visited_path(pass_id)
+    cancelled = {os.path.normcase(e["source_path"]): e for e in record.get("cancelled") or []}
+    _RESCAN_CANCELLED = cancelled
+    _RESCAN_VISITED_PATH = str(visited_path)
+    _RESCAN_PASS_ID = record.get("resubmit_pass_id")
+    cursor = record.get("rescan_cursor") or {}
+    cur_folder = os.path.normcase(str(cursor.get("folder") or ""))
+    cur_last = os.path.normcase(str(cursor.get("last_path") or ""))
+    cur_done = bool(cursor.get("folder_done"))
+    zones = {e["zone"] for e in cancelled.values()}
+    rows = conn.execute(
+        "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at "
+        "FROM watched_folders ORDER BY path ASC").fetchall()
+    roots = [row for row in rows if row[2] in zones]
+    completed = True
+    since_checkpoint = 0
+    last_folder = cursor.get("folder")
+    last_path = cursor.get("last_path")
+    last_done = cur_done
+    try:
+        with open(visited_path, "a", encoding="utf-8") as visited_fh:
+            for row in roots:
+                root = str(row[0])
+                nroot = os.path.normcase(root)
+                if cur_folder and (nroot < cur_folder or (nroot == cur_folder and cur_done)):
+                    continue
+                if _ACTIVE_LEASE is not None and not _ACTIVE_LEASE.check_lease():
+                    raise _LeaseLostError("folder_watcher lease lost during collapse rescan")
+                walk_errors: list[str] = []
+                for fp, _mtime, _size in walk_files(Path(root), recursive=bool(row[4]),
+                                                    scan_errors=walk_errors):
+                    # FW v15 §7 (audit D.2): the rescan shares Job 3's _PURGE_T0 and
+                    # runs BEFORE the chunk loop, so it must honour the 120s
+                    # sub-budget too - not only the 300s outer net.
+                    if _step_budget_exhausted() or _purge_stop_reason() is not None:
+                        completed = False
+                        break
+                    nfp = os.path.normcase(fp)
+                    if nroot == cur_folder and not cur_done and cur_last and nfp <= cur_last:
+                        continue
+                    visited_fh.write(fp + "\n")
+                    entry = cancelled.get(nfp)
+                    if entry is not None:
+                        rpid = _mint_resubmit_pass_id(record, record_path)
+                        if rpid is None:
+                            completed = False
+                            break
+                        _RESCAN_PASS_ID = rpid
+                        _resubmit_item(conn, entry, rpid)
+                    last_folder, last_path, last_done = root, fp, False
+                    since_checkpoint += 1
+                    if since_checkpoint >= RESCAN_CURSOR_CHECKPOINT_FILES:
+                        visited_fh.flush()
+                        record["rescan_cursor"] = {"folder": last_folder, "last_path": last_path,
+                                                   "folder_done": False}
+                        if not _write_collapse_record(record, record_path):
+                            completed = False
+                            break
+                        _checkpoint("collapse_rescan", str(last_path or ""))
+                        since_checkpoint = 0
+                if walk_errors:
+                    _append_watcher_log("collapse rescan walk: " + "; ".join(walk_errors[:5]), db_path)
+                if not completed:
+                    break
+                # FW v15 §7 (audit D.2): stop on EITHER check, like the step-5 loop.
+                # Outside Job 3 _purge_stop_reason() is None, so Job 1/2/monolith
+                # keep the legacy _budget_exhausted() guard untouched.
+                if _step_budget_exhausted() or _purge_stop_reason() is not None:
+                    completed = False
+                    break
+                last_folder, last_path, last_done = root, None, True
+                record["rescan_cursor"] = {"folder": last_folder, "last_path": last_path,
+                                           "folder_done": True}
+                if not _write_collapse_record(record, record_path):
+                    completed = False
+                    break
+                visited_fh.flush()
+        if completed:
+            # rescan_completed set via temp+rename when the rescan finishes
+            # (w_04:149-151); it is the operational incompleteness test (SA/n7).
+            record["rescan_completed"] = True
+            record["rescan_cursor"] = {"folder": last_folder, "last_path": last_path,
+                                       "folder_done": True}
+            if not _write_collapse_record(record, record_path):
+                record["rescan_completed"] = False
+                completed = False
+        else:
+            record["rescan_cursor"] = {"folder": last_folder, "last_path": last_path,
+                                       "folder_done": last_done}
+            _write_collapse_record(record, record_path)
+    finally:
+        _RESCAN_CANCELLED = {}
+        _RESCAN_VISITED_PATH = None
+        _RESCAN_PASS_ID = None
+    return completed
+
+
+def _collapse_reconcile(conn: sqlite3.Connection, record: dict, record_path: Path) -> dict:
+    """Steps 5-7 (w_04:136-148), guarded by rescan_completed (w_04:149-153).
+    Step 5 streams the visited file (the big set stays ON DISK); step 6
+    re-submits uncovered items; step 7 deletes MARKER first, then RECORD, so
+    an interruption invites a step-5 RESUME, never a no-record re-fire."""
+    pass_id = record["pass_id"]
+    if not record.get("rescan_completed"):
+        return {"reconcile": "skipped_rescan_incomplete"}
+    remaining = {os.path.normcase(e["source_path"]): e for e in record.get("cancelled") or []}
+    visited_path = _collapse_visited_path(pass_id)
+    try:
+        with open(visited_path, encoding="utf-8") as fh:
+            for line in fh:
+                remaining.pop(os.path.normcase(line.rstrip("\r\n")), None)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        _append_watcher_log("visited file unreadable; reconcile deferred: " + err_type_and_tail(exc, 160))
+        return {"reconcile": "deferred_visited_read"}
+    uncovered = list(remaining.values())
+    resubmitted = 0
+    duplicates = 0
+    for entry in uncovered:
+        rpid = _mint_resubmit_pass_id(record, record_path)
+        if rpid is None:
+            return {"reconcile": "deferred_record_write", "uncovered": len(uncovered)}
+        result = _resubmit_item(conn, entry, rpid)
+        if result.get("duplicate"):
+            duplicates += 1
+        else:
+            resubmitted += 1
+    # Step 7 order is load-bearing: MARKER first, then RECORD (w_04:144-148).
+    try:
+        os.unlink(_pass_marker_path(pass_id))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        _append_watcher_log("collapse marker delete failed; record kept: " + err_type_and_tail(exc, 160))
+        return {"reconcile": "deferred_marker_delete"}
+    try:
+        os.unlink(record_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        _append_watcher_log("collapse record delete failed; resume next batch: " + err_type_and_tail(exc, 160))
+        return {"reconcile": "deferred_record_delete"}
+    # NOTE: the plan names marker+record only; the visited file is their
+    # auxiliary and is removed after the record (see OPEN QUESTIONS).
+    try:
+        os.unlink(visited_path)
+    except OSError:
+        pass
+    return {"reconcile": "complete", "uncovered_resubmitted": resubmitted,
+            "uncovered_duplicates": duplicates}
+
+
+def _collapse_phase(conn: sqlite3.Connection, db_path: Path) -> dict:
+    """Resume-first, ONE collapse per batch (w_04:153-166). The count step does
+    not run in a batch that resumes a collapse; the count always precedes any
+    run_job claim (w_04:62-63) because this phase runs before the batch loop."""
+    open_records = _list_open_collapse_records()
+    if open_records:
+        pass_id, record_path, record = open_records[0]  # OLDEST pass_id first
+        # Resume uses the EXISTING record - never re-derived (w_04:160-161).
+        done = True
+        if not record.get("rescan_completed"):
+            done = _collapse_rescan(conn, record, record_path, db_path)
+        out: dict = {"resumed": pass_id}
+        if done:
+            out.update(_collapse_reconcile(conn, record, record_path))
+        return out
+    marker = _newest_completed_marker(set())
+    if marker is None:
+        return {"counted": None}
+    pass_id, marker_obj = marker
+    item_count = int(marker_obj["item_count"])
+    if item_count <= COLLAPSE_Q_MAX:
+        # <=256: delete the marker AFTER counting (w_04:87-89); no record needed.
+        try:
+            os.unlink(_pass_marker_path(pass_id))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _append_watcher_log("pass marker delete failed: " + err_type_and_tail(exc, 160))
+        return {"counted": item_count, "collapsed": False}
+    # >256: marker KEPT until step 7 (w_04:89-91).
+    record = _collapse_start(conn, pass_id, marker_obj)
+    if record is None:
+        return {"counted": item_count, "collapse_deferred": True}
+    record_path = _collapse_record_path(pass_id)
+    done = _collapse_rescan(conn, record, record_path, db_path)
+    out = {"counted": item_count, "collapsed": True, "pass_id": pass_id}
+    if done:
+        out.update(_collapse_reconcile(conn, record, record_path))
+    return out
+
+
+def _reaper_pass(db_path: Path) -> dict:
+    """Two phases, TWO separate scans in one pass (w_04:16-23): (a) discover
+    expired 'running' claims -> recover_job (-> 'failed'); (b) retry 'failed'
+    with attempt<3 IN THE WHERE CLAUSE. OWN connection, writer
+    'folder_watcher.reaper' mapped to lock 'folder_watcher', REUSING Job 2's
+    lease identity - no separate acquire (same-process acquire returns None,
+    runlock.py:602-668; w_04:23-29). busy_timeout=5000 via explicit PRAGMA."""
+    from clm_lib import input_pipeline
+    from clm_lib.writer_admission import connect_writer
+    stats = {"recovered": 0, "retried": 0, "conflicts": 0, "dead_letter": 0, "blocked": False}
+    uri = Path(db_path or MAIN_DB).resolve().as_uri() + "?mode=rw"
+    lease = _ACTIVE_LEASE
+    try:
+        rconn = connect_writer(uri, uri=True, timeout=60, writer="folder_watcher.reaper",
+                               lock_name=("folder_watcher" if lease is not None else None),
+                               lease_identity=(lease.identity if lease is not None else None))
+    except Exception as exc:
+        stats["blocked"] = True
+        _append_watcher_log("reaper connect deferred: " + err_type_and_tail(exc, 160), db_path)
+        return stats
+    try:
+        rconn.execute("PRAGMA busy_timeout=%d" % REAPER_BUSY_TIMEOUT_MS)
+        # Phase (a): discovery. Cutoff = now - RECOVERY_GRACE_SECONDS (300s).
+        cutoff = time.time() - REAPER_GRACE_SECONDS
+        rows = rconn.execute(
+            "SELECT job_id, owner FROM input_requests WHERE state='running' AND updated_at < ?",
+            (cutoff,)).fetchall()
+        for row in rows:
+            try:
+                input_pipeline.recover_job(rconn, row[0], row[1] or "")
+                stats["recovered"] += 1
+            except ValueError:
+                # INPUT_RECOVERY_CONFLICT / INPUT_OWNER_REQUIRED: the claim
+                # finished or changed owner between scan and fence. Not an error.
+                stats["conflicts"] += 1
+        # Phase (b): retry. attempt<3 filter lives IN THE WHERE CLAUSE so the
+        # query never returns an exhausted job; attempt>=3 IS the dead-letter.
+        rows = rconn.execute(
+            "SELECT job_id FROM input_requests WHERE state='failed' AND attempt < ? "
+            "ORDER BY updated_at ASC LIMIT ?", (REAPER_MAX_ATTEMPTS, REAPER_RETRY_LIMIT)).fetchall()
+        for row in rows:
+            try:
+                input_pipeline.transition(rconn, row[0], "retry")
+                stats["retried"] += 1
+            except ValueError:
+                stats["conflicts"] += 1
+        rconn.commit()
+        dl_row = rconn.execute(
+            "SELECT COUNT(*) FROM input_requests WHERE state='failed' AND attempt >= ?",
+            (REAPER_MAX_ATTEMPTS,)).fetchone()
+        stats["dead_letter"] = int(dl_row[0]) if dl_row else 0
+        if stats["dead_letter"]:
+            # Logged + alerted (S10 metric) + manually recoverable via the
+            # --resubmit-job CLI flag (w_04:30-37); never silently dropped.
+            _append_watcher_log("reaper dead-letter count=%d (attempt>=%d; manual path --resubmit-job)"
+                                % (stats["dead_letter"], REAPER_MAX_ATTEMPTS), db_path)
+    except sqlite3.OperationalError as exc:
+        # Wedged writer-holder: BEGIN IMMEDIATE blocked past the 5s busy_timeout.
+        # Fail fast, log, retry next cycle (w_04:39-43). FencingError is a
+        # RuntimeError, NOT caught here - it propagates as the fatal lease signal.
+        stats["blocked"] = True
+        try:
+            rconn.rollback()
+        except sqlite3.Error:
+            pass
+        _append_watcher_log("reaper blocked (busy_timeout=%dms); retry next cycle: %s"
+                            % (REAPER_BUSY_TIMEOUT_MS, err_type_and_tail(exc, 160)), db_path)
+    finally:
+        rconn.close()
+    return stats
+
+
+def _ensure_api_module() -> None:
+    """Register clm_librarian_api in sys.modules before any routes_write ingest.
+
+    _handle_ingest_path_legacy opens with _bind_api_globals(), which looks the API
+    module up in sys.modules (routes_write.py:46-54) and raises
+    RuntimeError("active clm_librarian_api module is not loaded") when it is
+    absent. The FW process never imports it, so Job 2 claimed a queue row and then
+    FAILED every consume (measured 2026-11-22 by tests/test_fw_job_dispatch.py::
+    test_processor_job_consumes_the_queue; the live monolith never hit it because
+    CLM_INPUT_CONTRACT=0 means it never reaches this call). Same FIX 2026-09-11
+    reasoning as clm_lib/retrieval_deadline_worker.py:11-22.
+
+    A PLAIN import, not spec_from_file_location: bin/ is already on sys.path
+    (:29-30, FixQ-2623), so the import binds the real file with a real __file__
+    -- exactly what _active_api_module() matches on -- and it adds no
+    file-location-loader site to the QSAVE static gate. That gate enumerates
+    spec_from_file_location / module_from_spec / exec_module, and its ENUMERATION
+    is outside FW scope, so production code is what bends here. Precedents for the
+    idiom: clm_lib/retrieval_deadline_worker.py:11-22 and
+    tests/fixtures/fix277_routes_read.py:3971 ("binds config/functions, does not run
+    main()") -- main() sits behind if __name__ == "__main__" (clm_librarian_api.py:
+    4298), so no listener is opened.
+    Measured cost inside this process (2026-11-22, temp probe fw_import_cost.log):
+    0.203 s, 129 new modules, NO heavy module pulled (no torch/transformers/numpy/
+    sentence_transformers/onnxruntime/sklearn/scipy), and threading.enumerate() still
+    MainThread only -- the sidecar startup threads at :692/:3691/:4282 are all inside
+    main() or a request handler, never module scope. Lazy and idempotent, so Job 1
+    (producer) and Job 3 (purge) never pay it.
+    """
+    if "clm_librarian_api" in sys.modules:
+        return
+    import clm_librarian_api  # noqa: F401  (registers in sys.modules)
+
+def _processor_batch(conn: sqlite3.Connection, db_path: Path) -> dict:
+    """Batch-pop LOOP over run_job (w_04:43-46): ONE job per call, bounded by
+    PROCESSOR_BATCH_SIZE and the 240s claim deadline set HERE at batch start.
+    The deadline is checked BEFORE each claim; an in-flight job always finishes
+    (run_job is blocking), then the loop yields."""
+    global _BATCH_CLAIM_DEADLINE
+    from clm_lib import input_pipeline
+    from clm_lib.routes_write import _handle_ingest_path_legacy
+    _ensure_api_module()  # every consume in this batch binds API globals
+    _BATCH_CLAIM_DEADLINE = time.monotonic() + PROCESSOR_BATCH_CLAIM_SECONDS
+    counts = {"claimed": 0, "done": 0, "failed": 0, "other": 0}
+    rows = conn.execute(
+        "SELECT job_id FROM input_requests WHERE state='queued' ORDER BY created_at ASC LIMIT ?",
+        (PROCESSOR_BATCH_SIZE,)).fetchall()
+
+    def consume(payload: dict) -> dict:
+        # Same consume contract as _process_contract_file (:2740-2745): the
+        # normalized payload already carries captured content; vision ingest +
+        # raw_turns insert happen inside _handle_ingest_path_legacy.
+        snapshot = {"ok": True, "content": payload["content"],
+                    "source_path": payload["source_path"],
+                    "symbol_chunks": payload.get("symbol_chunks")}
+        return _handle_ingest_path_legacy(payload, _validated_file=snapshot,
+                                          _job_conn=conn, _db_target=db_path)
+
+    for row in rows:
+        if _batch_claim_deadline_exceeded() or _budget_exhausted():
+            break
+        if _ACTIVE_LEASE is not None and not _ACTIVE_LEASE.check_lease():
+            raise _LeaseLostError("folder_watcher lease lost between processor claims")
+        result = input_pipeline.run_job(conn, row[0], consume)
+        counts["claimed"] += 1
+        state = result.get("state")
+        if state == "done":
+            counts["done"] += 1
+        elif state == "failed":
+            counts["failed"] += 1
+            _append_watcher_log("processor job failed job_id=%s error=%s"
+                                % (row[0], str(result.get("error") or "")), db_path)
+        else:
+            # Claim lost to another owner / superseded / already terminal:
+            # run_job returned the current status without consuming.
+            counts["other"] += 1
+        _checkpoint("processor_batch", str(result.get("source_path") or ""))
+    return counts
+
+
+def run_processor(conn: sqlite3.Connection, db_path: Path) -> dict:
+    """Job 2 entry point (--job processor). Caller acquires the lease, opens the
+    fenced writer connection and sets _RUN_T0 before calling; FencingError /
+    _LeaseLostError propagate to the caller's fatal-exit handler (host :3558).
+    Order per batch: collapse phase (count BEFORE any claim) -> batch-pop ->
+    reaper between batches every 2 scans. Yields when the queue is drained and
+    no collapse work remains, or when the 300s run budget is exhausted."""
+    global _JOB_TAG
+    _JOB_TAG = "processor"
+    _reset_vision_strikes()  # S9.2 strikes are per processing cycle (host :3511)
+    summary: dict = {"batches": 0, "claimed": 0, "done": 0, "failed": 0, "other": 0,
+                     "collapse": [], "reaper": []}
+    scan = 0
+    while not _budget_exhausted():
+        if _ACTIVE_LEASE is not None and not _ACTIVE_LEASE.check_lease():
+            raise _LeaseLostError("folder_watcher lease lost between processor batches")
+        scan += 1
+        cphase = _collapse_phase(conn, db_path)
+        summary["collapse"].append(cphase)
+        batch = _processor_batch(conn, db_path)
+        summary["batches"] += 1
+        for key in ("claimed", "done", "failed", "other"):
+            summary[key] += batch[key]
+        active = (cphase.get("resumed") is not None or cphase.get("collapsed")
+                  or cphase.get("collapse_deferred"))
+        idle = batch["claimed"] == 0 and not active
+        # Reaper BETWEEN batches: every 2 scans, plus one final pass on the idle
+        # exit so failed jobs still get their retry when the queue drains on an
+        # odd scan. The batch connection is idle here (run_job/submit/transition
+        # paths all commit); commit defensively so the reaper's BEGIN IMMEDIATE
+        # on its OWN connection never waits on this one.
+        if scan % REAPER_EVERY_N_SCANS == 0 or idle:
+            if conn.in_transaction:
+                conn.commit()
+            summary["reaper"].append(_reaper_pass(db_path))
+        if idle:
+            break
+    _finish_run(summary, db_path)
+    return summary
+
+# OPEN QUESTIONS
+# 1. S7 full text was not in the provided split (only w_04/w_05). The no-record
+#    re-fire rebuild query is reconstructed from w_04:81 (updated_at >=
+#    completed_at bound) and w_04:124-131 (value-test selection); the exact S7
+#    SELECT column list is unknown.
+# 2. Who owns the quarantine rename collapse_<id>.json.corrupt-*: unknown from
+#    the provided splits. This draft logs unreadable records and leaves them
+#    for the S7 rebuild path; it never renames or deletes them.
+# 3. walk_files/os.walk does not guarantee sorted order; the plan's "last
+#    processed path" cursor (w_04:176-179) assumes a monotonic walk. Implemented
+#    literally; any path wrongly skipped by the <= comparison is caught by the
+#    step-5/6 coverage check (uncovered -> re-submit, dedup-safe). Whether S4
+#    pins a sorted walk: unknown.
+# 4. Step-7 visited-file deletion: the plan names MARKER then RECORD only
+#    (w_04:144-148). The draft deletes the auxiliary .visited file after the
+#    record; explicit S5 sanction for that third deletion: unknown.
+# 5. Cursor checkpoint cadence ("as the rescan walks", w_04:161-162) has no
+#    pinned frequency; the draft uses every 256 files + folder boundaries.
+#    The exact intended cadence: unknown.
+# 6. CLI wiring (--job processor dispatch, --resubmit-job flag, w_04:32-35) is
+#    NOT in this block; main() currently has no --job argument (host
+#    :3304-3312). The caller/main draft must add it and handle FencingError /
+#    _LeaseLostError / WriterBusy around run_processor as main does at :3558.
+# 7. Dead-letter alerting (S10 metric: alert if >0 for 3 consecutive days) is a
+#    monitor concern; this draft only logs the count. The alert wiring: unknown
+#    from the provided splits.
+
 def _process_contract_file(conn: sqlite3.Connection, db_path: Path, path: str,
                            zone: str, subzone, project: str) -> dict:
-    """Capture first, commit a durable job, then atomically write its receipt."""
+    """Capture first, commit a durable job, then atomically write its receipt.
+
+    FW v15 §4/§5: in inventory mode (_PASS_ID set) the job is stamped with the
+    pass_id and left queued for Job 2 — no content is read here. Every submit
+    whose return lacks duplicate=True counts toward the pass marker item_count
+    (rejected submissions insert a row too); rejected returns also count as
+    rejected_count. The dedup early-return inserts no row and is not counted.
+    """
     from clm_lib import input_pipeline
     from clm_lib.routes_write import _handle_ingest_path_legacy
     if conn.in_transaction:
         raise RuntimeError("INPUT_COMMIT_QUEUED_BEFORE_RUN")
-    job = input_pipeline.submit(conn, {"source_type": "file", "path": path,
-                                       "zone": zone, "subzone": subzone,
-                                       "project": project, "writer": "A"})
+    body = {"source_type": "file", "path": path, "zone": zone, "subzone": subzone,
+            "project": project, "writer": "A"}
+    if _PASS_ID is not None:
+        body["pass_id"] = _PASS_ID
+    job = input_pipeline.submit(conn, body)
     conn.commit()
-    if job["state"] != "queued":
+    if _PASS_ID is not None and not job.get("duplicate"):
+        global _PASS_ITEM_COUNT, _PASS_REJECTED_COUNT
+        _PASS_ITEM_COUNT += 1
+        if job.get("state") == "rejected":
+            _PASS_REJECTED_COUNT += 1
+    if job["state"] != "queued" or _PASS_ID is not None:
         return job
+    _ensure_api_module()  # routes_write._bind_api_globals needs it in sys.modules
     def consume(payload):
         snapshot = {"ok": True, "content": payload["content"],
                     "source_path": payload["source_path"],
@@ -2377,14 +3526,24 @@ def _process_contract_file(conn: sqlite3.Connection, db_path: Path, path: str,
         return _handle_ingest_path_legacy(payload, _validated_file=snapshot,
                                          _job_conn=conn, _db_target=db_path)
     return input_pipeline.run_job(conn, job["job_id"], consume)
+    return input_pipeline.run_job(conn, job["job_id"], consume)
 
 
 def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None,
-                 *, slice_deadline: float | None = None, resume_paths: set[str] | None = None) -> dict:
-    """Process one watched_folders row. Returns stats."""
+                 *, slice_deadline: float | None = None, resume_paths: set[str] | None = None,
+                 inventory_only: bool = False) -> dict:
+    """Process one watched_folders row. Returns stats.
+
+    FW v15 §4: inventory_only=True is Job 1's mode - the manifest diff decides
+    which files are submitted, the submit is the whole unit of work, and no
+    content decode / vision / text-rotation runs in this pass.
+    """
     path, db_path_str, zone, subzone, recursive, ttl, added_at, last_scanned = row
     stats = {"path": path, "zone": zone, "inserted": 0, "deleted": 0, "ttl_purged": 0,
              "code_dump_rejected": 0,
+             # FW v15 §4/§5: pass-level submit counters (queued includes rejected
+             # rows, matching the marker's item_count definition).
+             "queued": 0, "rejected": 0,
              # Fix-AAK 2026-08-23 (Bug 4): so file anh/PDF duoc bo qua nho chu ky
              # nguon khop, va so file lan dau duoc gan chu ky (adopt).
              "vision_skipped_unchanged": 0, "vision_adopted": 0,
@@ -2420,7 +3579,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         from clm_lib.writer_admission import connect_writer
         uri = db_path.resolve().as_uri() + "?mode=" + mode
         folder_db = (sqlite3.connect(uri, uri=True, timeout=30) if dry_run else
-                     connect_writer(uri, uri=True, timeout=60, writer="folder_watcher.scan"))
+                     connect_writer(uri, uri=True, timeout=60, writer="folder_watcher.scan",
+                                    lock_name=("folder_watcher" if _ACTIVE_LEASE is not None else None),
+                                    lease_identity=(_ACTIVE_LEASE.identity if _ACTIVE_LEASE is not None else None)))
         folder_db.execute("PRAGMA busy_timeout=%d" % (30000 if dry_run else 60000))  # F021 standardized
         folder_db.execute("PRAGMA foreign_keys=ON")  # F026
     except Exception as e:
@@ -2430,6 +3591,13 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
     try:
         from clm_lib.input_contract import contract_enabled
         contract_on = contract_enabled()
+        if inventory_only and not contract_on:
+            # FW v15 §4: Job 1 must never read content or ingest directly. With
+            # the contract off there is no queue path, so refuse this folder
+            # loudly instead of silently falling back to the legacy ingest.
+            stats["errors"].append("inventory_only requires CLM_INPUT_CONTRACT=1")
+            stats["inventory_complete"] = False
+            return stats
         if not dry_run:
             if contract_on:
                 from clm_lib.input_pipeline import require_schema
@@ -2575,7 +3743,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         from clm_lib.watcher_scan import (
             TextRotation, record_verified_text, text_signature_enabled, text_signatures, verified_digests,
         )
-        _text_on = text_signature_enabled() and not contract_on and not dry_run
+        _text_on = text_signature_enabled() and not contract_on and not dry_run and not inventory_only
         text_sigs = text_signatures(folder_db, zone) if _text_on else {}
         verified = {}
         rotation = None
@@ -2612,17 +3780,39 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 _tick()
 
         def _visit_file(fp, fp_mtime, fp_size):
+            if _ACTIVE_LEASE is not None:
+                # FW v15 §3.2 check point: top of _visit_file. A lost lease must
+                # stop BEFORE the next unit of work, not after a whole folder.
+                if not _ACTIVE_LEASE.check_lease():
+                    raise _LeaseLostError("folder_watcher lease lost at file visit: %s" % fp)
+                _checkpoint("visit", fp)
             _ext = os.path.splitext(fp)[1].lower()
             if contract_on and not dry_run:
                 _flush()
                 result = _process_contract_file(folder_db, db_path, fp, zone, subzone, project)
-                if result["state"] == "done":
+                state = result["state"]
+                if state == "done":
                     if not result.get("duplicate"):
                         stats["inserted"] += int((result.get("receipt") or {}).get("inserted") or 0)
-                elif result["state"] == "running":
+                elif state == "running":
                     stats["errors"].append(f"input job owned by another worker: {result['job_id']}")
+                elif state in ("queued", "claimed"):
+                    # FW v15 §4: under a pass_id the submit IS the whole job - the
+                    # row is left for Job 2. Counting it as an error (the old else
+                    # branch) made EVERY inventory file a failure, so Job 1 could
+                    # never report ok. A duplicate submit inserts no row and is
+                    # not counted toward the pass marker either.
+                    if not result.get("duplicate"):
+                        stats["queued"] += 1
+                elif state == "rejected":
+                    # A rejected submit still inserts a durable row (it counts in
+                    # item_count); it is a per-file outcome, not a scan failure.
+                    if not result.get("duplicate"):
+                        stats["rejected"] += 1
+                        stats["queued"] += 1
+                    stats["errors"].append(f"input rejected: {fp}: {result.get('error')}")
                 else:
-                    stats["errors"].append(f"input {result['state']}: {fp}: {result.get('error')}")
+                    stats["errors"].append(f"input {state}: {fp}: {result.get('error')}")
                 return
             if _sig_on and _ext in VISION_EXT:
                 _sig = sig_state.get(fp)
@@ -2870,26 +4060,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # cascades only cover the ids they delete themselves, so anything retired by
         # another actor kept feeding retrieval stale knowledge. Runs on every scan and
         # is idempotent, so "watcher saw new data" now also means "stale data is gone".
-        if not dry_run:
-            # Fix-7 (2026-08-20): 4 ham purge tung nam INLINE ngay day. Hau qua do
-            # duoc 2026-08-20 22:xx: pid 107516 giu lock singleton tu 21:28 de ingest
-            # Z6 (8242 file, ~93h theo toc do do duoc 87 file/h). Moi run 10 phut sau
-            # do chi in {"skipped_overlap": true} -> KHONG mot purge nao chay trong 93
-            # gio, trong khi distill van nhai backlog rac va sinh ~65000 chunk/gio.
-            # Purge khong he phu thuoc vao ket qua scan cua folder nay, nen giu no o
-            # day la tu buoc "don rac" phai xep hang sau "quet xong thu muc". Da doi
-            # ra run_maintenance_purges(), goi trong main() TRUOC vong scan va khong
-            # dung chung lock voi scan. Giu goi o day nua de purge van chay ngay sau
-            # khi vua ingest, khong cho den lan sau.
-            #
-            # MERGE, khong dung stats.update(): purge tra ve "errors" rieng cua no,
-            # update() se de list rong cua purge de len loi scan da ghi truoc do va
-            # xoa mat chung. test_incomplete_inventory_never_deletes_existing_rows
-            # bat dung cai nay - loi "inventory incomplete" bien mat khoi ket qua,
-            # tuc la operator mat canh bao ma chinh test ay ton tai de bao ve.
-            _purge = run_maintenance_purges(folder_db)
-            stats["errors"].extend(_purge.pop("errors", []))
-            stats.update(_purge)
+        # FW v15 §7: Job 3 owns all maintenance purges (own hourly schedule,
+        # own lock, own budget). Both legacy call sites removed — the per-folder
+        # post-ingest invocation and the main()-pre-scan invocation.
 
         if not dry_run:
             # Keep the scan and its timestamp on one connection. Updating through
@@ -2908,6 +4081,10 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 else:
                     cursor.finish()
         stats["processing_sec"] = round(time.monotonic() - processing_start, 3)
+    except (FencingError, _LeaseLostError):
+        # FW v15 §3.7: fatal lease signals cross every except Exception and
+        # reach main, which stops the lease and exits non-zero.
+        raise
     except Exception as e:
         folder_db.rollback()
         stats["processing_complete"] = False
@@ -2943,6 +4120,1168 @@ def _refresh_tool_surface_doc() -> None:
     )
 
 
+# --- FW v15 §7: Job 3 - purge (own hourly schedule, own lock, own budget) ------
+# Entry point run_purge_job (--job purge). The §7 KEEP list survives here:
+# the 5-step order + per-step exception isolation (run_maintenance_purges),
+# the separate folder_watcher_purge lock, the skipped_overlap + return-75
+# guard, and the _verify_own_singleton_lock fail-open guard (w_06:174-177).
+
+PURGE_QNIGHT_WAIT_MAX_SEC = 1800.0     # §7: wait at most yield_max_sec, then SKIP
+PURGE_QNIGHT_POLL_SEC = 30.0           # implementation choice (plan pins no poll interval)
+PURGE_ESCALATION_DEFER_CYCLES = 3      # §7: 3 consecutive qnight deferrals -> escalate
+PURGE_ESCALATION_GROWTH_ROWS = 1000    # §7 response rule magnitude floor
+PURGE_ESCALATION_CEILING_ROWS = 10000  # §7 absolute-level alert
+PURGE_ESCALATION_WINDOW_HOURS = 24.0   # §7 decision deadline; re-fire every cycle after
+PURGE_ESCALATION_HISTORY_MAX = 24      # implementation choice: bounded history in state file
+MARKER_RETENTION_SEC = 7 * 86400.0     # §5 (w_04:92-97): Job 1 end-of-pass marker cleanup
+
+
+def _purge_state_path() -> Path:
+    # Implementation choice: the plan names NO state/history file. The qnight
+    # defer streak, the purge_remaining history and the escalation episode live
+    # in one sidecar, temp+rename like the other §3.6/§7 sidecars, and are
+    # surfaced into bin\last_run.json per cycle for the monitor.
+    return _HERE / "purge_escalation_state.json"
+
+
+def _read_purge_state() -> dict:
+    obj = _read_sidecar_json(_purge_state_path())
+    if not isinstance(obj, dict):
+        obj = {}
+    if not isinstance(obj.get("remaining_history"), list):
+        obj["remaining_history"] = []
+    if not isinstance(obj.get("qnight_defer_streak"), int):
+        obj["qnight_defer_streak"] = 0
+    if not isinstance(obj.get("escalation"), dict):
+        obj["escalation"] = None
+    return obj
+
+
+def _write_purge_state(state: dict) -> None:
+    global _SIDECAR_WRITE_FAILED
+    path = _purge_state_path()
+    try:
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        _SIDECAR_WRITE_FAILED += 1
+
+
+def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
+    """§7/§10: purge backlog for bin\\last_run.json (the monitor reads it).
+
+    Every predicate mirrors its purge step EXACTLY (count only what that step
+    would process), with the saved per-step cursor as the pagination lower
+    bound where the step uses one. Step 5 has no cursor key (local last_id),
+    so its count is unbound. Counts are PARENT-row counts (raw_turns / derived
+    rows), not cascade totals - the trend rule compares like with like.
+    """
+    counts: dict = {}
+    errors: list = []
+
+    def _count(key: str, sql: str, params=()) -> None:
+        try:
+            counts[key] = int(conn.execute(sql, params).fetchone()[0])
+        except sqlite3.OperationalError as exc:
+            counts[key] = 0
+            if "no such table" not in str(exc) and "no such column" not in str(exc):
+                errors.append(key + ": " + err_type_and_tail(exc, 120))
+
+    try:
+        grace = int(os.environ.get("CLM_HARD_PURGE_MISSING_DAYS", "5"))
+    except Exception:
+        grace = 5
+    _count("hard_purge_dead_changed",
+           "SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NOT NULL "
+           "AND deleted_reason LIKE '%chunk changed%' AND id > ?",
+           (int(_PURGE_CURSOR.get("hard_purge_dead:changed", 0)),))
+    _count("hard_purge_dead_grace",
+           "SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NOT NULL "
+           "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
+           "AND datetime(deleted_at) < datetime('now', ?) AND id > ?",
+           (f"-{grace} days", int(_PURGE_CURSOR.get("hard_purge_dead:grace", 0))))
+    _count("hard_purge_skipped_derived",
+           "SELECT COUNT(*) FROM raw_turns WHERE status='skipped' AND deleted_at IS NULL "
+           "AND id > ?",
+           (int(_PURGE_CURSOR.get("hard_purge_skipped_derived", 0)),))
+    try:
+        orphan_grace = int(os.environ.get("CLM_PURGE_ORPHAN_DERIVED_DAYS", "5"))
+    except Exception:
+        orphan_grace = 5
+    _orphan = (" AND {t}.deleted_at IS NOT NULL"
+               " AND ({t}.deleted_by IS NULL OR {t}.deleted_by <> 'folder_watcher')"
+               " AND datetime({t}.deleted_at) < datetime('now', ?)")
+    _count("hard_purge_orphan_chunks",
+           "SELECT COUNT(*) FROM rag_chunks ch JOIN raw_turns rt ON rt.id=ch.raw_turn_id "
+           "WHERE rt.deleted_at IS NULL" + _orphan.format(t="ch") + " AND ch.id > ?",
+           (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:chunks", 0))))
+    _count("hard_purge_orphan_points",
+           "SELECT COUNT(*) FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+           "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp") + " AND dp.id > ?",
+           (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:points", 0))))
+    for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2",
+                "vector_chunks_semantic"):
+        col = "chunk_id" if tbl == "vector_chunks_semantic" else "raw_turn_id"
+        parent = "rag_chunks" if tbl == "vector_chunks_semantic" else "raw_turns"
+        _count("reconcile_" + tbl,
+               f"SELECT COUNT(*) FROM {tbl} WHERE deleted_at IS NULL "
+               f"AND {col} IN (SELECT id FROM {parent} WHERE deleted_at IS NOT NULL) "
+               "AND id > ?",
+               (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
+    # rag_indexed drift guard (reconcile_orphans' rag_indexed phase) has its OWN
+    # cursor key and its OWN predicate - a flagged row on an already-deleted
+    # point. Counting only the five derived tables would understate
+    # purge_remaining, and the §7 trend rule compares growth against that
+    # number over 3 cycles, so the set must be complete. Column absent on older
+    # schema -> _count records 0 via the no-such-column path, like the step.
+    _count("reconcile_rag_indexed",
+           "SELECT COUNT(*) FROM distilled_points WHERE rag_indexed != 0 "
+           "AND deleted_at IS NOT NULL "
+           "AND raw_turn_id IN (SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL) "
+           "AND id > ?",
+           (int(_PURGE_CURSOR.get("reconcile:rag_indexed", 0)),))
+    for tbl, parent in (("zone_index", "raw_turns"), ("rag_chunks_fts", "rag_chunks")):
+        _count("reconcile_" + tbl,
+               f"SELECT COUNT(*) FROM {parent} WHERE deleted_at IS NOT NULL AND id > ?",
+               (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
+    if (_dead_run_dirs_enabled() and os.environ.get("CLM_PURGE_DEAD_RUN_DERIVED", "1")
+            .strip().lower() not in ("0", "false", "off", "no")):
+        # Same segment-match construction as hard_purge_dead_run_derived (:1795-1802).
+        _bs = chr(92)
+        _norm = ("('" + _bs + "' || replace(lower(rt.source_path), '/', '"
+                 + _bs + "') || '" + _bs + "')")
+        _seg = " OR ".join("instr(" + _norm + ", ?)>0" for _ in DEAD_RUN_DIRS)
+        _pats = [_bs + d.lower() + _bs for d in sorted(DEAD_RUN_DIRS)]
+        _count("dead_run_derived",
+               "SELECT COUNT(*) FROM raw_turns rt WHERE rt.source_type='file' "
+               "AND rt.deleted_at IS NULL AND (" + _seg + ")", tuple(_pats))
+    else:
+        counts["dead_run_derived"] = 0
+    return {"total": sum(int(v) for v in counts.values()), "by_step": counts,
+            "count_errors": errors}
+
+
+def _evaluate_purge_escalation(state: dict, remaining_total: int, now: float) -> dict:
+    """§7 response rule (FW side): trend + magnitude floor, OR absolute ceiling.
+
+    Trigger: remaining HIGHER than 3 cycles ago by MORE than 1,000 rows (the
+    counter does not reset on a shrink), OR remaining above the 10,000-row
+    ceiling (a huge STABLE backlog triggers too). The CHANNEL is the monitor's
+    alert log (PURGE-BACKLOG-ESCALATION, w_06:142-144) - the FW emits the
+    signal + history + episode id here; the monitor surfaces it to Anh and the
+    USER decides (D-3). A recorded decision suppresses re-fire for that
+    episode; a fresh trigger after the decision mints a NEW episode with its
+    own 24h deadline. No decision within 24h -> re-fire every cycle.
+    """
+    history = state.setdefault("remaining_history", [])
+    history.append({"at": now, "remaining": int(remaining_total)})
+    if len(history) > PURGE_ESCALATION_HISTORY_MAX:
+        del history[:-PURGE_ESCALATION_HISTORY_MAX]
+    triggered = False
+    reason = None
+    if len(history) >= 4:
+        base = int(history[-4].get("remaining") or 0)
+        if remaining_total > base and remaining_total - base > PURGE_ESCALATION_GROWTH_ROWS:
+            triggered = True
+            reason = "growth_over_3_cycles"
+    if remaining_total > PURGE_ESCALATION_CEILING_ROWS:
+        triggered = True
+        reason = "absolute_ceiling" if reason is None else reason + "+absolute_ceiling"
+    esc = state.get("escalation")
+    if esc and esc.get("decision"):
+        if not triggered:
+            return {"escalation": "suppressed_by_decision", "episode": esc.get("episode")}
+        esc = None  # a NEW growth episode after a decision -> fresh escalation
+    if not triggered:
+        if esc:
+            esc["active"] = False
+        return {"escalation": None}
+    if esc is None:
+        esc = {"episode": "purge-backlog-%d" % int(now), "first_fired_at": now,
+               "decision": None}
+        state["escalation"] = esc
+    esc["active"] = True
+    esc["last_fired_at"] = now
+    esc["reason"] = reason
+    esc["remaining"] = int(remaining_total)
+    deadline = float(esc.get("first_fired_at") or now) + PURGE_ESCALATION_WINDOW_HOURS * 3600
+    esc["deadline_at"] = deadline
+    refire = now >= deadline
+    _append_watcher_log("PURGE-BACKLOG-ESCALATION episode=%s remaining=%d reason=%s refire=%s"
+                        % (esc["episode"], remaining_total, reason, refire))
+    return {"escalation": "fired", "episode": esc["episode"], "reason": reason,
+            "refire": refire, "deadline_at": deadline}
+
+
+def _mirror_purge_cursor_into_collapses() -> int:
+    """§7 cursor copy (w_06:60-62): rewrite every OPEN collapse record with the
+    current purge_cursor dict, via the record's OWN temp+rename protocol.
+    Returns the number of records mirrored."""
+    mirrored = 0
+    for _pid, path, record in _list_open_collapse_records():
+        if record.get("purge_cursor") == _PURGE_CURSOR:
+            continue
+        record["purge_cursor"] = dict(_PURGE_CURSOR)
+        if _write_collapse_record(record, path):
+            mirrored += 1
+    return mirrored
+
+
+def _resume_purge_cursor_from_collapses() -> None:
+    """§7 read side (w_06:60-62): resume a collapse-interrupted purge from the
+    collapse record's purge_cursor field. Cursors only advance within a step's
+    id space, so the per-key max of (cursor file, record copy) is the safe seed."""
+    for _pid, _path, record in _list_open_collapse_records():
+        field = record.get("purge_cursor")
+        if not isinstance(field, dict):
+            continue
+        for key, value in field.items():
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                continue
+            if v > int(_PURGE_CURSOR.get(key, 0)):
+                _PURGE_CURSOR[key] = v
+
+
+def _list_quarantined_collapses() -> list[tuple[int, Path, str]]:
+    """(pass_id, record_path, timestamp) for every .corrupt-* quarantine, oldest
+    first. One timestamp per quarantine event covers record + visited file."""
+    out: list[tuple[int, Path, str]] = []
+    for path in _HERE.glob("collapse_*.json.corrupt-*"):
+        try:
+            stem, ts = path.name.split(".json.corrupt-", 1)
+            pid = int(stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        out.append((pid, path, ts))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _quarantine_unreadable_collapses(now_ts: str) -> list[dict]:
+    """§7 corrupt verdict (w_06:64-66) for LIVE records: present but unparseable
+    -> FAIL the purge cycle with an alert + rename to .corrupt-<timestamp>,
+    record AND its visited file sharing ONE timestamp (w_06:89-92). Never
+    silent treat-as-absent - that would silently drop the §5 reconciliation."""
+    alerts: list[dict] = []
+    for path in _HERE.glob("collapse_*.json"):
+        try:
+            pid = int(path.stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        obj = _read_sidecar_json(path)
+        # Every record this build writes carries "cancelled" (_collapse_start);
+        # a live record without it is malformed, so it gets the same verdict as
+        # an unparseable one rather than being resumed as if it were complete.
+        if isinstance(obj, dict) and "cancelled" in obj:
+            continue
+        target = Path(str(path) + ".corrupt-" + now_ts)
+        try:
+            os.replace(path, target)
+        except OSError as exc:
+            alerts.append({"alert": "COLLAPSE-QUARANTINE-FAILED", "pass_id": pid,
+                           "error": err_type_and_tail(exc, 160)})
+            continue
+        visited = _collapse_visited_path(pid)
+        try:
+            os.replace(visited, Path(str(visited) + ".corrupt-" + now_ts))
+        except OSError:
+            pass  # a crash between step 3 and step 4 leaves no visited file
+        _append_watcher_log("COLLAPSE-RECORD-CORRUPT quarantined pass_id=%s -> %s"
+                            % (pid, target.name))
+        alerts.append({"alert": "COLLAPSE-RECORD-CORRUPT", "pass_id": pid,
+                       "quarantined": target.name})
+    return alerts
+
+
+def _rebuild_quarantined_collapse(conn: sqlite3.Connection, pid: int, qpath: Path,
+                                  ts: str, db_path: Path) -> dict:
+    """§7 S7 rebuild for ONE quarantined record (w_06:67-94).
+
+    pass_id comes from the quarantine FILENAME; the cancelled set is re-derived
+    by _rederive_cancelled_jobs with the marker's completed_at bound (float
+    epoch seconds, so the comparison is REAL >= REAL - never parse an ISO
+    string into it). Marker missing -> FAIL-CLOSED: no auto re-submit, log the
+    candidate job_ids (one per --resubmit-job call), alert
+    COLLAPSE-REBUILD-UNBOUNDED, quarantine kept. Zero re-derived rows -> no-op:
+    quarantine deleted, no collapse re-run. Otherwise a FRESH record + EMPTY
+    visited file, then re-enter at step 4 via Job 2's _collapse_rescan (the
+    quarantined record's rescan cursor died with the quarantine).
+    """
+    out: dict = {"pass_id": pid, "quarantine": qpath.name}
+    marker = _read_sidecar_json(_pass_marker_path(pid))
+    if not isinstance(marker, dict) or marker.get("completed_at") is None:
+        # Fail-closed (w_06:70-75): an unbound rebuild would resurrect
+        # deliberate operator cancels. Candidates are counted by the SAME
+        # SELECT without the bound, named, and left to --resubmit-job.
+        rows = conn.execute(
+            "SELECT job_id FROM input_requests "
+            "WHERE json_extract(body_json, '$.pass_id') = ? AND state = 'cancelled' "
+            "ORDER BY created_at ASC", (pid,)).fetchall()
+        job_ids = [str(r[0]) for r in rows]
+        _append_watcher_log("COLLAPSE-REBUILD-UNBOUNDED pass_id=%s candidates=%d job_ids=%s"
+                            % (pid, len(job_ids), json.dumps(job_ids)))
+        out.update({"rebuild": "unbounded_fail_closed", "candidate_job_ids": job_ids})
+        return out
+    completed_at = float(marker["completed_at"])  # unit pin (w_06:75-79)
+    cancelled = _rederive_cancelled_jobs(conn, pid, completed_at)
+    if not cancelled:
+        for victim in (qpath, Path(str(_collapse_visited_path(pid)) + ".corrupt-" + ts)):
+            try:
+                os.unlink(victim)
+            except OSError:
+                pass
+        out["rebuild"] = "noop_zero_cancelled"
+        return out
+    record_path = _collapse_record_path(pid)
+    if record_path.exists():
+        # Job 2 re-fired a live record meanwhile: never clobber it. Drop the
+        # quarantine; the live record governs the resume.
+        try:
+            os.unlink(qpath)
+        except OSError:
+            pass
+        out["rebuild"] = "superseded_by_live_record"
+        return out
+    record = {"pass_id": pid, "created_at": time.time(),
+              "item_count": int(marker.get("item_count") or 0),
+              "rejected_count": int(marker.get("rejected_count") or 0),
+              "cancelled": cancelled, "newly_cancelled": 0,
+              "rescan_cursor": {}, "rescan_completed": False,
+              "resubmit_pass_id": None, "purge_cursor": dict(_PURGE_CURSOR)}
+    visited = _collapse_visited_path(pid)
+    if not _write_collapse_record(record, record_path):
+        out["rebuild"] = "deferred_record_write"
+        return out
+    try:
+        with open(visited, "w", encoding="utf-8"):
+            pass  # FRESH empty visited file (D-1): the quarantined one is NOT reused
+    except OSError as exc:
+        out["rebuild"] = "deferred_visited_write"
+        out["error"] = err_type_and_tail(exc, 160)
+        return out
+    # The quarantine is consumed once the fresh record + visited are durable.
+    for victim in (qpath, Path(str(visited) + ".corrupt-" + ts)):
+        try:
+            os.unlink(victim)
+        except OSError:
+            pass
+    # Steps 5-7 run ONLY when the rescan completes (w_04:149-153); a budget-cut
+    # rescan leaves the record for Job 2's resume-first scan next cycle.
+    done = _collapse_rescan(conn, record, record_path, db_path)
+    out["rebuild"] = "rescan_completed" if done else "rescan_incomplete_record_kept"
+    if done:
+        out.update(_collapse_reconcile(conn, record, record_path))
+    return out
+
+
+def run_purge_job(args) -> int:
+    """Job 3 entry point (--job purge): own lease, own fenced writer connection
+    (purge_conn), qnight wait-then-skip gate, own budget, the chunked 5-step
+    purge, and purge_remaining + escalation into bin\\last_run.json.
+
+    Worst-case wall clock (coordinator decision D2, w_06:125-127): the qnight
+    wait is a PRE-purge gate, so _PURGE_T0 starts AFTER it and the run can cost
+    PURGE_QNIGHT_WAIT_MAX_SEC + CLM_PURGE_MAX_SEC (2100s at the defaults). The
+    step-2 gate (§8) is measured on the purge phase only, after the wait.
+    """
+    global _JOB_TAG, _ACTIVE_LEASE, _PURGE_T0, purge_deadline
+    _JOB_TAG = "purge"
+    from clm_lib.runlock import acquire_singleton_lock_with_lease, qnight_phase_running
+    from clm_lib.writer_admission import connect_writer
+    db_path = Path(args.db)
+    try:
+        lease = acquire_singleton_lock_with_lease("folder_watcher_purge")
+    except OSError as exc:
+        # acquire_singleton_lock() fail-opens on OSError; the lease variant raises
+        # instead (runlock.py:661-663). Refuse to start.
+        print(json.dumps({"ok": False, "error_name": "WATCHER_LOCK_ACQUIRE_FAILED",
+                          "job": _JOB_TAG, "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+        return 1
+    if lease is None:
+        # KEEP (w_06:175): skipped_overlap + return 75 -> runner reports DEFERRED.
+        print(json.dumps({"ok": True, "skipped_overlap": True, "job": _JOB_TAG,
+                          "error_name": "WATCHER_OVERLAP_DEFERRED",
+                          "info": "another live purge holds folder_watcher_purge; retry next cycle"},
+                         ensure_ascii=False))
+        return 75
+    if not lease.check_lease() or not _verify_own_singleton_lock(lease.lock_path):
+        # KEEP (w_06:176): the 2026-08-21 two-concurrent-watchers fail-open guard.
+        lease.stop()
+        print(json.dumps({"ok": False, "error_name": "WATCHER_LOCK_UNVERIFIED", "job": _JOB_TAG,
+                          "error": "purge singleton lock not verifiably held by this process"},
+                         ensure_ascii=False))
+        return 1
+    _ACTIVE_LEASE = lease
+    state = _read_purge_state()
+    # §7 qnight gate (w_06:118-131): wait at most 1800s, then SKIP the purge for
+    # this cycle - never "purge anyway" (the fall-through is removed). A
+    # deferral is not a failure: dead rows wait one more hour.
+    wait_t0 = time.monotonic()
+    phase = qnight_phase_running()
+    while phase is not None and (time.monotonic() - wait_t0) < PURGE_QNIGHT_WAIT_MAX_SEC:
+        time.sleep(PURGE_QNIGHT_POLL_SEC)
+        phase = qnight_phase_running()
+    if phase is not None:
+        yielded = round(time.monotonic() - wait_t0, 3)
+        state["qnight_defer_streak"] = int(state.get("qnight_defer_streak", 0)) + 1
+        summary = {"ok": True, "status": "deferred", "job": _JOB_TAG,
+                   "purge_deferred_qnight_blocked": True, "blocked_by": phase,
+                   "yielded_for_sec": yielded,
+                   "qnight_defer_streak": state["qnight_defer_streak"]}
+        if state["qnight_defer_streak"] >= PURGE_ESCALATION_DEFER_CYCLES:
+            # 3 consecutive deferrals -> the SAME escalation as backlog growth:
+            # monitor PURGE-BACKLOG-ESCALATION, user decides, 24h deadline.
+            esc = state.get("escalation") or {}
+            episode = esc.get("episode") or ("purge-qnight-%d" % int(time.time()))
+            state["escalation"] = {"episode": episode, "active": True,
+                                   "first_fired_at": esc.get("first_fired_at") or time.time(),
+                                   "last_fired_at": time.time(),
+                                   "decision": esc.get("decision"),
+                                   "reason": "qnight_defer_3_cycles"}
+            summary["escalation"] = {"episode": episode, "reason": "qnight_defer_3_cycles"}
+            _append_watcher_log("PURGE-BACKLOG-ESCALATION episode=%s reason=qnight_defer_3_cycles streak=%d"
+                                % (episode, state["qnight_defer_streak"]))
+        _write_purge_state(state)
+        print(json.dumps(summary, ensure_ascii=False))
+        _finish_run(summary, db_path)
+        lease.stop()
+        _ACTIVE_LEASE = None
+        return 0
+    state["qnight_defer_streak"] = 0
+    _PURGE_T0 = time.monotonic()  # AFTER the wait (coordinator decision D2)
+    purge_deadline = _PURGE_T0 + min(120.0, 0.4 * CLM_PURGE_MAX_SEC)
+    _load_purge_cursor()  # corrupt cursor file -> log + treat-as-absent (cursor ONLY)
+    _resume_purge_cursor_from_collapses()
+    try:
+        purge_conn = connect_writer(db_path.resolve().as_uri() + "?mode=rw", uri=True,
+                                    timeout=60, writer="folder_watcher.purge",
+                                    lock_name="folder_watcher_purge",
+                                    lease_identity=lease.identity)
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        _write_purge_state(state)
+        lease.stop()
+        _ACTIVE_LEASE = None
+        _PURGE_T0 = None
+        purge_deadline = None
+        print(json.dumps({"ok": False, "error_name": "WATCHER_DB_OPEN_FAILED",
+                          "job": _JOB_TAG, "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+        return 1
+    purge_conn.execute("PRAGMA foreign_keys=ON")  # F026: leaf -> root delete order
+    purge_conn.execute("PRAGMA busy_timeout=60000")
+    purge_conn.execute("PRAGMA synchronous=NORMAL")
+    alerts: list[dict] = []
+    rebuilds: list[dict] = []
+    purge_stats: dict = {}
+    fatal = None
+    remaining: dict = {"total": None, "by_step": {}, "count_errors": []}
+    try:
+        alerts.extend(_quarantine_unreadable_collapses(str(int(time.time()))))
+        for pid, qpath, ts in _list_quarantined_collapses():
+            rebuilds.append(_rebuild_quarantined_collapse(purge_conn, pid, qpath, ts, db_path))
+        # FW v15 §7 (audit D.2 fix): the rescan above ran on the SAME _PURGE_T0 as
+        # the chunk loop, so a rebuild that used up its 120s left purge_deadline in
+        # the PAST - chunk 1 then stopped on "purge_deadline" having drained zero
+        # rows. The plan bounds the CHUNK LOOP with the sub-budget (§7 :138), not
+        # the rebuild, so re-arm the window here. The outer CLM_PURGE_MAX_SEC net
+        # still caps the whole Job 3 run, and it clamps this re-arm too, so the
+        # purge can never buy time the total budget did not allow.
+        _sub_budget = min(120.0, 0.4 * CLM_PURGE_MAX_SEC)
+        purge_deadline = min(time.monotonic() + _sub_budget, _PURGE_T0 + CLM_PURGE_MAX_SEC)
+        if alerts:
+            # §7: an unparseable collapse record FAILS the purge cycle (alert +
+            # quarantine). Prior quarantines were still rebuilt above.
+            purge_stats = {"errors": ["collapse_record_corrupt: cycle failed per §7"]}
+        else:
+            purge_stats = run_maintenance_purges(purge_conn)
+            _mirror_purge_cursor_into_collapses()
+        remaining = _purge_remaining_counts(purge_conn)
+        purge_conn.commit()
+    except (FencingError, _LeaseLostError) as exc:
+        fatal = exc
+    except Exception as exc:
+        purge_stats.setdefault("errors", []).append("purge_job: " + err_type_and_tail(exc, 160))
+    finally:
+        try:
+            purge_conn.close()
+        except Exception:
+            pass
+    if fatal is not None:
+        # §3.7: identity lost mid-run. Stop the lease BEFORE exit so the next
+        # contender sees a clean release; fail loudly, never silently.
+        _write_purge_state(state)
+        lease.stop()
+        _ACTIVE_LEASE = None
+        _PURGE_T0 = None
+        purge_deadline = None
+        summary = {"ok": False, "status": "failed", "job": _JOB_TAG,
+                   "error_name": type(fatal).__name__, "error": str(fatal)}
+        print(json.dumps(summary, ensure_ascii=False))
+        _finish_run(summary, db_path)
+        return 1
+    now = time.time()
+    esc_out: dict = {}
+    if remaining.get("total") is not None:
+        esc_out = _evaluate_purge_escalation(state, int(remaining["total"]), now)
+    _write_purge_state(state)
+    elapsed = time.monotonic() - _PURGE_T0
+    summary = {"ok": not purge_stats.get("errors"),
+               "status": "failed" if purge_stats.get("errors") else "complete",
+               "job": _JOB_TAG,
+               "purge_remaining": remaining.get("total"),
+               "purge_remaining_by_step": remaining.get("by_step", {}),
+               "purge_remaining_count_errors": remaining.get("count_errors", []),
+               "purge_budget_sec": CLM_PURGE_MAX_SEC,
+               "purge_deadline_sec": round(purge_deadline - _PURGE_T0, 3),
+               "purge_elapsed_sec": round(elapsed, 3),
+               "stopped_early": purge_stats.get("stopped_early"),
+               "purge_stats": purge_stats,
+               "collapse_alerts": alerts,
+               "collapse_rebuilds": rebuilds,
+               "qnight_defer_streak": 0,
+               "sidecar_write_failed": _SIDECAR_WRITE_FAILED}
+    summary.update(esc_out)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    _finish_run(summary, db_path)
+    lease.stop()
+    _ACTIVE_LEASE = None
+    _PURGE_T0 = None
+    purge_deadline = None
+    return 0 if summary["ok"] else 1
+
+
+def _cleanup_pass_markers() -> dict:
+    """§5 (w_04:92-99): Job 1 end-of-pass marker retention, called AFTER the new
+    pass marker is written and BEFORE the pass ends. Delete markers whose
+    completed_at is more than 7 days old, EXCEPT a marker whose pass_id has an
+    in-progress collapse record OR a quarantined collapse (.corrupt-*) - that
+    marker is the collapse's step-(7) deletion target and holds the only
+    completed_at the §7 rebuild bound needs. Logs the count."""
+    protected: set[int] = set()
+    for path in _HERE.glob("collapse_*.json"):
+        try:
+            protected.add(int(path.stem.split("_", 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    for pid, _qpath, _ts in _list_quarantined_collapses():
+        protected.add(pid)
+    cutoff = time.time() - MARKER_RETENTION_SEC
+    removed = 0
+    kept = 0
+    for path in _HERE.glob("pass_*.json"):
+        try:
+            pid = int(path.stem.split("_", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if pid in protected:
+            kept += 1
+            continue
+        obj = _read_sidecar_json(path)
+        completed_at = None
+        if isinstance(obj, dict):
+            try:
+                completed_at = float(obj["completed_at"])
+            except (KeyError, TypeError, ValueError):
+                completed_at = None
+        if completed_at is None or completed_at >= cutoff:
+            kept += 1
+            continue
+        try:
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            kept += 1
+    _append_watcher_log("pass marker retention: removed=%d kept=%d (7-day window)" % (removed, kept))
+    return {"markers_removed": removed, "markers_kept": kept}
+
+
+def _resubmit_admin(args) -> int:
+    """§5 manual retry path (--resubmit-job <job_id>, w_04:30-36): a
+    dead-lettered job is NOT lost forever. Read its row and submit a NEW job
+    from the SAME body_json minus pass_id (a cancelled job has no
+    cancelled->queued transition, so re-queueing means a new submission for the
+    same stream_key; submit's dedup makes a second call a no-op).
+    INPUT_JOB_NOT_FOUND -> return 1. No lease: this is an operator-invoked
+    one-shot admin path, fenced only by writer admission."""
+    from clm_lib.writer_admission import connect_writer
+    from clm_lib import input_pipeline
+    db_path = Path(args.db)
+    try:
+        conn = connect_writer(db_path.resolve().as_uri() + "?mode=rw", uri=True,
+                              timeout=60, writer="folder_watcher.resubmit")
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        print(json.dumps({"ok": False, "error_name": "WATCHER_DB_OPEN_FAILED",
+                          "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+        return 1
+    try:
+        row = conn.execute("SELECT body_json FROM input_requests WHERE job_id=?",
+                           (args.resubmit_job,)).fetchone()
+        if row is None:
+            print(json.dumps({"ok": False, "error_name": "INPUT_JOB_NOT_FOUND",
+                              "job_id": args.resubmit_job}, ensure_ascii=False))
+            return 1
+        body = json.loads(row[0]) if row[0] else {}
+        body.pop("pass_id", None)  # a fresh submission carries no inventory stamp
+        result = input_pipeline.submit(conn, body)
+        conn.commit()
+        print(json.dumps({"ok": True, "resubmitted_from": args.resubmit_job,
+                          "result": result}, ensure_ascii=False))
+        return 0
+    except (FencingError, _LeaseLostError) as exc:
+        print(json.dumps({"ok": False, "error_name": type(exc).__name__,
+                          "error": str(exc)}, ensure_ascii=False))
+        return 1
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error_name": type(exc).__name__,
+                          "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+        return 1
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def _maybe_test_wedge() -> None:
+    """§8/w_07:42-48: the ONLY reader of CLM_TEST_WEDGE_SLEEP_SEC.
+
+    Inert unless --test-wedge was passed on this process's command line: without
+    the flag the env var is never read and never acted on, so a stray variable
+    left in the machine environment cannot wedge a scheduled run. Task Scheduler
+    definitions never pass the flag.
+    """
+    if not _TEST_WEDGE_ARMED or _TEST_WEDGE_SEC <= 0:
+        return
+    _append_watcher_log("test-wedge: sleeping %.1fs (lease-takeover drill)" % _TEST_WEDGE_SEC)
+    time.sleep(_TEST_WEDGE_SEC)
+
+
+def _queue_depth(db_path: Path) -> int | None:
+    """§6/§10 queue depth = rows still owed work: state IN ACTIVE_STATES
+    (queued + claimed + running). Read-only connection - measuring the queue
+    must never take writer admission. None = not measurable (caller treats it
+    as 'no backpressure evidence', never as 'full')."""
+    from clm_lib.input_contract import ACTIVE_STATES
+    try:
+        ro = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        marks = ",".join("?" for _ in ACTIVE_STATES)
+        row = ro.execute("SELECT COUNT(*) FROM input_requests WHERE state IN (%s)" % marks,
+                         tuple(ACTIVE_STATES)).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return None
+    finally:
+        try:
+            ro.close()
+        except Exception:
+            pass
+
+
+def _write_pass_marker(marker: dict) -> bool:
+    """§5 (w_04:80-83): bin/pass_<pass_id>.json, temp+rename (host idiom
+    _write_collapse_record). False = not durable; counted, never fatal."""
+    global _SIDECAR_WRITE_FAILED
+    path = _pass_marker_path(marker["pass_id"])
+    try:
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(marker, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        _SIDECAR_WRITE_FAILED += 1
+        _append_watcher_log("pass marker write failed: " + str(path))
+        return False
+
+
+def _wait_for_queue_space(conn, db_path: Path, lease):
+    """§6 (sec_05:128) backpressure wait. Returns (conn, lease, waited, released).
+
+    The producer BLOCKS - it never drops and never sheds. Because Job 2 (the
+    only job that can free space) needs the SAME folder_watcher lock, waiting
+    while holding it would deadlock: so the lock is RELEASED first, depth is
+    polled every QUEUE_POLL_SEC with a _budget_exhausted() check on each poll,
+    and the lock is re-acquired through acquire_singleton_lock_with_lease (never
+    force-taken-over merely to get space). The re-acquire mints a new epoch, so a
+    NEW fenced WriterConnection is opened with the new (pid, epoch) and the old
+    one is closed - the old connection's stored identity would fail the §3.7
+    commit check. conn/lease are None when the wait ended without a usable
+    position (budget gone, or the lock stayed busy); the caller then stops.
+    """
+    global _ACTIVE_LEASE
+    from clm_lib.runlock import acquire_singleton_lock_with_lease
+    from clm_lib.writer_admission import connect_writer
+    depth = _queue_depth(db_path)
+    if depth is None or depth < QUEUE_MAX_ITEMS * QUEUE_HIGH_WATER:
+        return conn, lease, 0.0, False
+    t0 = time.monotonic()
+    _append_watcher_log(
+        "Job 1 backpressure: depth=%d >= high-water %d; releasing folder_watcher"
+        % (depth, int(QUEUE_MAX_ITEMS * QUEUE_HIGH_WATER)), db_path=db_path)
+    try:
+        if conn is not None and conn.in_transaction:
+            conn.commit()
+    except Exception:
+        pass
+    try:
+        if conn is not None:
+            conn.close()
+    except Exception:
+        pass
+    conn = None
+    if lease is not None:
+        try:
+            lease.stop()  # stops the heartbeat thread BEFORE the guarded unlink
+        except Exception:
+            pass
+    lease = None
+    _ACTIVE_LEASE = None
+    while True:
+        if _budget_exhausted():
+            return None, None, time.monotonic() - t0, True
+        time.sleep(QUEUE_POLL_SEC)
+        depth = _queue_depth(db_path)
+        if depth is not None and depth <= QUEUE_MAX_ITEMS * QUEUE_LOW_WATER:
+            break
+        if _budget_exhausted():
+            return None, None, time.monotonic() - t0, True
+    try:
+        lease = acquire_singleton_lock_with_lease("folder_watcher")
+    except OSError:
+        lease = None
+    if lease is None:
+        # Honesty (w_05:23): a wedged Job 2 keeps the lock live; Job 1 keeps
+        # waiting for the next cycle instead of taking over.
+        _append_watcher_log("Job 1 backpressure: space free but folder_watcher still held; deferring",
+                            db_path=db_path)
+        return None, None, time.monotonic() - t0, True
+    if not lease.check_lease() or not _verify_own_singleton_lock(lease.lock_path):
+        try:
+            lease.stop()
+        except Exception:
+            pass
+        return None, None, time.monotonic() - t0, True
+    try:
+        conn = connect_writer(Path(db_path).resolve().as_uri() + "?mode=rw", uri=True,
+                              timeout=60, writer="folder_watcher",
+                              lock_name="folder_watcher", lease_identity=lease.identity)
+        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception as exc:
+        _append_watcher_log("Job 1 backpressure re-open failed: " + err_type_and_tail(exc, 160),
+                            db_path=db_path)
+        try:
+            lease.stop()
+        except Exception:
+            pass
+        return None, None, time.monotonic() - t0, True
+    _ACTIVE_LEASE = lease
+    _append_watcher_log("Job 1 backpressure: resumed with new lease epoch=%s depth=%s"
+                        % (lease.identity[1], depth), db_path=db_path)
+    return conn, lease, time.monotonic() - t0, True
+
+
+def run_inventory_job(args) -> int:
+    """FW v15 §4 - Job 1 (Inventory), entry point for --job inventory.
+
+    Diff-only producer: the walk computes mtime + size against the manifest and
+    submits ONLY the files the diff lets through; SHA-256 is computed inside
+    input_pipeline.normalize for those files alone. No vision call, no raw_turns
+    insert - under the input contract _visit_file returns at the submit branch
+    (host :3695-3705) and _process_contract_file returns before run_job whenever
+    _PASS_ID is set (:3446-3447).
+
+    Budgets: 240s walk deadline (plan 100 - the TRUE hold is 240s PLUS one folder
+    slice, <=270s, because the slice gate stops only BETWEEN folders) inside the
+    300s RUN_MAX_SEC run budget. Shared folder_watcher lease with Job 2, fenced
+    writer connection. Exit codes: 0 ok, 1 fatal/misconfigured, 75 lock busy.
+
+    --full-rescan (plan 112) is a RECONCILER, not an inventory pass: it drives the
+    SHARED §5 steps 4-7 code (_collapse_phase -> _collapse_rescan/_collapse_reconcile)
+    for every OPEN collapse record. That walker already bypasses the manifest
+    diff for cancelled items only and submits nothing for non-cancelled files,
+    so no second walk implementation is introduced here.
+    """
+    global _JOB_TAG, _ACTIVE_LEASE, _RUN_T0, _WALK_DEADLINE, _PASS_ID
+    global _PASS_ITEM_COUNT, _PASS_REJECTED_COUNT
+    from clm_lib.input_contract import contract_enabled
+    from clm_lib.runlock import acquire_singleton_lock_with_lease
+    from clm_lib.writer_admission import connect_writer, FencingError
+    from clm_lib.watcher_scan import run_folder_slices
+
+    db_path = Path(args.db)
+    # Job 1 has no legacy fallback: with the contract off, watch_folder would
+    # ingest content directly, which §4 forbids. Fail loud instead (§10 reads
+    # this task's LastResult).
+    if not contract_enabled():
+        print(json.dumps({"ok": False, "job": "inventory",
+                          "error_name": "WATCHER_INVENTORY_CONTRACT_OFF",
+                          "error": "Job 1 requires CLM_INPUT_CONTRACT=1; it has no queue path otherwise"},
+                         ensure_ascii=False))
+        return 1
+
+    lease = None
+    conn = None
+    failed = False
+    reason = ""
+    results: list[dict] = []
+    bp_waited = 0.0
+    bp_released = False
+    marker = None
+    marker_stats = {"markers_removed": 0, "markers_kept": 0}
+    reconcile: list[dict] = []
+    try:
+        try:
+            lease = acquire_singleton_lock_with_lease("folder_watcher")
+        except OSError as exc:
+            print(json.dumps({"ok": False, "job": "inventory",
+                              "error_name": "WATCHER_LOCK_ACQUIRE_FAILED",
+                              "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+            return 1
+        if lease is None:
+            print(json.dumps({"ok": True, "skipped_overlap": True, "job": "inventory",
+                              "error_name": "WATCHER_OVERLAP_DEFERRED",
+                              "info": "another live watcher holds folder_watcher; retry next cycle"},
+                             ensure_ascii=False))
+            return 75
+        if not lease.check_lease() or not _verify_own_singleton_lock(lease.lock_path):
+            lease.stop()
+            lease = None
+            print(json.dumps({"ok": False, "job": "inventory",
+                              "error_name": "WATCHER_LOCK_UNVERIFIED",
+                              "error": "folder_watcher lock not verifiably held by this process"},
+                             ensure_ascii=False))
+            return 1
+        _ACTIVE_LEASE = lease
+        _JOB_TAG = "inventory"
+        _POLICY_SKIPS.clear()
+        _RUN_T0 = time.monotonic()
+        _WALK_DEADLINE = _RUN_T0 + 240.0
+        # §5: pass_id keys the marker AND the collapse record, so it must be
+        # unique per pass. int(time.time()) alone collides when two passes land
+        # in the same second (measured by test_fw_job_dispatch): the second
+        # marker would overwrite the first, and a collapse record could be
+        # attributed to the wrong pass. Step forward until the id is free.
+        _PASS_ID = int(time.time())
+        while _pass_marker_path(_PASS_ID).exists() or _collapse_record_path(_PASS_ID).exists():
+            _PASS_ID += 1
+        _PASS_ITEM_COUNT = 0
+        _PASS_REJECTED_COUNT = 0
+        try:
+            conn = connect_writer(db_path.resolve().as_uri() + "?mode=rw", uri=True,
+                                  timeout=60, writer="folder_watcher",
+                                  lock_name="folder_watcher", lease_identity=lease.identity)
+            conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except (FencingError, sqlite3.Error, ValueError, OSError) as exc:
+            failed = True
+            reason = "connect_writer: %s" % err_type_and_tail(exc, 160)
+            conn = None
+
+        rows: list = []  # bound for the failed-connect path (read at the walk gate)
+        if conn is not None and args.full_rescan:
+            # Reconciler mode: shared collapse code, one record per iteration,
+            # bounded by the run budget and the lease check points.
+            while not _budget_exhausted():
+                if _ACTIVE_LEASE is not None and not _ACTIVE_LEASE.check_lease():
+                    raise _LeaseLostError("folder_watcher lease lost during full-rescan")
+                _checkpoint("full_rescan", "")
+                if not _list_open_collapse_records():
+                    break
+                out = _collapse_phase(conn, db_path)
+                reconcile.append(out)
+                conn.commit()
+                outcome = out.get("reconcile")
+                if isinstance(outcome, str) and outcome.startswith("deferred"):
+                    break  # a deferred step resumes next cycle; never spin on it
+                if out.get("collapse_deferred"):
+                    break
+            if not args.dry_run:
+                marker_stats = _cleanup_pass_markers()
+        elif conn is not None:
+            rows = conn.execute(
+                "SELECT path, db_path, zone, subzone, recursive, auto_delete_after_hours, added_at, last_scanned_at FROM watched_folders "
+                "ORDER BY last_scanned_at ASC NULLS LAST, path ASC"
+            ).fetchall()
+            if not args.dry_run:
+                try:
+                    conn.execute("CREATE TABLE IF NOT EXISTS watcher_folder_attempt(path TEXT PRIMARY KEY, attempted TEXT)")
+                    attempts = dict(conn.execute("SELECT path,attempted FROM watcher_folder_attempt"))
+                    rows.sort(key=lambda row: attempts.get(row[0], ""))
+                except Exception as exc:
+                    failed = True
+                    reason = "folder_attempt_setup: %s" % err_type_and_tail(exc, 160)
+                    rows = []
+
+            def remaining():
+                # Walk deadline, not the run budget: Job 1's true hold is 240s
+                # plus one slice. Deliberately NOT time.monotonic() - _RUN_T0
+                # (the p26 clock-owner pin enumerates that expression's owners).
+                if _WALK_DEADLINE is None:
+                    return float("inf")
+                return max(0.0, _WALK_DEADLINE - time.monotonic())
+
+            def process(row, deadline, pending):
+                # Invariant: the walk only ever runs with a live fenced
+                # connection - between_folders returns False (stopping the walk)
+                # whenever _wait_for_queue_space hands back None. Same idiom as
+                # clm_lib/writer_admission.py:181.
+                assert conn is not None
+                if not args.dry_run:
+                    try:
+                        conn.execute("INSERT INTO watcher_folder_attempt VALUES(?,?) "
+                                     "ON CONFLICT(path) DO UPDATE SET attempted=excluded.attempted",
+                                     (row[0], utc_now()))
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
+                return watch_folder(conn, row, args.dry_run, main_db_path=db_path,
+                                    slice_deadline=deadline, resume_paths=pending,
+                                    inventory_only=True)
+
+            def between_folders():
+                nonlocal conn, lease, bp_waited, bp_released
+                if _ACTIVE_LEASE is not None:
+                    if not _ACTIVE_LEASE.check_lease():
+                        raise _LeaseLostError("folder_watcher lease lost between folders")
+                    _checkpoint("between_folders", "")
+                _maybe_test_wedge()
+                if _walk_deadline_exceeded():
+                    return False
+                conn, lease, waited, released = _wait_for_queue_space(conn, db_path, lease)
+                bp_waited += waited
+                bp_released = bp_released or released
+                return conn is not None and lease is not None
+
+            if rows and not failed:
+                results = run_folder_slices(rows, process, remaining, time.monotonic,
+                                            between_folders=between_folders)
+            if conn is not None and not args.dry_run:
+                conn.commit()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except sqlite3.OperationalError:
+                    pass
+                # §5 marker contract: written only for a COMPLETED pass, BEFORE
+                # the 7-day cleanup, and the cleanup runs while the pass is open.
+                complete = bool(results) and all(r.get("inventory_complete") for r in results)
+                if complete:
+                    marker = {"pass_id": _PASS_ID, "item_count": _PASS_ITEM_COUNT,
+                              "rejected_count": _PASS_REJECTED_COUNT,
+                              "completed_at": time.time()}
+                    _write_pass_marker(marker)
+                    marker_stats = _cleanup_pass_markers()
+    except (FencingError, _LeaseLostError) as exc:
+        failed = True
+        reason = "%s: %s" % (type(exc).__name__, err_type_and_tail(exc, 160))
+        _append_watcher_log("Job 1 FATAL " + reason, db_path=db_path)
+        if lease is not None:
+            try:
+                lease.stop()
+            except Exception:
+                pass
+            lease = None
+        print(json.dumps({"ok": False, "job": "inventory",
+                          "error_name": type(exc).__name__,
+                          "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+        return 1
+    except Exception as exc:
+        failed = True
+        reason = "%s: %s" % (type(exc).__name__, err_type_and_tail(exc, 160))
+        _append_watcher_log("Job 1 FAILED " + reason, db_path=db_path)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if lease is not None:
+            try:
+                lease.stop()
+            except Exception as exc:
+                _append_watcher_log("Job 1 lease.stop failed: " + err_type_and_tail(exc, 160),
+                                    db_path=db_path)
+        _ACTIVE_LEASE = None
+        _JOB_TAG = "monolith"
+        _WALK_DEADLINE = None
+        _PASS_ID = None
+        _PASS_ITEM_COUNT = 0
+        _PASS_REJECTED_COUNT = 0
+
+    walked = sum(int(r.get("inventory_seen") or 0) for r in results)
+    errors = sum(len(r.get("errors") or []) for r in results)
+    file_errors = sum(int(r.get("file_errors") or 0) for r in results)
+    folder_failed = any(r.get("folder_failed") or r.get("commit_failed") for r in results)
+    partial = any(r.get("inventory_complete") is False for r in results)
+    summary = {
+        "ok": not (failed or folder_failed or file_errors or partial),
+        "status": "failed" if (failed or folder_failed) else "partial" if partial else "complete",
+        "job": "inventory",
+        "reason": reason,
+        "dry_run": args.dry_run,
+        "full_rescan": bool(args.full_rescan),
+        "watched_folders": len(results),
+        "inventory_seen": walked,
+        "submitted": _PASS_ITEM_COUNT if marker is None else marker["item_count"],
+        "rejected": _PASS_REJECTED_COUNT if marker is None else marker["rejected_count"],
+        "pass_id": marker["pass_id"] if marker else None,
+        "marker_written": marker is not None,
+        "file_errors": file_errors,
+        "folder_errors": errors,
+        "inventory_sec": round(sum(float(r.get("inventory_sec") or 0) for r in results), 3),
+        "queue_depth": _queue_depth(db_path),
+        "backpressure_released": bp_released,
+        "backpressure_waited_sec": round(bp_waited, 3),
+        "reconcile": reconcile,
+        "pass_markers_removed": marker_stats.get("markers_removed"),
+        "pass_markers_kept": marker_stats.get("markers_kept"),
+        "walk_deadline_exceeded": _walk_deadline_exceeded(),
+        "budget_exhausted": _budget_exhausted(),
+        "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
+        "policy_skips": dict(_POLICY_SKIPS),
+        "details": results,
+    }
+    if marker is not None:
+        summary["marker"] = marker
+    _finish_run(summary, db_path)
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if summary["ok"] else 1
+
+
+def run_processor_job(args) -> int:
+    """FW v15 §5 - Job 2 (Processor), entry point for --job processor.
+
+    The 300s RUN_MAX_SEC run budget IS the true hold (plan 102): no slice is
+    added, because the batch-pop loop stops between items and the reaper runs
+    between batches. Shared folder_watcher lease with Job 1, fenced writer
+    connection. run_processor owns the batch/collapse/reaper order and writes
+    its own summary; this wrapper owns lease + connection + exit code.
+    """
+    global _JOB_TAG, _ACTIVE_LEASE, _RUN_T0, _BATCH_CLAIM_DEADLINE
+    from clm_lib.runlock import acquire_singleton_lock_with_lease
+    from clm_lib.writer_admission import connect_writer, FencingError
+
+    db_path = Path(args.db)
+    if args.dry_run:
+        # run_processor has no dry-run mode (it claims and runs jobs). Refuse
+        # loudly rather than silently writing under a --dry-run flag.
+        print(json.dumps({"ok": False, "job": "processor",
+                          "error_name": "WATCHER_PROCESSOR_DRY_RUN_UNSUPPORTED",
+                          "error": "--job processor does not support --dry-run"}, ensure_ascii=False))
+        return 1
+    lease = None
+    conn = None
+    failed = False
+    reason = ""
+    proc: dict = {}
+    try:
+        try:
+            lease = acquire_singleton_lock_with_lease("folder_watcher")
+        except OSError as exc:
+            print(json.dumps({"ok": False, "job": "processor",
+                              "error_name": "WATCHER_LOCK_ACQUIRE_FAILED",
+                              "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+            return 1
+        if lease is None:
+            print(json.dumps({"ok": True, "skipped_overlap": True, "job": "processor",
+                              "error_name": "WATCHER_OVERLAP_DEFERRED",
+                              "info": "another live watcher holds folder_watcher; retry next cycle"},
+                             ensure_ascii=False))
+            return 75
+        if not lease.check_lease() or not _verify_own_singleton_lock(lease.lock_path):
+            lease.stop()
+            lease = None
+            print(json.dumps({"ok": False, "job": "processor",
+                              "error_name": "WATCHER_LOCK_UNVERIFIED",
+                              "error": "folder_watcher lock not verifiably held by this process"},
+                             ensure_ascii=False))
+            return 1
+        _ACTIVE_LEASE = lease
+        _JOB_TAG = "processor"
+        _POLICY_SKIPS.clear()
+        _RUN_T0 = time.monotonic()
+        _BATCH_CLAIM_DEADLINE = None  # set per batch by _processor_batch
+        try:
+            conn = connect_writer(db_path.resolve().as_uri() + "?mode=rw", uri=True,
+                                  timeout=60, writer="folder_watcher",
+                                  lock_name="folder_watcher", lease_identity=lease.identity)
+            conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+        except (FencingError, sqlite3.Error, ValueError, OSError) as exc:
+            failed = True
+            reason = "connect_writer: %s" % err_type_and_tail(exc, 160)
+            conn = None
+        if conn is not None:
+            proc = run_processor(conn, db_path)
+            if conn.in_transaction:
+                conn.commit()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.OperationalError:
+                pass
+    except (FencingError, _LeaseLostError) as exc:
+        failed = True
+        reason = "%s: %s" % (type(exc).__name__, err_type_and_tail(exc, 160))
+        _append_watcher_log("Job 2 FATAL " + reason, db_path=db_path)
+        if lease is not None:
+            try:
+                lease.stop()
+            except Exception:
+                pass
+            lease = None
+        print(json.dumps({"ok": False, "job": "processor",
+                          "error_name": type(exc).__name__,
+                          "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+        return 1
+    except Exception as exc:
+        failed = True
+        reason = "%s: %s" % (type(exc).__name__, err_type_and_tail(exc, 160))
+        _append_watcher_log("Job 2 FAILED " + reason, db_path=db_path)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if lease is not None:
+            try:
+                lease.stop()
+            except Exception as exc:
+                _append_watcher_log("Job 2 lease.stop failed: " + err_type_and_tail(exc, 160),
+                                    db_path=db_path)
+        _ACTIVE_LEASE = None
+        _JOB_TAG = "monolith"
+        _BATCH_CLAIM_DEADLINE = None
+
+    summary = {
+        "ok": not failed,
+        "job": "processor",
+        "reason": reason,
+        "batches": proc.get("batches"),
+        "claimed": proc.get("claimed"),
+        "processed": proc.get("done"),
+        "failed_items": proc.get("failed"),
+        "other": proc.get("other"),
+        "collapse": proc.get("collapse"),
+        "reaper": proc.get("reaper"),
+        "queue_depth": _queue_depth(db_path),
+        "budget_exhausted": _budget_exhausted(),
+        "batch_claim_deadline_exceeded": _batch_claim_deadline_exceeded(),
+        "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
+        "vision_failures": _VISION_FAILURES,
+        "policy_skips": dict(_POLICY_SKIPS),
+    }
+    _finish_run(summary, db_path)
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if summary["ok"] else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Folder watcher for Q librarian")
     parser.add_argument("--db", default=str(MAIN_DB))
@@ -2951,28 +5290,72 @@ def main() -> int:
                         help="audit/repair exact source_type=file rows whose source_path no longer exists")
     parser.add_argument("--repair-limit", type=int, default=1000)
     parser.add_argument("--zone", default="")
+    # FW v15 §2 (sec_01:56): --job selects exactly ONE job entry point in the SAME
+    # process. Whitelist via choices: an unknown value is a USAGE error (argparse
+    # prints usage to stderr and exits 2 = non-zero), so a typo can never fall
+    # through to the monolith. Empty (the default) keeps the legacy monolith.
+    # Env-var dispatch is FORBIDDEN by the plan - the flag is the only selector.
+    parser.add_argument("--job", default="",
+                        choices=("", "inventory", "processor", "purge"),
+                        help="run one watcher job: inventory | processor | purge "
+                             "(empty = legacy monolith)")
+    # §4/plan 112: weekly reconciliation mode. Only meaningful with --job
+    # inventory; it is a RECONCILER, not an inventory pass.
+    parser.add_argument("--full-rescan", action="store_true",
+                        help="with --job inventory: reconcile every OPEN collapse record "
+                             "(shared §5 steps 4-7 code), bypassing the manifest diff "
+                             "for cancelled items only")
+    # §5 (w_04:30-36): manual dead-letter retry, operator one-shot, no lease.
+    parser.add_argument("--resubmit-job", default="", metavar="JOB_ID",
+                        help="re-submit a dead-lettered input_requests job by job_id")
+    # §8/w_07:42-48: WITHOUT this flag CLM_TEST_WEDGE_SLEEP_SEC is never read.
+    parser.add_argument("--test-wedge", action="store_true",
+                        help="allow CLM_TEST_WEDGE_SLEEP_SEC to wedge this run for "
+                             "lease-takeover drills; Task Scheduler must never pass this")
     args = parser.parse_args()
-    global _RUN_T0
+    if args.full_rescan and args.job != "inventory":
+        parser.error("--full-rescan requires --job inventory")
+
+    # Arm the wedge ONLY because the CLI flag is present (plan 142-148).
+    global _TEST_WEDGE_ARMED, _TEST_WEDGE_SEC
+    if args.test_wedge:
+        _TEST_WEDGE_ARMED = True
+        try:
+            _TEST_WEDGE_SEC = max(0.0, float(os.environ.get("CLM_TEST_WEDGE_SLEEP_SEC", "0") or 0))
+        except (TypeError, ValueError):
+            _TEST_WEDGE_SEC = 0.0
+
+    # The manual retry dispatches BEFORE the interactive-hold gate: an explicit
+    # operator retry must never be swallowed by a hold.
+    if args.resubmit_job:
+        return _resubmit_admin(args)
+
+    job = (args.job or "").strip().lower()
+    if job == "purge":
+        return run_purge_job(args)
+    if job == "inventory":
+        return run_inventory_job(args)
+    if job == "processor":
+        return run_processor_job(args)
+
+    global _RUN_T0, _ACTIVE_LEASE
     preamble_start = time.monotonic()
-    purge_seconds = 0.0
+    purge_seconds = 0.0  # §7: the purge left main(); kept at 0 for the summary row
     _POLICY_SKIPS.clear()
 
-    # Fix-7 (2026-08-20): purge phai chay duoc KHI scan dang bi chiem.
-    # Lock "folder_watcher" bao ve viec quet filesystem + ingest. Purge chi doc DB
-    # nen no co lock RIENG "folder_watcher_purge": mot ingest dai (Z6: ~93h) khong
-    # con chan duong don rac, va hai purge cung luc thi van khong the chong nhau.
-    # Do 2026-08-20: dung 0 purge trong 93h vi hai viec dung chung mot lock.
-    #
-    # Fix-7c (2026-08-21): PHAI NHA purge lock ngay sau khi purge xong.
-    # acquire_singleton_lock() chi unlink o atexit, tuc la lock song bang ca doi
-    # process. Nen run 23:28 lay purge lock, purge xong trong ~10 phut, roi ngoi
-    # scan tiep - va suot thoi gian scan do no VAN giu purge lock. Do that: 23:48
-    # va 23:58 deu in {"maintenance_purges": {"skipped_overlap": true}} du purge
-    # da xong tu lau. Voi mot ingest dai (Z6: ~93h) thi purge lai bi chan 93h -
-    # dung lai chinh cai bug Fix-7 sinh ra de diet, chi khac ten lock. Tach lock
-    # ma khong tach thoi diem nha thi khong tach duoc gi.
-    from clm_lib.runlock import _lock_path, acquire_singleton_lock, foreign_writer_running
-    _yield_lock_dir = os.path.dirname(_lock_path("folder_watcher"))
+    # Fix-7 (2026-08-20) + Fix-7c (2026-08-21) lived on this line: the purge ran
+    # inside main(), behind its own "folder_watcher_purge" lock, released early so
+    # a long ingest could not starve it (pid 107516 / the Z6 93h ingest; the 23:48
+    # and 23:58 runs that printed skipped_overlap after the purge had finished).
+    # FW v15 §7 moves the purge out of main() altogether: it is Job 3
+    # (--job purge: own hourly schedule, own lock, own budget CLM_PURGE_MAX_SEC),
+    # so BOTH Fix-7 purge call sites in main() are removed and the early-release
+    # dance goes with them. run_maintenance_purges() WAS restructured here: its
+    # dispatcher loop now takes the §7 chunk sub-budget (_purge_stop_reason() vs
+    # the legacy _budget_exhausted(), :2726-2734) and steps 1-4 commit per chunk.
+    # What did NOT change is its contract (DB-only, five ordered steps, per-step
+    # exception isolation) and its independence from the folder scan. It is now
+    # driven by Job 3 with the §7 chunk sub-budget + persistent cursor, not main().
 
     if not args.dry_run:
         # I1: nhuong Ask/query/pre_search. Watcher cycle 10 phut -- thoat sach
@@ -2990,91 +5373,64 @@ def main() -> int:
             print(json.dumps({"ok": False, "yielded": True, "stage": "interactive_gate",
                               "error_name": type(exc).__name__, "error": str(exc)}))
             return 0
-
-    if not args.dry_run and not args.repair_missing_sources:
-        purge_start = time.monotonic()
-        purge_stats = None
-        _plock = acquire_singleton_lock("folder_watcher_purge")
-        if _plock is not None:
-            # Check after claiming the purge slot, before opening a DB writer.
-            # Singleton cleanup releases this process's lock on CLI exit.
-            _purge_busy = foreign_writer_running("folder_watcher_purge")
-            if _purge_busy is not None:
-                _keep_yielding, _yfields = _yield_expiry_state(_yield_lock_dir)
-                print(json.dumps({"ok": True, "runner": "folder_watcher",
-                                  "blocked_by": _purge_busy,
-                                  "stage": "maintenance_purges", **_yfields}))
-                if _keep_yielding:
-                    return 0
-                # yield_expired: fall through and purge anyway.
-            from clm_lib.writer_admission import connect_writer
-            purge_conn = connect_writer(args.db, timeout=60, writer="folder_watcher_purge")
-            purge_conn.row_factory = sqlite3.Row
-            purge_conn.execute("PRAGMA busy_timeout=60000")
-            purge_conn.execute("PRAGMA foreign_keys=ON")
-            try:
-                purge_stats = run_maintenance_purges(purge_conn)
-                purge_conn.commit()
-            except Exception as _pm:
-                purge_stats = {"errors": ["maintenance_purges: " + err_type_and_tail(_pm, 160)]}
-            finally:
-                purge_conn.close()
-                # Nha ngay. atexit van con dang ky nhung unlink lan hai la no-op
-                # (OSError bi bo qua), nen nha som o day hoan toan an toan.
-                try:
-                    os.unlink(_plock)
-                except OSError:
-                    pass
-        else:
-            purge_stats = {"skipped_overlap": True}
-        purge_seconds = time.monotonic() - purge_start
-        print(json.dumps({"maintenance_purges": purge_stats, "elapsed_sec": purge_seconds}, ensure_ascii=False))
-
     if not args.dry_run:
-        # F022: overlap guard - one folder-watch run at a time.
-        _singleton_lock = acquire_singleton_lock("folder_watcher")
-        if _singleton_lock is None:
-            print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher",
-                              "error_name": "WATCHER_OVERLAP_DEFERRED",
-                              "info": "another live watcher holds the singleton lock; "
-                                      "retry next cycle"},
-                             ensure_ascii=False))
-            return 75
-        if not _verify_own_singleton_lock(_singleton_lock):
+        # F022 + FW v15 §3: the overlap guard is a heartbeat lease, not a PID
+        # file with a 2-hour escape hatch. The lock file format stays
+        # "<pid>|<epoch>" (§3.1) - the lease adds NO field to it. What the
+        # lease adds is the heartbeat sidecar (§3.6), the daemon-thread
+        # renewal (§3.2) that keeps beating while a vision call blocks the
+        # main thread, the stale-heartbeat takeover (§3.3) and the
+        # (pid, epoch) fencing token checked at every commit (§3.7).
+        # §3.5 deletes BOTH yield mechanisms that sat here: the 7200s
+        # _yield_expiry_state streak and the qnight-phase yield. The bounded
+        # yield was not politeness, it was a coin flip on concurrent writers - with
+        # a purge that has run 65+ min the 2h window is reachable in normal
+        # operation, so one stuck writer became TWO (incident 2026-08-21: two
+        # clm_folder_watcher.py, two :8088 connections). A contender now yields
+        # while the heartbeat is fresh, takes over once it is stale > 30s, and never
+        # falls through and runs anyway.
+        from clm_lib.runlock import acquire_singleton_lock_with_lease
+        try:
+            _lease = acquire_singleton_lock_with_lease("folder_watcher")
+        except OSError as _le:
             # acquire_singleton_lock() fail-opens on OSError: it returns a path
-            # WITHOUT creating the lockfile or registering atexit release. Two
-            # processes that both fail open run the watcher concurrently
-            # (incident 2026-08-21: two clm_folder_watcher.py, two :8088
-            # connections). Refuse instead of repeating it.
+            # WITHOUT creating the lockfile or registering an atexit release. The
+            # lease variant raises instead (runlock.py:661-663). Refuse to start.
+            print(json.dumps({"ok": False, "error_name": "WATCHER_LOCK_ACQUIRE_FAILED",
+                              "runner": "folder_watcher", "job": _JOB_TAG,
+                              "error": err_type_and_tail(_le, 160)}, ensure_ascii=False))
+            return 1
+        if _lease is None:
+            # A live holder with a fresh - or unvalidatable - heartbeat: yield.
+            # Exit 75 so the runner reports DEFERRED, not failure.
+            print(json.dumps({"ok": True, "skipped_overlap": True, "runner": "folder_watcher",
+                              "error_name": "WATCHER_OVERLAP_DEFERRED", "job": _JOB_TAG,
+                              "info": "another live watcher holds the singleton lock; "
+                                      "retry next cycle"}, ensure_ascii=False))
+            return 75
+        if not _lease.check_lease() or not _verify_own_singleton_lock(_lease.lock_path):
+            # check_lease() = our (pid, epoch) still names the lock AND no heartbeat
+            # write was recorded as failed. A lease already lost at acquisition must
+            # not start work: stop it (guarded unlink) so the next contender sees a
+            # clean release, then fail loudly.
+            _lease.stop()
             print(json.dumps({"ok": False, "error_name": "WATCHER_LOCK_UNVERIFIED",
-                              "runner": "folder_watcher",
+                              "runner": "folder_watcher", "job": _JOB_TAG,
                               "error": "singleton lock not verifiably held by this "
                                        "process; refusing to run concurrently"},
                              ensure_ascii=False))
             return 1
-        # Bounded yield (Fix-O): defer to a live foreign writer, but not
-        # forever. After CLM_WATCHER_YIELD_MAX_SEC (default 2h) of continuous
-        # yielding, log yield_expired and run anyway - a late ingest beats a
-        # silently stalled one. Bounded watcher passes leave room for later
-        # cycles; the expiry bounds the silence, not the politeness.
-        _busy = foreign_writer_running("folder_watcher")
-        if _busy is not None:
-            _keep_yielding, _yfields = _yield_expiry_state(_yield_lock_dir)
-            print(json.dumps({"ok": True, "runner": "folder_watcher",
-                              "blocked_by": _busy, **_yfields},
-                             ensure_ascii=False))
-            if _keep_yielding:
-                return 0
-            # yield_expired: fall through and run despite the busy writer.
-        else:
-            _clear_yield_stamp(_yield_lock_dir)
+        _ACTIVE_LEASE = _lease
 
     mode = "ro" if args.dry_run else "rw"
     try:
         from clm_lib.writer_admission import connect_writer
         uri = Path(args.db).resolve().as_uri() + "?mode=" + mode
         conn = (sqlite3.connect(uri, uri=True, timeout=30) if args.dry_run else
-                connect_writer(uri, uri=True, timeout=60, writer="folder_watcher"))
+                connect_writer(uri, uri=True, timeout=60, writer="folder_watcher",
+                               lock_name=("folder_watcher" if _ACTIVE_LEASE is not None else None),
+                               lease_identity=(_ACTIVE_LEASE.identity
+                                               if _ACTIVE_LEASE is not None else None)))
     except sqlite3.Error as exc:
         print(json.dumps({"ok": False, "error_name": "WATCHER_DB_OPEN_FAILED", "error": str(exc)}))
         return 1
@@ -3182,48 +5538,83 @@ def main() -> int:
                             slice_deadline=deadline, resume_paths=pending)
 
     _RUN_T0 = time.monotonic()  # Schema, purge and surface refresh have their own timing.
-    results = run_folder_slices(rows, process, remaining, time.monotonic)
-    for result in results:
-        if result.get("budget_exhausted") or result.get("slice_exhausted"):
-            _append_watcher_log(json.dumps({k: result.get(k) for k in
-                ("path", "zone", "inventory_complete", "inventory_seen", "processing_complete",
-                 "budget_exhausted", "slice_exhausted", "inventory_sec", "processing_sec", "errors")
-            }), main_db_path)
-    total_inserted = sum(r["inserted"] for r in results)
-    total_deleted = sum(r["deleted"] for r in results)
-    total_ttl = sum(r["ttl_purged"] for r in results)
-    total_filtered_kept = sum(int(r.get("filtered_kept") or 0) for r in results)
+    _reset_vision_strikes()  # FW v15 §9.2: strikes are per processing cycle
 
-    scan_seconds = time.monotonic() - _RUN_T0
-    auto_zone_start = time.monotonic()
-    if not _budget_exhausted():
-        auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
-    else:
-        auto_zone_stats = {"enabled": None, "zones": 0, "paths": 0, "details": [],
-                           "warning": "bo qua auto-zone: run budget da het"}
-    for r in auto_zone_stats.get("details", []):
-        if isinstance(r, dict):
-            total_inserted += int(r.get("inserted") or 0)
-            total_deleted += int(r.get("deleted") or 0)
-            total_ttl += int(r.get("ttl_purged") or 0)
+    def _between_folders():
+        # FW v15 §3.6/§3.7: between folders, verify the lease is still ours,
+        # publish progress, and honour the walk deadline. False stops the loop.
+        if _ACTIVE_LEASE is not None:
+            if not _ACTIVE_LEASE.check_lease():
+                raise _LeaseLostError("folder_watcher lease lost between folders")
+            _checkpoint("between_folders", "")
+        _maybe_test_wedge()  # §8/w_07:44: inert unless --test-wedge was passed
+        return not _walk_deadline_exceeded()
 
-    conn.commit()
-    # F021 (Cozo verify 11-07): passive auto-checkpoint loses to concurrent
-    # readers -> WAL regrew to 150MB. TRUNCATE once per scheduled run.
     try:
-        if not args.dry_run:
-            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-    except sqlite3.OperationalError:
-        pass
-    conn.close()
+        results = run_folder_slices(rows, process, remaining, time.monotonic,
+                                    between_folders=_between_folders)
+        for result in results:
+            if result.get("budget_exhausted") or result.get("slice_exhausted"):
+                _append_watcher_log(json.dumps({k: result.get(k) for k in
+                    ("path", "zone", "inventory_complete", "inventory_seen", "processing_complete",
+                     "budget_exhausted", "slice_exhausted", "inventory_sec", "processing_sec", "errors")
+                }), main_db_path)
+        total_inserted = sum(r["inserted"] for r in results)
+        total_deleted = sum(r["deleted"] for r in results)
+        total_ttl = sum(r["ttl_purged"] for r in results)
+        total_filtered_kept = sum(int(r.get("filtered_kept") or 0) for r in results)
+
+        scan_seconds = time.monotonic() - _RUN_T0
+        auto_zone_start = time.monotonic()
+        if not _budget_exhausted():
+            auto_zone_stats = _scan_auto_zones(conn, main_db_path, dry_run=args.dry_run)
+        else:
+            auto_zone_stats = {"enabled": None, "zones": 0, "paths": 0, "details": [],
+                               "warning": "bo qua auto-zone: run budget da het"}
+        for r in auto_zone_stats.get("details", []):
+            if isinstance(r, dict):
+                total_inserted += int(r.get("inserted") or 0)
+                total_deleted += int(r.get("deleted") or 0)
+                total_ttl += int(r.get("ttl_purged") or 0)
+
+        conn.commit()
+        # F021 (Cozo verify 11-07): passive auto-checkpoint loses to concurrent
+        # readers -> WAL regrew to 150MB. TRUNCATE once per scheduled run.
+        try:
+            if not args.dry_run:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.OperationalError:
+            pass
+        conn.close()
+    except (FencingError, _LeaseLostError) as _fatal:
+        # FW v15 §3.7: lease identity lost mid-run. Best-effort commit (the
+        # fence may reject it), then stop the lease BEFORE exit so the next
+        # contender sees a clean release; exit non-zero, never silently.
+        try:
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        if _ACTIVE_LEASE is not None:
+            _ACTIVE_LEASE.stop()
+        print(json.dumps({"ok": False, "error_name": type(_fatal).__name__,
+                          "job": _JOB_TAG, "error": str(_fatal)}, ensure_ascii=False))
+        return 1
 
     elapsed = time.monotonic() - preamble_start
     overrun = max(0., elapsed - RUN_MAX_SEC) if RUN_MAX_SEC > 0 else 0.
     failed = any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results)
     partial = any(r.get("processing_complete") is False or r.get("cleanup_deferred_dirs") for r in results)
-    print(json.dumps({
+    summary = {
         "ok": not (failed or partial or overrun),
         "status": "failed" if failed else "partial" if partial or overrun else "complete",
+        "job": _JOB_TAG,
         "watched_folders": len(rows),
         "dry_run": args.dry_run,
         "total_inserted": total_inserted,
@@ -3238,10 +5629,17 @@ def main() -> int:
         "scan_sec": round(scan_seconds, 3),
         "auto_zone_sec": round(time.monotonic() - auto_zone_start, 3),
         "budget_exhausted": bool(_budget_exhausted()),
+        "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
         "policy_skips": dict(_POLICY_SKIPS),
         "auto_zones": auto_zone_stats,
         "details": results,
-    }, indent=2))
+    }
+    print(json.dumps(summary, indent=2))
+    # FW v15 §3.6: run-summary JSON file (temp+rename) so the monitor sees the
+    # run without parsing stdout; a sidecar failure never fails the run.
+    _finish_run(summary, main_db_path)
+    if _ACTIVE_LEASE is not None:
+        _ACTIVE_LEASE.stop()
     return 1 if failed else 0
 
 
@@ -3262,9 +5660,16 @@ class _WatcherCommitError(RuntimeError):
 def _commit_file_batch(conn):
     try:
         conn.commit()
+    except FencingError:
+        # FW v15 §3.7: identity lost — a retry could commit under a NEW owner.
+        raise
+    except _LeaseLostError:
+        raise
     except Exception:
         try:
             conn.commit()
+        except (FencingError, _LeaseLostError):
+            raise
         except Exception as exc:
             raise _WatcherCommitError(f"commit failed after one retry: {exc}") from exc
 
@@ -3274,8 +5679,11 @@ def _append_watcher_log(detail: str, db_path: Path | None = None) -> None:
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as stream:
+            # §10: every FW log line carries the job tag at log time, so the
+            # monitor can attribute a line to inventory | processor | purge.
             stream.write(json.dumps({"at": utc_now(), "event": "file_error",
-                                     "detail": detail}, ensure_ascii=False) + "\n")
+                                     "job": _JOB_TAG,
+                                     "detail": "[%s] %s" % (_JOB_TAG, detail)}, ensure_ascii=False) + "\n")
     except OSError as exc:
         # A broken log must not kill the scan; keep the failure visible in stdout.
         print(json.dumps({"event": "watcher_log_error", "error": str(exc), "detail": detail}))

@@ -182,11 +182,14 @@ class TextRotation:
 
 
 
-def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
+def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0,
+                      between_folders=None):
     """Give every folder a bounded first slice, then distribute the surplus.
 
     A single file is indivisible, so callers check deadlines BETWEEN files.
     The hard run budget wins before starting a folder; no floor overrides it.
+    between_folders (FW v15 §3.6) is a lease/liveness/deadline hook called
+    before each folder slice; a falsy return stops the walk.
     """
     def dispatch(row, deadline, paths):
         try:
@@ -203,6 +206,8 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
     results = []
     pending = []
     for index, row in enumerate(rows):
+        if between_folders is not None and not between_folders():
+            break
         left = remaining()
         if left <= 0:
             results.append({"path": row[0], "zone": row[2], "inserted": 0,
@@ -216,9 +221,9 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0):
         if paths:
             pending.append((len(results) - 1, row, paths))
     for index, row, paths in pending:
-        left = remaining()
-        if left <= 0:
+        if between_folders is not None and not between_folders():
             break
+        left = remaining()
         extra = dispatch(row, clock() + left, set(paths))
         extra.pop("_remaining_paths", None)
         result = results[index]

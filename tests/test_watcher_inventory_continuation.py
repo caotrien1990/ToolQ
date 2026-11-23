@@ -120,7 +120,12 @@ def test_slow_preamble_gets_its_own_clock_without_starving_folder(tmp_path, monk
     conn.commit()
     conn.close()
     ticks = [100.]
-    monkeypatch.setattr(watcher, "time", SimpleNamespace(monotonic=lambda: ticks[0]))
+    monkeypatch.setattr(watcher, "time",
+                        SimpleNamespace(monotonic=lambda: ticks[0],
+                                        time=lambda: 1700000000.0, sleep=lambda *_: None))
+    # FW v15 §3.6: the progress sidecar is written under _HERE; keep it in
+    # tmp_path so a unit test never leaves runtime state in the repo's bin/.
+    monkeypatch.setattr(watcher, "_HERE", tmp_path)
     monkeypatch.setattr(watcher, "RUN_MAX_SEC", 30.)
     monkeypatch.setattr(watcher, "_RUN_T0", -999.)
     monkeypatch.setattr(runlock, "_LOCK_DIR", str(tmp_path/"locks"))

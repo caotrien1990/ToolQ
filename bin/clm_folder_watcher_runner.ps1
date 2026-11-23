@@ -1,5 +1,17 @@
 # clm_folder_watcher_runner.ps1 - scheduled task runner for folder watcher
 # Runs every 10 min via Windows Task Scheduler "ClaudeMemLibrarianFolderWatch"
+# FW v15 §2: -Job selects ONE of the three scheduled jobs. Empty = the legacy
+# monolith task (unchanged). The value is passed to the FW as --job; env-var
+# dispatch is forbidden by the plan because it is invisible in the Task UI.
+param(
+    [ValidateSet("", "inventory", "processor", "purge")]
+    [string]$Job = "",
+    # SE (plan v15 fix): the weekly Sunday task runs Job 1 with --full-rescan.
+    # A switch rather than a fifth -Job value, because the FW accepts exactly
+    # three job names (§2) and --full-rescan is a MODE of Job 1, guarded at
+    # clm_folder_watcher.py:5301-5302 to require --job inventory.
+    [switch]$FullRescan
+)
 $ErrorActionPreference = "Stop"
 $BIN = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $PY = "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\8. ToolA\\project-orchestrator\\venv312\\Scripts\\python.exe"
@@ -8,9 +20,21 @@ $DB = Join-Path $MemHome "librarian.db"
 $LOG = "$BIN\\clm_folder_watcher.log"
 
 # Scheduled policy is explicit; operator-provided values remain authoritative.
+$operatorRunMax = $env:CLM_WATCHER_RUN_MAX_SEC
+$operatorContract = $env:CLM_INPUT_CONTRACT
 if ([string]::IsNullOrWhiteSpace($env:CLM_WATCHER_RUN_MAX_SEC)) { $env:CLM_WATCHER_RUN_MAX_SEC = "540" }
 if ([string]::IsNullOrWhiteSpace($env:CLM_WATCHER_YIELD_MAX_SEC)) { $env:CLM_WATCHER_YIELD_MAX_SEC = "1800" }
 if ([string]::IsNullOrWhiteSpace($env:CLM_INPUT_CONTRACT)) { $env:CLM_INPUT_CONTRACT = "0" }
+# FW v15 §2/§3: the three job tasks pass -Job; the monolith task passes nothing
+# and keeps the pinned 540s / contract-off policy above. A job's run budget IS
+# its lock hold (Job 2 = the 300s run budget; Job 1 = 240s walk + one slice), so
+# job runs use 300s - 540s would overrun the 5-minute offset between Jobs 1/2.
+# Queue jobs have NO legacy fallback, so the input contract must be ON for them
+# (Job 3 purges queue rows but does not submit, so it keeps the operator value).
+if ($Job) {
+    if ([string]::IsNullOrWhiteSpace($operatorRunMax)) { $env:CLM_WATCHER_RUN_MAX_SEC = "300" }
+    if ($Job -ne "purge" -and [string]::IsNullOrWhiteSpace($operatorContract)) { $env:CLM_INPUT_CONTRACT = "1" }
+}
 
 # Fix-H 2026-08-20: GHI LOG KHONG DUOC PHEP GIET WATCHER.
 # Su co that: tu 09:38 den 11:30 (2 tieng, 11 lan schedule) watcher KHONG chay lan
@@ -51,7 +75,10 @@ try {
     $savedPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $output = & $PY "$BIN\\clm_folder_watcher.py" --db "$DB" 2>&1
+        $fwArgs = @("$BIN\clm_folder_watcher.py", "--db", "$DB")
+        if ($Job) { $fwArgs += @("--job", $Job) }
+        if ($FullRescan) { $fwArgs += "--full-rescan" }
+        $output = & $PY @fwArgs 2>&1
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $savedPreference

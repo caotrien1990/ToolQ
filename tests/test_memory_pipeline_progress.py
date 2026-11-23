@@ -50,50 +50,64 @@ def test_qsleep_loading_is_deferred_not_done(monkeypatch, tmp_path, capsys):
     assert result["results"]["qsleep"]["error_name"] == "MODEL_LOADING"
 
 
-def test_watcher_yield_expired_proceeds(monkeypatch, tmp_path, capsys):
-    mod = load_watcher()
+def _seed_live_holder(monkeypatch, tmp_path, mod, heartbeat_age_s):
+    """Seed a LIVE holder of folder_watcher: this process's own pid (so the
+    birth probe says alive) plus a heartbeat sidecar of the requested age.
+    Only the lock DIRECTORY moves to tmp_path - the lease code under test is
+    the real runlock implementation, not a stub."""
+    from pathlib import Path
     import clm_lib.runlock as locks
+    monkeypatch.setattr(locks, "_LOCK_DIR", str(tmp_path / "locks"))
+    epoch = int(mod.time.time())
+    lockf = Path(locks._lock_path("folder_watcher"))
+    lockf.write_text("%d|%d" % (os.getpid(), epoch), encoding="utf-8")
+    sidecar = Path(locks._lease_sidecar_path("folder_watcher"))
+    sidecar.write_text(json.dumps({"pid": os.getpid(), "epoch": epoch,
+                                   "heartbeat_at": mod.time.time() - heartbeat_age_s}),
+                       encoding="utf-8")
+    return lockf
+
+
+def test_watcher_stale_heartbeat_is_taken_over(monkeypatch, tmp_path, capsys):
+    # WHY (FW v15 §3.3/§3.5, replaces test_watcher_yield_expired_proceeds):
+    # the deleted 7200s yield let one stuck writer become TWO writers. A
+    # contender now takes over once the holder's heartbeat is stale > 30s and
+    # PROCEEDS to open the DB - it never waits out a 2-hour window.
+    mod = load_watcher()
     import clm_lib.interactive_hold as gate
-    monkeypatch.setenv("CLM_WATCHER_YIELD_MAX_SEC", "7200")
-    monkeypatch.setattr(sys, "argv", ["watcher", "--repair-missing-sources", "--db", str(tmp_path/"never.db")])
-    _lockf = tmp_path/"watcher.lock"
-    _lockf.write_text("%d|%f" % (os.getpid(), mod.time.time()))
-    monkeypatch.setattr(locks, "acquire_singleton_lock", lambda *a: str(_lockf))
-    monkeypatch.setattr(locks, "foreign_writer_running", lambda *a: "distill (pid=123)")
-    monkeypatch.setattr(locks, "_lock_path", lambda *a: str(tmp_path/"watcher.lock"))
+    monkeypatch.setattr(sys, "argv", ["watcher", "--db", str(tmp_path / "never.db")])
     monkeypatch.setattr(gate, "active", lambda: False)
-    (tmp_path/"folder_watcher_yield_since").write_text(str(mod.time.time()-10000))
-    _connected = []
+    lockf = _seed_live_holder(monkeypatch, tmp_path, mod, heartbeat_age_s=10000)
+    connected = []
+
     def _fail_connect(*a, **k):
-        _connected.append(a)
-        raise RuntimeError("PROCEEDED_PAST_YIELD")
+        connected.append(a)
+        raise RuntimeError("PROCEEDED_PAST_LEASE")
+
     monkeypatch.setattr(mod.sqlite3, "connect", _fail_connect)
-    with pytest.raises(RuntimeError, match="PROCEEDED_PAST_YIELD"):
+    with pytest.raises(RuntimeError, match="PROCEEDED_PAST_LEASE"):
         mod.main()
-    result = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert result["yield_expired"] is True and result["blocked_by"] == "distill (pid=123)"
-    assert "stage" not in result, "must be the main yield block, not maintenance_purges"
-    assert _connected, "main() must proceed past an expired yield"
+    assert connected, "a stale heartbeat must not block the next run"
+    audit = (tmp_path / "locks" / "runlock_audit.log").read_text(encoding="utf-8")
+    assert "stale_heartbeat" in audit, "takeover must be the validated-stale path"
+    assert lockf.read_text(encoding="utf-8").startswith("%d|" % os.getpid())
 
 
-def test_watcher_yield_under_cap(monkeypatch, tmp_path, capsys):
+def test_watcher_fresh_heartbeat_yields(monkeypatch, tmp_path, capsys):
+    # WHY (replaces test_watcher_yield_under_cap): a LIVE holder with a fresh
+    # heartbeat is never bypassed. The contender defers with exit 75 (runner
+    # reports DEFERRED, not failure) and opens no DB - single writer stays one.
     mod = load_watcher()
-    import clm_lib.runlock as locks
     import clm_lib.interactive_hold as gate
-    monkeypatch.setenv("CLM_WATCHER_YIELD_MAX_SEC", "7200")
-    monkeypatch.setattr(sys, "argv", ["watcher", "--repair-missing-sources", "--db", str(tmp_path/"never.db")])
-    _lockf = tmp_path/"watcher.lock"
-    _lockf.write_text("%d|%f" % (os.getpid(), mod.time.time()))
-    monkeypatch.setattr(locks, "acquire_singleton_lock", lambda *a: str(_lockf))
-    monkeypatch.setattr(locks, "foreign_writer_running", lambda *a: "distill (pid=123)")
-    monkeypatch.setattr(locks, "_lock_path", lambda *a: str(tmp_path/"watcher.lock"))
+    monkeypatch.setattr(sys, "argv", ["watcher", "--db", str(tmp_path / "never.db")])
     monkeypatch.setattr(gate, "active", lambda: False)
-    (tmp_path/"folder_watcher_yield_since").write_text(str(mod.time.time()))
-    monkeypatch.setattr(mod.sqlite3, "connect", lambda *a, **k: pytest.fail("busy writer bypassed"))
-    assert mod.main() == 0
+    _seed_live_holder(monkeypatch, tmp_path, mod, heartbeat_age_s=0)
+    monkeypatch.setattr(mod.sqlite3, "connect",
+                        lambda *a, **k: pytest.fail("live holder bypassed"))
+    assert mod.main() == 75
     result = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert result["yielded"] is True and result["blocked_by"] == "distill (pid=123)"
-    assert "stage" not in result, "must be the main yield block, not maintenance_purges"
+    assert result["skipped_overlap"] is True
+    assert result["error_name"] == "WATCHER_OVERLAP_DEFERRED"
 
 
 def test_inventory_budget_marks_partial_and_preserves_rows(watcher_case, monkeypatch):

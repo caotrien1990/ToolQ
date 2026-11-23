@@ -1,4 +1,11 @@
-"""WHY: waiting and running share one phase wall; reserving the whole wall starves the last phase."""
+"""WHY: waiting and running share one phase wall; reserving the whole wall starves the last phase.
+
+WATCHDOG-FIX 2026-11-21 (S4.6, F-A2 -- claim WATCHDOG_FIX_CLAIM_OPE_20261121.md):
+the FIRST test's pin changed [100, 95] -> [100, 100] WITH REASON: a SUCCESSFUL
+writer-admission wait is now refunded to the phase wall AND the pass clamp, so
+the next child gets the budget it would have had without the wait. The wait
+still consumes real wall (the clock advances); only the child's hardcap no
+longer shrinks. Failed/censored waits keep the old accounting (tests below)."""
 from test_qnight_writer_admission import runner  # noqa: F401
 
 BUSY = '{"ok":false,"skipped":"job_running:folder_watcher"}'
@@ -13,7 +20,8 @@ def test_last_phase_can_wait_then_run_with_remainder(runner, monkeypatch):
     out, retries, _ = runner._run_phase_with_retry(["fixture"], "metadata", "p1_metadata",
         lambda _: None, hard_cap_sec=100, budget_left_cb=lambda: 100 - runner.test_clock[0])
     assert runner._normalize_phase_result(out)["ok"] and retries == 1
-    assert caps == [100, 95], "five seconds waiting must consume the same phase wall"
+    assert caps == [100, 100], "F-A2: a successful admission wait is refunded to the child hardcap"
+    assert runner.test_clock[0] == 5, "the wait still consumed real wall time"
 
 
 def test_pass_remaining_caps_initial_child(runner, monkeypatch):
