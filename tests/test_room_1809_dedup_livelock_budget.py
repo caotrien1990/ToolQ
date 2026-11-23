@@ -319,19 +319,60 @@ def _meta_run(conn, job):
 
 
 @pytest.mark.parametrize("left", [0.01, 0.4, 0.999, 1.25])
-def test_metadata_fractional_cap_is_passed_exactly(meta, monkeypatch, left):
-    # int(budget) turned 0.4 into 0; enrich_one reads 0 as "no timeout" -> 120s past the cap.
+def test_metadata_fractional_cap_stops_before_the_tail(meta, monkeypatch, left):
+    # WATCHDOG-FIX 2026-11-21 (claim S4.2). This test used to pin Fix-MQ2 for the
+    # metadata caller: int(budget) turned 0.4 into 0, enrich_one read 0 as "no
+    # timeout" and ran a full 120s past the cap, so it asserted enrich_one received
+    # timeout=left verbatim. The pre-gate admission check at
+    # qsleep/bin/clm_qtask_metadata.py:905 makes that branch UNREACHABLE BY DESIGN:
+    # _POINT_TAIL_WORST_SEC (338s) is above the 120s per-call budget, so any
+    # remainder small enough to be fractional is small enough to stop the point
+    # before it starts the unbounded tail (slots gate + enrich + publication lock).
+    # The exact-float contract therefore no longer has a metadata leg: it lives on
+    # the dedup side (tests/test_room_0309_budget_contracts.py:60, whose caller has
+    # no pre-gate guard) and inside _qnight_budget.call_budget itself.
     monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
                         SimpleNamespace(monotonic=lambda: 110 - left))
     seen = []
+    gate_calls = []
 
     def enrich(*a, timeout, **kw):
         seen.append(timeout)
         return _ENRICHED, _SUCCESS_DIAGNOSTICS
     monkeypatch.setattr(m, "enrich_one", enrich)
-    cands, stats = _meta_run(meta, _CapJob(10, 100))
-    assert seen == pytest.approx([left]) and isinstance(seen[0], float)
-    assert stats["cluster_failed"] is None and len(cands) == 1
+    monkeypatch.setattr(m, "_slots_gate", lambda url: gate_calls.append(url))
+    job = _CapJob(10, 100)
+    cands, stats = _meta_run(meta, job)
+    assert seen == [] and gate_calls == [], "point started the unbounded tail"
+    assert stats["stopped_by_cap"] is True and stats["attempted"] == 0
+    assert stats["cluster_failed"] is None and cands == []
+    assert any("before slots gate" in msg for msg in job.messages)
+
+
+def test_metadata_guard_stops_at_the_per_call_budget_remaining(meta, monkeypatch):
+    """Pins the relationship that made the fractional leg above dead.
+
+    remaining is exactly 120.0s here, i.e. the per-call budget: without the guard
+    call_budget(job, 120.0) returns (120.0, False) and the point runs a full
+    120s; with it, 120 < _POINT_TAIL_WORST_SEC stops the point first. If anyone
+    lowers the guard below the per-call budget the assertion fails and the
+    exact-float pin must be restored on this caller too.
+    """
+    assert m._POINT_TAIL_WORST_SEC > 120.0
+    monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
+                        SimpleNamespace(monotonic=lambda: 980.0))   # 1000 - 120
+    seen = []
+    gate_calls = []
+
+    def enrich(*a, timeout, **kw):
+        seen.append(timeout)
+        return _ENRICHED, _SUCCESS_DIAGNOSTICS
+    monkeypatch.setattr(m, "enrich_one", enrich)
+    monkeypatch.setattr(m, "_slots_gate", lambda url: gate_calls.append(url))
+    job = _CapJob(1000, 100)
+    cands, stats = _meta_run(meta, job)
+    assert seen == [] and gate_calls == []
+    assert stats["stopped_by_cap"] is True and stats["attempted"] == 0
 
 
 def test_metadata_uncapped_job_gets_the_full_per_call_budget(meta, monkeypatch):

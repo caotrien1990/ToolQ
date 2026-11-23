@@ -347,9 +347,20 @@ def test_ok_finished_semantics_unchanged(job):
 
 def test_benchmark_cap_replay(monkeypatch, tmp_path):
     """Benchmark: real QNightJob + real worker + 1s cap budget + scratch DB.
-    The cap fires mid-cluster through the real clock path (not a stubbed
-    verdict); the result carries the suppressed count with intact semantics.
-    Fixture run <60s."""
+    The cap fires through the real clock path (not a stubbed verdict); the
+    result carries the suppressed count with intact semantics. Fixture run <60s.
+
+    WATCHDOG-FIX 2026-11-21 (claim S4.2): the 1s cap is below
+    _POINT_TAIL_WORST_SEC (338s), so the pre-gate admission check at
+    clm_qtask_metadata.py:905 stops the cluster BEFORE the first point starts
+    the unbounded tail. The old pins -- len(calls) >= 1 ("cap fired before any
+    point ran") and len(calls) < 8 -- asserted that a point had run, which that
+    check forbids by design. The S16 contract this benchmark exists for is
+    unchanged and is now reached with a zero count: the cap path writes
+    suppressed_errors unconditionally (even 0) and run_clusters carries
+    cap_suppressed_errors cap-hit-only. The mid-cluster shape, with points
+    actually running, is pinned by test_benchmark_cap_replay_midcluster below.
+    """
     monkeypatch.setenv("QNIGHT_PHASE_MAX_SEC", "1")
     monkeypatch.setenv("QNIGHT_METADATA_BREAKER_CLASSIFY", "1")
     qc = _load_common()
@@ -362,27 +373,7 @@ def test_benchmark_cap_replay(monkeypatch, tmp_path):
         spec.loader.exec_module(module)
         monkeypatch.setattr(module, "require_local", lambda *args, **kwargs: None)
         db_path = tmp_path / "bench.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.executescript("""
-            CREATE TABLE distilled_points (
-                id INTEGER PRIMARY KEY, raw_turn_id INTEGER, subject TEXT,
-                point TEXT, evidence_snippet TEXT, tags TEXT, deleted_at TEXT
-            );
-            CREATE TABLE review_queue (
-                queue_id TEXT PRIMARY KEY, cluster_id TEXT, candidate_type TEXT,
-                payload_json TEXT, source_refs_json TEXT, status TEXT,
-                ingested_at TEXT
-            );
-        """)
-        conn.executemany(
-            "INSERT INTO distilled_points(id,raw_turn_id,subject,point,evidence_snippet,tags) "
-            "VALUES(?,?,?,?,?,?)",
-            [(i, 10 + i, "general", "point %d" % i, "evidence %d" % i, "[]")
-             for i in range(1, 9)],
-        )
-        conn.commit()
-        conn.close()
-
+        _bench_schema(db_path)
         calls = []
 
         def enrich(*args, **kwargs):
@@ -413,10 +404,106 @@ def test_benchmark_cap_replay(monkeypatch, tmp_path):
             sys.modules.pop(_MODULE_NAME, None)
 
     assert elapsed < 60, elapsed
-    assert len(calls) >= 1, "cap fired before any point ran"
-    assert len(calls) < 8, "cap did not stop the cluster mid-way"
+    assert calls == [], "the pre-gate check let a point start the unbounded tail"
     assert res["stopped_by_cap"] is True
     assert res["cap_suppressed_errors"] == len(calls)
     assert res["ok"] is True
     assert res["finished"] is False
     assert res["incomplete"] is True
+
+
+def test_benchmark_cap_replay_midcluster(monkeypatch, tmp_path):
+    """The same real-clock benchmark on the OTHER side of the admission check.
+
+    A 1000s cap admits points (1000 >= 338), and the budget clock is advanced
+    250s per point so the fourth point sees 250s remaining and the pre-gate
+    check stops the cluster mid-way -- three points really ran and really
+    failed, so suppressed_errors is non-zero and the S16 aggregation is
+    exercised for real. Advancing _qnight_budget's clock (not the verdict) is
+    the same idiom the budget-contract tests use; job.cap_reached() still reads
+    the untouched wall clock in clm_qnight_common, so the stop comes from the
+    guard and not from a top-of-loop cap hit. The gate is stubbed because the
+    real one sleeps 4 x 30s against http://unused, which is what made every
+    worker-running s16 test hang at the 60s timeout before this change.
+    """
+    monkeypatch.setenv("QNIGHT_PHASE_MAX_SEC", "1000")
+    monkeypatch.setenv("QNIGHT_METADATA_BREAKER_CLASSIFY", "1")
+    qc = _load_common()
+    previous = sys.modules.get(_MODULE_NAME, _MISSING)
+    spec = importlib.util.spec_from_file_location(_MODULE_NAME, METADATA_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_MODULE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+        monkeypatch.setattr(module, "require_local", lambda *args, **kwargs: None)
+        monkeypatch.setattr(module, "_slots_gate", lambda url: None)
+        budget_mod = importlib.import_module("_qnight_budget")
+        clock = [0.0]
+        real_mono = time.monotonic
+        monkeypatch.setattr(budget_mod, "time", types.SimpleNamespace(
+            monotonic=lambda: real_mono() + clock[0]))
+        db_path = tmp_path / "bench.db"
+        _bench_schema(db_path)
+        calls = []
+
+        def enrich(*args, **kwargs):
+            calls.append(kwargs.get("timeout"))
+            clock[0] += 250.0
+            raise _http500()
+
+        monkeypatch.setattr(module, "enrich_one", enrich)
+        ledger = tmp_path / "qsleep" / "ledger"
+        queue = tmp_path / "qsleep" / "queue"
+        ledger.mkdir(parents=True)
+        queue.mkdir(parents=True)
+        j = qc.QNightJob("metadata", db=str(db_path), ledger=ledger, queue=queue)
+        try:
+            process = module.make_process_fn(URL, {"c1": [1, 2, 3, 4, 5, 6, 7, 8]}, j)
+            started = time.monotonic()
+            res = j.run_clusters(["c1"], process, track_processed=False)
+            elapsed = time.monotonic() - started
+        finally:
+            try:
+                j.cleanup(release_after=False)
+            except Exception:
+                pass
+    finally:
+        if isinstance(previous, types.ModuleType):
+            sys.modules[_MODULE_NAME] = previous
+        else:
+            sys.modules.pop(_MODULE_NAME, None)
+
+    assert elapsed < 60, elapsed
+    # 1000 / 750 / 500 remaining admit points 1-3; 250 < 338 stops point 4.
+    assert len(calls) == 3, calls
+    assert calls == [120.0, 120.0, 120.0]
+    assert res["stopped_by_cap"] is True
+    assert res["cap_suppressed_errors"] == 3
+    assert res["ok"] is True
+    assert res["finished"] is False
+    assert res["incomplete"] is True
+
+
+def _bench_schema(db_path):
+    """Scratch DB for the two cap-replay benchmarks: 8 points, nothing queued yet."""
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript("""
+        CREATE TABLE distilled_points (
+            id INTEGER PRIMARY KEY, raw_turn_id INTEGER, subject TEXT,
+            point TEXT, evidence_snippet TEXT, tags TEXT, deleted_at TEXT
+        );
+        CREATE TABLE review_queue (
+            queue_id TEXT PRIMARY KEY, cluster_id TEXT, candidate_type TEXT,
+            payload_json TEXT, source_refs_json TEXT, status TEXT,
+            ingested_at TEXT
+        );
+    """)
+    conn.executemany(
+        "INSERT INTO distilled_points(id,raw_turn_id,subject,point,evidence_snippet,tags) "
+        "VALUES(?,?,?,?,?,?)",
+        [(i, 10 + i, "general", "point %d" % i, "evidence %d" % i, "[]")
+         for i in range(1, 9)],
+    )
+    conn.commit()
+    conn.close()

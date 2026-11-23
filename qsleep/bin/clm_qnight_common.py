@@ -1171,6 +1171,11 @@ class QNightJob:
         incomplete = bool(paused or cap_hit or lease_busy or failed_clusters or deferred)
         final_pct = round(100.0 * completed_count / total, 1) if total else 100.0
         finished = not incomplete and completed_count >= total
+        # WATCHDOG-FIX 2026-11-21 (§4.3): carry ok/clusters/incomplete on the
+        # DONE progress record too. The runner's collect-after-hardcap reads
+        # this file when the child is SIGKILLed after DONE but before RESULT;
+        # without these keys the collected payload could not mirror the
+        # run_clusters result verdict (ok) or the cluster count.
         self.set_progress({"running": False, "job": self.job,
                            "done": completed_count, "total": total,
                            "pct": final_pct, "skipped_processed": already_done,
@@ -1178,6 +1183,8 @@ class QNightJob:
                            "stopped_by_cap": bool(cap_hit), "deferred": bool(deferred),
                            "failed_clusters": len(failed_clusters),
                            "final": str(final_path), "candidates": len(self.final_items),
+                           "clusters": i, "ok": lease_busy == 0 and not failed_clusters and not deferred,
+                           "incomplete": incomplete,
                            "started_at": started, "updated_at": time.time(),
                            "finished": finished})
         # Fix-MQ charges the cap from SPAWN, so the loop time alone read "cap=1

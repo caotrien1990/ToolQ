@@ -675,14 +675,32 @@ def build_clusters(db, limit):
     return clusters
 
 
-def count_metadata_remaining(db):
-    """Count live candidates; invalid or NULL review payloads cannot poison SQL."""
+def count_metadata_remaining(db, budget_sec=None):
+    """Count live candidates; invalid or NULL review payloads cannot poison SQL.
+
+    WATCHDOG-FIX 2026-11-21 (§4.1): bounded by a SQLite progress handler.
+    The full COUNT(*) has no code-derived time bound (U-4: 1.3s warm ..
+    21.4s cold on the live DB); after DONE it runs INSIDE the watchdog kill
+    window, so an unbounded scan can eat the grace and get the finished job
+    SIGKILLed before RESULT (pass 20261121T035731). Past budget_sec
+    (default _COUNT_BUDGET_SEC) the handler returns 1 -> sqlite3 interrupts
+    the statement (OperationalError 'interrupted', verified on SQLite
+    3.53.1) and the caller's existing except branch keeps the DONE outcome.
+    budget_sec=None keeps the default; <=0 disables the bound (manual runs).
+    """
+    budget = _COUNT_BUDGET_SEC if budget_sec is None else float(budget_sec)
     with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM distilled_points dp WHERE " + _METADATA_PENDING,
-            _METADATA_PENDING_PARAMS,
-        ).fetchone()
-        return int(row[0] or 0)
+        if budget > 0:
+            deadline = time.monotonic() + budget
+            conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM distilled_points dp WHERE " + _METADATA_PENDING,
+                _METADATA_PENDING_PARAMS,
+            ).fetchone()
+            return int(row[0] or 0)
+        finally:
+            conn.set_progress_handler(None, 0)
 
 
 # Fix-P5f 2026-09-27: a backend that answers nothing must end the phase, not the cluster.
@@ -713,6 +731,23 @@ PARSE_STREAK_LIMIT = 3
 SLOTS_GATE_TIMEOUT = 2
 SLOTS_GATE_CHECKS = 4
 SLOTS_GATE_SLEEP = 30
+# WATCHDOG-FIX 2026-11-21 (§4.2): code-derived worst case for ONE in-flight
+# point after the last cap check: slots gate <=98s (4*2 + 3*30, SOT F2) +
+# enrich_one <=120s (budget from call_budget(job, 120.0) at :890, threaded as
+# timeout= at :927; its deadline is reused across parse retries at :567 and
+# :589-591, so 120s bounds the whole point) + publication lock loop <=120s
+# (claim §2b: two 60s busy_timeout waits, common.py:944 -- the SOT's count,
+# not re-derived here). Grace 300s < 338s, so the gate stops BEFORE the tail.
+_POINT_TAIL_WORST_SEC = (SLOTS_GATE_CHECKS * SLOTS_GATE_TIMEOUT
+                         + (SLOTS_GATE_CHECKS - 1) * SLOTS_GATE_SLEEP
+                         + 120.0 + 120.0)
+# WATCHDOG-FIX 2026-11-21 (§4.1): hard ceiling for the post-DONE COUNT(*).
+# U-4 measured 1.373/1.282/2.290s warm (count=337132) and 21.392s cold-cache
+# (count=337122, a separate measurement) on the live 9.19 GB / 8.56 GiB DB,
+# mode=ro timeout=1.5; no code-derived bound exists for a full scan, so the
+# count gets a progress-handler deadline covering the worst case with margin.
+# Abort raises -> callers' except branches keep the outcome (best-effort).
+_COUNT_BUDGET_SEC = 30.0
 
 
 class SlotBusy(RuntimeError):
@@ -856,6 +891,20 @@ def make_process_fn(url, clusters, job):
             if budget is None:
                 cap_stop = True
                 job.log("time cap -> stop metadata inside cluster %s after %d records"
+                        % (cid, attempted))
+                break
+            # WATCHDOG-FIX 2026-11-21 (§4.2): admission check BETWEEN the
+            # last cap check (job.cap_reached above) and the unbounded
+            # in-flight tail. A point that cannot cover the code-derived
+            # worst case (_POINT_TAIL_WORST_SEC: gate <=98 + enrich <=120 +
+            # lock <=120) must not START that tail: the 300s watchdog grace
+            # cannot cover 278-338s (claim §2b/§2d). call_budget returns
+            # from_cap=True exactly when the remainder is smaller than the
+            # worst case; an uncapped job gets (worst, False) and proceeds
+            # unchanged. Same cap_stop shape as the budget-None branch above.
+            if call_budget(job, _POINT_TAIL_WORST_SEC)[1]:
+                cap_stop = True
+                job.log("time cap -> stop metadata before slots gate in cluster %s after %d records (budget < in-flight worst case)"
                         % (cid, attempted))
                 break
             attempted += 1
@@ -1336,6 +1385,14 @@ def main():
     try:
         res = job.run_clusters(sorted(clusters.keys()), make_process_fn(args.model_url, clusters, job), track_processed=False)
         try:
+            # WATCHDOG-FIX 2026-11-21 (§4.1): the post-DONE COUNT(*) is a full
+            # scan with no code-derived bound (U-4 measured 1.3s warm .. 21.4s
+            # cold on the live 9.19 GB / 8.56 GiB DB). count_metadata_remaining is now
+            # progress-handler bounded (_COUNT_BUDGET_SEC); an abort lands in
+            # the except branch below, which KEEPS the DONE run_clusters
+            # outcome instead of letting the unbounded tail eat the watchdog
+            # window (pass 20261121T035731: DONE 09:47:16, SIGKILL +16.615s,
+            # RESULT never printed).
             remaining = count_metadata_remaining(args.db)
             res["remaining"] = remaining
             res["drained"] = remaining == 0

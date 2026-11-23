@@ -360,6 +360,49 @@ def _normalize_phase_result(result):
 _CAP_GRACE_SEC = 300
 
 
+def _collect_done_progress(prog_file, spawn_wall):
+    """WATCHDOG-FIX 2026-11-21 (§4.3): recover a DONE payload after SIGKILL.
+
+    Returns a run_clusters-shaped dict ONLY when the progress file proves
+    THIS child finished its cluster loop: running=False, a durable final
+    path, no failed/error/lease_busy/deferred/paused flags, and updated_at
+    at/after spawn (minus 1s clock skew). The freshness guard is essential:
+    _reset_stale_terminal_state does not clear running/final, so a previous
+    run's DONE record sits in the same file until the new run's first
+    heartbeat. Anything else returns None and the caller keeps the err:
+    string contract (ST02/S18 unchanged).
+    """
+    try:
+        with open(prog_file, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("running") is not False:
+        return None
+    if not data.get("final"):
+        return None
+    if any(data.get(k) for k in ("failed", "error", "lease_busy", "deferred", "paused")):
+        return None
+    raw_ts = data.get("updated_at")
+    if raw_ts is None:
+        return None
+    try:
+        ts = float(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts) or ts < spawn_wall - 1:
+        return None
+    payload = {k: data[k] for k in (
+        "job", "clusters", "done", "skipped_processed", "candidates",
+        "paused", "lease_busy", "incomplete", "finished", "final",
+        "stopped_by_cap", "failed_clusters") if k in data}
+    # Pre-fix DONE records lack "ok"; derive it from failed_clusters only.
+    payload["ok"] = data.get("ok", not data.get("failed_clusters"))
+    payload["completed"] = data.get("done", payload.get("clusters", 0))
+    payload["_collected_after_hardcap"] = True
+    return payload
+
+
 def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30, hard_cap_sec: float = 14400):
     """Watch progress while output is drained into bounded tails.
 
@@ -384,7 +427,8 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
     # Khong co moc nay, phase dem cap tu luc vao vong lap (Fix-AAB) con
     # watchdog dem tu spawn: phan truoc vong lap dai hon _CAP_GRACE_SEC (p1
     # build_clusters 54-74 phut) la SIGKILL chac chan, final/cleanup mat het.
-    _env["QNIGHT_PHASE_SPAWNED_AT"] = repr(time.time())
+    _spawn_wall = time.time()
+    _env["QNIGHT_PHASE_SPAWNED_AT"] = repr(_spawn_wall)
     try:
         proc, out_tail, err_tail, threads = _spawn_bounded(run_cmd, env=_env)
     except OSError as exc:
@@ -433,7 +477,21 @@ def _run_with_watchdog(run_cmd, job_key, ledger_dir, stale_sec=1800, poll_sec=30
         if now >= deadline or now >= hard_deadline:
             _kill_process_tree(proc)
             _finish_bounded(proc, out_tail, err_tail, threads)
-            reason = "stale_kill_%ss" % stale_sec if now > deadline else "hardcap_%ss" % hard_cap_sec
+            # WATCHDOG-FIX 2026-11-21 (§4.3): the child may have finished
+            # run_clusters (DONE progress on disk) and died in the post-DONE
+            # bookkeeping tail before printing RESULT (pass 20261121T035731:
+            # SIGKILL +16.615s after DONE, result discarded). Collect the
+            # durable DONE payload instead of flattening it into an err:
+            # string. The stale-guard inside rejects a PREVIOUS run's record.
+            collected = _collect_done_progress(prog_file, _spawn_wall)
+            if collected is not None:
+                return collected
+            # WATCHDOG-FIX 2026-11-21 (§4.5): label the deadline that actually
+            # fired first (smaller absolute deadline), not "now > deadline":
+            # when both are overdue the old ternary mislabeled hardcap as
+            # stale_kill, and now == deadline fell to hardcap by accident.
+            reason = ("hardcap_%ss" % hard_cap_sec if hard_deadline <= deadline
+                      else "stale_kill_%ss" % stale_sec)
             return "err: watchdog %s (last_progress_ts=%s)" % (reason, last_ts)
         time.sleep(max(0.001, min(poll_sec, deadline - now, hard_deadline - now)))
 
@@ -567,6 +625,7 @@ def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec: float 
     retries = 0
     hardcap_retries = 0
     busy_deadline = None
+    wait_refund = 0.0  # WATCHDOG-FIX §4.6: accumulated admission-wait refund
 
     def budget_left():
         if budget_left_cb is None:
@@ -581,7 +640,11 @@ def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec: float 
     phase_deadline = time.monotonic() + max(0.0, min(float(hard_cap_sec), budget_left()))
 
     def remaining_phase():
-        return max(0.0, min(phase_deadline - time.monotonic(), budget_left()))
+        # WATCHDOG-FIX 2026-11-21 (§4.6, F-A2): admission wait is refunded to
+        # BOTH the phase wall and the pass-remainder clamp, so a successful
+        # wait never shrinks the next child's hardcap. The resident's outer
+        # pass timeout still bounds the whole pass.
+        return max(0.0, min(phase_deadline - time.monotonic(), budget_left() + wait_refund))
 
     while True:
         child_budget = remaining_phase()
@@ -633,6 +696,17 @@ def _run_phase_with_retry(run_cmd, job_key, name, state_cb, hard_cap_sec: float 
                 state_cb({"current": name, "waiting_for_writer": None,
                           "retry": "%s:writer#%d" % (name, retries + 1)})
                 _record_writer_wait(name, episode_start, False, episode_reason, "subprocess")
+                # WATCHDOG-FIX 2026-11-21 (§4.6, F-A2): admission wait must not
+                # consume the child hardcap. Refund the waited seconds to the
+                # phase wall AND relax the pass-remainder clamp by the same
+                # amount, so the next child gets the budget it would have had
+                # without the wait (incident counterfactual: 188.485s wait ->
+                # ~205s of post-DONE room instead of 16.6s). The refund equals
+                # real wait time (<= writer_wait_cap per episode); the
+                # resident's outer pass timeout still bounds everything.
+                _waited = max(0.0, time.monotonic() - episode_start)
+                phase_deadline += _waited
+                wait_refund += _waited
                 retries += 1
                 break
             continue
@@ -2874,16 +2948,18 @@ def main():
             if args.release_after and name == "p4_purge" and args.skip_qsleep:
                 run_cmd.append("--release-after")
             job_key = name.split("_")[1] if "_" in name else name
-            # Fix-ZZ 2026-08-22: hardcap 14400s la HANG SO, con pass budget chi 21600s
-            # (resident: _run_capture_tree(..., timeout=21600)). p1_metadata do thuc te
-            # ~11.4s/diem x --limit 5000 => ~15.8h, nen no LUON dung hardcap, roi
-            # MAX_HARDCAP_RETRY=2 cho chay lai 2 lan nua: 3 x 4h = 12h > 6h. Bang
-            # chung da fire that: qnight_state.json co
-            #   p1_metadata_retry {"count": 1, attempts:["err: watchdog hardcap_14400s", ...]}
-            # Hau qua: het gio truoc khi tra ve, resident cat ca cay
-            # (RESULT=kick_timeout rc=timeout elapsed=21601.8s) -> maintenance/p5 mat trang.
-            # Sua theo dung khuon Fix-N (dong 1655-1662): thoi luong mot phase la
-            # PHAN CON LAI cua pass chia cho so phase con lai, khong phai hang so.
+            # Fix-ZZ 2026-08-22 (comment rewritten WATCHDOG-FIX 2026-11-21,
+            # §4.4): a phase's wall is its SHARE of the leftover pass budget,
+            # not a constant. _left = Budget.left(now) -- the pass soft wall
+            # (21000s of the resident's 21600s timeout, 600s closing reserve);
+            # _phase_cap = min(_left, max(600, _left / remaining phases)), so
+            # the last remaining phase (p1 on a resumed pass) is handed the
+            # whole remainder. The superseded model this comment used to
+            # narrate (constant 14400s hardcap + MAX_HARDCAP_RETRY=2 giving
+            # 3 x 4h = 12h > the 6h pass) no longer exists. The hardcap retry
+            # stays dead BY DESIGN when the phase runs last: the exhausted
+            # branch checks remaining_phase() <= 0 before the retry counter.
+            # Writer-admission wait is refunded to the child hardcap (§4.6).
             _left = _PASS_FRAME.budget.left(time.monotonic())
             _remaining_phases = max(1, len([n for n, _ in seq if n not in done]))
             _phase_cap = max(1.0, min(_left, max(600.0, _left / _remaining_phases)))
