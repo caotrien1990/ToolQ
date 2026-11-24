@@ -1217,8 +1217,16 @@ def insert_point(conn: sqlite3.Connection, turn: RawTurn, point: Point) -> int |
             # INSERT on an anchor write failure.
             pass
         return _new_point_id
-    except sqlite3.IntegrityError:
-        return _reuse_existing_point(conn, turn, point)
+    except sqlite3.IntegrityError as exc:
+        # DEC-D15 / DEC-E12 / DEC-F8 (p1fix S26): UNIQUE-only recover. Only the
+        # "UNIQUE constraint failed:" prefix takes the existing recover path;
+        # CHECK / NOT NULL / FOREIGN KEY (exact "FOREIGN KEY constraint failed",
+        # no colon) / any other IntegrityError form re-raises LOUDLY (fail-closed,
+        # never recover, never return None). A CHECK violation must never be
+        # misread as a unique-conflict recover (the CHECK is the backstop).
+        if str(exc).startswith("UNIQUE constraint failed:"):
+            return _reuse_existing_point(conn, turn, point)
+        raise
 
 
 def build_chunk_text(turn: RawTurn, point: Point) -> str:

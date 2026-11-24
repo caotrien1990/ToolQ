@@ -21,7 +21,7 @@ from typing import Iterable
 # nen DDL moi se vo hinh voi duong API neu khong bump. Watcher tu goi
 # ensure_schema() nen no van tu tao duoc, nhung de lech thi bang chi ton tai o
 # mot nua he thong.
-SCHEMA_VERSION = 2026111401
+SCHEMA_VERSION = 2026112401
 
 # CD-P0-A containment (2026-08-11): retrieval_class policy labels.
 # Used by code_classifier.classify_retrieval_class() and by clm_librarian_distill
@@ -101,9 +101,8 @@ CREATE TABLE IF NOT EXISTS file_state(path TEXT PRIMARY KEY, writer TEXT NOT NUL
 -- mtime+size la thu tien dinh duy nhat de biet nguon co that su doi hay khong.
 -- text_digest chi de audit/doi chieu, KHONG dung de quyet dinh skip.
 CREATE TABLE IF NOT EXISTS source_signature(source_path TEXT NOT NULL, zone TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, mtime_epoch REAL NOT NULL, text_digest TEXT, recorded_at TEXT NOT NULL, PRIMARY KEY(source_path, zone));
-CREATE TABLE IF NOT EXISTS raw_turns(id INTEGER PRIMARY KEY AUTOINCREMENT, writer TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT, source_path TEXT NOT NULL, source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, source_user_id TEXT, source_assistant_id TEXT, turn_index INTEGER NOT NULL DEFAULT 0, user_timestamp TEXT, assistant_timestamp TEXT, user_prompt TEXT NOT NULL DEFAULT '', assistant_response TEXT NOT NULL DEFAULT '', prompt_sha256 TEXT NOT NULL DEFAULT '', response_sha256 TEXT NOT NULL DEFAULT '', content_hash TEXT NOT NULL UNIQUE, redacted INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'captured', created_at TEXT NOT NULL, zone TEXT DEFAULT 'Z3', source_type TEXT DEFAULT 'manual', deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
-CREATE TABLE IF NOT EXISTS distilled_points(id INTEGER PRIMARY KEY AUTOINCREMENT, raw_turn_id INTEGER NOT NULL, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, point TEXT NOT NULL, point_type TEXT NOT NULL DEFAULT 'candidate', confidence REAL NOT NULL DEFAULT 0.5, evidence_snippet TEXT, verify_status TEXT NOT NULL DEFAULT 'pending', rag_indexed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, observation_count INTEGER NOT NULL DEFAULT 1, session_ids TEXT NOT NULL DEFAULT '[]', last_seen TEXT, tags TEXT NOT NULL DEFAULT '[]', aliases TEXT NOT NULL DEFAULT '[]', mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, suggested_subjects TEXT, qwen_verify_status TEXT, vector_eligible INTEGER NOT NULL DEFAULT 0, verify_source TEXT, qwen_score REAL, qwen_scored_at TEXT, migration_batch_id TEXT, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
-CREATE TABLE IF NOT EXISTS rag_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, writer TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '', project TEXT, subject TEXT NOT NULL DEFAULT '', subtopic TEXT, chunk_text TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', aliases_json TEXT NOT NULL DEFAULT '[]', source_path TEXT NOT NULL DEFAULT '', source_line_start INTEGER NOT NULL DEFAULT 0, source_line_end INTEGER NOT NULL DEFAULT 0, token_estimate INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT);
+-- S26: raw_turns / distilled_points / rag_chunks are declared below from their
+-- reconciled LIVE DDL + the generated CHECK backstop (see _S26_LIVE_DDL + DDL_CHECK_COLUMNS).
 CREATE TABLE IF NOT EXISTS vector_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id));
 CREATE TABLE IF NOT EXISTS vector_chunks_v2(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model));
 CREATE TABLE IF NOT EXISTS vector_chunks_semantic(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER, embedding BLOB, dim INTEGER NOT NULL DEFAULT 0, model_version TEXT, model TEXT, vector_blob BLOB, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model_version));
@@ -186,6 +185,362 @@ COLUMNS = {
     # P7a 2026-09-28: vi sao run ket thuc (NULL = xong sach; repr loi; hoac mo coi).
     "distill_runs": {"error": "TEXT"},
 }
+
+# === S26 live DDL (verbatim from the pre-migration census dump; authoritative) ===
+_S26_LIVE_DDL = {
+    'distilled_points': 'CREATE TABLE distilled_points (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            raw_turn_id INTEGER NOT NULL,\n            subject TEXT NOT NULL,\n            subtopic TEXT,\n            point TEXT NOT NULL,\n            point_type TEXT NOT NULL DEFAULT \'candidate\',\n            confidence REAL NOT NULL DEFAULT 0.5,\n            evidence_snippet TEXT,\n            verify_status TEXT NOT NULL DEFAULT \'pending\',\n            rag_indexed INTEGER NOT NULL DEFAULT 0,\n            created_at TEXT NOT NULL, observation_count INTEGER NOT NULL DEFAULT 1, session_ids TEXT NOT NULL DEFAULT \'[]\', last_seen TEXT, tags TEXT NOT NULL DEFAULT \'[]\', mood TEXT NOT NULL DEFAULT \'neutral\', priority INTEGER NOT NULL DEFAULT 1, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, assist_score REAL, suggested_subjects TEXT, "qwen_verify_status" TEXT CHECK(qwen_verify_status IS NULL OR qwen_verify_status IN (\'semantic_verified\',\'needs_review\',\'rejected\',\'quarantine\')), "vector_eligible" INTEGER NOT NULL DEFAULT 0 CHECK(vector_eligible IN (0,1)), "verify_source" TEXT CHECK(verify_source IS NULL OR verify_source IN (\'qwen_auto\',\'agent_feedback_promote\',\'agent_quarantine\',\'human_override\',\'legacy_heuristic\',\'qsleep_repair\')), "qwen_score" REAL, "qwen_scored_at" TEXT, "migration_batch_id" TEXT DEFAULT \'predevine_v0\', "retrieval_hits" INTEGER NOT NULL DEFAULT 0, "last_retrieved_at" TEXT, "aliases" TEXT NOT NULL DEFAULT \'[]\', "retrieval_class" TEXT NOT NULL DEFAULT \'legacy\', "point_subtype" TEXT NOT NULL DEFAULT \'\', "anchor_symbol" TEXT, "anchor_provenance" TEXT,\n            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)\n        )',
+    'raw_turns': 'CREATE TABLE "raw_turns" (id INTEGER PRIMARY KEY AUTOINCREMENT,writer TEXT NOT NULL CHECK(writer IN (\'claude\',\'codex\',\'A\')),session_id TEXT NOT NULL, project TEXT, source_path TEXT NOT NULL,source_line_start INTEGER NOT NULL, source_line_end INTEGER NOT NULL,source_user_id TEXT, source_assistant_id TEXT, turn_index INTEGER NOT NULL,user_timestamp TEXT, assistant_timestamp TEXT, user_prompt TEXT NOT NULL,assistant_response TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, response_sha256 TEXT NOT NULL,content_hash TEXT NOT NULL UNIQUE, redacted INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT \'captured\', created_at TEXT NOT NULL,deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, zone TEXT DEFAULT \'Z3\', source_type TEXT DEFAULT \'manual\')',
+    'rag_chunks': 'CREATE TABLE rag_chunks (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            point_id INTEGER NOT NULL UNIQUE,\n            raw_turn_id INTEGER NOT NULL,\n            writer TEXT NOT NULL,\n            session_id TEXT NOT NULL,\n            project TEXT,\n            subject TEXT NOT NULL,\n            subtopic TEXT,\n            chunk_text TEXT NOT NULL,\n            tags_json TEXT NOT NULL,\n            source_path TEXT NOT NULL,\n            source_line_start INTEGER NOT NULL,\n            source_line_end INTEGER NOT NULL,\n            token_estimate INTEGER NOT NULL,\n            created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, "aliases_json" TEXT NOT NULL DEFAULT \'[]\',\n            FOREIGN KEY(point_id) REFERENCES distilled_points(id),\n            FOREIGN KEY(raw_turn_id) REFERENCES raw_turns(id)\n        )',
+}
+
+# ---------------------------------------------------------------------------
+# p1fix S26 (2026-11-24): DDL CHECK backstop + shape-gated rebuild.
+# DEC-D13 ordered procedure; DEC-D15 insert_point discrimination; E1 coupling
+# (DDL_CHECK_COLUMNS drives BOTH the CHECK SQL and the Python validator).
+# The migration is invoked EXPLICITLY by the operator on a dedicated connection
+# in the maintenance window -- NEVER wired into ensure_schema (DEC-C35).
+# ---------------------------------------------------------------------------
+
+# Grandfather exemptions recorded at the pre-migration census (Stage-3 fresh
+# read authoritative). The CHECK carries the recorded range/list, never a
+# pattern; any NEW violating row aborts the migration (FAIL CLOSED). The
+# distilled_points / rag_chunks ranges are the S25-quarantined IDs (purged
+# since; retained in the CHECK for rollback-safety -- restored rows must pass).
+_S26_DP_GRANDFATHER = "id BETWEEN 1699254 AND 1699286 OR id IN (1692476, 1692639)"
+_S26_RC_GRANDFATHER = "id BETWEEN 1564415 AND 1564438"
+# raw_turns: EXPLICIT live NUL-turn IDs re-derived at the census (111 at design
+# -> 109 live after the S25 purge; muse1 accepted the 0/0/109 census 24/11).
+RAW_TURNS_GRANDFATHER_IDS = (2837132, 2874542, 2874543, 2875151, 2875152, 2875153, 2875154, 2875155, 2875156, 2875157, 2875158, 2875159, 2875160, 2875161, 2875162, 2875163, 2875164, 2875165, 2875166, 2875167, 2875168, 2875169, 2875170, 2875171, 2875172, 2875173, 2875174, 2875175, 2875176, 2875177, 2875178, 2875179, 2875180, 2875181, 2875182, 2875183, 2875184, 2875185, 2875186, 2875187, 2875188, 2875189, 2875190, 2878981, 2878982, 2878983, 2878984, 2878985, 2878986, 2878987, 2878988, 2878989, 2878990, 2878991, 2878992, 2878993, 2878994, 2878995, 2878996, 2878997, 2878998, 2878999, 2879000, 2879001, 2879002, 2879003, 2879004, 2879005, 2879006, 2879007, 2879008, 2879009, 2879010, 2879011, 2879012, 2879013, 2879014, 2879015, 2879016, 2879017, 2879018, 2879019, 2879020, 2879021, 2879022, 2879023, 2879024, 2879025, 2879026, 2879027, 2879028, 2879029, 2879030, 2879031, 2879032, 2879033, 2879034, 2879035, 2879036, 2879037, 2879038, 2879039, 2879040, 2879041, 2879042, 2879043, 2879044, 2879045, 2879046)
+_S26_RT_GRANDFATHER = "id IN (" + ", ".join(str(i) for i in RAW_TURNS_GRANDFATHER_IDS) + ")"
+_S26_GRANDFATHER = {
+    "distilled_points": _S26_DP_GRANDFATHER,
+    "raw_turns": _S26_RT_GRANDFATHER,
+    "rag_chunks": _S26_RC_GRANDFATHER,
+}
+S26_TABLES = ("raw_turns", "distilled_points", "rag_chunks")
+
+# E1 coupling: ONE ordered (table, column, predicate-kind) constant from which
+# BOTH the generated CHECK SQL and the Python validator's column list derive.
+DDL_CHECK_COLUMNS = (
+    ("distilled_points", "point", "nul"),
+    ("distilled_points", "subject", "nul"),
+    ("distilled_points", "subtopic", "nul"),
+    ("distilled_points", "evidence_snippet", "nul"),
+    ("distilled_points", "confidence", "confidence_range"),
+    ("distilled_points", "point", "nonempty"),
+    ("raw_turns", "user_prompt", "nul"),
+    ("raw_turns", "assistant_response", "nul"),
+    ("rag_chunks", "chunk_text", "nul"),
+    ("rag_chunks", "subject", "nul"),
+    ("rag_chunks", "subtopic", "nul"),
+)
+# NUL-check expression per the plan's quoted predicates: bare instr for the
+# NOT NULL content columns, COALESCE for subject/subtopic/evidence_snippet.
+_S26_NUL_BARE = frozenset({"point", "chunk_text", "user_prompt", "assistant_response"})
+
+
+def _s26_predicate(column: str, kind: str) -> str:
+    if kind == "nul":
+        expr = column if column in _S26_NUL_BARE else "COALESCE(%s, '')" % column
+        return "instr(%s, char(0)) = 0" % expr
+    if kind == "confidence_range":
+        return "%s BETWEEN 0.0 AND 1.0" % column
+    if kind == "nonempty":
+        return "%s <> ''" % column
+    raise ValueError("unknown S26 predicate kind: %r" % kind)
+
+
+def s26_check_clauses(table: str) -> list[str]:
+    """Generated CHECK clause strings (incl. the CHECK keyword) for a table."""
+    gf = _S26_GRANDFATHER[table]
+    return ["CHECK (deleted_at IS NOT NULL OR %s OR %s)" % (gf, _s26_predicate(c, k))
+            for (t, c, k) in DDL_CHECK_COLUMNS if t == table]
+
+
+def s26_check_columns(table: str) -> list[str]:
+    """Python validator's column list, derived from DDL_CHECK_COLUMNS (E1)."""
+    return [c for (t, c, k) in DDL_CHECK_COLUMNS if t == table]
+
+
+def _s26_id_exempt(table: str, rid) -> bool:
+    if rid is None:
+        return False
+    rid = int(rid)
+    if table == "distilled_points":
+        return 1699254 <= rid <= 1699286 or rid in (1692476, 1692639)
+    if table == "rag_chunks":
+        return 1564415 <= rid <= 1564438
+    if table == "raw_turns":
+        return rid in RAW_TURNS_GRANDFATHER_IDS
+    return False
+
+
+def validate_row_text_integrity(table: str, row: dict) -> list[str]:
+    """Python-first validator derived from DDL_CHECK_COLUMNS (E1 coupling).
+
+    Honors the tombstone + grandfather exemptions exactly like the DDL CHECK.
+    Returns a list of issue strings (empty = ok). The CHECK is the backstop,
+    never the primary (DEC-E12 / DEC-F8 ordering).
+    """
+    if row.get("deleted_at") is not None or _s26_id_exempt(table, row.get("id")):
+        return []
+    issues: list[str] = []
+    for (t, col, kind) in DDL_CHECK_COLUMNS:
+        if t != table:
+            continue
+        val = row.get(col)
+        if kind == "nul":
+            if isinstance(val, str) and "\x00" in val:
+                issues.append("nul_byte_present:%s" % col)
+        elif kind == "confidence_range":
+            if val is None or not (0.0 <= float(val) <= 1.0):
+                issues.append("confidence_range:%s" % col)
+        elif kind == "nonempty":
+            if val is None or val == "":
+                issues.append("empty:%s" % col)
+    return issues
+
+
+def _s26_insert_checks(create_sql: str, table: str) -> str:
+    """Append the generated CHECK clauses before the final closing paren.
+
+    The live body is preserved VERBATIM (live-only columns, inline enum CHECKs,
+    UNIQUE constraints, defaults, FK clauses); only the new table-level CHECKs
+    are added. Deterministic: the same input always yields the same output, so
+    the TABLE_SQL declaration and the migration's rebuilt DDL agree.
+    """
+    clauses = s26_check_clauses(table)
+    if not clauses:
+        return create_sql
+    body = create_sql.rstrip()
+    idx = body.rfind(")")
+    if idx < 0:
+        raise RuntimeError("S26: cannot locate closing paren in DDL for %s" % table)
+    head = body[:idx].rstrip()
+    return head + ",\n            " + ",\n            ".join(clauses) + "\n        )"
+
+
+def _s26_rename_create(create_sql: str, old: str, new: str) -> str:
+    """Retarget a CREATE TABLE statement's table name (quoted or bare)."""
+    for token in ('CREATE TABLE "%s"' % old, "CREATE TABLE %s " % old, "CREATE TABLE %s(" % old):
+        if token in create_sql:
+            repl = token.replace(old, new)
+            return create_sql.replace(token, repl, 1)
+    raise RuntimeError("S26: cannot retarget CREATE TABLE for %s" % old)
+
+
+# S26: the 3 rebuilt tables are declared from their reconciled LIVE DDL + the
+# generated CHECK backstop (single source: _S26_LIVE_DDL + DDL_CHECK_COLUMNS).
+# Fresh DBs are born constrained; the live DDL is authoritative and preserved.
+TABLE_SQL += "\n" + "\n".join(
+    _s26_insert_checks(_S26_LIVE_DDL[t], t).replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1) + ";"
+    for t in S26_TABLES
+) + "\n"
+
+
+def _s26_census(conn: sqlite3.Connection) -> dict:
+    """Pre-flight census covering ALL CHECK predicates (DEC-C41), FAIL CLOSED."""
+    dp_gf = "(deleted_at IS NOT NULL OR " + _S26_DP_GRANDFATHER + ")"
+    rc_gf = "(deleted_at IS NOT NULL OR " + _S26_RC_GRANDFATHER + ")"
+    rt_gf = "(deleted_at IS NOT NULL OR " + _S26_RT_GRANDFATHER + ")"
+    dp_nul_pred = ("instr(point,char(0))>0 OR instr(COALESCE(subject,''),char(0))>0 "
+                   "OR instr(COALESCE(subtopic,''),char(0))>0 OR instr(COALESCE(evidence_snippet,''),char(0))>0")
+    rc_nul_pred = ("instr(chunk_text,char(0))>0 OR instr(COALESCE(subject,''),char(0))>0 "
+                   "OR instr(COALESCE(subtopic,''),char(0))>0")
+    rt_nul_pred = "instr(user_prompt,char(0))>0 OR instr(assistant_response,char(0))>0"
+    rt_ids = [r[0] for r in conn.execute("SELECT id FROM raw_turns WHERE " + rt_nul_pred + " ORDER BY id")]
+    return {
+        "dp_nul": int(conn.execute("SELECT count(*) FROM distilled_points WHERE " + dp_nul_pred).fetchone()[0]),
+        "rc_nul": int(conn.execute("SELECT count(*) FROM rag_chunks WHERE " + rc_nul_pred).fetchone()[0]),
+        "rt_nul": len(rt_ids),
+        "rt_grandfather_ids": rt_ids,
+        "dp_violations": int(conn.execute("SELECT count(*) FROM distilled_points WHERE NOT " + dp_gf + " AND (" + dp_nul_pred + " OR NOT(confidence BETWEEN 0.0 AND 1.0) OR point='')").fetchone()[0]),
+        "rc_violations": int(conn.execute("SELECT count(*) FROM rag_chunks WHERE NOT " + rc_gf + " AND (" + rc_nul_pred + ")").fetchone()[0]),
+        "rt_violations": int(conn.execute("SELECT count(*) FROM raw_turns WHERE NOT " + rt_gf + " AND (" + rt_nul_pred + ")").fetchone()[0]),
+        "confidence_violations": int(conn.execute("SELECT count(*) FROM distilled_points WHERE NOT " + dp_gf + " AND NOT(confidence BETWEEN 0.0 AND 1.0)").fetchone()[0]),
+        "nonempty_violations": int(conn.execute("SELECT count(*) FROM distilled_points WHERE NOT " + dp_gf + " AND point=''").fetchone()[0]),
+    }
+
+
+_S26_EXPECTED_CENSUS = {
+    "dp_nul": 0, "rc_nul": 0, "rt_nul": 109,
+    "rt_grandfather_ids": list(RAW_TURNS_GRANDFATHER_IDS),
+    "dp_violations": 0, "rc_violations": 0, "rt_violations": 0,
+    "confidence_violations": 0, "nonempty_violations": 0,
+}
+
+
+def migrate_text_integrity_checks(conn: sqlite3.Connection, *, logger=None) -> dict:
+    """S26 shape-gated DDL CHECK backstop rebuild (DEC-D13 ordered procedure).
+
+    EXPLICIT operator invocation on a DEDICATED migration connection in the
+    maintenance window -- NEVER via ensure_schema (DEC-C35). FAIL CLOSED: the
+    pre-flight census must match the expected counts exactly; any NEW violating
+    row aborts (the migration never deletes data). Idempotent: a DB whose 3
+    tables already carry the generated CHECKs is a no-op.
+
+    The commit point is conn.commit() INSIDE this function. Failure before
+    RELEASE -> ROLLBACK TO SAVEPOINT (old tables intact); failure after commit
+    -> restore from the pre-migration backup. FK is toggled OFF outside any
+    transaction before BEGIN and re-enabled after commit, with foreign_key_check
+    asserted empty. Returns a stats dict.
+    """
+    log = logger or (lambda *a, **k: None)
+    placeholders = ",".join("?" for _ in S26_TABLES)
+    master = {name: sql for name, sql in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN (%s)" % placeholders, S26_TABLES)}
+    if len(master) != 3:
+        raise RuntimeError("S26: target tables missing: %s" % sorted(set(S26_TABLES) - set(master)))
+    # Shape gate / idempotency: the generated NUL CHECK marker is char(0).
+    if all("char(0)" in (master[t] or "") for t in S26_TABLES):
+        log("S26 no-op: already constrained")
+        return {"migrated": False, "reason": "already_constrained"}
+
+    # --- pre-flight census (FAIL CLOSED, DEC-C41) ---
+    census = _s26_census(conn)
+    if census != _S26_EXPECTED_CENSUS:
+        diff = {k: (census.get(k), _S26_EXPECTED_CENSUS.get(k)) for k in _S26_EXPECTED_CENSUS
+                if census.get(k) != _S26_EXPECTED_CENSUS.get(k) and k != "rt_grandfather_ids"}
+        if census.get("rt_grandfather_ids") != _S26_EXPECTED_CENSUS["rt_grandfather_ids"]:
+            diff["rt_grandfather_ids"] = ("len=%d" % len(census.get("rt_grandfather_ids", [])), "len=109")
+        raise RuntimeError("S26 census mismatch (FAIL CLOSED), aborting: %s" % diff)
+    log("S26 census OK", {k: v for k, v in census.items() if k != "rt_grandfather_ids"})
+
+    # --- capture live inventory (authoritative fresh read, DEC-B56) ---
+    trig_before = conn.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (%s) ORDER BY name" % placeholders, S26_TABLES).fetchall()
+    idx_before = conn.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND tbl_name IN (%s) AND sql IS NOT NULL ORDER BY name" % placeholders, S26_TABLES).fetchall()
+    if len(trig_before) != 17:
+        raise RuntimeError("S26: expected 17 triggers on the 3 tables, found %d (STOP)" % len(trig_before))
+    if len(idx_before) != 18:
+        raise RuntimeError("S26: expected 18 named indexes on the 3 tables, found %d (STOP)" % len(idx_before))
+    epoch_before = conn.execute("SELECT id, revision FROM semantic_snapshot_epoch ORDER BY id").fetchall()
+    vecrev_before = int(conn.execute("SELECT count(*) FROM semantic_vector_revision").fetchone()[0])
+    digest_before = int(conn.execute("SELECT count(*) FROM watcher_verified_digest").fetchone()[0])
+    seq_before = {name: int(seq) for name, seq in conn.execute(
+        "SELECT name, seq FROM sqlite_sequence WHERE name IN (%s)" % placeholders, S26_TABLES)}
+    counts_before = {t: int(conn.execute("SELECT count(*) FROM %s" % t).fetchone()[0]) for t in S26_TABLES}
+    assist_before = int(conn.execute("SELECT count(*) FROM distilled_points WHERE assist_score IS NOT NULL").fetchone()[0])
+    fk_before = sorted(conn.execute("PRAGMA foreign_key_check").fetchall())
+    master_before = {(typ, name): sql for typ, name, sql in conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")}
+    log("S26 inventory captured: triggers=%d indexes=%d epoch=%s" % (len(trig_before), len(idx_before), epoch_before))
+
+    # --- FK OFF outside any transaction (DEC-D13) ---
+    if conn.in_transaction:
+        raise RuntimeError("S26: migration connection must not be in a transaction before FK OFF")
+    conn.execute("PRAGMA foreign_keys=OFF")
+    if int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) != 0:
+        raise RuntimeError("S26: foreign_keys not OFF")
+
+    conn.execute("BEGIN")
+    conn.execute("SAVEPOINT s26_text_integrity")
+    try:
+        # cleanup-first DROP stale *_new, build + ID-preserving copy, id-set assert
+        for t in S26_TABLES:
+            conn.execute("DROP TABLE IF EXISTS %s_new" % t)
+            new_sql = _s26_rename_create(_s26_insert_checks(master[t], t), t, t + "_new")
+            conn.execute(new_sql)
+            cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(%s)" % t)]
+            collist = ", ".join('"%s"' % c for c in cols)
+            conn.execute("INSERT INTO %s_new (%s) SELECT %s FROM %s" % (t, collist, collist, t))
+            d1 = int(conn.execute("SELECT count(*) FROM (SELECT id FROM %s EXCEPT SELECT id FROM %s_new)" % (t, t)).fetchone()[0])
+            d2 = int(conn.execute("SELECT count(*) FROM (SELECT id FROM %s_new EXCEPT SELECT id FROM %s)" % (t, t)).fetchone()[0])
+            if d1 or d2:
+                raise RuntimeError("S26: id-set mismatch for %s (old-new=%d new-old=%d)" % (t, d1, d2))
+            copied = int(conn.execute("SELECT count(*) FROM %s_new" % t).fetchone()[0])
+            if copied != counts_before[t]:
+                raise RuntimeError("S26: row-count mismatch for %s copied=%d original=%d" % (t, copied, counts_before[t]))
+            log("S26 copied %s rows=%d id-set OK" % (t, copied))
+        # DROP old + RENAME (parent-first), restore sqlite_sequence
+        for t in S26_TABLES:
+            conn.execute("DROP TABLE %s" % t)
+            conn.execute("ALTER TABLE %s_new RENAME TO %s" % (t, t))
+        for name, seq in seq_before.items():
+            conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (seq, name))
+        # recreate indexes + triggers VERBATIM (after rename, inside savepoint)
+        for name, tbl, sql in idx_before:
+            conn.execute(sql)
+        for name, tbl, sql in trig_before:
+            conn.execute(sql)
+        # inventory verification AFTER rename
+        trig_after = conn.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (%s) ORDER BY name" % placeholders, S26_TABLES).fetchall()
+        idx_after = conn.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND tbl_name IN (%s) AND sql IS NOT NULL ORDER BY name" % placeholders, S26_TABLES).fetchall()
+        if trig_after != trig_before:
+            raise RuntimeError("S26: trigger inventory changed after rebuild")
+        if idx_after != idx_before:
+            raise RuntimeError("S26: index inventory changed after rebuild")
+        epoch_mid = conn.execute("SELECT id, revision FROM semantic_snapshot_epoch ORDER BY id").fetchall()
+        if epoch_mid != epoch_before:
+            raise RuntimeError("S26: semantic epoch changed during rebuild (triggers fired?): %s -> %s" % (epoch_before, epoch_mid))
+        vecrev_mid = int(conn.execute("SELECT count(*) FROM semantic_vector_revision").fetchone()[0])
+        digest_mid = int(conn.execute("SELECT count(*) FROM watcher_verified_digest").fetchone()[0])
+        if vecrev_mid != vecrev_before or digest_mid != digest_before:
+            raise RuntimeError("S26: revision/digest state changed during rebuild")
+        conn.execute("RELEASE SAVEPOINT s26_text_integrity")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT s26_text_integrity")
+        conn.execute("RELEASE SAVEPOINT s26_text_integrity")
+        conn.execute("PRAGMA foreign_keys=ON")
+        raise
+    # THE commit point (committer: this function, DEC-D13)
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=ON")
+    if int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+        raise RuntimeError("S26: foreign_keys not ON after commit")
+    # S26 preserves ids, so the FK-violation set must be UNCHANGED. The live DB
+    # carries 620 pre-existing tombstoned-orphan chunks (1240 FK rows; parents
+    # purged) -- EXEMPT by Anh's decision A (24/11 22:38), recorded in
+    # s26_fk_exempt_record.json; never auto-deleted. Gate = "no NEW violations"
+    # (plan's FK-empty assumption amended WITH approval, not silently). DDL
+    # CHECKs still reject all new bad data.
+    fk_after = sorted(conn.execute("PRAGMA foreign_key_check").fetchall())
+    if fk_after != fk_before:
+        raise RuntimeError("S26: foreign_key_check changed post-commit (new violations): before=%d after=%d" % (len(fk_before), len(fk_after)))
+
+    # --- post-migration assertions ---
+    counts_after = {t: int(conn.execute("SELECT count(*) FROM %s" % t).fetchone()[0]) for t in S26_TABLES}
+    if counts_after != counts_before:
+        raise RuntimeError("S26: post row-count mismatch %s != %s" % (counts_after, counts_before))
+    assist_after = int(conn.execute("SELECT count(*) FROM distilled_points WHERE assist_score IS NOT NULL").fetchone()[0])
+    if assist_after != assist_before:
+        raise RuntimeError("S26: assist_score non-null count changed %d -> %d" % (assist_before, assist_after))
+    epoch_after = conn.execute("SELECT id, revision FROM semantic_snapshot_epoch ORDER BY id").fetchall()
+    vecrev_after = int(conn.execute("SELECT count(*) FROM semantic_vector_revision").fetchone()[0])
+    digest_after = int(conn.execute("SELECT count(*) FROM watcher_verified_digest").fetchone()[0])
+    if epoch_after != epoch_before or vecrev_after != vecrev_before or digest_after != digest_before:
+        raise RuntimeError("S26: post epoch/revision/digest state changed")
+    # all 23 triggers present (17 rebuilt + 6 vector_chunks_semantic untouched)
+    all_trig = int(conn.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0])
+    if all_trig != 23:
+        raise RuntimeError("S26: expected 23 triggers total post-migration, found %d" % all_trig)
+    # FTS rowid set == LIVE rag_chunks id set (both directions, DEC-G5)
+    fts_d1 = int(conn.execute("SELECT count(*) FROM (SELECT rowid FROM rag_chunks_fts EXCEPT SELECT id FROM rag_chunks WHERE COALESCE(deleted_at,'')='')").fetchone()[0])
+    fts_d2 = int(conn.execute("SELECT count(*) FROM (SELECT id FROM rag_chunks WHERE COALESCE(deleted_at,'')='' EXCEPT SELECT rowid FROM rag_chunks_fts)").fetchone()[0])
+    if fts_d1 or fts_d2:
+        raise RuntimeError("S26: FTS rowid != live chunk id set (fts-live=%d live-fts=%d)" % (fts_d1, fts_d2))
+    # sqlite_master comparison: only the 3 table DDLs differ (gained CHECKs)
+    master_after = {(typ, name): sql for typ, name, sql in conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")}
+    changed = sorted(k for k in set(master_before) | set(master_after)
+                     if master_before.get(k) != master_after.get(k))
+    expected_changed = sorted(("table", t) for t in S26_TABLES)
+    if changed != expected_changed:
+        raise RuntimeError("S26: unexpected sqlite_master changes: %s (expected %s)" % (changed, expected_changed))
+    # autoindexes follow the UNIQUE constraints
+    autoidx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'sqlite_autoindex_%'")}
+    if "sqlite_autoindex_raw_turns_1" not in autoidx or "sqlite_autoindex_rag_chunks_1" not in autoidx:
+        raise RuntimeError("S26: autoindexes missing post-rebuild: %s" % sorted(autoidx))
+    log("S26 migration committed OK", counts_after)
+    return {
+        "migrated": True, "counts": counts_after, "assist_score_nonnull": assist_after,
+        "triggers": all_trig, "indexes_rebuilt": len(idx_before), "triggers_rebuilt": len(trig_before),
+        "epoch": epoch_after, "foreign_key_check": "unchanged", "fk_preexisting_violations": len(fk_before), "fts_aligned": True,
+        "sqlite_master_changed": [list(k) for k in changed],
+    }
+
+
 COMMIT_TREE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS ingest_pins(root TEXT NOT NULL, pin_commit TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'shadow', created_at TEXT NOT NULL, zone TEXT, proposed_by TEXT, approved_by TEXT, pinned_at TEXT, approved_at TEXT, promoted_at TEXT, prev_hash TEXT, PRIMARY KEY(root, pin_commit), CHECK(state IN ('active', 'shadow', 'retired')));
 CREATE TABLE IF NOT EXISTS ingest_pin_batches(batch_id TEXT PRIMARY KEY, root TEXT NOT NULL, pin_commit TEXT, kind TEXT NOT NULL, created_at TEXT NOT NULL, parent_batch_id TEXT, note TEXT, started_at TEXT, ended_at TEXT, row_count INTEGER, raw_id_lo INTEGER, raw_id_hi INTEGER, shadow_raw_id_lo INTEGER, shadow_raw_id_hi INTEGER, attached_count INTEGER, converted_count INTEGER, retired_count INTEGER, adopted_count INTEGER, quarantine_cleared_count INTEGER, phase TEXT, discharged_at TEXT, CHECK(kind IN ('shadow', 'promote', 'rollback', 'retire')));
