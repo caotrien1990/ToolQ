@@ -388,7 +388,15 @@ def test_metadata_uncapped_job_gets_the_full_per_call_budget(meta, monkeypatch):
 
 
 @pytest.mark.parametrize("elapsed", [10.0, 11.0])
-def test_metadata_expired_cap_never_calls_the_model(meta, monkeypatch, elapsed):
+def test_metadata_expired_cap_is_a_guard_stop_before_the_model(meta, monkeypatch, elapsed):
+    # Guard-1 pin (follow-up 2026-11-24, R4-style re-scope of the old
+    # test_metadata_expired_cap_never_calls_the_model). remaining = max_sec 10 -
+    # elapsed (10/11) = 0/-1s, far under _POINT_TAIL_WORST_SEC (338s), so the guard
+    # at qsleep/bin/clm_qtask_metadata.py:905 stops the point BEFORE the gate and
+    # before enrich_one: the expired-cap mechanism inside the call path never runs.
+    # The pytest.fail stub below is a regression TRIPWIRE, not an exercised path --
+    # if the guard ever lets an expired-cap point through, the model call fails the
+    # test loudly. attempted == 0 + stopped_by_cap pin the guard stop itself.
     monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
                         SimpleNamespace(monotonic=lambda: 100 + elapsed))
     monkeypatch.setattr(m, "enrich_one", lambda *a, **kw: pytest.fail("cap bypass"))
