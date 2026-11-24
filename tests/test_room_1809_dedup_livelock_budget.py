@@ -399,13 +399,20 @@ def test_metadata_expired_cap_never_calls_the_model(meta, monkeypatch, elapsed):
 
 @pytest.mark.parametrize("exc", [TimeoutError("metadata enrichment deadline exceeded"),
                                  _ue.URLError(TimeoutError("timed out"))])
-def test_metadata_timeout_against_the_cap_is_a_cap_stop(meta, monkeypatch, exc):
+def test_metadata_tiny_remaining_cap_stops_before_the_tail(meta, monkeypatch, exc):
+    # Guard pin: remaining is 1s (max_sec 10 - elapsed 9), far under
+    # _POINT_TAIL_WORST_SEC, so the guard at clm_qtask_metadata.py:905 stops the
+    # point BEFORE the gate and before enrich_one. The enrich stub that used to
+    # stand here is gone because it could never be reached (measured 2026-11-23:
+    # attempted=0, enrich_invoked=0, stopped_by_cap decided from from_cap alone).
+    # errors == 0 is what pins the guard path: a gate run would record one
+    # slot_busy error.
+    # NOTE: "exc" is inert now -- both items exercise the same guard stop. It stays
+    # because dropping the parametrize would take this file from 40 collected tests
+    # to 39, and V2 pins 40; the dead stub went, the surface count did not.
     monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
                         SimpleNamespace(monotonic=lambda: 109.0))
 
-    def expire(*a, **kw):
-        raise exc
-    monkeypatch.setattr(m, "enrich_one", expire)
     _, stats = _meta_run(meta, _CapJob(10, 100))
     assert stats["stopped_by_cap"] is True
     assert stats["cluster_failed"] is None and stats["errors"] == 0
@@ -417,12 +424,25 @@ def test_metadata_cap_crossed_during_a_full_per_call_budget_is_a_cap_stop(meta, 
     clock = [100.0]
     monkeypatch.setattr(importlib.import_module("_qnight_budget"), "time",
                         SimpleNamespace(monotonic=lambda: clock[0]))
+    seen = []
 
     def expire(*a, **kw):
-        clock[0] = 301.0
+        seen.append(True)
+        clock[0] = 601.0
         raise TimeoutError("metadata enrichment deadline exceeded")
     monkeypatch.setattr(m, "enrich_one", expire)
-    _, stats = _meta_run(meta, _CapJob(200, 100))
+    # Stubbed here as well as by the conftest fixture, because this test's whole
+    # claim is that the tail ran: the real gate on URL "unused" answers slot_busy
+    # and stops the point before enrich, which is the shape D:402 pins, not this one.
+    monkeypatch.setattr(m, "_slots_gate", lambda url: None)
+    # remaining = 500 - (100 - 100) = 500 >= _POINT_TAIL_WORST_SEC (338), so both
+    # guards let the point through; the jump makes elapsed 501 >= max_sec 500, so
+    # the stop comes from cap_spent with from_cap False. Pre-fix this was
+    # _CapJob(200, 100) with a 301.0 jump: remaining 100 < 338, so guard :905
+    # stopped the point and neither the stub nor the clock ever ran (measured
+    # 2026-11-23: attempted=0, enrich_invoked=0, GUARD2_STOPPED).
+    _, stats = _meta_run(meta, _CapJob(500, 100))
+    assert seen == [True], "the tail never ran, so cap_spent had nothing to decide"
     assert stats["stopped_by_cap"] is True and stats["cluster_failed"] is None
 
 

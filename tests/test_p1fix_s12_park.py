@@ -524,6 +524,9 @@ def test_park_never_on_transport_verdict(metadata, monkeypatch):
                             TimeoutError("slow")))
     _cands, stats = _process(metadata, [1, 2, 3, 4, 5, 6], job)(conn, "meta-b0")
     assert stats["deferred"] is True
+    # R2: the 6-slow defer is the timeout_deadline streak, not a busy slot; a
+    # slot_busy defer would satisfy "deferred is True" alone.
+    assert "timeout_deadline" in stats["reason"] and "streak=6" in stats["reason"]
     assert stats["metadata_parked_points"] == []
     assert conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0] == 0
     conn.close()

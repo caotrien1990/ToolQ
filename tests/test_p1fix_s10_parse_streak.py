@@ -430,6 +430,9 @@ def test_benchmark_three_clusters(monkeypatch, metadata):
     assert stats_poison["parse_stopped"] is True
     assert stats_transient["deferred"] is True
     assert stats_transient["error_name"] == "MODEL_UNAVAILABLE"
+    # R2: the transient cluster yields on the slow streak of its TimeoutErrors;
+    # error_name alone also holds for a slot_busy defer.
+    assert "timeout_deadline" in stats_transient["reason"] and "streak=6" in stats_transient["reason"]
 
 
 def test_real_worker_run_parse_poisoned_cluster(monkeypatch, metadata, tmp_path):

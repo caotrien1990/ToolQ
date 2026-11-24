@@ -414,6 +414,9 @@ def test_breaker_stops_phase_after_limit(monkeypatch, metadata):
     assert len(calls) == 3
     assert stats["deferred"] is True
     assert stats["error_name"] == "MODEL_UNAVAILABLE"
+    # R2: pins the silence streak of refused inputs as the trip vehicle; the
+    # error_name alone would also hold for a slot_busy defer.
+    assert "transport_other" in stats["reason"] and "streak=3" in stats["reason"]
     assert "MODEL_BACKEND_DOWN" not in json.dumps(stats)
     assert not any("MODEL_BACKEND_DOWN" in line for line in job.logs)
 
@@ -430,6 +433,9 @@ def test_breaker_streak_spans_clusters(monkeypatch, metadata):
     assert not stats_a.get("deferred")
     assert stats_b["deferred"] is True
     assert stats_b["error_name"] == "MODEL_UNAVAILABLE"
+    # R2: the streak that trips in cluster b is the refused-class silence streak,
+    # carried across the cluster boundary -- a gate defer would say "slot_busy".
+    assert "transport_other" in stats_b["reason"] and "streak=3" in stats_b["reason"]
 
 
 # T6: test_main_reports_model_backend_down is replaced by this
@@ -485,6 +491,8 @@ def test_cap_stop_is_not_counted(monkeypatch, metadata):
         _, stats_b = process(conn, "b")
     assert stats_b["deferred"] is True
     assert stats_b["error_name"] == "MODEL_UNAVAILABLE"
+    # R2: cluster b yields on the third REFUSED input, not on a busy slot.
+    assert "transport_other" in stats_b["reason"] and "streak=3" in stats_b["reason"]
     assert len(calls) == 4
 
 

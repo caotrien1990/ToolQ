@@ -1,6 +1,7 @@
 """Suite boundary: no test may touch the production interactive gate."""
 from __future__ import annotations
 
+import importlib.machinery
 import os
 import socket
 import sys
@@ -229,3 +230,66 @@ def _isolate_qnight_runner_state(request, monkeypatch):
     finally:
         for module, frame in saved:
             module._PASS_FRAME = frame
+
+# --- suite boundary, second half ------------------------------------------------
+# clm_qtask_metadata._slots_gate (:764) polls the LIVE :8088 generation slot, so
+# it is the second production interactive surface this file exists to keep tests
+# off. Line 1 forbids touching the first (_isolate_interactive_gate above); this
+# fixture extends the same boundary to the second. Measured 2026-11-23: one
+# busy-slot poll costs 100.78-100.80s of wall time (SLOTS_GATE_CHECKS 4 x 2s GET
+# timeout + 3 x 30s sleep), 67 metadata tests paid it, and no test in the suite
+# asserts on the gate -- so 3922.50s + 2106.50s of suite time bought nothing.
+#
+# TWO LEGS, because the suite builds the module two ways. 29 test files call
+# importlib.util.spec_from_file_location + exec_module and get a FRESH copy per
+# test (the breaker's own metadata fixture, :39-54); 2 files import it
+# canonically at module level (test_qnight_interactive_checkpoints.py:15). A
+# fixture that patched only sys.modules reaches the second group and misses the
+# first, because the copy does not exist yet when the fixture runs -- that is the
+# trap an earlier instrumentation walk into, and it is why leg 2 hooks the loader
+# instead of guessing module names.
+#
+# A test whose SUBJECT is the gate still gets the real thing: its own
+# monkeypatch.setattr runs after this fixture and overwrites the stub. Measured:
+# the watchdog file is 22 passed with a global stub and 22 passed without (5.46s
+# vs 5.41s), and its recorder at W:254/W:278 plus dedup :343/:371 still record.
+_SLOT_SOURCE = "clm_qtask_metadata.py"
+
+
+def _holds_real_slots_gate(module) -> bool:
+    """True when this module object still carries the production _slots_gate.
+
+    The __code__ test is what keeps a test's own stub out of the way: a lambda
+    swapped in by monkeypatch has a co_filename pointing at the test file, so it
+    is not production and is never overwritten a second time.
+    """
+    fn = getattr(module, "_slots_gate", None)
+    code = getattr(fn, "__code__", None)
+    return code is not None and Path(code.co_filename).name == _SLOT_SOURCE
+
+
+@pytest.fixture(autouse=True)
+def _isolate_slots_gate(monkeypatch):
+    # Leg 1: copies that already exist -- the canonical import, and every
+    # module-level copy a file built at collection time (dedup's m, r0309's m).
+    for module in list(sys.modules.values()):
+        path = getattr(module, "__file__", None)
+        if path and Path(str(path)).name == _SLOT_SOURCE and _holds_real_slots_gate(module):
+            monkeypatch.setattr(module, "_slots_gate", lambda url: None)
+
+    # Leg 2: copies about to be born. exec_module is the single choke point every
+    # spec_from_file_location route passes through, so intercepting it covers all
+    # 29 exec_module files without one of them being named here.
+    real_exec = importlib.machinery.SourceFileLoader.exec_module
+
+    def patched_exec(loader, module):
+        result = real_exec(loader, module)
+        origin = getattr(module, "__file__", None) or getattr(loader, "path", None)
+        if origin and Path(str(origin)).name == _SLOT_SOURCE and _holds_real_slots_gate(module):
+            # monkeypatch, not a bare setattr: a copy that survives in sys.modules
+            # (the canonical module's first load) must be handed back intact.
+            monkeypatch.setattr(module, "_slots_gate", lambda url: None)
+        return result
+
+    monkeypatch.setattr(importlib.machinery.SourceFileLoader, "exec_module", patched_exec)
+    yield

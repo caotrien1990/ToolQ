@@ -60,12 +60,36 @@ def _json_objects(stdout):
     return objs
 
 
+def _task_state_snapshot():
+    """The scheduler's own view of the four task names, one PowerShell round-trip.
+
+    WHY a snapshot instead of an "=ABSENT" count: this test's contract is that
+    print-only has ZERO scheduler contact, and zero contact is a DIFFERENCE of
+    nothing, not an absolute absence -- the machine moves through three rollout
+    steps and the test must mean the same thing in all of them.
+
+    The value is Settings.Enabled, not State: a task that is legitimately due can
+    be mid-run between the two snapshots, so State would make this test race the
+    schedule it refuses to depend on. Enabled cannot change by itself, and the
+    pair (present?, enabled?) is exactly what an unauthorised register, delete,
+    enable or disable would move.
+    """
+    query = "; ".join(
+        "if (Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue) "
+        "{ '%s=' + (Get-ScheduledTask -TaskName '%s').Settings.Enabled } "
+        "else { '%s=ABSENT' }" % (name, name, name, name) for name in sorted(TASK_NAMES))
+    result = _run([_powershell(), "-NoProfile", "-Command", query])
+    assert result.returncode == 0, result.stderr
+    return sorted(line.strip() for line in result.stdout.splitlines() if line.strip())
+
+
 def test_installer_print_only_creates_nothing_and_disables_every_task():
     # WHY: step 1 ships the definitions, not the enablement. Print-only must
     # have ZERO scheduler contact, and every definition must be disabled.
     # SE: the surface is FOUR tasks over THREE jobs, so the assertion is on the
     # task list, not on the job enum - pinning jobs here is how the fourth task
     # would have been lost again.
+    before = _task_state_snapshot()
     result = _run([_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass",
                    "-File", str(BIN / "FW_install_job_tasks.ps1")])
     assert result.returncode == 0, result.stderr
@@ -89,13 +113,16 @@ def test_installer_print_only_creates_nothing_and_disables_every_task():
     # is derived from (300s - 60s margin).
     assert objs[1]["start_boundary"] != objs[0]["start_boundary"]
     assert objs[1]["start_boundary"].endswith("T00:05:00")
-    # No scheduler contact: none of the four tasks may exist after print-only.
-    query = "; ".join(
-        "if (Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue) { '%s=PRESENT' } else { '%s=ABSENT' }"
-        % (name, name, name) for name in sorted(TASK_NAMES))
-    check = _run([_powershell(), "-NoProfile", "-Command", query])
-    assert check.returncode == 0, check.stderr
-    assert check.stdout.count("=ABSENT") == len(TASKS), check.stdout
+    # No scheduler contact: the four tasks are EXACTLY as the snapshot found them.
+    # Diff, not "=ABSENT": the box is at step 2 of the rollout, so the tasks exist
+    # and an ABSENT count measures the schedule instead of the installer (three
+    # independent runs on 2026-11-23 gave "assert 0 == 4" with print-only behaving
+    # correctly). A diff holds at step 1, step 2 and step 3 alike, which is why it
+    # can replace the assert without weakening it: print-only still has to leave
+    # ZERO trace, and it now has to leave the same trace whatever the machine's
+    # state is.
+    assert _task_state_snapshot() == before, (
+        "print-only touched the scheduler: " + repr(before) + " -> " + repr(_task_state_snapshot()))
 
 
 def test_installer_never_enables_a_task():
