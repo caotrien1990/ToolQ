@@ -108,6 +108,7 @@ from clm_lib.config import (
     MAX_BODY_BYTES,
     MAX_QUERY_CHARS,
     NEGATION_QUERY_RE,
+    NEGATION_QUERY_RE_S17,
     QUERY_STOPWORDS,
     rotate_log_if_needed,
     RULE_BRIDGE_REFRESH,
@@ -1940,10 +1941,26 @@ def evaluate_hit_gate(hits: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _s17_narrowing_enabled() -> bool:
+    """S17 flag (CLM_ASKFIX_S17, default off). Same truthy set as the other
+    askfix sprint flags (ask_planner S03/S06/S10/S12/S15)."""
+    raw = str(os.environ.get("CLM_ASKFIX_S17", "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
 def negation_gate(query: str | None, hits: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(query, str):
         return {"flagged": False, "reason_code": "invalid_or_empty_query"}
-    if not NEGATION_QUERY_RE.search(query):
+    # S17 (B-A7): flag ON selects the narrowed pattern (intent markers and
+    # Sino-Vietnamese compounds excluded); OFF keeps legacy byte-identical.
+    # A2: collapse whitespace on the ON path only, so the fixed-width
+    # refusal lookbehinds survive double spaces ("đừng  sửa", "hàng  không").
+    if _s17_narrowing_enabled():
+        pattern = NEGATION_QUERY_RE_S17
+        query = re.sub(r"\s+", " ", query)
+    else:
+        pattern = NEGATION_QUERY_RE
+    if not pattern.search(query):
         return {"flagged": False, "reason_code": "no_obvious_negation"}
     top_hit = hits[0] if hits else {}
     return {

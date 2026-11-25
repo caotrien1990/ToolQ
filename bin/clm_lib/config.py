@@ -110,6 +110,49 @@ NEGATION_QUERY_RE = re.compile(
     r"kh[oô]ng\s+ph[aả]i|khong\s+phai|đừng\s+c[oó]",
     re.I,
 )
+# S17 (B-A7, DR S17-DR-20261125-01 + amendments A1 §10 / A2 §11): narrowed
+# negation pattern behind CLM_ASKFIX_S17 (default off = legacy byte-identical).
+# Excludes answer-seeking intent markers (whole-word, incl. untoned ASCII, the
+# "không thấy/tìm được" complaint, thế nào/xử lý, and the precise English
+# what+negated-auxiliary interrogative) and Sino-Vietnamese compounds of
+# "không" (không gian/khí/quân/phận/trung/bào/kích/chỉ, hàng không). A1/A2:
+# verb markers carry fixed-width refusal-imperative lookbehinds (đừng/chớ/
+# được, don't/do not/never/ever) so imperative refusals ("đừng sửa file này",
+# "chớ xử lý X", "don't ever fix X") stay flagged while inability complaints
+# ("không sửa được X") stay exempt. A2: negation_gate collapses whitespace on
+# the ON path so the fixed-width lookbehinds survive double spaces. Legacy
+# above is UNCHANGED; negation_gate selects the pattern per call.
+_S17_INTENT = (
+    r"(?:\btại\s+sao\b|\bvì\s+sao\b|\blàm\s+sao\b|\blàm\s+thế\s+nào\b|"
+    r"\btai\s+sao\b|\bvi\s+sao\b|\blam\s+sao\b|\blam\s+the\s+nao\b|"
+    r"\bcách\b|\bcach\b|"
+    r"(?<!đừng )(?<!chớ )(?<!được )hướng\s+dẫn\b|"
+    r"(?<!đừng )(?<!chớ )(?<!được )huong\s+dan\b|"
+    r"(?<!đừng )(?<!chớ )(?<!được )khắc\s+phục\b|(?<!đừng )(?<!chớ )khac\s+phuc\b|"
+    r"(?<!đừng )(?<!chớ )(?<!được )sửa\b|"
+    r"(?<!đừng )(?<!chớ )(?<!được )(?<!duoc )sua\b|"
+    r"\bhow\b|\bwhy\b|"
+    r"(?<!don't )(?<!don’t )(?<!do not )(?<!never )(?<!ever )fix\b|"
+    r"\bthế\s+nào\b|\bthe\s+nao\b|"
+    r"(?<!đừng )(?<!chớ )(?<!được )xử\s+lý\b|(?<!đừng )(?<!chớ )(?<!được )xu\s+ly\b|"
+    r"\bwhat\s+(?:isn['’]?t|is\s+not|doesn['’]?t|does\s+not|won['’]?t|will\s+not|"
+    r"can['’]?t|cannot|couldn['’]?t|shouldn['’]?t|hasn['’]?t|haven['’]?t|"
+    r"aren['’]?t|wasn['’]?t|didn['’]?t)\b|"
+    r"\b(?:kh[oô]ng|khong|ko|k[oô])\s+(?:thấy|tìm\s+được|tim\s+duoc)\b)"
+)
+_S17_COMP = r"(?:gian|khí|quân|phận|trung|bào|kích|chỉ|khi|quan|phan|bao|kich|chi)"
+_S17_STEMS = (
+    r"\b(?:not|never|isn['’]?t|aren['’]?t|wasn['’]?t|don['’]?t|doesn['’]?t|didn['’]?t|"
+    r"won['’]?t|can['’]?t|couldn['’]?t|shouldn['’]?t|wouldn['’]?t|haven['’]?t|hasn['’]?t|"
+    r"ko|k[oô]|ch[uư]a|chua|đừng|chớ)\b"
+    r"|(?<!hàng )kh[oô]ng(?!\s+" + _S17_COMP + r")\b"
+    r"|khong(?!\s+" + _S17_COMP + r")\b"
+    r"|kh[oô]ng\s+ph[aả]i|khong\s+phai|đừng\s+c[oó]"
+)
+NEGATION_QUERY_RE_S17 = re.compile(
+    r"^(?!.*" + _S17_INTENT + r").*?(?:" + _S17_STEMS + r")",
+    re.I | re.S,
+)
 # STT-6: word-boundary anchored gate signals for local_librarian_gatekeeper.
 # The broad SEARCH_ACTION_RE/DATA_NOUN_RE match substrings (e.g. "log" inside
 # "login"/"logic", "read" inside "already"), over-triggering search. These
