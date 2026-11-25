@@ -1775,6 +1775,105 @@ def hard_purge_orphan_soft_deleted(conn: sqlite3.Connection,
     return out
 
 
+def hard_purge_semantic_soft_deleted(conn: sqlite3.Connection,
+                                     grace_days: int | None = None) -> dict:
+    """F2 (25/11): reclaim embedding BLOBs cua vector semantic da soft-delete.
+
+    PURGE_STALL report F2: 82.106 row soft-deleted (~336MB) ma KHONG buoc purge
+    nao voi toi - tombstone q7_near_dup_merge nam sau chunk LIVE (orphan phase
+    can chunk deleted, hard_purge_dead can raw_turn deleted), con row
+    k37_orphan_cascade cua muse1 nam sau chunk ma raw_turn da MAT (orphan phase
+    JOIN raw_turns nen missing rt la unreachable). Do 25/11 07:50: strip-set
+    77.993 row / 319.459.328 B + delete-set 558 row / 2.285.568 B.
+
+    Hai hanh dong, mot cursor, grace cung ho orphan
+    (CLM_PURGE_ORPHAN_DERIVED_DAYS, mac dinh 5 ngay):
+      STRIP  deleted_reason LIKE 'near_duplicate%' AND LENGTH(embedding)>0:
+             embedding := zeroblob(0), GIU nguyen row. Row CHINH LA tombstone -
+             ca 3 chot chong re-embed chi doc deleted_reason/deleted_at, khong
+             doc BLOB: select_pending NOT EXISTS (clm_semantic_embed.py:677-681),
+             resolved recheck (:862-876), upsert guard (:907-908). ~4KB/row duoc
+             giai phong, ~100B/row tombstone o lai vinh vien - dung nhu
+             content_hash tombstone cua skipped raw_turns (:1567-1572).
+      DELETE non-near-duplicate, deleted_by<>'folder_watcher', chunk deleted
+             hoac missing, qua grace: xoa han row. Khong guard nao doc cac
+             reason nay; chunk khong live nen select_pending khong bao gio
+             chon lai. Row folder_watcher bi LOAI TRU CO Y - revive_derived()
+             hoi sinh chung khi re-ingest byte-identical (cung exclusion nhu
+             hard_purge_orphan_soft_deleted).
+    Vector LIVE (deleted_at IS NULL) khong bao gio bi cham. Epoch trigger
+    (semantic_epoch.py) fire moi row dung nhu cac semantic delete san co trong
+    orphan phase; row stripped von da non-live nen snapshot delta ke tiep cua
+    daemon khong thay doi live nao.
+    """
+    if grace_days is None:
+        try:
+            grace_days = int(os.environ.get("CLM_PURGE_ORPHAN_DERIVED_DAYS", "5"))
+        except Exception:
+            grace_days = 5
+    cutoff = f"-{int(grace_days)} days"
+    ckey = "hard_purge_semantic_soft_deleted"
+    stats: dict[str, int] = {}
+    _bump, _batches, _del, _finish_chunk, _abort_chunk = _purge_chunk_helpers(conn, stats)
+    stopped_early: str | None = None
+    cursor = int(_PURGE_CURSOR.get(ckey, 0))
+    while True:
+        stopped_early = _purge_stop_reason()
+        if stopped_early is not None:
+            break
+        try:
+            rows = conn.execute(
+                "SELECT s.id, CASE WHEN s.deleted_reason LIKE 'near_duplicate%' "
+                "AND LENGTH(s.embedding) > 0 THEN 1 ELSE 0 END AS do_strip, "
+                "LENGTH(s.embedding) AS blen "
+                "FROM vector_chunks_semantic s "
+                "LEFT JOIN rag_chunks ch ON ch.id = s.chunk_id "
+                "WHERE s.deleted_at IS NOT NULL "
+                "AND datetime(s.deleted_at) < datetime('now', ?) AND s.id > ? "
+                "AND ((s.deleted_reason LIKE 'near_duplicate%' AND LENGTH(s.embedding) > 0) "
+                "OR (COALESCE(s.deleted_reason, '') NOT LIKE 'near_duplicate%' "
+                "AND (s.deleted_by IS NULL OR s.deleted_by <> 'folder_watcher') "
+                "AND (ch.id IS NULL OR ch.deleted_at IS NOT NULL))) "
+                "ORDER BY s.id LIMIT ?",
+                (cutoff, cursor, _PURGE_CHUNK)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc) or "no such column" in str(exc):
+                break
+            raise
+        if not rows:
+            _save_purge_cursor(ckey, 0)
+            break
+        # F2 verify R1 (25/11): classify in SQL ONLY (do_strip above). SQLite
+        # LIKE is ASCII-case-insensitive and '_' is a single-char wildcard; a
+        # Python startswith() re-check diverged on both, routing a case-variant
+        # near-dup tombstone into delete_ids (row + guard signal lost). The
+        # embed guards and the count mirror use the same LIKE predicate.
+        strip_ids = [int(r[0]) for r in rows if int(r[1]) == 1]
+        delete_ids = [int(r[0]) for r in rows if int(r[1]) == 0]
+        conn.execute("SAVEPOINT folder_watcher_purge_semantic")
+        try:
+            for part in _batches(strip_ids):
+                qm = ",".join("?" * len(part))
+                cur = conn.execute(
+                    "UPDATE vector_chunks_semantic SET embedding = zeroblob(0) "
+                    f"WHERE id IN ({qm})", part)
+                _bump("semantic_stripped", cur.rowcount)
+            _del("vector_chunks_semantic", "id", delete_ids, key="semantic_deleted")
+            _bump("bytes_freed", sum(int(r[2] or 0) for r in rows))
+            _finish_chunk("folder_watcher_purge_semantic", ckey, int(rows[-1][0]))
+        except Exception as exc:
+            _abort_chunk("folder_watcher_purge_semantic")
+            _append_watcher_log("hard_purge_semantic chunk failed: " + err_type_and_tail(exc, 120))
+            stopped_early = "chunk_failed"
+            break
+        cursor = int(rows[-1][0])
+    out: dict[str, int | str] = dict(stats)
+    out["total"] = stats.get("semantic_stripped", 0) + stats.get("semantic_deleted", 0)
+    if stopped_early is not None:
+        out["stopped_early"] = stopped_early
+    return out
+
+
 def hard_purge_dead_run_derived(conn: sqlite3.Connection) -> dict:
     """Retire derived rows whose source file lives in a dead-run directory.
 
@@ -2709,6 +2808,9 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
       3. hard_purge_skipped_derived   - status='skipped'
       4. hard_purge_orphan_soft_deleted - derived.deleted_at trong khi rt song
       5. hard_purge_dead_run_derived   - path trong DEAD_RUN_DIRS, rt SONG
+      6. hard_purge_semantic_soft_deleted - vector semantic soft-deleted (F2 25/11):
+         STRIP BLOB cua tombstone near_duplicate (giu row), DELETE phan con lai
+         sau chunk khong song; folder_watcher giu cho revive_derived.
     Buoc 5 dat status='skipped' nen tu lan sau buoc 3 tu dong nhan tiep - khong
     ton tai duong nao de mot row vua bi buoc 5 danh dau lai roi ra ngoai.
 
@@ -2722,6 +2824,7 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
         ("skipped_derived_purged", hard_purge_skipped_derived, "hard_purge_skipped"),
         ("orphan_derived_purged", hard_purge_orphan_soft_deleted, "hard_purge_orphan"),
         ("dead_run_derived_purged", hard_purge_dead_run_derived, "hard_purge_dead_run"),
+        ("semantic_soft_deleted_purged", hard_purge_semantic_soft_deleted, "hard_purge_semantic"),
     )
     for index, (key, fn, label) in enumerate(steps):
         # FW v15 §7: Job 3 runs on its OWN budget (CLM_PURGE_MAX_SEC/_PURGE_T0),
@@ -4173,10 +4276,16 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
     """§7/§10: purge backlog for bin\\last_run.json (the monitor reads it).
 
     Every predicate mirrors its purge step EXACTLY (count only what that step
-    would process), with the saved per-step cursor as the pagination lower
+    would still DELETE), with the saved per-step cursor as the pagination lower
     bound where the step uses one. Step 5 has no cursor key (local last_id),
-    so its count is unbound. Counts are PARENT-row counts (raw_turns / derived
-    rows), not cascade totals - the trend rule compares like with like.
+    so its count is unbound. Rows a step deliberately KEEPS are NOT backlog:
+    skipped raw_turns stay as re-ingest tombstones (:1567-1572) and zone/fts
+    reconcile keeps the deleted PARENT after the child delete (:2118-2120).
+    Fix 25/11 (PURGE_STALL): counting those parents minted a phantom ~10k floor
+    (5.6k skipped tombstones + 4.6k fts parents + 0.4k zone parents, all already
+    clean) that tripped absolute_ceiling on actionable backlog ~0. Each key now
+    counts the rows its own step would still remove, like with like for the §7
+    trend rule.
     """
     counts: dict = {}
     errors: list = []
@@ -4189,6 +4298,15 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
             if "no such table" not in str(exc) and "no such column" not in str(exc):
                 errors.append(key + ": " + err_type_and_tail(exc, 120))
 
+    def _count_add(key: str, sql: str, params=()) -> None:
+        # Accumulating variant for steps whose reported total spans several
+        # tables (hard_purge_skipped_derived = distilled_points + rag_chunks).
+        try:
+            counts[key] = counts.get(key, 0) + int(conn.execute(sql, params).fetchone()[0])
+        except sqlite3.OperationalError as exc:
+            counts.setdefault(key, 0)
+            if "no such table" not in str(exc) and "no such column" not in str(exc):
+                errors.append(key + ": " + err_type_and_tail(exc, 120))
     try:
         grace = int(os.environ.get("CLM_HARD_PURGE_MISSING_DAYS", "5"))
     except Exception:
@@ -4202,10 +4320,20 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
            "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
            "AND datetime(deleted_at) < datetime('now', ?) AND id > ?",
            (f"-{grace} days", int(_PURGE_CURSOR.get("hard_purge_dead:grace", 0))))
-    _count("hard_purge_skipped_derived",
-           "SELECT COUNT(*) FROM raw_turns WHERE status='skipped' AND deleted_at IS NULL "
-           "AND id > ?",
-           (int(_PURGE_CURSOR.get("hard_purge_skipped_derived", 0)),))
+    # The step KEEPS the skipped raw_turns (content_hash tombstone, :1567-1572)
+    # and deletes only derived rows; its own total = rag_chunks + distilled_points
+    # (:1653). Count those, paginated in the step's parent-id cursor space.
+    _skip_cursor = int(_PURGE_CURSOR.get("hard_purge_skipped_derived", 0))
+    _skip_parents = ("SELECT id FROM raw_turns WHERE status='skipped' "
+                     "AND deleted_at IS NULL AND id > ?")
+    _count_add("hard_purge_skipped_derived",
+               "SELECT COUNT(*) FROM distilled_points WHERE raw_turn_id IN ("
+               + _skip_parents + ")", (_skip_cursor,))
+    _count_add("hard_purge_skipped_derived",
+               "SELECT COUNT(*) FROM rag_chunks WHERE raw_turn_id IN ("
+               + _skip_parents + ") OR point_id IN (SELECT id FROM distilled_points "
+               "WHERE raw_turn_id IN (" + _skip_parents + "))",
+               (_skip_cursor, _skip_cursor))
     try:
         orphan_grace = int(os.environ.get("CLM_PURGE_ORPHAN_DERIVED_DAYS", "5"))
     except Exception:
@@ -4221,6 +4349,22 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
            "SELECT COUNT(*) FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
            "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp") + " AND dp.id > ?",
            (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:points", 0))))
+    # F2 (25/11): the semantic safe-delete step processes soft-deleted rows
+    # past the orphan grace - STRIP near_duplicate tombstones (BLOB only, the
+    # row stays) + DELETE the rest behind a non-live chunk (folder_watcher
+    # rows kept for revive_derived). Count exactly that set in the step's own
+    # id-cursor space; live vectors and within-grace rows are not backlog.
+    _count("hard_purge_semantic_soft_deleted",
+           "SELECT COUNT(*) FROM vector_chunks_semantic s "
+           "LEFT JOIN rag_chunks ch ON ch.id = s.chunk_id "
+           "WHERE s.deleted_at IS NOT NULL "
+           "AND datetime(s.deleted_at) < datetime('now', ?) AND s.id > ? "
+           "AND ((s.deleted_reason LIKE 'near_duplicate%' AND LENGTH(s.embedding) > 0) "
+           "OR (COALESCE(s.deleted_reason, '') NOT LIKE 'near_duplicate%' "
+           "AND (s.deleted_by IS NULL OR s.deleted_by <> 'folder_watcher') "
+           "AND (ch.id IS NULL OR ch.deleted_at IS NOT NULL)))",
+           (f"-{orphan_grace} days",
+            int(_PURGE_CURSOR.get("hard_purge_semantic_soft_deleted", 0))))
     for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2",
                 "vector_chunks_semantic"):
         col = "chunk_id" if tbl == "vector_chunks_semantic" else "raw_turn_id"
@@ -4242,9 +4386,14 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
            "AND raw_turn_id IN (SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL) "
            "AND id > ?",
            (int(_PURGE_CURSOR.get("reconcile:rag_indexed", 0)),))
-    for tbl, parent in (("zone_index", "raw_turns"), ("rag_chunks_fts", "rag_chunks")):
+    # zone/fts reconcile DELETEs the CHILD rows and keeps the deleted parent
+    # (:2118-2120), paginating by parent id - count the children that remain,
+    # bounded in that same parent-id cursor space (fix 25/11, see docstring).
+    for tbl, col, parent in (("zone_index", "raw_turn_id", "raw_turns"),
+                             ("rag_chunks_fts", "rowid", "rag_chunks")):
         _count("reconcile_" + tbl,
-               f"SELECT COUNT(*) FROM {parent} WHERE deleted_at IS NOT NULL AND id > ?",
+               f"SELECT COUNT(*) FROM {tbl} WHERE {col} IN "
+               f"(SELECT id FROM {parent} WHERE deleted_at IS NOT NULL AND id > ?)",
                (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
     if (_dead_run_dirs_enabled() and os.environ.get("CLM_PURGE_DEAD_RUN_DERIVED", "1")
             .strip().lower() not in ("0", "false", "off", "no")):
