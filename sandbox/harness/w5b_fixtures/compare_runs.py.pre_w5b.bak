@@ -1,0 +1,122 @@
+"""Compare two harness runs.jsonl files (old baseline vs new collection).
+
+Usage: compare_runs.py <old_runs.jsonl> <new_runs.jsonl> <out.json>
+Prints a short summary; writes the full per-group comparison to <out.json>.
+Read-only w.r.t. inputs; writes only <out.json>.
+"""
+import json
+import statistics
+import sys
+from collections import defaultdict
+
+
+def load(path):
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def top8_key(rec):
+    return tuple(t.get("id") for t in rec.get("top8") or [])
+
+
+def top8_set(rec):
+    return frozenset(t.get("id") for t in rec.get("top8") or [])
+
+
+def group(rows):
+    g = defaultdict(list)
+    for r in rows:
+        g[(r["qid"], r["endpoint"])].append(r)
+    for k in g:
+        g[k].sort(key=lambda r: r["run_index"])
+    return g
+
+
+def variant_summary(recs):
+    orders = [top8_key(r) for r in recs]
+    sets = [top8_set(r) for r in recs]
+    scores = [tuple(t.get("score") for t in r.get("top8") or []) for r in recs]
+    ranking = [tuple(t.get("ranking_score") for t in r.get("top8") or []) for r in recs]
+    elapsed = [r["elapsed_s"] for r in recs]
+    return {
+        "n_runs": len(recs),
+        "distinct_orders": len(set(orders)),
+        "distinct_sets": len(set(sets)),
+        "distinct_scores": len(set(scores)),
+        "distinct_ranking": len(set(ranking)),
+        "elapsed_s": elapsed,
+        "elapsed_median": round(statistics.median(elapsed), 3),
+        "elapsed_min": min(elapsed),
+        "elapsed_max": max(elapsed),
+        "results": sorted({str(r.get("result")) for r in recs}),
+        "modes": sorted({str((r.get("trace") or {}).get("mode")) for r in recs}),
+        "orders": [list(o) for o in orders],
+        "scores": [list(s) for s in scores],
+        "ranking": [list(x) for x in ranking],
+    }
+
+
+def main():
+    old_path, new_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    old_g = group(load(old_path))
+    new_g = group(load(new_path))
+    groups = {}
+    for key in sorted(set(old_g) | set(new_g)):
+        o = old_g.get(key, [])
+        n = new_g.get(key, [])
+        o_orders = {top8_key(r) for r in o}
+        o_sets = {top8_set(r) for r in o}
+        n_orders = {top8_key(r) for r in n}
+        n_sets = {top8_set(r) for r in n}
+        entry = {
+            "old": variant_summary(o) if o else None,
+            "new": variant_summary(n) if n else None,
+            "new_orders_seen_in_old": sum(1 for x in n_orders if x in o_orders),
+            "new_orders_total": len(n_orders),
+            "new_sets_seen_in_old": sum(1 for x in n_sets if x in o_sets),
+            "new_sets_total": len(n_sets),
+            "old_orders_seen_in_new": sum(1 for x in o_orders if x in n_orders),
+            "old_orders_total": len(o_orders),
+        }
+        sparse_lengths = []
+        sparse_errors = []
+        fuse_calls = 0
+        for r in n:
+            fuse_calls += ((r.get("fuse") or {}).get("calls") or 0)
+            for call in ((r.get("fuse") or {}).get("call_records") or []):
+                for label, ln in zip(call.get("labels") or [], call.get("lengths") or []):
+                    if label.endswith(".sparse"):
+                        sparse_lengths.append(int(ln))
+            sparse_errors.extend(((r.get("trace") or {}).get("sparse_errors") or []))
+        entry["new_sparse"] = {
+            "fuse_calls": fuse_calls,
+            "sparse_list_presentations": len(sparse_lengths),
+            "sparse_list_nonempty": sum(1 for x in sparse_lengths if x > 0),
+            "sparse_list_lengths": sparse_lengths,
+            "sparse_errors": sorted({str(e) for e in sparse_errors}),
+        }
+        groups[str(key)] = entry
+    out = {
+        "old_file": old_path,
+        "new_file": new_path,
+        "n_old_runs": sum(len(v) for v in old_g.values()),
+        "n_new_runs": sum(len(v) for v in new_g.values()),
+        "groups": groups,
+    }
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, ensure_ascii=False, indent=2)
+    print("groups=" + str(len(groups)))
+    print("wrote " + out_path)
+    for key in sorted(groups):
+        g = groups[key]
+        print(key + " old_orders=" + str(g["old_orders_total"]) + " new_orders=" + str(g["new_orders_total"]) + " new_in_old=" + str(g["new_orders_seen_in_old"]) + " sparse_nonempty=" + str(g["new_sparse"]["sparse_list_nonempty"]) + "/" + str(g["new_sparse"]["sparse_list_presentations"]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

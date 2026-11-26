@@ -1,0 +1,825 @@
+{
+  "old_file": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ-askfix-sandbox\\sandbox\\harness\\w5b_fixtures\\old_runs.jsonl",
+  "new_file": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ-askfix-sandbox\\sandbox\\harness\\w5b_fixtures\\new_runs.jsonl",
+  "n_old_runs": 5,
+  "n_new_runs": 5,
+  "groups": {
+    "('q1', 'e1')": {
+      "old": {
+        "n_runs": 3,
+        "distinct_orders": 2,
+        "distinct_sets": 2,
+        "distinct_scores": 2,
+        "distinct_ranking": 2,
+        "elapsed_s": [
+          0.12,
+          0.15,
+          0.11
+        ],
+        "elapsed_median": 0.12,
+        "elapsed_min": 0.11,
+        "elapsed_max": 0.15,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            101,
+            102
+          ],
+          [
+            101,
+            103
+          ],
+          [
+            101,
+            102
+          ]
+        ],
+        "scores": [
+          [
+            0.7747,
+            0.61
+          ],
+          [
+            0.8012,
+            0.55
+          ],
+          [
+            0.7747,
+            0.61
+          ]
+        ],
+        "ranking": [
+          [
+            0.69723,
+            0.549
+          ],
+          [
+            0.72108,
+            0.49500000000000005
+          ],
+          [
+            0.69723,
+            0.549
+          ]
+        ]
+      },
+      "new": {
+        "n_runs": 3,
+        "distinct_orders": 2,
+        "distinct_sets": 2,
+        "distinct_scores": 2,
+        "distinct_ranking": 2,
+        "elapsed_s": [
+          0.13,
+          0.16,
+          0.12
+        ],
+        "elapsed_median": 0.13,
+        "elapsed_min": 0.12,
+        "elapsed_max": 0.16,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            101,
+            102
+          ],
+          [
+            103,
+            101
+          ],
+          [
+            101,
+            102
+          ]
+        ],
+        "scores": [
+          [
+            0.7747,
+            0.61
+          ],
+          [
+            0.55,
+            0.2
+          ],
+          [
+            0.7747,
+            0.61
+          ]
+        ],
+        "ranking": [
+          [
+            0.69723,
+            0.549
+          ],
+          [
+            0.49500000000000005,
+            0.18000000000000002
+          ],
+          [
+            0.69723,
+            0.549
+          ]
+        ]
+      },
+      "new_orders_seen_in_old": 1,
+      "new_orders_total": 2,
+      "new_sets_seen_in_old": 2,
+      "new_sets_total": 2,
+      "old_orders_seen_in_new": 1,
+      "old_orders_total": 2,
+      "new_sparse": {
+        "fuse_calls": 3,
+        "sparse_list_presentations": 3,
+        "sparse_list_nonempty": 3,
+        "sparse_list_lengths": [
+          3,
+          3,
+          3
+        ],
+        "sparse_errors": []
+      },
+      "hit_gate_compare": {
+        "old_summary": {
+          "n_runs": 3,
+          "hit_gate_presence": {
+            "dict": 3
+          },
+          "hit_gate_accepted": {
+            "True": 3
+          },
+          "hit_gate_reason_codes": [
+            "accepted"
+          ],
+          "hit_gate_thresholds": [
+            0.35
+          ],
+          "negation_presence": {
+            "dict": 3
+          },
+          "negation_flagged": {
+            "False": 3
+          },
+          "negation_adjudications": [
+            "None"
+          ],
+          "n_hits": [
+            2,
+            2,
+            2
+          ],
+          "ok_values": [
+            "True"
+          ],
+          "result_values": [
+            "answer"
+          ],
+          "hit_keysets": [
+            [
+              "id",
+              "pos",
+              "ranking_score",
+              "rrf_score",
+              "score",
+              "source",
+              "zone"
+            ]
+          ]
+        },
+        "new_summary": {
+          "n_runs": 3,
+          "hit_gate_presence": {
+            "dict": 2,
+            "absent": 1
+          },
+          "hit_gate_accepted": {
+            "True": 1,
+            "False": 1,
+            "None": 1
+          },
+          "hit_gate_reason_codes": [
+            "None",
+            "accepted",
+            "weak_top_score"
+          ],
+          "hit_gate_thresholds": [
+            0.0,
+            0.35
+          ],
+          "negation_presence": {
+            "dict": 3
+          },
+          "negation_flagged": {
+            "False": 3
+          },
+          "negation_adjudications": [
+            "None"
+          ],
+          "n_hits": [
+            2,
+            2,
+            2
+          ],
+          "ok_values": [
+            "True"
+          ],
+          "result_values": [
+            "answer"
+          ],
+          "hit_keysets": [
+            [
+              "id",
+              "pos",
+              "ranking_score",
+              "rrf_score",
+              "score",
+              "source",
+              "zone"
+            ]
+          ]
+        },
+        "n_pairs": 3,
+        "n_old_unpaired": 0,
+        "n_new_unpaired": 0,
+        "paired": [
+          {
+            "run_index": 0,
+            "verdict_equal": true,
+            "hit_gate": {
+              "equal": true,
+              "verdict_equal": true,
+              "diffs": [],
+              "cosmetic_maxdiff": 9.992007221626409e-14
+            },
+            "negation_gate": {
+              "equal": true,
+              "verdict_equal": true,
+              "diffs": [],
+              "cosmetic_maxdiff": 0.0
+            },
+            "hit_shape": {
+              "equal": true,
+              "diffs": [],
+              "old": {
+                "n_hits": 2,
+                "top8_len": 2,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              },
+              "new": {
+                "n_hits": 2,
+                "top8_len": 2,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "run_index": 1,
+            "verdict_equal": false,
+            "hit_gate": {
+              "equal": false,
+              "verdict_equal": false,
+              "diffs": [
+                {
+                  "field": "hit_gate.accepted",
+                  "kind": "value",
+                  "old": true,
+                  "new": false
+                },
+                {
+                  "field": "hit_gate.reason_code",
+                  "kind": "value",
+                  "old": "accepted",
+                  "new": "weak_top_score"
+                },
+                {
+                  "field": "hit_gate.top_score",
+                  "kind": "value",
+                  "old": 0.8012,
+                  "new": 0.2
+                }
+              ],
+              "cosmetic_maxdiff": 0.6012
+            },
+            "negation_gate": {
+              "equal": true,
+              "verdict_equal": true,
+              "diffs": [],
+              "cosmetic_maxdiff": 0.0
+            },
+            "hit_shape": {
+              "equal": true,
+              "diffs": [],
+              "old": {
+                "n_hits": 2,
+                "top8_len": 2,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              },
+              "new": {
+                "n_hits": 2,
+                "top8_len": 2,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "run_index": 2,
+            "verdict_equal": false,
+            "hit_gate": {
+              "equal": false,
+              "verdict_equal": false,
+              "diffs": [
+                {
+                  "field": "hit_gate",
+                  "kind": "presence",
+                  "old": "dict",
+                  "new": "absent"
+                }
+              ],
+              "cosmetic_maxdiff": 0.0
+            },
+            "negation_gate": {
+              "equal": true,
+              "verdict_equal": true,
+              "diffs": [],
+              "cosmetic_maxdiff": 0.0
+            },
+            "hit_shape": {
+              "equal": true,
+              "diffs": [],
+              "old": {
+                "n_hits": 2,
+                "top8_len": 2,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              },
+              "new": {
+                "n_hits": 2,
+                "top8_len": 2,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              }
+            }
+          }
+        ],
+        "verdict_all_equal": false,
+        "hit_gate_all_equal": false,
+        "negation_gate_all_equal": true,
+        "hit_shape_all_equal": true,
+        "hit_gate_top_score_maxdiff": 0.6012
+      }
+    },
+    "('q2', 'e1')": {
+      "old": {
+        "n_runs": 2,
+        "distinct_orders": 1,
+        "distinct_sets": 1,
+        "distinct_scores": 1,
+        "distinct_ranking": 1,
+        "elapsed_s": [
+          0.2,
+          0.22
+        ],
+        "elapsed_median": 0.21,
+        "elapsed_min": 0.2,
+        "elapsed_max": 0.22,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            201
+          ],
+          [
+            201
+          ]
+        ],
+        "scores": [
+          [
+            0.9
+          ],
+          [
+            0.9
+          ]
+        ],
+        "ranking": [
+          [
+            0.81
+          ],
+          [
+            0.81
+          ]
+        ]
+      },
+      "new": {
+        "n_runs": 2,
+        "distinct_orders": 1,
+        "distinct_sets": 1,
+        "distinct_scores": 1,
+        "distinct_ranking": 1,
+        "elapsed_s": [
+          0.21,
+          0.23
+        ],
+        "elapsed_median": 0.22,
+        "elapsed_min": 0.21,
+        "elapsed_max": 0.23,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            201
+          ],
+          [
+            201
+          ]
+        ],
+        "scores": [
+          [
+            0.9
+          ],
+          [
+            0.9
+          ]
+        ],
+        "ranking": [
+          [
+            0.81
+          ],
+          [
+            0.81
+          ]
+        ]
+      },
+      "new_orders_seen_in_old": 1,
+      "new_orders_total": 1,
+      "new_sets_seen_in_old": 1,
+      "new_sets_total": 1,
+      "old_orders_seen_in_new": 1,
+      "old_orders_total": 1,
+      "new_sparse": {
+        "fuse_calls": 2,
+        "sparse_list_presentations": 2,
+        "sparse_list_nonempty": 2,
+        "sparse_list_lengths": [
+          3,
+          3
+        ],
+        "sparse_errors": []
+      },
+      "hit_gate_compare": {
+        "old_summary": {
+          "n_runs": 2,
+          "hit_gate_presence": {
+            "dict": 2
+          },
+          "hit_gate_accepted": {
+            "True": 2
+          },
+          "hit_gate_reason_codes": [
+            "accepted"
+          ],
+          "hit_gate_thresholds": [
+            0.35
+          ],
+          "negation_presence": {
+            "dict": 2
+          },
+          "negation_flagged": {
+            "True": 2
+          },
+          "negation_adjudications": [
+            "candidate_only_not_verified"
+          ],
+          "n_hits": [
+            1,
+            1
+          ],
+          "ok_values": [
+            "True"
+          ],
+          "result_values": [
+            "answer"
+          ],
+          "hit_keysets": [
+            [
+              "id",
+              "pos",
+              "ranking_score",
+              "rrf_score",
+              "score",
+              "source",
+              "zone"
+            ]
+          ]
+        },
+        "new_summary": {
+          "n_runs": 2,
+          "hit_gate_presence": {
+            "dict": 2
+          },
+          "hit_gate_accepted": {
+            "True": 2
+          },
+          "hit_gate_reason_codes": [
+            "accepted"
+          ],
+          "hit_gate_thresholds": [
+            0.35
+          ],
+          "negation_presence": {
+            "null": 1,
+            "dict": 1
+          },
+          "negation_flagged": {
+            "None": 1,
+            "True": 1
+          },
+          "negation_adjudications": [
+            "None"
+          ],
+          "n_hits": [
+            1,
+            1
+          ],
+          "ok_values": [
+            "True"
+          ],
+          "result_values": [
+            "answer"
+          ],
+          "hit_keysets": [
+            [
+              "id",
+              "pos",
+              "ranking_score",
+              "rrf_score",
+              "score",
+              "source",
+              "zone"
+            ],
+            [
+              "id",
+              "pos",
+              "ranking_score",
+              "score",
+              "source",
+              "zone"
+            ]
+          ]
+        },
+        "n_pairs": 2,
+        "n_old_unpaired": 0,
+        "n_new_unpaired": 0,
+        "paired": [
+          {
+            "run_index": 0,
+            "verdict_equal": false,
+            "hit_gate": {
+              "equal": true,
+              "verdict_equal": true,
+              "diffs": [],
+              "cosmetic_maxdiff": 0.0
+            },
+            "negation_gate": {
+              "equal": false,
+              "verdict_equal": false,
+              "diffs": [
+                {
+                  "field": "negation_gate",
+                  "kind": "presence",
+                  "old": "dict",
+                  "new": "null"
+                }
+              ],
+              "cosmetic_maxdiff": 0.0
+            },
+            "hit_shape": {
+              "equal": true,
+              "diffs": [],
+              "old": {
+                "n_hits": 1,
+                "top8_len": 1,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              },
+              "new": {
+                "n_hits": 1,
+                "top8_len": 1,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              }
+            }
+          },
+          {
+            "run_index": 1,
+            "verdict_equal": false,
+            "hit_gate": {
+              "equal": true,
+              "verdict_equal": true,
+              "diffs": [],
+              "cosmetic_maxdiff": 0.0
+            },
+            "negation_gate": {
+              "equal": false,
+              "verdict_equal": false,
+              "diffs": [
+                {
+                  "field": "negation_gate.adjudication",
+                  "kind": "presence",
+                  "old": "value",
+                  "new": "absent"
+                }
+              ],
+              "cosmetic_maxdiff": 0.0
+            },
+            "hit_shape": {
+              "equal": false,
+              "diffs": [
+                {
+                  "field": "hit_keysets",
+                  "old": [
+                    [
+                      "id",
+                      "pos",
+                      "ranking_score",
+                      "rrf_score",
+                      "score",
+                      "source",
+                      "zone"
+                    ]
+                  ],
+                  "new": [
+                    [
+                      "id",
+                      "pos",
+                      "ranking_score",
+                      "score",
+                      "source",
+                      "zone"
+                    ]
+                  ]
+                }
+              ],
+              "old": {
+                "n_hits": 1,
+                "top8_len": 1,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "rrf_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              },
+              "new": {
+                "n_hits": 1,
+                "top8_len": 1,
+                "keysets": [
+                  [
+                    "id",
+                    "pos",
+                    "ranking_score",
+                    "score",
+                    "source",
+                    "zone"
+                  ]
+                ]
+              }
+            }
+          }
+        ],
+        "verdict_all_equal": false,
+        "hit_gate_all_equal": true,
+        "negation_gate_all_equal": false,
+        "hit_shape_all_equal": false,
+        "hit_gate_top_score_maxdiff": 0.0
+      }
+    }
+  },
+  "hit_gate_schema": {
+    "source": "bin/clm_librarian_api.py:1920-1971 (evaluate_hit_gate / negation_gate)",
+    "dr_pin": "H3_OUTLET3_DESIGN_RECORD_OPE_20261125.md section 9.1:310-312",
+    "pin_file": "w5b_fixtures/hit_gate_schema_pin.json",
+    "verdict_fields": [
+      "result",
+      "n_hits",
+      "ok",
+      "hit_gate.accepted",
+      "hit_gate.reason_code",
+      "hit_gate.threshold",
+      "negation_gate.flagged",
+      "negation_gate.reason_code",
+      "negation_gate.adjudication"
+    ],
+    "cosmetic_fields": [
+      "hit_gate.top_score",
+      "negation_gate.top_hit_id"
+    ],
+    "hit_shape_source": "top8 (runs.jsonl persists no _hits_full)",
+    "float_tolerance": 1e-09,
+    "missing_semantics": "absent != null != value; per-key union; no absolute set() equality on dicts"
+  },
+  "hit_gate_totals": {
+    "n_groups": 2,
+    "verdict_diff_groups": 2,
+    "hit_gate_diff_groups": 1,
+    "negation_gate_diff_groups": 1,
+    "hit_shape_diff_groups": 1
+  }
+}

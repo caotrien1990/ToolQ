@@ -1,0 +1,45 @@
+{
+  "pinned_at": "2026-11-26",
+  "dr_pin": "H3_OUTLET3_DESIGN_RECORD_OPE_20261125.md section 9.1 lines 310-312 (DR v2 FROZEN)",
+  "producer_sot": "bin/clm_librarian_api.py:1920-1941 evaluate_hit_gate; :1951-1971 negation_gate",
+  "granularity": "per-record (one hit_gate + one negation_gate dict per runs.jsonl record)",
+  "hit_gate_fields": {
+    "accepted": "bool (verdict, exact)",
+    "reason_code": "str in {no_hits, weak_top_score, accepted} (verdict, exact)",
+    "threshold": "float WEAK_HIT_SCORE_THRESHOLD=0.35 (verdict, tolerance 1e-9)",
+    "top_score": "float round(max hit score,4); 0.0 when no hits (COSMETIC per DR:310, tolerance 1e-9)"
+  },
+  "negation_gate_fields": {
+    "flagged": "bool (verdict, exact)",
+    "reason_code": "str in {invalid_or_empty_query, no_obvious_negation, query_contains_obvious_negation} (verdict, exact)",
+    "adjudication": "str candidate_only_not_verified, present ONLY when flagged (verdict, exact)",
+    "top_hit_id": "int id of hits[0], present ONLY when flagged (COSMETIC per DR:310, exact int compare)"
+  },
+  "verdict_fields_0diff": [
+    "result",
+    "n_hits",
+    "ok",
+    "hit_gate.accepted",
+    "hit_gate.reason_code",
+    "hit_gate.threshold",
+    "negation_gate.flagged",
+    "negation_gate.reason_code",
+    "negation_gate.adjudication"
+  ],
+  "hit_shape": {
+    "source": "top8 entries ONLY - measured REC_KEYS of runs/20261118T114340Z-p0q/runs.jsonl has NO _hits_full (writer strips underscore keys)",
+    "per_hit_keys": [
+      "pos",
+      "id",
+      "score",
+      "ranking_score",
+      "rrf_score",
+      "source",
+      "zone"
+    ],
+    "compare": "per-record sorted hit key-set union + n_hits; key-set difference reported explicitly"
+  },
+  "missing_semantics": "absent (key not in dict) != null (key present, value None) != value; record-level gate presence classes absent/null/dict/other; per-key union comparison; floats tolerance 1e-9; bool never equals int; NO absolute set() equality over dicts",
+  "pairing": "records paired by run_index within (qid,endpoint) group; unpaired counts reported",
+  "additive_contract": "new functions + entry.hit_gate_compare + out.hit_gate_schema + out.hit_gate_totals ONLY; load/group/variant_summary/CLI/print format untouched"
+}

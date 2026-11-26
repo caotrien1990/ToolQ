@@ -1,0 +1,259 @@
+{
+  "old_file": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ-askfix-sandbox\\sandbox\\harness\\w5b_fixtures\\old_runs.jsonl",
+  "new_file": "D:\\0. TRIEN\\1. DATA\\DATA\\5. VIBE APP\\1. APP\\21. ToolQ-askfix-sandbox\\sandbox\\harness\\w5b_fixtures\\new_runs.jsonl",
+  "n_old_runs": 5,
+  "n_new_runs": 5,
+  "groups": {
+    "('q1', 'e1')": {
+      "old": {
+        "n_runs": 3,
+        "distinct_orders": 2,
+        "distinct_sets": 2,
+        "distinct_scores": 2,
+        "distinct_ranking": 2,
+        "elapsed_s": [
+          0.12,
+          0.15,
+          0.11
+        ],
+        "elapsed_median": 0.12,
+        "elapsed_min": 0.11,
+        "elapsed_max": 0.15,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            101,
+            102
+          ],
+          [
+            101,
+            103
+          ],
+          [
+            101,
+            102
+          ]
+        ],
+        "scores": [
+          [
+            0.7747,
+            0.61
+          ],
+          [
+            0.8012,
+            0.55
+          ],
+          [
+            0.7747,
+            0.61
+          ]
+        ],
+        "ranking": [
+          [
+            0.69723,
+            0.549
+          ],
+          [
+            0.72108,
+            0.49500000000000005
+          ],
+          [
+            0.69723,
+            0.549
+          ]
+        ]
+      },
+      "new": {
+        "n_runs": 3,
+        "distinct_orders": 2,
+        "distinct_sets": 2,
+        "distinct_scores": 2,
+        "distinct_ranking": 2,
+        "elapsed_s": [
+          0.13,
+          0.16,
+          0.12
+        ],
+        "elapsed_median": 0.13,
+        "elapsed_min": 0.12,
+        "elapsed_max": 0.16,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            101,
+            102
+          ],
+          [
+            103,
+            101
+          ],
+          [
+            101,
+            102
+          ]
+        ],
+        "scores": [
+          [
+            0.7747,
+            0.61
+          ],
+          [
+            0.55,
+            0.2
+          ],
+          [
+            0.7747,
+            0.61
+          ]
+        ],
+        "ranking": [
+          [
+            0.69723,
+            0.549
+          ],
+          [
+            0.49500000000000005,
+            0.18000000000000002
+          ],
+          [
+            0.69723,
+            0.549
+          ]
+        ]
+      },
+      "new_orders_seen_in_old": 1,
+      "new_orders_total": 2,
+      "new_sets_seen_in_old": 2,
+      "new_sets_total": 2,
+      "old_orders_seen_in_new": 1,
+      "old_orders_total": 2,
+      "new_sparse": {
+        "fuse_calls": 3,
+        "sparse_list_presentations": 3,
+        "sparse_list_nonempty": 3,
+        "sparse_list_lengths": [
+          3,
+          3,
+          3
+        ],
+        "sparse_errors": []
+      }
+    },
+    "('q2', 'e1')": {
+      "old": {
+        "n_runs": 2,
+        "distinct_orders": 1,
+        "distinct_sets": 1,
+        "distinct_scores": 1,
+        "distinct_ranking": 1,
+        "elapsed_s": [
+          0.2,
+          0.22
+        ],
+        "elapsed_median": 0.21,
+        "elapsed_min": 0.2,
+        "elapsed_max": 0.22,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            201
+          ],
+          [
+            201
+          ]
+        ],
+        "scores": [
+          [
+            0.9
+          ],
+          [
+            0.9
+          ]
+        ],
+        "ranking": [
+          [
+            0.81
+          ],
+          [
+            0.81
+          ]
+        ]
+      },
+      "new": {
+        "n_runs": 2,
+        "distinct_orders": 1,
+        "distinct_sets": 1,
+        "distinct_scores": 1,
+        "distinct_ranking": 1,
+        "elapsed_s": [
+          0.21,
+          0.23
+        ],
+        "elapsed_median": 0.22,
+        "elapsed_min": 0.21,
+        "elapsed_max": 0.23,
+        "results": [
+          "answer"
+        ],
+        "modes": [
+          "hybrid"
+        ],
+        "orders": [
+          [
+            201
+          ],
+          [
+            201
+          ]
+        ],
+        "scores": [
+          [
+            0.9
+          ],
+          [
+            0.9
+          ]
+        ],
+        "ranking": [
+          [
+            0.81
+          ],
+          [
+            0.81
+          ]
+        ]
+      },
+      "new_orders_seen_in_old": 1,
+      "new_orders_total": 1,
+      "new_sets_seen_in_old": 1,
+      "new_sets_total": 1,
+      "old_orders_seen_in_new": 1,
+      "old_orders_total": 1,
+      "new_sparse": {
+        "fuse_calls": 2,
+        "sparse_list_presentations": 2,
+        "sparse_list_nonempty": 2,
+        "sparse_list_lengths": [
+          3,
+          3
+        ],
+        "sparse_errors": []
+      }
+    }
+  }
+}
