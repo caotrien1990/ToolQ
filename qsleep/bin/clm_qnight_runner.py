@@ -1359,6 +1359,40 @@ def _carry_results(previous):
             carried[phase] = value
     return carried
 
+
+def _reopen_phases(previous):
+    """Phases that must run again even though the previous pass marked them done.
+
+    Legacy rule: any phase stopped by its per-phase cap (partial_phases entries
+    with stopped_by_cap). F3 fix A (PURGE_F3_INVESTIGATION_REPORT_OPE_20261125,
+    approved separately 2026-11-26): p4_purge ALSO reopens when its last result
+    is ok=True but drained=False -- the purge window can end without a cap stop
+    while remaining > 0 (steady-state backlog). The cap-only rule left p4_purge
+    in done forever and _carry_results republished the stale result every pass
+    (measured: purge idled 13 days 08->21/11 and ~19h on 25/11, remaining 60909).
+    Scope discipline: p4_purge ONLY -- p2_dedup has the same warehouse shape but
+    a heavier window and is deliberately excluded (own budget review). A result
+    without a drained key keeps legacy behavior (fail-safe on old/foreign result
+    shapes); ok=False belongs to failed_phases handling, not this rule. The
+    carried_from_pass tag marks provenance and must not mask incompleteness.
+    """
+    if not isinstance(previous, dict):
+        return set()
+    reopen = set()
+    partials = previous.get("partial_phases") or []
+    if isinstance(partials, list):
+        for entry in partials:
+            if isinstance(entry, dict) and entry.get("stopped_by_cap"):
+                phase = entry.get("phase")
+                if isinstance(phase, str):
+                    reopen.add(phase)
+    results = previous.get("results")
+    if isinstance(results, dict):
+        p4 = results.get("p4_purge")
+        if isinstance(p4, dict) and p4.get("ok") is True and p4.get("drained") is False:
+            reopen.add("p4_purge")
+    return reopen
+
 def _parse_json(txt):
     try:
         a = txt.index("{"); b = txt.rindex("}") + 1
@@ -2846,8 +2880,8 @@ def main():
     prior_run = str(previous.get("run_id") or "").strip()
     resumable = bool(prior_run) and previous.get("status") in ("running", "paused", "failed", "partial")
     # New invocation identity is independent of inherited phase results.
-    reopen = {entry["phase"] for entry in previous.get("partial_phases") or []
-              if isinstance(entry, dict) and entry.get("stopped_by_cap")}
+    # F3 fix A (26/11, Anh duyệt riêng): cap-stopped OR p4_purge ok-but-not-drained.
+    reopen = _reopen_phases(previous)
     done = [str(item) for item in previous.get("done", []) if item not in reopen] if resumable else []
     results = _carry_results(previous) if resumable else {}
     failed_phases: list[str] = []
