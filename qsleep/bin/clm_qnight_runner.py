@@ -786,6 +786,10 @@ _RECOVERABLE_REASONS = (
     "kick_timeout", "hermes_timeout", "timeout", "connection", "conn",
     "gateway", "502", "503", "504", "econn", "socket", "refused",
     "temporarily", "temporary", "unavailable", "overloaded", "rate_limit",
+    # QNIGHT_QREMER400 fix 3: capacity faults are backend-transient, never
+    # invalid data, even when only the reason text survives (no kind).
+    "exceed_context_size", "api_context_exceeded", "backend_capacity",
+    "context size",
 )
 # model output invalid / json_corrupt -> retry gioi han MAX_INVALID_ATTEMPTS lan
 # xuyen run roi quarantine (loi nay thuong lap lai voi cung raw -> vo han neu khong chan).
@@ -795,6 +799,17 @@ _INVALID_REASONS = (
     "no_converge", "no_approved", "self_log",
 )
 MAX_INVALID_ATTEMPTS = 3
+# QNIGHT_QREMER400 fix 4: stop the qsleep phase after this many CONSECUTIVE
+# backend-capacity faults (deterministic 400s) instead of burning the budget.
+try:
+    _CAPACITY_BREAKER_LIMIT = max(1, int(os.environ.get("QSLEEP_CAPACITY_BREAKER", "3")))
+except (TypeError, ValueError):
+    _CAPACITY_BREAKER_LIMIT = 3
+# fix 3: backend-capacity defers retry soon; they are not bad data.
+try:
+    _BACKEND_DEFER_SEC = max(60, int(os.environ.get("QSLEEP_BACKEND_DEFER_SEC", "900")))
+except (TypeError, ValueError):
+    _BACKEND_DEFER_SEC = 900
 
 
 def _classify_reason(reason):
@@ -808,7 +823,7 @@ def _classify_reason(reason):
     return "invalid"
 
 
-_RETRY_KINDS = ("recoverable", "invalid")
+_RETRY_KINDS = ("recoverable", "invalid", "backend")
 
 
 def _retry_kind(reason, kind=None):
@@ -908,6 +923,10 @@ def _defer_group(path, raw_ids, reason, cooldown_sec=86400, kind=None, *, contex
     try:
         context = context if isinstance(context, dict) else {}
         kind = _retry_kind(reason, kind)
+        if kind == "backend":
+            # QNIGHT_QREMER400 fix 3: a capacity wall is the backend's fault,
+            # not the group's; short cooldown, never the 24h invalid quarantine.
+            cooldown_sec = min(cooldown_sec, _BACKEND_DEFER_SEC)
         prior, first_failed = _prior_attempts(path, raw_ids, reason, kind=kind)
         attempt = prior + 1
         now = time.time()
@@ -2486,6 +2505,8 @@ def run_qsleep_loop(max_clusters):
     published_incomplete = 0
     not_attempted = None
     interactive_deferred = None
+    capacity_streak = 0
+    capacity_break = False
     for group in groups:
         g = group["raw_ids"]
         if len(processed) >= max_clusters or tried >= max_clusters:
@@ -2569,6 +2590,12 @@ def run_qsleep_loop(max_clusters):
             rec["result"] = "skipped"
             rec["reason"] = res.get("skipped") or res.get("bail") or res.get("rejected") or res.get("raw")
             _defer_group(failed_path, g, rec["reason"], kind=retry_kind, context=provenance)
+        # fix 4 streak: only consecutive capacity faults open the breaker;
+        # any other outcome (ok, skip, data error) resets it.
+        if retry_kind == "backend":
+            capacity_streak += 1
+        else:
+            capacity_streak = 0
         if code is not None:
             rec["exit_code"] = code
             rec["stdout_tail"] = (stdout or "")[-240:]
@@ -2581,12 +2608,35 @@ def run_qsleep_loop(max_clusters):
             if errors:
                 snapshot["error_name"] = "QSLEEP_GROUP_FAILED"
             _checkpoint_pass(snapshot)
+        # QNIGHT_QREMER400 fix 4: N consecutive backend-capacity faults mean
+        # the server cannot take ANY group of this size; stop the phase early
+        # and escalate instead of burning the whole pass budget on identical
+        # deterministic 400s.
+        if capacity_streak >= _CAPACITY_BREAKER_LIMIT:
+            capacity_break = True
+            not_attempted = "backend_capacity_circuit_open"
+            try:
+                with open(LEDGER / "qsleep.log", "a", encoding="utf-8") as _log:
+                    _log.write("[%s] event=backend_capacity_circuit_open consecutive=%d groups_tried=%d errors=%d action=stop_phase_escalate" % (
+                        time.strftime("%H:%M:%S"), capacity_streak, tried, errors) + chr(10))
+            except Exception:
+                pass
+            if _PASS_FRAME is not None:
+                snapshot = dict(_runner_state())
+                snapshot["error_name"] = "QSLEEP_BACKEND_CAPACITY"
+                _checkpoint_pass(snapshot)
+            break
         if rec["result"] in ("not_attempted", "deferred"):
             break
     if budget_stop:
         _seal_budget("qsleep", {"ok": errors == 0, "incomplete": True,
                                "processed_clusters": processed, "errors": errors,
                                "error_name": "QSLEEP_GROUP_FAILED" if errors else None})
+    if capacity_break:
+        _seal_budget("qsleep", {"ok": False, "incomplete": True,
+                               "processed_clusters": processed, "errors": errors,
+                               "error_name": "QSLEEP_BACKEND_CAPACITY",
+                               "not_attempted": not_attempted})
     review_ingest = {}
     redistill_apply = {}
     if paused:
@@ -2646,6 +2696,10 @@ def run_qsleep_loop(max_clusters):
     elif drain_error:
         # Preserve the actual preflight/closing drain cause and committed groups.
         result.update(ok=False, error_name="QSLEEP_DRAIN_FAILED", error="qsleep_drain_failed")
+    elif capacity_break:
+        # fix 4: the breaker stopped the phase; name the backend fault loud.
+        result.update(ok=False, error_name="QSLEEP_BACKEND_CAPACITY",
+                      error="qsleep_backend_capacity_circuit_open")
     elif errors:
         result.update(ok=False, error_name="QSLEEP_GROUP_FAILED", error="qsleep_group_errors")
     elif tried and not processed and skipped == tried:

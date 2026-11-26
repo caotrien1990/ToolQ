@@ -254,6 +254,11 @@ def run_one_cluster(
                                 "retry_kind": "recoverable"})
             # The loop names the phase stops a dead wire caused; say so here
             # instead of leaving the runner to guess it from the text (#44).
+            if reason == 'api_context_exceeded':
+                # QNIGHT_QREMER400 fix 3: capacity is a BACKEND fault, not bad
+                # data; the runner defers it kind=backend with a short cooldown
+                # so healthy raw groups are never quarantined as invalid.
+                return _finish({"bail": reason, "retry_kind": "backend"})
             if reason in loop_orchestrator._TRANSIENT_PHASE_REASONS:
                 return _finish({"bail": reason, "retry_kind": "recoverable"})
             return _finish({"bail": reason})

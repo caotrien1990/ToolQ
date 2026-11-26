@@ -238,9 +238,80 @@ def _write_phase_log(run_dir: Path, phase: str, timeout: int,
         return '<phase_log_write_failed:%s>' % err_type_and_tail(exc, 160)
 
 
+class BackendCapacityError(RuntimeError):
+    """The model server rejected the prompt for CAPACITY (n_ctx), not data.
+
+    QNIGHT_QREMER400 (2026-11-26): an out-of-band llama-server relaunch shrank
+    per-slot n_ctx to 2048; every multi-raw qremer prompt then earned a
+    deterministic HTTP 400 exceed_context_size_error. Retrying the identical
+    payload cannot fix a capacity wall, so this fault is raised once, named
+    distinctly, and classified as a backend fault - never json_corrupt.
+    """
+
+
+# Per-process /props cache: one capacity probe per base URL per TTL window.
+_PROPS_CACHE = {}
+_PROPS_CACHE_TTL_SEC = 300.0
+# Reserve room for the reply so prompt + completion fit the slot context.
+_API_PREFLIGHT_RESERVE_TOKENS = 512
+
+
+def _api_base_url(model_url: str) -> str:
+    from urllib.parse import urlsplit
+    parts = urlsplit(model_url)
+    if not parts.scheme or not parts.netloc:
+        return ''
+    return '%s://%s' % (parts.scheme, parts.netloc)
+
+
+def _api_capacity_props(model_url: str, run_dir: Path, phase: str):
+    """GET {base}/props -> (n_ctx, total_slots) or None (fail-open).
+
+    A missing/unreachable /props must not block distill: the preflight is an
+    optimization over the old blind path, not a new dependency.
+    """
+    import urllib.request
+    base = _api_base_url(model_url)
+    if not base:
+        return None
+    now = time.monotonic()
+    cached = _PROPS_CACHE.get(base)
+    if cached and now - cached[0] < _PROPS_CACHE_TTL_SEC:
+        return cached[1]
+    try:
+        with urllib.request.urlopen(base + '/props', timeout=10) as resp:
+            props = json.loads(resp.read(1024 * 1024).decode('utf-8'))
+        gen = props.get('default_generation_settings') or {}
+        n_ctx = int(gen.get('n_ctx') or 0)
+        slots = int(props.get('total_slots') or 0)
+        if n_ctx <= 0:
+            return None
+        value = (n_ctx, slots)
+        _PROPS_CACHE[base] = (now, value)
+        return value
+    except Exception as exc:
+        _log_event(run_dir, 'api_props_unavailable', phase=phase,
+                   error=err_type_and_tail(exc, 160))
+        return None
+
+
+def _capacity_error_body(body_text: str) -> bool:
+    """True when a 400 body names the context-capacity fault (server SOT)."""
+    if not body_text:
+        return False
+    try:
+        err = (json.loads(body_text) or {}).get('error') or {}
+    except (ValueError, AttributeError):
+        err = {}
+    if str(err.get('type') or '') == 'exceed_context_size_error':
+        return True
+    return 'exceeds the available context size' in body_text
+
 def _classify_phase_error(exc: BaseException) -> str:
     if isinstance(exc, InteractiveYieldDeferred):
         return 'interactive_deferred'
+    if isinstance(exc, BackendCapacityError):
+        return 'api_context_exceeded'
     if isinstance(exc, subprocess.TimeoutExpired):
         return 'hermes_timeout'
     # The API path raises TimeoutError('HTTP_REQUEST_DEADLINE') / URLError, whose
@@ -250,6 +321,8 @@ def _classify_phase_error(exc: BaseException) -> str:
     if kind:
         return 'api_' + kind
     msg = str(exc)
+    if 'exceed_context_size_error' in msg or 'api_context_exceeded' in msg:
+        return 'api_context_exceeded'
     if 'hermes_timeout' in msg:
         return 'hermes_timeout'
     if 'hermes_crash' in msg:
@@ -266,14 +339,15 @@ def _classify_phase_error(exc: BaseException) -> str:
 # was recorded as 'max_versions' and later quarantined as a bad group.
 _TRANSIENT_PHASE_REASONS = frozenset(
     ('hermes_timeout', 'api_timeout', 'api_connection', 'api_unavailable',
-     'interactive_deferred'))
+     'interactive_deferred', 'api_context_exceeded'))
 
 
 def _stop_on_phase_error(run_dir: Path, state: dict, exc: BaseException) -> dict:
     """The ONE place a phase exception becomes a stop and picks its reason."""
     reason = _classify_phase_error(exc)
     # Resource scheduling says nothing about the candidate's JSON or evidence.
-    if reason != 'interactive_deferred':
+    # Capacity is the backend's fault, not the candidate's JSON (fix 3).
+    if reason not in ('interactive_deferred', 'api_context_exceeded'):
         state['json_error_count'] += 1
     _update_meta(run_dir, last_error=str(exc), last_error_reason=reason)
     if reason not in _TRANSIENT_PHASE_REASONS:
@@ -358,13 +432,17 @@ def _positive_int_env(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
-def _api_prompt_with_context(prompt: str, task: dict, run_dir: Path) -> str:
+def _api_prompt_with_context(prompt: str, task: dict, run_dir: Path,
+                             char_budget_override: int | None = None) -> str:
     """Inline bounded QSleep artifacts for API models, which cannot read local paths."""
     base_tokens = _positive_int_env('QSLEEP_API_CONTEXT_BASE_TOKENS',
                                     _DEFAULT_API_CONTEXT_TOKENS)
     multiplier = _positive_int_env('QSLEEP_FRONT_TIER_CONTEXT_MULTIPLIER',
                                    _DEFAULT_FRONT_TIER_CONTEXT_MULTIPLIER)
     char_budget = base_tokens * multiplier * 4
+    if char_budget_override is not None:
+        # fix 2 preflight: fit the ACTUAL server n_ctx, not the assumed one.
+        char_budget = max(0, int(char_budget_override))
     parts = []
     artifact_fields = (
         ('RAW_PACKET', 'raw_packet_path'),
@@ -401,6 +479,7 @@ def _api_prompt_with_context(prompt: str, task: dict, run_dir: Path) -> str:
 def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
     """Run API-selected model through the OpenAI-compatible qgen gateway."""
     import urllib.request
+    import urllib.error
     model = (os.environ.get('QSLEEP_AUDIT_MODEL' if phase == 'qdreamer1'
                             else 'QSLEEP_DISTILL_MODEL', '').strip())
     task = _extract_task_from_prompt(prompt)
@@ -427,6 +506,28 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
             'X-QGen-Target': 'qsleep', 'X-QGen-Model': model}
     _to = max(60, min(int(timeout), 1800))
     _attempts = _positive_int_env('QSLEEP_API_ATTEMPTS', 3)
+    # QNIGHT_QREMER400 fix 2: preflight the ACTUAL server capacity (/props)
+    # instead of trusting the 32768-ctx assumption. Shrink inline context to
+    # fit; if the base prompt alone cannot fit, fail once with a distinct
+    # capacity error - never blind-retry a deterministic 400. Fail-open when
+    # /props is unreachable (the preflight is an optimization, not a gate).
+    _cap = _api_capacity_props(_url, run_dir, phase)
+    if _cap:
+        _n_ctx = _cap[0]
+        _est_tokens = len(api_prompt) // 3 + 1
+        if _est_tokens + _API_PREFLIGHT_RESERVE_TOKENS > _n_ctx:
+            _room_chars = (_n_ctx - _API_PREFLIGHT_RESERVE_TOKENS) * 3 - len(prompt)
+            if _room_chars <= 0:
+                raise BackendCapacityError(
+                    'api_context_exceeded: base prompt ~%d tokens exceeds n_ctx=%d'
+                    % (len(prompt) // 3 + 1, _n_ctx))
+            api_prompt = _api_prompt_with_context(prompt, task, run_dir,
+                                                  char_budget_override=_room_chars)
+            payload['messages'] = [{'role': 'user', 'content': api_prompt}]
+            _log_event(run_dir, 'api_context_preflight_shrink', phase=phase,
+                       n_ctx=_n_ctx, est_tokens_before=_est_tokens,
+                       est_tokens_after=len(api_prompt) // 3 + 1,
+                       prompt_chars=len(api_prompt))
     reply = None
     deadline = _time.monotonic() + float(_to)
     for _att in range(_attempts):
@@ -441,7 +542,22 @@ def _run_api_model(prompt: str, run_dir: Path, timeout: int, phase: str):
                 reply = json.loads(raw.decode('utf-8'))['choices'][0]['message']['content']
             break
         except Exception as _api_exc:
-            _log_event(run_dir, 'api_retry', phase=phase, attempt=_att + 1, error=err_type_and_tail(_api_exc, 160))
+            # QNIGHT_QREMER400 fix 3: never discard the 400 body - it names the
+            # fault (exceed_context_size_error) that str(HTTPError) hides.
+            _body_tail = ''
+            if isinstance(_api_exc, urllib.error.HTTPError):
+                try:
+                    _body_tail = _api_exc.read(2048).decode('utf-8', 'replace')
+                except Exception:
+                    _body_tail = ''
+            _log_event(run_dir, 'api_retry', phase=phase, attempt=_att + 1,
+                       error=err_type_and_tail(_api_exc, 160),
+                       **({'error_body': _body_tail[:400]} if _body_tail else {}))
+            if _capacity_error_body(_body_tail):
+                # A capacity wall is deterministic: retrying the identical
+                # payload can never succeed. Raise once, named distinctly.
+                raise BackendCapacityError(
+                    'api_context_exceeded: %s' % _body_tail[:240]) from _api_exc
             if _att >= _attempts - 1:
                 raise
             sleep_for = min(12.0, 3.0 * (_att + 1), max(0.0, deadline - _time.monotonic()))

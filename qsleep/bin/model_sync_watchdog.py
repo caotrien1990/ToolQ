@@ -106,6 +106,68 @@ def _sync_slot(src_file, marker_file, cfg_file, slot, actions):
             _sync_store(CFG_DEFAULT, '', model, actions)
 
 
+LLAMA_LEDGER = LED / 'llama_launch_8088.json'
+LLAMA_PROPS_URL = 'http://127.0.0.1:8088/props'
+
+
+def _capacity_drift_check(actions):
+    """QNIGHT_QREMER400 fix 1b: compare live /props capacity with the launch
+    ledger EVERY tick. Log + report drift only - NEVER restart the server and
+    NEVER hand-edit the ledger. An out-of-band relaunch on 2026-11-23 shrank
+    per-slot n_ctx 32768->2048 (-c 8192 --parallel 4) and the stale ledger hid
+    it for 3 days; this check makes that mismatch visible on the next tick.
+    Returns a short status; appends to actions ONLY on a problem so the
+    existing drift=y/n semantics stay unchanged.
+    """
+    import re
+    import urllib.request
+    try:
+        with urllib.request.urlopen(LLAMA_PROPS_URL, timeout=10) as resp:
+            props = json.loads(resp.read(1024 * 1024).decode('utf-8'))
+    except Exception as exc:
+        actions.append('llama8088_props_unreachable:%s' % err_type_and_tail(exc, 80))
+        return 'props_unreachable'
+    gen = props.get('default_generation_settings') or {}
+    live_ctx = gen.get('n_ctx')
+    live_slots = props.get('total_slots')
+    try:
+        ledger = json.loads(LLAMA_LEDGER.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        actions.append('llama8088_ledger_missing:server_up_without_managed_launch')
+        return 'ledger_missing'
+    except Exception as exc:
+        actions.append('llama8088_ledger_unreadable:%s' % err_type_and_tail(exc, 80))
+        return 'ledger_unreadable'
+    args = ledger.get('args') or ''
+    if isinstance(args, (list, tuple)):
+        args = ' '.join(str(a) for a in args)
+    args = str(args)
+    m_ctx = re.search(r'-c\s+(\d+)', args)
+    m_par = re.search(r'--parallel\s+(\d+)', args)
+    ledger_ctx = int(m_ctx.group(1)) if m_ctx else None
+    ledger_par = int(m_par.group(1)) if m_par else None
+    # build b9726 semantics: total -c is split across --parallel slots.
+    expect_ctx = (ledger_ctx // ledger_par) if (ledger_ctx and ledger_par) else ledger_ctx
+    drift = []
+    if expect_ctx is not None and live_ctx != expect_ctx:
+        drift.append('n_ctx live=%s ledger=%s' % (live_ctx, expect_ctx))
+    if ledger_par is not None and live_slots != ledger_par:
+        drift.append('total_slots live=%s ledger=%s' % (live_slots, ledger_par))
+    ledger_pid = ledger.get('pid')
+    if ledger_pid:
+        try:
+            import psutil
+            if not psutil.pid_exists(int(ledger_pid)):
+                drift.append('ledger_pid=%s gone (out-of-band owner?)' % ledger_pid)
+        except ImportError:
+            pass
+        except Exception:
+            pass
+    if drift:
+        actions.append('llama8088_capacity_drift:' + ';'.join(drift))
+        return 'drift'
+    return 'ok'
+
 def _append_log(line):
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     with LOG_FILE.open('a', encoding='utf-8') as handle:
@@ -116,9 +178,10 @@ def main():
     actions = []
     _sync_slot(QNIGHT_BACKEND, QGEN_BACKEND, CFG_QNIGHT, 'qnight', actions)
     _sync_slot(QSLEEP_BACKEND, None, CFG_QSLEEP, 'qsleep', actions)
+    capacity = _capacity_drift_check(actions)
     drift = 'y' if actions else 'n'
-    line = '%s status=ok drift=%s actions=%s' % (
-        _now_iso(), drift, ','.join(actions) if actions else 'none')
+    line = '%s status=ok drift=%s capacity=%s actions=%s' % (
+        _now_iso(), drift, capacity, ','.join(actions) if actions else 'none')
     _append_log(line)
     print(line)
     return 0
