@@ -66,7 +66,7 @@ PROBES = [
         "id": "P07",
         "name": "full query pipeline",
         "endpoint": "/query",
-        "payload": {"question": "Hệ thống admission guard giới hạn bao nhiêu kết nối đồng thời?", "top_k": 5},
+        "payload": {"query": "Hệ thống admission guard giới hạn bao nhiêu kết nối đồng thời?", "top_k": 5},
         "expect": "should return answer about max_active=2",
     },
     {
@@ -82,6 +82,7 @@ PROBES = [
         "endpoint": "/pre_search",
         "payload": {"q": "", "top_k": 5},
         "expect": "should handle empty query without crash",
+        "pass_when": "graceful_valueerror",
     },
     {
         "id": "P10",
@@ -119,8 +120,9 @@ def run_probe(probe, timeout=30):
             try:
                 data = json.loads(body)
                 result["ok"] = data.get("ok", True)
+                result["error_name"] = data.get("error_name")
                 # Count results
-                results_list = data.get("results", data.get("candidates", []))
+                results_list = data.get("hits", data.get("results", data.get("candidates", [])))
                 result["result_count"] = len(results_list) if isinstance(results_list, list) else 0
                 result["body_keys"] = list(data.keys())[:10]
             except json.JSONDecodeError:
@@ -142,6 +144,19 @@ def run_probe(probe, timeout=30):
     return result
 
 
+def probe_passed(probe, r):
+    """Per-probe pass criterion (fix 25/11, instrument drift diagnosed 24/11).
+
+    P09 (empty q) expects a GRACEFUL structured error: the API treats q='' as a
+    missing required field and answers HTTP 200 + ok=False + error_name=ValueError.
+    That IS the "without crash" handling the case expects — not ok=True.
+    All other probes pass on ok=True as before.
+    """
+    if probe.get("pass_when") == "graceful_valueerror":
+        return r.get("status") == 200 and r.get("error_name") == "ValueError"
+    return bool(r.get("ok"))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run 10-probe test suite")
     parser.add_argument("--out", default="metrics/probes.json", help="Output JSON path")
@@ -153,11 +168,11 @@ def main():
     for probe in PROBES:
         print(f"  {probe['id']}: {probe['name']}...", end=" ", flush=True)
         r = run_probe(probe, args.timeout)
-        status = "OK" if r.get("ok") else f"FAIL({r.get('status', '?')})"
+        status = "OK" if probe_passed(probe, r) else f"FAIL({r.get('status', '?')})"
         print(f"{status} ({r['elapsed_ms']}ms, {r.get('result_count', '?')} results)")
         results.append(r)
 
-    passed = sum(1 for r in results if r.get("ok"))
+    passed = sum(1 for probe, r in zip(PROBES, results) if probe_passed(probe, r))
     failed = len(results) - passed
 
     output = {
