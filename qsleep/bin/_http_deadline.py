@@ -274,7 +274,33 @@ def urlopen_deadline(req, deadline: float, urlopen=None):
     try:
         return opener(req, timeout=max(0.001, remaining))
     except urllib.error.HTTPError as exc:
+        # QNIGHT_QREMER400 transport fix (2026-11-27): loop_orchestrator reads
+        # exc.read(2048) AFTER this handler re-raises, to match the capacity
+        # 400 body. _close_quiet used to close exc.fp first, so that read hit
+        # ValueError, the body was lost, and a deterministic capacity 400 was
+        # classified json_corrupt and retried blindly. Buffer the body (bounded
+        # by the deadline and DEFAULT_BODY_LIMIT) BEFORE closing the socket,
+        # then re-raise a fresh HTTPError carrying it. A NEW object is required:
+        # urllib addbase caches method wrappers bound to the ORIGINAL fp, so
+        # swapping .fp/.file on the closed exc would still read the dead socket.
+        body = None
+        try:
+            chunks = []
+            total = 0
+            while total < DEFAULT_BODY_LIMIT and time.monotonic() < deadline:
+                piece = exc.read(min(_READ_CHUNK, DEFAULT_BODY_LIMIT - total))
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+            body = b"".join(chunks)
+        except Exception:
+            body = None
         _close_quiet(exc)
+        if body is not None:
+            raise urllib.error.HTTPError(
+                exc.filename, exc.code, exc.msg, exc.hdrs, io.BytesIO(body)
+            ) from exc
         raise
     except (socket.timeout, TimeoutError) as exc:
         raise TimeoutError("HTTP_REQUEST_DEADLINE") from exc
