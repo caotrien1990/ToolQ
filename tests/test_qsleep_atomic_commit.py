@@ -23,7 +23,7 @@ def test_queue_builder_propagates_point_and_rejects_unknown_type():
 def seed(path,qid,payload):
     from clm_lib.schema import ensure_schema
     c=sqlite3.connect(path); ensure_schema(c); now=datetime.now(timezone.utc).isoformat()
-    c.execute("INSERT INTO raw_turns(writer,session_id,project,source_path,user_prompt,assistant_response,content_hash,created_at) VALUES('codex','s','p','x','u','a',?,?)",(qid,now))
+    c.execute("INSERT INTO raw_turns(writer,session_id,project,source_path,user_prompt,assistant_response,content_hash,created_at,prompt_sha256,response_sha256,source_line_end,source_line_start,turn_index) VALUES('codex','s','p','x','u','a',?,?,'p','r',2,1,1)",(qid,now))
     c.execute("INSERT INTO review_queue(queue_id,candidate_type,payload_json,source_refs_json,status,ingested_at) VALUES(?,?,?,?,'pending',?)",(qid,"redistill_candidate",json.dumps(payload),"[1]",now)); c.commit(); c.close()
 
 def route(path,factory=None):

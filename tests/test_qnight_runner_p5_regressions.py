@@ -299,8 +299,8 @@ def _seed_lineage(
     )
     point_id = int(point.lastrowid)  # type: ignore[arg-type]
     chunk = conn.execute(
-        "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,subject,chunk_text,created_at) "
-        "VALUES(?,?,?,?,?,?,?)",
+        "INSERT INTO rag_chunks(point_id,raw_turn_id,writer,session_id,subject,chunk_text,created_at,source_line_end,source_line_start,source_path,tags_json,token_estimate) "
+        "VALUES(?,?,?,?,?,?,?,2,1,'f','[]',0)",
         (point_id, raw_id, "codex", "sess", "subject", f"chunk {point_text}", now),
     )
     return raw_id, point_id, int(chunk.lastrowid)  # type: ignore[arg-type]
