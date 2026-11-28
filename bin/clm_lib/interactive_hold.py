@@ -431,6 +431,27 @@ def after_reader_release(callback):
         callback()
 
 
+def current_hold_stack():
+    """R4c additive: the calling thread's live hold stack (or None).
+
+    Lets a worker pool propagate the parent reader lifecycle into its
+    threads (ask_planner parallel legs) without changing InteractiveHold
+    or after_reader_release semantics for any existing consumer."""
+    return getattr(_LOCAL, "hold_stack", None)
+
+
+def bind_hold_stack(stack):
+    """R4c additive: adopt a parent hold stack on the calling thread.
+
+    Returns the previous value so the caller can restore it. The stack is
+    the SAME list object the parent holds, so after_reader_release from
+    this thread appends to the parent hold and runs at parent release.
+    Callers must restore/clear in finally (executor threads are reused)."""
+    previous = getattr(_LOCAL, "hold_stack", None)
+    _LOCAL.hold_stack = stack
+    return previous
+
+
 class InteractiveHold:
     def __init__(self, reason="query", path: Optional[Path]=None, db_path=None):
         self.reason = reason

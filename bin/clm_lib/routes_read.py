@@ -3493,6 +3493,21 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             and not (body.get("images") or body.get("image_urls"))):
         from clm_lib.p3_ask_adapter import AskAdapter, run as run_p3_ask
         from clm_lib.admission import AdmissionRejected, get_pool
+        # P3 R4 (2026-11-29): the P3 branch used to bypass the R2 /slots
+        # pre-check entirely (it returns before _ask_once), so backend=local
+        # explicit could never report ASK_LOCAL_BUSY while P3 was on. Same
+        # gate, same fail-closed helper, checked BEFORE any P3 work. The P3
+        # adapter generation leg targets LOCAL_QWEN_URL (:8088), so the
+        # pre-check uses that URL. Idle slot -> P3 path unchanged.
+        from clm_lib.backend_guard import LOCAL_QWEN_URL
+        if _env_flag("CLM_ASK_SLOTS_GATE", True) and _local_slots_busy(LOCAL_QWEN_URL):
+            log_event({"kind": "ask_local_busy_skip", "backend": "local",
+                       "model_target": model_target, "url_host": "127.0.0.1",
+                       "route": "p3_background"})
+            return {"ok": False, "result": "error", "error_name": "ASK_LOCAL_BUSY",
+                    "error": "local slot busy (/slots pre-check): no idle generation slot",
+                    "model_target": model_target, "backend": "local",
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
         adapter = getattr(_active_api_module(), "P3_ASK_ADAPTER", None)
         if not isinstance(adapter, AskAdapter):
             return {"ok": True, "result": "p3_background", "status": "DEFERRED",

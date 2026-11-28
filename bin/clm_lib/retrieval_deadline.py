@@ -169,7 +169,8 @@ import atexit as _worker_atexit
 _worker_atexit.register(close_idle_workers)
 
 
-def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False, snapshot_db=None):
+def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False, snapshot_db=None,
+                  wait_for_slot: float = 0.0):
     """Hard request wall includes startup, imports, SQLite, Python, HTTP and BLAS.
 
     Only the dedicated child is terminated; it opens its own connections.
@@ -179,7 +180,23 @@ def execute_route(routes_path, endpoint, body, budget, *, reuse_worker=False, sn
     deadline = start + budget
     trace, hits, stage = {}, [], "request.startup"
     checkpoint_started = None
-    if not _SLOTS.acquire(blocking=False):
+    # R4c additive opt-in: wait_for_slot>0 blocks up to that many seconds
+    # for a capacity slot (planner parallel legs); default 0 keeps the
+    # legacy non-blocking admission for every existing consumer.
+    if wait_for_slot > 0:
+        acquired = _SLOTS.acquire(blocking=True, timeout=wait_for_slot)
+        if acquired:
+            # R4d: admission-only wait. The hard wall measures REAL retrieval
+            # time, so reset the clock after a successful wait; every later
+            # use of start/deadline in this call (worker payload, IPC loop,
+            # retention check, elapsed_ms) sees the reset values. The failed
+            # acquire path below keeps the original start so elapsed_ms
+            # reports the full wait. Default wait=0 is byte-for-byte legacy.
+            start = time.monotonic()
+            deadline = start + budget
+    else:
+        acquired = _SLOTS.acquire(blocking=False)
+    if not acquired:
         out = _degraded(stage, trace, hits, budget, "retrieval_capacity")
         out["elapsed_ms"] = round((time.monotonic() - start) * 1000)
         return out
@@ -582,7 +599,7 @@ _QUERY_TRACE_SAMPLER = _QueryTraceSampler()
 
 def bounded_route(fn, routes_path):
     @functools.wraps(fn)
-    def bounded(body):
+    def bounded(body, *, wait_for_slot: float = 0.0):
         start = time.monotonic()
         budget = budget_seconds()
         bind = fn.__globals__.get("_bind_api_globals")
@@ -590,7 +607,8 @@ def bounded_route(fn, routes_path):
             bind()
         result = execute_route(routes_path, fn.__name__, body,
                                max(0.0, budget - (time.monotonic() - start)), reuse_worker=True,
-                               snapshot_db=fn.__globals__.get("DB_PATH"))
+                               snapshot_db=fn.__globals__.get("DB_PATH"),
+                               wait_for_slot=wait_for_slot)
         feedback = fn.__globals__.get("_schedule_retrieval_feedback")
         if feedback and result.get("hits") and not result.get("partial"):
             from clm_lib.retrieval_contract import query_text
@@ -605,4 +623,8 @@ def bounded_route(fn, routes_path):
             except Exception:
                 pass
         return result
+    # R4c: functools.wraps copies __wrapped__, so inspect.signature sees the
+    # inner fn and hides wait_for_slot. Mark the wrapper explicitly; the
+    # planner only opts in when this marker is present.
+    setattr(bounded, "_clm_accepts_wait_for_slot", True)
     return bounded

@@ -5507,13 +5507,14 @@ def run_processor_job(args) -> int:
 
 
 def _ingest_truth(results: list, failed: bool, overrun: float) -> tuple[bool, str, int]:
-    """C2 step 1 (additive, 2026-11-28): ingest truth, tach khoi cleanup-defer.
+    """C2 (2026-11-28): ingest truth, tach khoi cleanup-defer.
 
     cleanup_deferred_dirs la bao ve an toan chong xoa nham (changed-directory
     hold), KHONG phai ingest failure: no khong duoc keo ingest_ok/ingest_status
     xuong. ingest that bai khi: failed (file_errors/folder_failed/commit_failed),
-    processing chua xong (processing_complete is False), hoac overrun. ok/status
-    cu giu nguyen toi khi consumer (muse monitor) xac nhan doc field moi.
+    processing chua xong (processing_complete is False), hoac overrun.
+    Step 2 flip (muse confirmed B2): ok/status top-level = ingest truth nay;
+    cleanup-defer chi con la stats (cleanup_deferred_total + details[]).
     """
     incomplete = any(r.get("processing_complete") is False for r in results)
     ingest_ok = not (failed or incomplete or overrun)
@@ -5852,15 +5853,14 @@ def main() -> int:
     elapsed = time.monotonic() - preamble_start
     overrun = max(0., elapsed - RUN_MAX_SEC) if RUN_MAX_SEC > 0 else 0.
     failed = any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results)
-    partial = any(r.get("processing_complete") is False or r.get("cleanup_deferred_dirs") for r in results)
     _ingest_ok, _ingest_status, _cleanup_deferred_total = _ingest_truth(results, failed, overrun)
     summary = {
-        "ok": not (failed or partial or overrun),
-        "status": "failed" if failed else "partial" if partial or overrun else "complete",
-        # C2 step 1 (additive, 2026-11-28): ingest truth tach khoi cleanup-defer;
-        # ok/status cu giu nguyen toi khi consumer (muse monitor) xac nhan doc field
-        # moi (contract 2 buoc da duyet). cleanup_deferred_dirs la bao ve an toan
-        # chong xoa nham, KHONG phai ingest failure.
+        # C2 step 2 flip (2026-11-28, muse confirmed B2): ok/status = ingest truth.
+        # cleanup-defer la stats rieng (cleanup_deferred_total +
+        # details[].cleanup_deferred_dirs), KHONG ha status. Runner chi gan nhan
+        # log tu stdout; monitor doc ingest_ok/ingest_status trong last_run head.
+        "ok": _ingest_ok,
+        "status": "failed" if failed else _ingest_status,
         "ingest_ok": _ingest_ok,
         "ingest_status": _ingest_status,
         "cleanup_deferred_total": _cleanup_deferred_total,

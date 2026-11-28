@@ -3,8 +3,8 @@ safety hold, and a transient writer-busy admission must DEFER a file (bounded
 retry, then pending for the next cycle) instead of counting it as a file error.
 
 Two levels are tested:
-  * _ingest_truth helper + the monolith summary wiring (additive fields; the
-    legacy ok/status are pinned unchanged until the consumer confirms step 2).
+  * _ingest_truth helper + the monolith summary wiring (R3 additive fields;
+    R4 step 2 flip, muse confirmed B2: ok/status now follow ingest truth).
   * the watch_folder file handler, driven through the real watch() fixture with
     ingest_file monkeypatched to raise WriterBusy/WriterDeadline.
 """
@@ -89,7 +89,7 @@ def test_empty_results_complete():
     assert ok is True and status == "complete" and total == 0
 
 
-# --- FIX A: monolith summary wiring (additive; legacy ok/status unchanged) ------
+# --- FIX A: monolith summary wiring (R4 flip: ok/status = ingest truth) ---------
 
 def _run_monolith(monkeypatch, tmp_path, results, *, elapsed=10.0, run_max=300.0):
     """Drive main() far enough to emit the run summary, with the folder scan,
@@ -153,9 +153,11 @@ def test_summary_cleanup_defer_keeps_ingest_ok_but_legacy_partial(monkeypatch, t
     assert s["ingest_ok"] is True
     assert s["ingest_status"] == "complete"
     assert s["cleanup_deferred_total"] == 2
-    # Legacy contract pinned unchanged (step 2 awaits consumer confirmation).
-    assert s["ok"] is False
-    assert s["status"] == "partial"
+    # R4 step 2 flip (muse confirmed B2, 2026-11-28): ok/status follow ingest
+    # truth; the R3 interim pin (ok=False/partial) is retired by the flip.
+    # Name kept for history; the pinned contract is now the flipped one.
+    assert s["ok"] is True
+    assert s["status"] == "complete"
     assert code == 0  # exit code still keyed on failed, not cleanup defer
 
 

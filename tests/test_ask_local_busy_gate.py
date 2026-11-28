@@ -201,3 +201,106 @@ def test_api_leg_never_calls_slots_gate(isolated_ask, monkeypatch):
     _cloud_answer(monkeypatch)
     reply = read.handle_ask({"question": "synthetic", "backend": "api"})
     assert reply["ok"] is True and reply["backend"] == "api"
+
+
+# --- P3 R4 (2026-11-29): the P3 background branch must honor the same gate ---
+# WHY: CLM_P3_BACKGROUND=1 + backend=local + model_target=qnight used to return
+# from the P3 branch BEFORE retrieval/_ask_once, so the R2 pre-check could never
+# fire and a busy slot produced a ~53s degraded p3_background instead of a fast
+# ASK_LOCAL_BUSY (muse MUSE1 A1 local-busy check). Spec: backend=local explicit
+# must report busy clearly. Idle slot must keep the P3 path unchanged.
+
+
+def _p3_env(monkeypatch, adapter):
+    monkeypatch.setenv("CLM_P3_BACKGROUND", "1")
+    monkeypatch.setattr(read, "_active_api_module",
+                        lambda: SimpleNamespace(P3_ASK_ADAPTER=adapter))
+
+
+def _p3_adapter():
+    from clm_lib import p3_ask_adapter as p3
+    async def step(*args):
+        return {}
+    return p3.AskAdapter(LOCAL_URL, (("llm", step),))
+
+
+def test_p3_busy_returns_ask_local_busy_before_p3(isolated_ask, monkeypatch):
+    from clm_lib import p3_ask_adapter as p3
+    adapter = _p3_adapter()
+    _p3_env(monkeypatch, adapter)
+    seen_urls = []
+    monkeypatch.setattr(read, "_local_slots_busy",
+                        lambda url: seen_urls.append(url) or True)
+    def boom(*a, **k):
+        raise AssertionError("run_p3_ask must not fire when slot busy")
+    monkeypatch.setattr(p3, "run", boom)
+    _no_local_post(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local",
+                             "model_target": "qnight"})
+    assert reply["ok"] is False and reply["result"] == "error"
+    assert reply["error_name"] == "ASK_LOCAL_BUSY"
+    assert reply["error"] == "local slot busy (/slots pre-check): no idle generation slot"
+    assert reply["backend"] == "local" and reply["model_target"] == "qnight"
+    assert isinstance(reply["elapsed_ms"], int)
+    assert seen_urls == [LOCAL_URL]
+    # P3 returns before the admission ticket: nothing acquired, nothing released.
+    assert isolated_ask.releases == []
+    skips = [e for e in isolated_ask.events if e.get("kind") == "ask_local_busy_skip"]
+    assert len(skips) == 1 and skips[0]["route"] == "p3_background"
+
+
+def test_p3_idle_slot_keeps_p3_path(isolated_ask, monkeypatch):
+    from clm_lib import p3_ask_adapter as p3
+    adapter = _p3_adapter()
+    _p3_env(monkeypatch, adapter)
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: False)
+    calls = []
+    def fake_run(*a, **k):
+        calls.append(a)
+        return {"ok": True, "result": "p3_background", "state": "ok"}
+    monkeypatch.setattr(p3, "run", fake_run)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local",
+                             "model_target": "qnight"})
+    assert reply["result"] == "p3_background" and reply["ok"] is True
+    assert len(calls) == 1 and calls[0][0] is adapter
+    assert isolated_ask.releases == []
+
+
+def test_p3_gate_off_restores_legacy_p3_bypass(isolated_ask, monkeypatch):
+    from clm_lib import p3_ask_adapter as p3
+    adapter = _p3_adapter()
+    _p3_env(monkeypatch, adapter)
+    monkeypatch.setenv("CLM_ASK_SLOTS_GATE", "0")
+    def boom(url):
+        raise AssertionError("pre-check must be skipped when flag off")
+    monkeypatch.setattr(read, "_local_slots_busy", boom)
+    monkeypatch.setattr(p3, "run", lambda *a, **k: {
+        "ok": True, "result": "p3_background"})
+    reply = read.handle_ask({"question": "synthetic", "backend": "local",
+                             "model_target": "qnight"})
+    assert reply["result"] == "p3_background"
+
+
+def test_p3_busy_checked_before_adapter_availability(isolated_ask, monkeypatch):
+    # No trusted adapter installed: busy must still win over the DEFERRED reply.
+    _p3_env(monkeypatch, None)
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: True)
+    _no_local_post(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local",
+                             "model_target": "qnight"})
+    assert reply["error_name"] == "ASK_LOCAL_BUSY"
+
+
+def test_p3_qsleep_target_does_not_take_p3_branch(isolated_ask, monkeypatch):
+    # model_target=qsleep never enters P3; the R2 _ask_once gate owns it.
+    from clm_lib import p3_ask_adapter as p3
+    _p3_env(monkeypatch, _p3_adapter())
+    def boom(*a, **k):
+        raise AssertionError("qsleep must not run the P3 adapter")
+    monkeypatch.setattr(p3, "run", boom)
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: True)
+    _no_local_post(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local",
+                             "model_target": "qsleep"})
+    assert reply["error_name"] == "ASK_LOCAL_BUSY"
+    assert reply.get("auto_chain") == ["local"]

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import time
 from typing import Any
 from clm_lib.error_format import err_type_and_tail
 
@@ -565,6 +566,153 @@ def _askfix_s15_enabled() -> bool:
     return raw in ("1", "true", "on", "yes")
 
 
+def _apply_ledger_path():
+    """Ledger dir of the qnight apply signal, same convention as
+    writer_admission._check_distill_apply_pause: DB parent / qsleep / ledger.
+    Lazy import keeps ask_planner importable without the store config."""
+    from clm_lib.config import DB_PATH
+    return DB_PATH.parent / "qsleep" / "ledger"
+
+
+def _parallel_legs_enabled(n_queries: int) -> bool:
+    """C3 R4 (2026-11-29): parallel legs gate. CLM_ASK_PARALLEL_LEGS
+    (default on) AND no active qnight apply.
+
+    F1 (R4c): ONE raw read of the signal file; the active decision is
+    computed from THAT snapshot with the exact apply_active semantics
+    (pid/ttl/owner). apply_active()/_read() are NOT called here: _read
+    swallows OSError/JSON errors into {}, so a second read could fail-open.
+    Missing file = inactive (parallel allowed); unreadable/oversized/
+    non-object = UNKNOWN (sequential, fail-safe). apply_active itself is
+    unchanged for its other consumers."""
+    if n_queries < 2:
+        return False
+    raw = str(os.environ.get("CLM_ASK_PARALLEL_LEGS", "1") or "").strip().lower()
+    if raw not in ("1", "true", "on", "yes"):
+        return False
+    try:
+        from clm_lib import qnight_apply_pause
+        from clm_lib.runlock import owner_state
+        signal = _apply_ledger_path() / qnight_apply_pause.FLAG_NAME
+        # ONE raw read; the active decision below uses THIS snapshot only
+        # (F1 R4c: apply_active() would re-read the file and its _read()
+        # swallows a second-read failure into {} = fail-open).
+        try:
+            with signal.open("r", encoding="utf-8") as stream:
+                text = stream.read(4097)
+        except FileNotFoundError:
+            return True  # no apply signal published -> inactive
+        if len(text) > 4096:
+            return False  # oversized signal -> unknown (same bound as _read)
+        value = json.loads(text)
+        if not isinstance(value, dict):
+            return False  # non-object signal -> unknown
+        # apply_active semantics (qnight_apply_pause.apply_active L45-65)
+        # computed from the single validated snapshot; helper unchanged.
+        pid, started, ttl = (value.get(key)
+                             for key in ("pid", "started_at", "ttl_sec"))
+        if type(pid) is not int or pid <= 0:
+            return True
+        if (not isinstance(started, (int, float)) or isinstance(started, bool)
+                or not isinstance(ttl, (int, float)) or isinstance(ttl, bool)):
+            return True
+        try:
+            started, ttl = float(started), float(ttl)
+        except (OverflowError, ValueError):
+            return True
+        # math is imported at module level
+        if not all(math.isfinite(v) and v > 0 for v in (started, ttl)):
+            return True
+        age = time.time() - started
+        if not 0 <= age < min(ttl, qnight_apply_pause.TTL_SEC):
+            return True
+        # A reused PID is not the publisher; unknown identity stays
+        # conservative until the bounded TTL (same rule as apply_active).
+        return owner_state(pid, written_at=started) is False
+    except Exception:
+        return False
+
+
+def _run_leg(handle_pre_search, q: str, plan: dict[str, Any],
+             body: dict[str, Any], wait_for_slot: float = 0.0,
+             parent_stack=None) -> dict[str, Any]:
+    """One retrieval leg. Body build + error shape are the legacy sequential
+    loop verbatim, so flag-off / apply-active behavior is unchanged.
+
+    wait_for_slot>0 is passed to handlers that accept it (wrapped routes);
+    parent_stack (F3) binds the parent reader lifecycle onto this thread
+    for the duration of the call and is always restored afterwards."""
+    pre_body: dict[str, Any] = {
+        "query": q,
+        "agent_id": body.get("agent_id") or "ask",
+        "top_k": plan["top_k"],
+    }
+    if plan["zones"]:
+        pre_body["zones"] = plan["zones"]
+    from clm_lib import interactive_hold
+    # F3 (R4d): only bind when a parent stack EXISTS. The sequential path
+    # runs on the calling thread which already owns its hold stack; binding
+    # None there would temporarily erase it and submit feedback before the
+    # reader release. Parallel executor threads bind the parent list object.
+    if parent_stack is not None:
+        previous = interactive_hold.bind_hold_stack(parent_stack)
+    else:
+        previous = None
+    try:
+        if wait_for_slot > 0:
+            return _checked_pre(handle_pre_search(pre_body, wait_for_slot=wait_for_slot))
+        return _checked_pre(handle_pre_search(pre_body))
+    except Exception as exc:
+        err = err_type_and_tail(exc, 240)
+        return {
+            "ok": False,
+            "error_name": "QUERY_FAILED",
+            "error": err,
+            "query": q,
+        }
+    finally:
+        if parent_stack is not None:
+            interactive_hold.bind_hold_stack(previous)
+
+
+def _run_legs_parallel(handle_pre_search, plan: dict[str, Any],
+                       body: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run the plan legs concurrently, results in QUERY INDEX order.
+
+    Legs call the handler AS GIVEN (the wrapped routes_read.handle_pre_search
+    in production), keeping the bounded_route hard wall, subprocess isolation
+    and capacity admission. max_workers=2 matches _SLOTS=BoundedSemaphore(2);
+    3 queries run as two waves (2+1).
+
+    F2 (R4c): legs opt into wait_for_slot (additive kwarg on the wrapped
+    route) so a saturated process pool makes them WAIT up to the retrieval
+    budget instead of instantly degrading to retrieval_capacity. Handlers
+    without that kwarg (tests, fixtures) are called unchanged. The wait is
+    admission-only: the per-leg hard wall still starts after admission.
+
+    F3 (R4c): executor threads adopt the PARENT hold stack (same list
+    object) so after_reader_release from a leg appends to the parent hold
+    and feedback runs at parent release, exactly like the sequential path.
+    list.append/extend are atomic under the GIL; the parent only drains the
+    callbacks after all legs joined (f.result()), so no lock is needed."""
+    from concurrent.futures import ThreadPoolExecutor
+    from clm_lib import interactive_hold
+    from clm_lib.retrieval_deadline import budget_seconds
+    parent_stack = interactive_hold.current_hold_stack()
+    # Opt in only for handlers that explicitly accept wait_for_slot. The
+    # bounded_route wrapper carries _clm_accepts_wait_for_slot (functools.wraps
+    # hides the kwarg from inspect.signature via __wrapped__).
+    wait = 0.0
+    if getattr(handle_pre_search, "_clm_accepts_wait_for_slot", False):
+        wait = budget_seconds()
+    queries = plan["queries"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_run_leg, handle_pre_search, q, plan, body,
+                               wait, parent_stack)
+                   for q in queries]
+        return [f.result() for f in futures]
+
+
 def run_planned_retrieval(
     question: str,
     body: dict[str, Any],
@@ -664,33 +812,24 @@ def run_planned_retrieval(
     last_pre: dict[str, Any] = {}
     pre_list: list[dict[str, Any]] = []
     query_errors: list[dict[str, Any]] = []
-    for q in plan["queries"]:
-        pre_body: dict[str, Any] = {
-            "query": q,
-            "agent_id": body.get("agent_id") or "ask",
-            "top_k": plan["top_k"],
-        }
-        if plan["zones"]:
-            pre_body["zones"] = plan["zones"]
-        try:
-            pre = _checked_pre(handle_pre_search(pre_body))
-            if pre.get("error_name") == "QUERY_RESPONSE_INVALID":
-                query_errors.append({"query": q, "error": pre["error"]})
-        except Exception as exc:
-            err = err_type_and_tail(exc, 240)
-            query_errors.append({"query": q, "error": err})
-            pre = {
-                "ok": False,
-                "error_name": "QUERY_FAILED",
-                "error": err,
-                "query": q,
-            }
-        if isinstance(pre, dict):
-            copied = dict(pre)
-            last_pre = copied
-            pre_list.append(copied)
-            if copied.get("ok"):
-                groups.append(list(copied.get("hits") or []))
+    if _parallel_legs_enabled(len(plan["queries"])):
+        leg_results = _run_legs_parallel(handle_pre_search, plan, body)
+    else:
+        leg_results = [_run_leg(handle_pre_search, q, plan, body)
+                       for q in plan["queries"]]
+    # Fold strictly by query index (never completion order) so groups,
+    # pre_list and query_errors keep the sequential merge semantics.
+    for q, pre in zip(plan["queries"], leg_results):
+        if pre.get("error_name") in ("QUERY_RESPONSE_INVALID", "QUERY_FAILED"):
+            # F4 (R4b): a handler packet may carry reason instead of error;
+            # never KeyError on the fold boundary.
+            query_errors.append({"query": q,
+                                 "error": pre.get("error") or pre.get("reason") or "query failed"})
+        copied = dict(pre)
+        last_pre = copied
+        pre_list.append(copied)
+        if copied.get("ok"):
+            groups.append(list(copied.get("hits") or []))
     if not groups and last_pre and not last_pre.get("ok"):
         return {
             "ok": False,
