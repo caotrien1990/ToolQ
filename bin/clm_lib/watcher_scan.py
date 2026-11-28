@@ -171,6 +171,18 @@ class TextRotation:
         self._save()
         self.conn.commit()
 
+    def defer_file(self):
+        """F2 (R3B): close the active verification WITHOUT advancing the offset.
+
+        A busy-deferred file still owes verification: keeping it inside the
+        window (offset unchanged) means it stays in selected next cycle, so
+        the unchanged fast-path cannot skip it and the new content is read.
+        end_file() would advance past it and strand the pending verification.
+        """
+        self.state.update(active=None, retries=0)
+        self._save()
+        self.conn.commit()
+
     def finish(self, completed):
         completed = set(completed)
         offset = self.state["offset"]

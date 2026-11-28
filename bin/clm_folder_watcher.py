@@ -35,7 +35,7 @@ from clm_lib.error_format import err_type_and_tail
 from clm_lib.input_contract import detect_encoding_and_language
 # FW v15 §3.7: commit-time fencing exception (module-level; except clauses
 # in watch_folder / main / _commit_file_batch reference it at runtime).
-from clm_lib.writer_admission import FencingError
+from clm_lib.writer_admission import FencingError, WriterBusy, WriterDeadline
 
 MAIN_DB = Path(r"D:/0. TRIEN/1. DATA/DATA/5. VIBE APP/1. APP/21. ToolQ/librarian.db")
 ZONE_PATHS_CONFIG = MAIN_DB.parent / "zone_paths.json"
@@ -4032,6 +4032,9 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         failures = 0
         stats["file_errors"] = 0
         stats["processing_complete"] = True
+        # C2 (R3 2026-11-28): files deferred on transient writer busy; merged into
+        # _remaining_paths after the loop so the cursor keeps them for next cycle.
+        deferred_busy_paths = []
         ordered_paths = list(dict.fromkeys(
             [fp for fp in (rotation.selected if rotation else []) if fp in current_files]
             + list(current_files)))
@@ -4045,6 +4048,88 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         if rotation:
             rotation.finish(completed)
             _commit_file_batch(folder_db)  # absent-prefix progress must not span decoding
+
+        def _visit_with_busy_defer(fp, fp_mtime, fp_size, failures):
+            """R3C: pure refactor of the audited R3/R3B per-file handler into a
+            nested subroutine (pyright complexity of watch_folder). Semantics
+            unchanged: F1 post-sleep re-check, F2 defer_file, streak, pairing.
+            Returns (failures, done); done=True means the caller adds fp to
+            completed. A busy defer returns done=False without touching it.
+            """
+            verifying = rotation is not None and fp in rotation.selected
+            try:
+                _visit_file(fp, fp_mtime, fp_size)
+            except _WatcherCommitError:
+                stats["commit_failed"] = True
+                stats["processing_complete"] = False
+                raise
+            except (WriterBusy, WriterDeadline) as exc:
+                # C2 (R3 2026-11-28): transient admission busy is a DEFER, not a
+                # file error (same semantics as folder dispatch in watcher_scan.py).
+                # Retry bounded (max 2 retries, 1s apart) while budget remains; else
+                # leave the file pending for the next cycle. Never mark it completed
+                # on failure, and never count it toward file_errors / the failure
+                # streak. A real error still goes through except Exception below.
+                busy_attempts = 0
+                while True:
+                    budget_left = not _budget_exhausted() and (
+                        slice_deadline is None or time.monotonic() < slice_deadline)
+                    if busy_attempts >= 2 or not budget_left:
+                        stats["files_deferred_busy"] = stats.get("files_deferred_busy", 0) + 1
+                        _append_watcher_log(
+                            f"file deferred (writer busy): {fp}: {type(exc).__name__}", db_path)
+                        deferred_busy_paths.append(fp)
+                        if verifying and rotation is not None:
+                            _flush()
+                            rotation.defer_file()
+                        return failures, False
+                    busy_attempts += 1
+                    time.sleep(1)
+                    # F1 (R3B): the sleep can cross the cutoff; re-check immediately
+                    # before the retry so no new file operation starts past deadline.
+                    if _budget_exhausted() or (
+                            slice_deadline is not None and time.monotonic() >= slice_deadline):
+                        continue
+                    try:
+                        _visit_file(fp, fp_mtime, fp_size)
+                    except _WatcherCommitError:
+                        stats["commit_failed"] = True
+                        stats["processing_complete"] = False
+                        raise
+                    except (WriterBusy, WriterDeadline) as retry_exc:
+                        exc = retry_exc
+                        continue
+                    except Exception as retry_exc:
+                        failures += 1
+                        stats["file_errors"] += 1
+                        detail = f"file error {fp}: {type(retry_exc).__name__}: {retry_exc}"
+                        stats["errors"].append(detail)
+                        stats["processing_complete"] = False
+                        _append_watcher_log(detail, db_path)
+                        if verifying and rotation is not None:
+                            _flush()
+                            rotation.end_file()
+                        return failures, True
+                    else:
+                        failures = 0
+                        if verifying and rotation is not None:
+                            _flush()
+                            rotation.end_file()
+                        return failures, True
+            except Exception as exc:
+                failures += 1
+                stats["file_errors"] += 1
+                detail = f"file error {fp}: {type(exc).__name__}: {exc}"
+                stats["errors"].append(detail)
+                stats["processing_complete"] = False
+                _append_watcher_log(detail, db_path)
+            else:
+                failures = 0
+            if verifying and rotation is not None:
+                _flush()
+                rotation.end_file()
+            return failures, True
+
         for index, fp in enumerate(ordered_paths):
             if index and slice_deadline is not None and time.monotonic() >= slice_deadline:
                 stats["slice_exhausted"] = True
@@ -4074,28 +4159,18 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 rotation.finish(completed)
                 rotation.begin_file(fp, (fp_mtime, fp_size))
                 stats["text_verify_attempted"] += 1
-            try:
-                _visit_file(fp, fp_mtime, fp_size)
-            except _WatcherCommitError:
-                stats["commit_failed"] = True
-                stats["processing_complete"] = False
-                raise
-            except Exception as exc:
-                failures += 1
-                stats["file_errors"] += 1
-                detail = f"file error {fp}: {type(exc).__name__}: {exc}"
-                stats["errors"].append(detail)
-                stats["processing_complete"] = False
-                _append_watcher_log(detail, db_path)
-            else:
-                failures = 0
-            if verifying and rotation is not None:
-                _flush()
-                rotation.end_file()
-            completed.add(fp)
+            failures, done = _visit_with_busy_defer(fp, fp_mtime, fp_size, failures)
+            if done:
+                completed.add(fp)
             if failures >= 3:
                 stats["errors"].append("stopped folder after 3 consecutive file errors")
                 break
+        # C2 (R3 2026-11-28): a busy-deferred file stays pending for the next
+        # cycle. Merge it into _remaining_paths so cursor.save() keeps it; when
+        # cursor is None (dry_run) there is no ingest to resume, so skip.
+        if deferred_busy_paths and cursor is not None:
+            stats["_remaining_paths"] = sorted(
+                set(stats.get("_remaining_paths") or []) | set(deferred_busy_paths))
         _flush()
         if rotation:
             rotation.finish(completed)
@@ -5431,6 +5506,24 @@ def run_processor_job(args) -> int:
     return 0 if summary["ok"] else 1
 
 
+def _ingest_truth(results: list, failed: bool, overrun: float) -> tuple[bool, str, int]:
+    """C2 step 1 (additive, 2026-11-28): ingest truth, tach khoi cleanup-defer.
+
+    cleanup_deferred_dirs la bao ve an toan chong xoa nham (changed-directory
+    hold), KHONG phai ingest failure: no khong duoc keo ingest_ok/ingest_status
+    xuong. ingest that bai khi: failed (file_errors/folder_failed/commit_failed),
+    processing chua xong (processing_complete is False), hoac overrun. ok/status
+    cu giu nguyen toi khi consumer (muse monitor) xac nhan doc field moi.
+    """
+    incomplete = any(r.get("processing_complete") is False for r in results)
+    ingest_ok = not (failed or incomplete or overrun)
+    ingest_status = ("failed" if failed else
+                     "partial" if (incomplete or overrun) else
+                     "complete")
+    cleanup_total = sum(int(r.get("cleanup_deferred_dirs") or 0) for r in results)
+    return ingest_ok, ingest_status, cleanup_total
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Folder watcher for Q librarian")
     parser.add_argument("--db", default=str(MAIN_DB))
@@ -5760,9 +5853,17 @@ def main() -> int:
     overrun = max(0., elapsed - RUN_MAX_SEC) if RUN_MAX_SEC > 0 else 0.
     failed = any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results)
     partial = any(r.get("processing_complete") is False or r.get("cleanup_deferred_dirs") for r in results)
+    _ingest_ok, _ingest_status, _cleanup_deferred_total = _ingest_truth(results, failed, overrun)
     summary = {
         "ok": not (failed or partial or overrun),
         "status": "failed" if failed else "partial" if partial or overrun else "complete",
+        # C2 step 1 (additive, 2026-11-28): ingest truth tach khoi cleanup-defer;
+        # ok/status cu giu nguyen toi khi consumer (muse monitor) xac nhan doc field
+        # moi (contract 2 buoc da duyet). cleanup_deferred_dirs la bao ve an toan
+        # chong xoa nham, KHONG phai ingest failure.
+        "ingest_ok": _ingest_ok,
+        "ingest_status": _ingest_status,
+        "cleanup_deferred_total": _cleanup_deferred_total,
         "job": _JOB_TAG,
         "watched_folders": len(rows),
         "dry_run": args.dry_run,
