@@ -52,10 +52,11 @@ assert len(REQUIRED_REPORT_KEYS) == 19, f"Expected 19 keys, got {len(REQUIRED_RE
 # ── HTTP call ──────────────────────────────────────────────────────────
 
 @trace_stage("cluster_report", endpoint=lambda args: args["url"])
+# Default timeout raised 30->60s (2026-11-28): cold-build headroom after the live_filter + fix (build p95 target <3s; 60s is defense-in-depth, not the root fix).
 def call_machine_cluster_report(query: str,
                                 agent_id: str = "comc",
                                 url: str = Q_BACKEND_URL,
-                                timeout: float = 30) -> Dict[str, Any]:
+                                timeout: float = 60) -> Dict[str, Any]:
     """POST /machine_cluster_report to Q backend and return top-level dict.
 
     Parameters

@@ -112,9 +112,12 @@ def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+# Unary + disables the deleted_at index term so the planner keeps the raw_turn_id index for IN-lists N>=6 (measured
+# 2026-11-28: natural plan scans idx_*_deleted_at over all live rows, 611ms warm / 54-540s under writer contention vs
+# 0.8ms forced; sqlite_stat1 absent for rag_chunks/distilled_points). Semantics identical; works without named indexes, unlike INDEXED BY.
 def live_filter(columns: set[str], alias: str) -> str:
     if "deleted_at" in columns:
-        return f" AND {alias}.deleted_at IS NULL"
+        return f" AND +{alias}.deleted_at IS NULL"
     return ""
 
 

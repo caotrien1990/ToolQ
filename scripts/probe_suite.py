@@ -153,7 +153,7 @@ def probe_passed(probe, r):
     All other probes pass on ok=True as before.
     """
     if probe.get("pass_when") == "graceful_valueerror":
-        return r.get("status") == 200 and r.get("error_name") == "ValueError"
+        return r.get("status") == 200 and r.get("error_name") == "ValueError" and r.get("ok") is False
     return bool(r.get("ok"))
 
 

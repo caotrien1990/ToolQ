@@ -2594,7 +2594,17 @@ def handle_pre_search(body: dict[str, Any]) -> dict[str, Any]:
             "elapsed_ms": int((time.perf_counter() - start) * 1000),
         }
     raw_query = query_text(body, allow_action=True)
-    needed, query, reason, chunks, gatekeeper = should_pre_search(body)
+    try:
+        needed, query, reason, chunks, gatekeeper = should_pre_search(body)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "result": "error",
+            "reason": str(exc),
+            "error": str(exc),
+            "error_name": "ValueError",
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+        }
     raw_neg_gate = negation_gate(raw_query, [])
     if raw_neg_gate["flagged"] and not needed:
         response = {
