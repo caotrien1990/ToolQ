@@ -1,0 +1,203 @@
+"""WHY (C3, R2 2026-11-28): the local /ask leg must fail fast when the :8088
+generation slot is busy, instead of parking on the 180s backstop while
+qnight/qsleep holds the single slot (measured /ask 244-285s vs ~6s api).
+
+Test levels:
+- unit: _local_slots_busy fail-closed semantics against mocked /slots bodies;
+- integration: handle_ask with the repo isolated_ask-style fixture (synthetic
+  retrieval/admission, no live server), asserting the busy tuple shape, the
+  ASK_LOCAL_BUSY / QWEN_UNAVAILABLE split, the auto-chain fallback, the
+  CLM_ASK_SLOTS_GATE=0 rollback and the api-leg bypass.
+No existing test is modified; no live :8088/:8090 request is made.
+"""
+from __future__ import annotations
+
+import io
+import json
+import socket
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from clm_lib import backend_guard as guard
+from clm_lib import routes_read as read
+from clm_lib import admission, ask_planner
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL_URL = guard.LOCAL_QWEN_URL
+
+
+def _slots_response(body, status=200):
+    """Context-manager response mock: the helper uses `with urlopen(...) as resp`."""
+    class _Resp:
+        def __init__(self):
+            self.status = status
+            self._body = body.encode("utf-8") if isinstance(body, str) else body
+        def read(self):
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    return _Resp()
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ([{"is_processing": False}], False),          # idle slot -> proceed
+    ([{"is_processing": True}], True),            # all processing -> busy
+    ([{"is_processing": True}, {"is_processing": False}], False),
+    ([], True),                                   # empty list -> no idle slot
+    ({"is_processing": False}, True),             # dict, not list -> busy
+    ([{"is_processing": "false"}], True),         # string, not bool False -> busy
+    ([{"is_processing": 0}], True),               # 0 is not False -> busy
+    ([None, 3, "x"], True),                       # non-dict entries -> busy
+    ("not json", True),                           # unparseable -> busy
+])
+def test_helper_fail_closed_matrix(monkeypatch, payload, expected):
+    body = payload if isinstance(payload, str) else json.dumps(payload)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _slots_response(body))
+    assert read._local_slots_busy(LOCAL_URL) is expected
+
+
+@pytest.mark.parametrize("exc", [
+    socket.timeout("synthetic timeout"),
+    urllib.error.URLError("synthetic refusal"),
+    OSError("synthetic os error"),
+])
+def test_helper_transport_errors_read_busy(monkeypatch, exc):
+    def fail(*a, **k):
+        raise exc
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+    assert read._local_slots_busy(LOCAL_URL) is True
+
+
+def test_helper_non_2xx_reads_busy(monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda *a, **k: _slots_response('[{"is_processing": false}]', status=503))
+    assert read._local_slots_busy(LOCAL_URL) is True
+
+
+def test_helper_url_base_and_single_check(monkeypatch):
+    seen = []
+    def fake(url, timeout=None, **k):
+        seen.append((url, timeout))
+        return _slots_response('[{"is_processing": false}]')
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    assert read._local_slots_busy(LOCAL_URL) is False
+    assert seen == [("http://127.0.0.1:8088/slots", 0.6)]
+    seen.clear()
+    read._local_slots_busy("http://127.0.0.1:8088/v1")
+    read._local_slots_busy("http://127.0.0.1:8088/")
+    assert [u for u, _ in seen] == ["http://127.0.0.1:8088/slots"] * 2
+
+
+@pytest.fixture
+def isolated_ask(tmp_path, monkeypatch):
+    """Same isolation pattern as tests/test_ask_conflict_surfacing.py."""
+    monkeypatch.delenv("CLM_P3_BACKGROUND", raising=False)
+    monkeypatch.delenv("CLM_ASK_SLOTS_GATE", raising=False)
+    monkeypatch.setenv("CLAUDE_MEM_HOME", str(tmp_path))
+    for name in (*guard.BACKEND_ENV_NAMES, *guard.URL_ENV_NAMES):
+        monkeypatch.delenv(name, raising=False)
+    events = []
+    for name, value in {
+        "_bind_api_globals": lambda: None, "HOME": tmp_path, "time": time,
+        "clean_space": lambda v: " ".join(str(v or "").split()),
+        "clamp_int": lambda v, d, lo, hi: d, "log_event": lambda e: events.append(e),
+    }.items():
+        monkeypatch.setattr(read, name, value, raising=False)
+    monkeypatch.setattr(ask_planner, "run_planned_retrieval", lambda *a, **k: {
+        "ok": True, "pre": {}, "hits": [{"id": 1}], "ctx_lines": ["[1] synthetic"]})
+    monkeypatch.setattr(read, "_ask_fields", lambda *a: {})
+    releases = []
+    monkeypatch.setattr(admission, "get_pool", lambda: SimpleNamespace(
+        acquire=lambda kind: SimpleNamespace(remaining=lambda: 120,
+                                             release=lambda: releases.append(kind))))
+    ledger = tmp_path / "qsleep" / "ledger"
+    ledger.mkdir(parents=True)
+    (ledger / "qnight_backend.json").write_text('{"backend":"local","model":"test"}')
+    return SimpleNamespace(releases=releases, events=events)
+
+
+def _no_local_post(monkeypatch):
+    """Any chat/completions POST reaching urlopen is a gate failure."""
+    def fail(req, *a, **k):
+        url = getattr(req, "full_url", req if isinstance(req, str) else "")
+        raise AssertionError("local POST must not fire when slot busy: %s" % url)
+    monkeypatch.setattr(urllib.request, "urlopen", fail)
+
+
+def _cloud_answer(monkeypatch):
+    def ok(req, *a, **k):
+        url = getattr(req, "full_url", req if isinstance(req, str) else "")
+        if "/slots" in url:
+            return _slots_response('[{"is_processing": true}]')
+        return io.BytesIO(json.dumps(
+            {"model": "test", "choices": [{"message": {"content": "answer"}}]}).encode())
+    monkeypatch.setattr(urllib.request, "urlopen", ok)
+
+
+def test_explicit_local_busy_returns_ask_local_busy(isolated_ask, monkeypatch):
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: True)
+    _no_local_post(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local"})
+    assert reply["ok"] is False and reply["result"] == "error"
+    assert reply["error_name"] == "ASK_LOCAL_BUSY"
+    assert reply["error"] == "local slot busy (/slots pre-check): no idle generation slot"
+    assert reply["auto_chain"] == ["local"] and reply["backend"] == "local"
+    assert isolated_ask.releases == ["ask"]
+    skips = [e for e in isolated_ask.events if e.get("kind") == "ask_local_busy_skip"]
+    assert len(skips) == 1
+    assert skips[0]["backend"] == "local" and skips[0]["url_host"] == "127.0.0.1"
+    assert "question" not in skips[0] and "user_prompt" not in skips[0]
+
+
+def test_auto_busy_local_falls_back_to_api(isolated_ask, monkeypatch):
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: True)
+    _cloud_answer(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "auto"})
+    assert reply["ok"] is True and reply["backend"] == "api"
+    assert reply["auto_chain"] == ["local", "api"]
+    assert isolated_ask.releases == ["ask"]
+
+
+def test_auto_all_legs_busy_last_error_wins(isolated_ask, monkeypatch):
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: True)
+    def unavailable(req, *a, **k):
+        raise OSError("fixture cloud unavailable")
+    monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    reply = read.handle_ask({"question": "synthetic", "backend": "auto"})
+    assert reply["ok"] is False
+    assert reply["error_name"] == "ASK_CLI_ERROR"
+    assert reply["auto_chain"] == ["local", "api", "cli"]
+
+
+def test_flag_off_restores_legacy_wait(isolated_ask, monkeypatch):
+    monkeypatch.setenv("CLM_ASK_SLOTS_GATE", "0")
+    def boom(url):
+        raise AssertionError("pre-check must be skipped when flag off")
+    monkeypatch.setattr(read, "_local_slots_busy", boom)
+    _cloud_answer(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local"})
+    assert reply["ok"] is True and reply["backend"] == "local"
+    assert isolated_ask.releases == ["ask"]
+
+
+def test_idle_slot_proceeds_to_local_post(isolated_ask, monkeypatch):
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: False)
+    _cloud_answer(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local"})
+    assert reply["ok"] is True and reply["backend"] == "local"
+
+
+def test_api_leg_never_calls_slots_gate(isolated_ask, monkeypatch):
+    monkeypatch.setenv("QBACKEND", "api")
+    def boom(url):
+        raise AssertionError("api/cli legs must not run the local slots pre-check")
+    monkeypatch.setattr(read, "_local_slots_busy", boom)
+    _cloud_answer(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "api"})
+    assert reply["ok"] is True and reply["backend"] == "api"

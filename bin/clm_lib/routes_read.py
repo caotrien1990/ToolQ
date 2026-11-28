@@ -3436,6 +3436,33 @@ def ask_prepare(body: dict[str, Any]) -> dict[str, Any]:
             **_ask_fields(planned, "prepared")}
 
 
+def _local_slots_busy(url: str) -> bool:
+    """C3 (R2): True when the local :8088 server has NO idle generation slot.
+
+    Fail-closed busy semantics, same D2 gate as qsleep/bin/clm_qtask_metadata.py
+    _slots_gate (base-URL split pattern from its L776): timeout / connection
+    error / unparseable body / non-list payload / all slots processing ALL read
+    as busy; only an explicit is_processing False on a JSON list slot proceeds.
+    ONE check at 0.6s, no retry loop: the interactive /ask leg must fail fast,
+    unlike the batch metadata gate which re-checks SLOTS_GATE_CHECKS times.
+    """
+    import urllib.request as _u
+    base = url.split("/v1/")[0] if "/v1/" in url else url.rstrip("/").removesuffix("/v1")
+    slots_url = base.rstrip("/") + "/slots"
+    try:
+        with _u.urlopen(slots_url, timeout=0.6) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read().decode("utf-8", "replace")
+        if 200 <= status < 300:
+            payload = json.loads(raw)
+            if isinstance(payload, list):
+                return not any(isinstance(s, dict) and s.get("is_processing") is False
+                               for s in payload)
+    except Exception:
+        pass  # timeout / refused / unparseable -> busy (fail-closed)
+    return True
+
+
 def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     """Second-brain RAG answer (phase 2, 2026-07-11).
 
@@ -3601,6 +3628,23 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                         "temperature": 0.3, "max_tokens": _ask_max_tokens}
             _timeout = 600
         else:
+            # C3 (R2 2026-11-28): /slots pre-check BEFORE the local request. The
+            # :8088 server has ONE generation slot; when qnight/qsleep holds it,
+            # the POST below waits out the 180s backstop before the auto-chain
+            # falls back (measured /ask 244-285s vs ~6s api). Busy -> fail fast.
+            # CLM_ASK_SLOTS_GATE=0 restores the legacy wait (rollback flag).
+            if _env_flag("CLM_ASK_SLOTS_GATE", True) and _local_slots_busy(_url):
+                from urllib.parse import urlsplit
+                try:
+                    _busy_host = urlsplit(_url).hostname
+                except ValueError:
+                    _busy_host = None
+                log_event({"kind": "ask_local_busy_skip", "backend": _be,
+                           "model_target": model_target, "url_host": _busy_host})
+                _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
+                return (False, "", "", _busy_en,
+                        "local slot busy (/slots pre-check): no idle generation slot",
+                        None, None, "", None)
             _uc = user_prompt
             if image_urls:
                 _parts = [{"type": "text", "text": user_prompt}]
