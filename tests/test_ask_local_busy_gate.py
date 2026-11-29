@@ -304,3 +304,78 @@ def test_p3_qsleep_target_does_not_take_p3_branch(isolated_ask, monkeypatch):
                              "model_target": "qsleep"})
     assert reply["error_name"] == "ASK_LOCAL_BUSY"
     assert reply.get("auto_chain") == ["local"]
+
+
+# --- R5 (2026-11-29): bound the check-then-POST race damage ---
+# WHY: real-check run3 measured P08 auto at 266s -- the local leg waited the
+# FULL 180s backstop because qnight reclaimed the slot between the R2 gate
+# check (idle) and the POST. R5 caps that wait at 45s (+120s/image) once the
+# gate saw idle, and re-checks /slots ~ms before the POST. Gate OFF keeps the
+# legacy 180s (rollback semantics unchanged).
+
+
+def _r5_long_ticket(monkeypatch, releases):
+    """Fixture ticket is 120s; raise it so the formula cap is what we observe."""
+    monkeypatch.setattr(admission, "get_pool", lambda: SimpleNamespace(
+        acquire=lambda kind: SimpleNamespace(remaining=lambda: 600,
+                                             release=lambda: releases.append(kind))))
+
+
+def _r5_capture_timeouts(monkeypatch, seen):
+    def timeout_post(req, timeout=None, **k):
+        seen.append(timeout)
+        raise TimeoutError("synthetic model timeout")
+    monkeypatch.setattr(urllib.request, "urlopen", timeout_post)
+
+
+def test_r5_recheck_busy_returns_error_without_post(isolated_ask, monkeypatch):
+    calls = []
+    states = iter([False, True])  # gate idle, qnight grabs the slot before POST
+    def gate(url):
+        calls.append(url)
+        return next(states)
+    monkeypatch.setattr(read, "_local_slots_busy", gate)
+    _no_local_post(monkeypatch)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local"})
+    assert reply["ok"] is False and reply["result"] == "error"
+    assert reply["error_name"] == "ASK_LOCAL_BUSY"
+    assert reply["error"] == "local slot busy (/slots re-check before POST)"
+    assert len(calls) == 2
+    skips = [e for e in isolated_ask.events if e.get("kind") == "ask_local_busy_skip"]
+    assert len(skips) == 1 and skips[0]["route"] == "local_recheck"
+    assert isolated_ask.releases == ["ask"]
+
+
+def test_r5_gate_idle_caps_model_wait_at_45s(isolated_ask, monkeypatch):
+    _r5_long_ticket(monkeypatch, isolated_ask.releases)
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: False)
+    seen = []
+    _r5_capture_timeouts(monkeypatch, seen)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local"})
+    assert reply["ok"] is False and reply["error_name"] == "QWEN_UNAVAILABLE"
+    assert seen == [45] and seen[0] <= 45
+
+
+def test_r5_gate_off_keeps_legacy_180s(isolated_ask, monkeypatch):
+    monkeypatch.setenv("CLM_ASK_SLOTS_GATE", "0")
+    _r5_long_ticket(monkeypatch, isolated_ask.releases)
+    def boom(url):
+        raise AssertionError("gate off: no pre-check and no re-check")
+    monkeypatch.setattr(read, "_local_slots_busy", boom)
+    seen = []
+    _r5_capture_timeouts(monkeypatch, seen)
+    reply = read.handle_ask({"question": "synthetic", "backend": "local"})
+    assert reply["ok"] is False and reply["error_name"] == "QWEN_UNAVAILABLE"
+    assert seen == [180]
+
+
+@pytest.mark.parametrize("n", [1, 2, 4])
+def test_r5_images_extend_cap_by_120s_each(isolated_ask, monkeypatch, n):
+    _r5_long_ticket(monkeypatch, isolated_ask.releases)
+    monkeypatch.setattr(read, "_local_slots_busy", lambda url: False)
+    seen = []
+    _r5_capture_timeouts(monkeypatch, seen)
+    imgs = ["data:image/png;base64,c3ludA=="] * n
+    reply = read.handle_ask({"question": "synthetic", "backend": "local", "images": imgs})
+    assert reply["ok"] is False and reply["error_name"] == "QWEN_UNAVAILABLE"
+    assert seen == [45 + 120 * n]

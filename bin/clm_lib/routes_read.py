@@ -3636,6 +3636,7 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         _headers = {"Content-Type": "application/json"}
         _headers.update(_dec["headers"])
         _url = _dec["url"]
+        _slots_checked_idle = False
         if _be in ("api", "cli"):
             _payload = {"model": "q",
                         "messages": [{"role": "system", "content": sys_prompt},
@@ -3648,18 +3649,20 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             # the POST below waits out the 180s backstop before the auto-chain
             # falls back (measured /ask 244-285s vs ~6s api). Busy -> fail fast.
             # CLM_ASK_SLOTS_GATE=0 restores the legacy wait (rollback flag).
-            if _env_flag("CLM_ASK_SLOTS_GATE", True) and _local_slots_busy(_url):
-                from urllib.parse import urlsplit
-                try:
-                    _busy_host = urlsplit(_url).hostname
-                except ValueError:
-                    _busy_host = None
-                log_event({"kind": "ask_local_busy_skip", "backend": _be,
-                           "model_target": model_target, "url_host": _busy_host})
-                _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
-                return (False, "", "", _busy_en,
-                        "local slot busy (/slots pre-check): no idle generation slot",
-                        None, None, "", None)
+            if _env_flag("CLM_ASK_SLOTS_GATE", True):
+                if _local_slots_busy(_url):
+                    from urllib.parse import urlsplit
+                    try:
+                        _busy_host = urlsplit(_url).hostname
+                    except ValueError:
+                        _busy_host = None
+                    log_event({"kind": "ask_local_busy_skip", "backend": _be,
+                               "model_target": model_target, "url_host": _busy_host})
+                    _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
+                    return (False, "", "", _busy_en,
+                            "local slot busy (/slots pre-check): no idle generation slot",
+                            None, None, "", None)
+                _slots_checked_idle = True
             _uc = user_prompt
             if image_urls:
                 _parts = [{"type": "text", "text": user_prompt}]
@@ -3672,9 +3675,30 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                                      {"role": "user", "content": _uc}],
                         "temperature": 0.3, "max_tokens": _ask_max_tokens,
                         "chat_template_kwargs": {"enable_thinking": True}}
-            _timeout = min(600, 180 + 120 * len(image_urls))
+            # R5 (2026-11-29): race check-then-POST measured (P08 auto run3
+            # 266s = the full 180s backstop: qnight reclaimed the idle slot
+            # between the pre-check and the POST). Once the gate SAW idle,
+            # cap the wait at 45s (+120s/image) -- real local answers measured
+            # ~6-20s; thinking mode may exceed 45s, an approved trade-off.
+            # Gate OFF keeps the legacy 180s backstop (rollback semantics).
+            _timeout = min(600, (45 if _slots_checked_idle else 180) + 120 * len(image_urls))
         _timeout = min(_timeout, max(1, int(_ticket.remaining())))
         _req = _ur.Request(_url, data=json.dumps(_payload).encode("utf-8"), headers=_headers, method="POST")
+        # R5 (2026-11-29): pre-POST re-check narrows the check-then-POST race
+        # window from retrieval+payload-build down to ~ms before the POST.
+        if _slots_checked_idle and _local_slots_busy(_url):
+            from urllib.parse import urlsplit
+            try:
+                _busy_host = urlsplit(_url).hostname
+            except ValueError:
+                _busy_host = None
+            log_event({"kind": "ask_local_busy_skip", "backend": _be,
+                       "model_target": model_target, "url_host": _busy_host,
+                       "route": "local_recheck"})
+            _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
+            return (False, "", "", _busy_en,
+                    "local slot busy (/slots re-check before POST)",
+                    None, None, "", None)
         try:
             with _ur.urlopen(_req, timeout=_timeout) as _fh:
                 _resp = json.loads(_fh.read().decode("utf-8"))
