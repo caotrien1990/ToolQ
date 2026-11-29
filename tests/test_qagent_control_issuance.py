@@ -33,6 +33,20 @@ def http_methods():
     selected: list[ast.stmt] = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
     selected += [n for n in tree.body if isinstance(n, ast.Assign)
                  and any(isinstance(t, ast.Name) and t.id == "_PROVIDER_CONTROL_POST" for t in n.targets)]
+    # The exec'd methods are the REAL do_GET/do_POST bodies: their except paths
+    # isinstance-check the module-level error classes and call backend_error_packet /
+    # _record_handler_error. The namespace must carry every such module-level name or
+    # a raised handler exception dies with NameError before the 409/500 mapping runs.
+    # Route handlers (handle_*) stay OUT: each test injects the one its path reaches.
+    from clm_lib import backend_guard as guard
+    from clm_lib import handler_health
+
+    class PayloadTooLargeError(ValueError):
+        pass
+
+    class UnsupportedMediaTypeError(ValueError):
+        pass
+
     ns = {"json": json, "urlparse": urlparse, "Path": Path, "Any": object,
           "__file__": str(ROOT / "bin/clm_librarian_api.py"),
           "qagent_control_token": routes.qagent_control_token,
@@ -40,6 +54,12 @@ def http_methods():
           "MAX_BODY_BYTES": 100, "MAX_ASK_BODY_BYTES": 100,
           "_log_event_with_timeout": lambda *a, **k: "persisted",
           "exception_event": lambda *a, **k: {}, "log_event": lambda *a, **k: None,
+          "BackendConflictError": guard.BackendConflictError,
+          "CloudNotAllowedForPipeline": guard.CloudNotAllowedForPipeline,
+          "backend_error_packet": guard.backend_error_packet,
+          "PayloadTooLargeError": PayloadTooLargeError,
+          "UnsupportedMediaTypeError": UnsupportedMediaTypeError,
+          "_record_handler_error": handler_health.record,
           "uuid": SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="test"))}
     exec(compile(ast.Module(body=selected, type_ignores=[]), "<real HTTP methods>", "exec"), ns)
     return ns

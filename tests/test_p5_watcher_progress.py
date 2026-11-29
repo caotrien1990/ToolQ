@@ -329,12 +329,17 @@ def test_existing_schema_gains_file_indexes_without_changing_rows():
     with sqlite3.connect(":memory:") as conn:
         conn.executescript(TABLE_SQL)
         conn.execute("INSERT INTO schema_versions VALUES(2026110902,'before')")
-        conn.executemany("INSERT INTO raw_turns(writer,session_id,source_path,zone,source_type,turn_index,user_prompt,content_hash,created_at,deleted_at) "
-                         "VALUES('A','s',?,?,?,?,?,?,'now',?)",
-                         [('Mixed.txt', None, 'file', 2, 'second', '1', None),
-                          ('mixed.txt', None, 'file', 1, 'first', '2', None),
-                          ('MIXED.txt', None, 'manual', 0, 'manual', '3', None),
-                          ('MIXED.txt', None, 'file', 0, 'retired', '4', 'gone')])
+        # S26 (2026-11-24): TABLE_SQL now births raw_turns from the reconciled LIVE DDL,
+        # so source_line_start/source_line_end/assistant_response/prompt_sha256/response_sha256
+        # are NOT NULL without defaults. The fixture must supply every required column;
+        # the migration under test still only ADDS indexes and must not rewrite these rows.
+        conn.executemany("INSERT INTO raw_turns(writer,session_id,source_path,source_line_start,source_line_end,zone,source_type,turn_index,"
+                         "user_prompt,assistant_response,prompt_sha256,response_sha256,content_hash,created_at,deleted_at) "
+                         "VALUES('A','s',?,?,?,?,?,?,?,?,?,?,?,'now',?)",
+                         [('Mixed.txt', 0, 0, None, 'file', 2, 'second', '', '', '', '1', None),
+                          ('mixed.txt', 0, 0, None, 'file', 1, 'first', '', '', '', '2', None),
+                          ('MIXED.txt', 0, 0, None, 'manual', 0, 'manual', '', '', '', '3', None),
+                          ('MIXED.txt', 0, 0, None, 'file', 0, 'retired', '', '', '', '4', 'gone')])
         before = conn.execute("SELECT * FROM raw_turns ORDER BY id").fetchall()
         ensure_schema(conn)
         conn.commit()
