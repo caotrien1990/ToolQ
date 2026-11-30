@@ -3464,6 +3464,43 @@ def _local_slots_busy(url: str) -> bool:
 
 
 def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
+    """R9 GRANT-AT-ENTRY wrapper + R10-N01 three-state lease cleanup.
+
+    The wrapper owns the entry lease/intent lifecycle, but it must NEVER
+    fabricate a transport/idle proof for a lease that already POSTed. Three
+    states (R9-N01):
+      (a) NEVER POSTED (post_at is None): the request exited before generation
+          (early return / exception / retrieval-only). No POST can be in
+          flight, so the wrapper releases the holder directly.
+      (b) POSTED (post_at set) but transport not yet closed: the generation
+          worker/helper still owns the lease. The wrapper does NOT touch it;
+          release happens only on the worker's real transport-close + idle
+          proof (or the bounded owned-work reaper). Fabricating proof here
+          cleared the fence while the server was still generating (max=2).
+      (c) transport closed for real: the existing release discipline applies.
+    """
+    from clm_lib import p3_local_lease as _em
+    _box = [None]
+    _lease_box = [None]
+    try:
+        return _handle_ask_body(body, _box, _lease_box)
+    finally:
+        if _box[0] is not None:
+            _em.complete_legacy_intent(_box[0])
+        _lx = _lease_box[0]
+        if _lx is not None and not _lx.released:
+            if _lx.post_at is None:
+                # (a) never posted: safe to release the entry holder directly.
+                _lx.note_transport_closed()
+                _lx.idle_proof = True
+                _lx.idle_at = __import__("time").monotonic()
+                _lx.release()
+            # (b) posted but not transport-closed: leave the lease to the
+            # worker/owned-account lifecycle; NEVER fabricate proof here.
+            # (c) transport closed: the body/worker already ran the discipline.
+
+
+def _handle_ask_body(body: dict[str, Any], _entry_intent_box: list, _entry_lease_box: list) -> dict[str, Any]:
     """Second-brain RAG answer (phase 2, 2026-07-11).
 
     pre_search top-k -> build cited CONTEXT -> local Qwen (8088, OpenAI-compat)
@@ -3471,6 +3508,71 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
     Fail-loud when Qwen is down (no silent empty answer)."""
     _bind_api_globals()
     start = time.perf_counter()
+    # R1-N01 (V1): the receipt is stamped ONCE at handler ENTRY under the
+    # contract flag, BEFORE any pre-check/dispatch work, so pre-check delay
+    # consumes the same absolute deadline D. perf_counter `start` stays only
+    # for legacy elapsed_ms. Use the real time module so a frozen `time`
+    # (legacy parity probes) does not break the ON path.
+    import time as _time_mod
+    _contract_on_entry = _env_flag("CLM_ASK_P3_CONTRACT", False)
+    _receipt_monotonic = _time_mod.monotonic() if _contract_on_entry else None
+    _on_epoch_gen = None
+    from clm_lib import p3_local_lease as _epoch_mod
+    # R10-N03/N04: classify by the REAL execution path, decided with the SAME
+    # condition the P3 dispatch uses (backend local + model_target qnight + no
+    # images + BACKGROUND=1). A local request WITH images under BACKGROUND=1
+    # still goes JSON -> it MUST grant-at-entry too (R9-N03). backend=auto is
+    # NOT reserved local at entry: the router may pick cloud, and a local holder
+    # must not preempt cloud routing (R9-N04); auto grants the local fence only
+    # when the local leg is actually chosen (grant-at-local-decision below).
+    _backend_entry = clean_space(body.get("backend") or "auto").lower()
+    if _backend_entry == "commandcode":
+        _backend_entry = "cli"
+    _target_entry = clean_space(body.get("model_target") or body.get("target") or "qnight").lower()
+    _has_images = bool(body.get("images") or body.get("image_urls"))
+    _will_p3 = (os.environ.get("CLM_P3_BACKGROUND", "0") == "1"
+                and _backend_entry == "local" and _target_entry == "qnight"
+                and not _has_images)
+    _is_local_json = (_backend_entry == "local" and not _will_p3)
+    _is_auto = (_backend_entry == "auto")
+    # R11-N03: ONLY a local execution path grants/fences at entry. Explicit
+    # api/cli go straight to the router (cloud is never fenced, invariant V2);
+    # they do NOT open/drain the local epoch. auto grants at local-decision.
+    _is_local_path = (_backend_entry == "local")
+    if _contract_on_entry and _is_local_json:
+        from clm_lib.backend_guard import LOCAL_QWEN_URL as _entry_url
+        _gst, _gpay = _epoch_mod.grant_at_entry(_entry_url, "ask_json", want_on=True)
+        if _gst == _epoch_mod.ACQUIRED:
+            _entry_lease_box[0] = _gpay
+            _on_epoch_gen = _epoch_mod.epoch_generation()
+        else:
+            return {"ok": False, "result": "error", "error_name": "ASK_LOCAL_BUSY",
+                    "error": "local generation lease held by another owner",
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+    elif _contract_on_entry and _is_local_path:
+        # local P3 path: open/drain epoch here; the P3 branch grants the lease.
+        _epoch_mod.set_contract_epoch(True)
+        _reenter_end = _time_mod.monotonic() + 2.5
+        while not _epoch_mod.epoch_on() and _time_mod.monotonic() < _reenter_end:
+            if not _epoch_mod.epoch_draining():
+                _epoch_mod.set_contract_epoch(True)
+            if _epoch_mod.epoch_on():
+                break
+            _time_mod.sleep(0.02)
+        if not _epoch_mod.epoch_on():
+            return {"ok": False, "result": "error", "error_name": "ASK_LOCAL_BUSY",
+                    "error": "local generation lease held by another owner",
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        _on_epoch_gen = _epoch_mod.epoch_generation()
+    elif not _contract_on_entry and not _epoch_mod.any_holders():
+        if _is_local_json:
+            _entry_intent_box[0] = _epoch_mod.close_epoch_and_register_intent()
+        elif _is_local_path or _is_auto:
+            # R11-N04: a clean OFF (no holder) closes the epoch for local AND
+            # auto, so a post-drain auto OFF is byte-identical HEAD (no stale
+            # ON epoch forcing /slots or serialization). api/cli never touched
+            # the epoch, so they need no close.
+            _epoch_mod.set_contract_epoch(False)
     question = clean_space(body.get("question") or body.get("query") or body.get("q") or "")
     if not question:
         return {"ok": False, "result": "error", "error": "question required",
@@ -3500,6 +3602,33 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
         # adapter generation leg targets LOCAL_QWEN_URL (:8088), so the
         # pre-check uses that URL. Idle slot -> P3 path unchanged.
         from clm_lib.backend_guard import LOCAL_QWEN_URL
+        # V2 fence (P3 seam spec 2026-11-29): while an API-owned P3 owner
+        # holds the local lease -- including the window between its POST
+        # intent and the POST itself, and its drain after a cancel -- a
+        # second local generation must not be posted. Consulted even when
+        # CLM_ASK_SLOTS_GATE=0 and while the contract flag is OFF but an
+        # old owner has not drained yet.
+        from clm_lib import p3_local_lease as _lease_mod
+        # R9 GRANT-AT-ENTRY (owned P3): an ON P3 caller acquires the entry
+        # lease HERE, before retrieval, so it is a holder for the whole
+        # request. The seam generation leg reuses this lease (no late acquire).
+        if _contract_on_entry and _entry_lease_box[0] is None:
+            _gst, _gpay = _lease_mod.grant_at_entry(LOCAL_QWEN_URL, "p3_owned", want_on=True)
+            if _gst == _lease_mod.ACQUIRED:
+                _entry_lease_box[0] = _gpay
+            else:
+                return {"ok": False, "result": "error", "error_name": "ASK_LOCAL_BUSY",
+                        "error": "local generation lease held by another owner",
+                        "model_target": model_target, "backend": "local",
+                        "elapsed_ms": int((time.perf_counter() - start) * 1000)}
+        if _lease_mod.busy_except(LOCAL_QWEN_URL, _entry_lease_box[0]):
+            log_event({"kind": "ask_local_busy_skip", "backend": "local",
+                       "model_target": model_target, "url_host": "127.0.0.1",
+                       "route": "p3_local_lease"})
+            return {"ok": False, "result": "error", "error_name": "ASK_LOCAL_BUSY",
+                    "error": "local generation lease held by another owner",
+                    "model_target": model_target, "backend": "local",
+                    "elapsed_ms": int((time.perf_counter() - start) * 1000)}
         if _env_flag("CLM_ASK_SLOTS_GATE", True) and _local_slots_busy(LOCAL_QWEN_URL):
             log_event({"kind": "ask_local_busy_skip", "backend": "local",
                        "model_target": model_target, "url_host": "127.0.0.1",
@@ -3513,7 +3642,18 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True, "result": "p3_background", "status": "DEFERRED",
                     "executed": False, "reason": "trusted_async_adapter_unavailable"}
         try:
-            return run_p3_ask(adapter, body, get_pool())
+            # R11-N01: publish the entry lease capability for THIS request only;
+            # reset the contextvar token in finally so it never leaks into a
+            # later trusted request on the same thread.
+            from clm_lib.p3_seam import ENTRY_LEASE as _entry_lease_var
+            _el_token = _entry_lease_var.set(_entry_lease_box[0])
+            try:
+                if _contract_on_entry:
+                    return run_p3_ask(adapter, body, get_pool(),
+                                      receipt=_receipt_monotonic, contract=True)
+                return run_p3_ask(adapter, body, get_pool(), contract=False)
+            finally:
+                _entry_lease_var.reset(_el_token)
         except AdmissionRejected as exc:
             return {"ok": False, "error_name": exc.error_name, "admission": exc.as_dict()}
         except ValueError as exc:
@@ -3670,11 +3810,8 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
                     _parts.append({"type": "text", "text": "[anh %d]" % _k})
                     _parts.append({"type": "image_url", "image_url": {"url": _u}})
                 _uc = _parts
-            _payload = {"model": "qwen-local",
-                        "messages": [{"role": "system", "content": sys_prompt},
-                                     {"role": "user", "content": _uc}],
-                        "temperature": 0.3, "max_tokens": _ask_max_tokens,
-                        "chat_template_kwargs": {"enable_thinking": True}}
+            from clm_lib.ask_generation import build_local_payload
+            _payload = build_local_payload(sys_prompt, _uc, _ask_max_tokens)
             # R5 (2026-11-29): race check-then-POST measured (P08 auto run3
             # 266s = the full 180s backstop: qnight reclaimed the idle slot
             # between the pre-check and the POST). Once the gate SAW idle,
@@ -3684,6 +3821,18 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             _timeout = min(600, (45 if _slots_checked_idle else 180) + 120 * len(image_urls))
         _timeout = min(_timeout, max(1, int(_ticket.remaining())))
         _req = _ur.Request(_url, data=json.dumps(_payload).encode("utf-8"), headers=_headers, method="POST")
+        # V2 fence: a P3 owner between intent and POST (or draining after a
+        # cancel) owns the single local slot; this JSON leg must not add a
+        # second generation. Same fail-fast tuple as the R5 re-check.
+        from clm_lib import p3_local_lease as _lease_mod
+        if _be == "local" and _lease_mod.busy_except(_url, _entry_lease_box[0]):
+            log_event({"kind": "ask_local_busy_skip", "backend": _be,
+                       "model_target": model_target, "url_host": "127.0.0.1",
+                       "route": "p3_local_lease"})
+            _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
+            return (False, "", "", _busy_en,
+                    "local generation lease held by another owner",
+                    None, None, "", None)
         # R5 (2026-11-29): pre-POST re-check narrows the check-then-POST race
         # window from retrieval+payload-build down to ~ms before the POST.
         if _slots_checked_idle and _local_slots_busy(_url):
@@ -3699,51 +3848,134 @@ def handle_ask(body: dict[str, Any]) -> dict[str, Any]:
             return (False, "", "", _busy_en,
                     "local slot busy (/slots re-check before POST)",
                     None, None, "", None)
+        # Behavior-preserving extraction (P3 seam spec step 2): the POST +
+        # error mapping + parse/labels block now lives in
+        # clm_lib.ask_generation.post_and_parse, shared with the P3 seam.
+        # guard=None keeps this route on the exact legacy urlopen/read path;
+        # route_log/log_meta reproduce the legacy ask_leg_failed event bytes.
+        from clm_lib.ask_generation import post_and_parse
+        # F-03 (V2): the JSON local leg must hold the SAME exclusive lease
+        # across its POST, not just sample busy(). Acquire is atomic: a P3
+        # owner reserving between our busy() check and this acquire wins, and
+        # we refuse instead of posting a second concurrent generation.
+        # Cloud legs are never fenced.
+        _json_lease = None
+        _legacy_intent = None
+        if _be == "local":
+            # R9 GRANT-AT-ENTRY: an ON local caller already HOLDS the entry
+            # lease (granted atomically at handler entry, before retrieval).
+            # Reuse it directly -- no second acquire, no compare->acquire
+            # window. The lease was the ON right; mark intent/post now.
+            if _entry_lease_box[0] is not None:
+                _json_lease = _entry_lease_box[0]
+                _entry_lease_box[0] = None
+                _status = _lease_mod.ACQUIRED
+            elif _is_auto and _contract_on_entry:
+                # R10-N04: an AUTO request did NOT reserve local at entry (the
+                # router might pick cloud). Now that the LOCAL leg is actually
+                # chosen, grant the local fence atomically at THIS decision
+                # point (still one lock, no compare->acquire window). Cloud
+                # legs never reach here, so they are never fenced.
+                _gst, _gpay = _lease_mod.grant_at_entry(_url, "ask_json", want_on=True)
+                if _gst == _lease_mod.ACQUIRED:
+                    _json_lease = _gpay
+                    _status = _lease_mod.ACQUIRED
+                else:
+                    _status = _lease_mod.REFUSED
+                    _json_lease = None
+            else:
+                _status, _json_lease = _lease_mod.acquire_if_active(_url, owner="ask_json")
+            # R7-N01: an OFF-era entry intent was registered AT HANDLER ENTRY
+            # (before retrieval). Reuse it as the legacy intent for this POST
+            # instead of the freshly acquired INACTIVE token, so the intent the
+            # ON drain snapshots is the SAME one this caller completes. Complete
+            # the redundant fresh token immediately.
+            if _status == _lease_mod.INACTIVE and _entry_intent_box[0] is not None:
+                _fresh_tok = _json_lease if isinstance(_json_lease, str) else None
+                if _fresh_tok is not None:
+                    _lease_mod.complete_legacy_intent(_fresh_tok)
+                _json_lease = _entry_intent_box[0]
+                _entry_intent_box[0] = None
+            if _status == _lease_mod.REFUSED:
+                # R2-N01: refused under the SAME critical section -- another
+                # owner holds the endpoint. NEVER turn this into a POST via a
+                # second busy() sample.
+                log_event({"kind": "ask_local_busy_skip", "backend": _be,
+                           "model_target": model_target, "url_host": "127.0.0.1",
+                           "route": "p3_local_lease"})
+                _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
+                return (False, "", "", _busy_en,
+                        "local generation lease held by another owner",
+                        None, None, "", None)
+            # R3-N02: INACTIVE carries an epoch-generation token. Revalidate it
+            # right before POST under the lock; if the epoch flipped OFF->ON
+            # since the decision, the INACTIVE permission is void -- re-decide
+            # (acquire/refuse) instead of POSTing without a reservation.
+            _legacy_intent = None
+            if _status == _lease_mod.INACTIVE:
+                # R3-N02 (R5): the INACTIVE token is a registered legacy intent.
+                # Revalidate under lock right before POST; if the epoch opened
+                # ON, complete the stale intent and re-decide (acquire/refuse).
+                _legacy_intent = _json_lease if isinstance(_json_lease, str) else None
+                _json_lease = None
+                if _legacy_intent is not None and not _lease_mod.inactive_still_valid(_legacy_intent):
+                    _lease_mod.complete_legacy_intent(_legacy_intent)
+                    _legacy_intent = None
+                    _status, _jl2 = _lease_mod.acquire_if_active(_url, owner="ask_json")
+                    # R6-N03: keep ALL THREE re-decide outcomes. An INACTIVE
+                    # second token is a REGISTERED intent -- store it in
+                    # _legacy_intent so the finally completes it after transport
+                    # close (or exception); dropping it orphans the intent and
+                    # pins DRAINING forever.
+                    if _status == _lease_mod.ACQUIRED:
+                        _json_lease = _jl2 if isinstance(_jl2, _lease_mod.LocalLease) else None
+                    elif _status == _lease_mod.INACTIVE:
+                        _legacy_intent = _jl2 if isinstance(_jl2, str) else None
+                        _json_lease = None
+                    else:
+                        _json_lease = None
+                    if _status == _lease_mod.REFUSED:
+                        log_event({"kind": "ask_local_busy_skip", "backend": _be,
+                                   "model_target": model_target, "url_host": "127.0.0.1",
+                                   "route": "p3_local_lease"})
+                        _busy_en = "ASK_LOCAL_BUSY" if backend == "local" else "QWEN_UNAVAILABLE"
+                        return (False, "", "", _busy_en,
+                                "local generation lease held by another owner",
+                                None, None, "", None)
+            if _json_lease is not None:
+                _json_lease.mark_intent()
+                _json_lease.mark_post()
         try:
-            with _ur.urlopen(_req, timeout=_timeout) as _fh:
-                _resp = json.loads(_fh.read().decode("utf-8"))
-        except Exception as _exc:
-            _en = {"api": "ASK_API_ERROR", "cli": "ASK_CLI_ERROR"}.get(_be, "QWEN_UNAVAILABLE")
-            _detail = "%s: %s" % (type(_exc).__name__, _exc)
-            if isinstance(_exc, _ur.HTTPError):
-                try:
-                    _detail = "HTTP %s: %s" % (_exc.code, _exc.read(300).decode("utf-8", "replace"))
-                except OSError:
-                    pass
-                finally:
-                    _exc.close()
-            # Record routing metadata only. Even a malformed URL must preserve the leg error.
-            from urllib.parse import urlsplit
-            try:
-                selected = urlsplit(_url)
-                host, port = selected.hostname, selected.port
-            except ValueError:
-                host, port = None, None
-            log_event({"kind": "ask_leg_failed", "backend": _be, "error_name": _en,
-                       "host": host, "port": port, "model_target": model_target,
-                       "routing_backend": _headers.get("X-QGen-Backend"),
-                       "exception_type": type(_exc).__name__, "http_status": getattr(_exc, "code", None)})
-            return False, "", "", _en, _detail, None, None, "", None
-        choices = _resp.get("choices") if isinstance(_resp, dict) else None
-        _choice = choices[0] if isinstance(choices, list) and choices else None
-        _m = _choice.get("message") if isinstance(_choice, dict) else None
-        if (not isinstance(_choice, dict) or not isinstance(_m, dict) or any(_m.get(k) is not None and not isinstance(_m[k], str)
-                                            for k in ("content", "reasoning_content"))):
-            return False, "", "", "ASK_BAD_RESPONSE", "Invalid provider message", None, None, "", None
-        _ans = (_m.get("content") or "").strip()
-        _rc = (_m.get("reasoning_content") or "").strip()
-        _finish = _choice.get("finish_reason")
-        _akind = "final"
-        if not _ans:
-            if _rc:
-                _ans = "(model chua chot cau tra loi cuoi - phan suy luan):" + chr(10) + _rc[-1200:]
-                _akind = "reasoning_fallback"
-        elif _finish == "length":
-            _akind = "truncated"
-        _mu = _resp.get("model") or ("qwen-local" if _be == "local" else "")
-        if not _ans.strip():
-            return False, "", _mu, "ASK_EMPTY_ANSWER", "backend tra loi rong", _resp.get("usage"), None, _rc, _finish
-        return True, _ans.strip(), _mu, None, None, _resp.get("usage"), _akind, _rc, _finish
+            return post_and_parse(_url, _headers, _payload, _timeout,
+                                  backend_label=_be, route_log=log_event,
+                                  log_meta={"model_target": model_target,
+                                            "routing_backend": _headers.get("X-QGen-Backend")})
+        finally:
+            # R3-N02 (R5): complete the legacy intent after transport close so
+            # an epoch-open drain knows this legacy POST is done.
+            if _legacy_intent is not None:
+                _lease_mod.complete_legacy_intent(_legacy_intent)
+            if _json_lease is not None:
+                # R1-N02: the release discipline was SNAPSHOTTED at acquire
+                # time (an acquired lease only exists under the ON epoch or a
+                # draining owner). Never re-read the flag here and never
+                # fabricate idle_proof. A JSON owner that entered ON keeps the
+                # ON idle-proof discipline until drain even if the flag flips
+                # OFF mid-POST (no half-seam).
+                _json_lease.note_transport_closed()
+                # R1-N02 + R1-N04: a SHORT bounded idle wait inline; if not
+                # proven idle quickly, hand the fence to the bounded reaper
+                # (daemon) so the request thread returns promptly. The owner
+                # keeps ON discipline (real idle proof) until drain -- never a
+                # fabricated proof, never a flag re-read.
+                if _json_lease.wait_idle(timeout=0.5):
+                    _json_lease.release()
+                else:
+                    from clm_lib.p3_seam import _schedule_lease_reaper
+                    from clm_lib.p3_deadline import SeamRequest as _SR
+                    _sink = _SR(_time_mod.monotonic(), _time_mod.monotonic(), 0.0)
+                    _sink.shutdown()
+                    _schedule_lease_reaper(_json_lease, _sink)
 
     # Fix-ZB 2026-08-21: slot (qnight/qsleep_backend.json) VAN la chu so huu
     # backend+model. Ban chuoi-fallback truoc do chi doc ask_pref.json, nen mot

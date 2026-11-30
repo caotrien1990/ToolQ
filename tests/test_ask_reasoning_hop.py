@@ -55,12 +55,26 @@ class TestBackendGuardReasoningHeader(unittest.TestCase):
 
 class TestAskLocalThinkingIsolated(unittest.TestCase):
     def test_handle_ask_local_enables_thinking(self):
-        src = _src(routes_read.handle_ask)
+        # P3 seam step 2 (deliberate source-pin update): the local payload was
+        # extracted BEHAVIOR-PRESERVING into clm_lib.ask_generation; the
+        # thinking-on literal now lives in build_local_payload. Same WHY:
+        # without enable_thinking the think block eats the token budget and
+        # content comes back empty. The api/cli backstop and the token clamp
+        # stay in handle_ask and keep their pins there.
+        from clm_lib import ask_generation
+        src = _src(ask_generation.build_local_payload)
         self.assertIn('"enable_thinking": True', src)
         self.assertNotIn('"enable_thinking": False', src)
-        self.assertIn("_timeout = 600", src)
-        self.assertIn("2048", src)
-        self.assertIn("8192", src)
+        # R7-N01 (R8): handle_ask is now a thin entry-intent-lifecycle wrapper;
+        # the local payload / timeout / token-clamp pins live in the body it
+        # delegates to. Same WHY, pin follows the code (deliberate source-pin
+        # update, not an oracle change).
+        handle_src = _src(routes_read.handle_ask) + _src(routes_read._handle_ask_body)
+        self.assertIn("build_local_payload", handle_src)
+        self.assertIn("_timeout = 600", handle_src)
+        self.assertIn("2048", handle_src)
+        self.assertIn("8192", handle_src)
+
 
     def test_ops_log_translate_keeps_thinking_off(self):
         src = _src(routes_read.handle_ops_log_translate)

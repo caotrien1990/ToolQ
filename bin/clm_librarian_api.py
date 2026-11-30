@@ -3035,6 +3035,15 @@ _PROVIDER_CONTROL_POST = frozenset(
 ) | {"/qagent_control_lock"}
 
 
+class _SseReceiptSink:
+    """Minimal receipt surface for the SSE lease reaper (F-02)."""
+    def __init__(self):
+        self.receipts = {}
+    def stamp(self, name, value=None):
+        import time as _t
+        self.receipts[name] = _t.monotonic() if value is None else value
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "clm-librarian-api/0.1"
     protocol_version = "HTTP/1.1"
@@ -3610,6 +3619,10 @@ class Handler(BaseHTTPRequestHandler):
         deadline_timer = None
         deadline_expired = _threading.Event()
         error_name = "ASK_STREAM_ERROR"
+        _local_lease = None
+        _sse_intent = None
+        _lease_mod = None
+        completed = False
         start = _t.perf_counter()
         try:
             _stream_url = "http://127.0.0.1:8088/v1/chat/completions"
@@ -3626,6 +3639,31 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("resolved backend is not local; use JSON /ask for this backend")
                 _stream_url = decision["url"]
                 _stream_headers.update(decision["headers"])
+            # R12-N01 GRANT-AT-ENTRY (SSE): ONE atomic epoch+lease decision at
+            # handler entry, BEFORE ask_prepare/retrieval, under the SAME _LOCK
+            # as the JSON leg. The flag is snapshotted ONCE here; an OFF flip
+            # during retrieval cannot turn this ON-started stream into an OFF
+            # caller (audit R11-N01 measured posts=["json","sse"] max=2). The
+            # lease is held through retrieval AND generation.
+            # R12-N02: a clean OFF (no holder, no drain) goes through
+            # grant_at_entry(want_on=False), which closes a stale drained-ON
+            # epoch AND registers the legacy intent atomically -- byte-equal
+            # HEAD semantics (two concurrent OFF streams, no /slots probe),
+            # exactly like the JSON clean-OFF fix (R11-N04). A live holder or
+            # an in-progress drain still refuses: rollback fence preserved.
+            from clm_lib import p3_local_lease as _lease_mod
+            from clm_lib.routes_read import _env_flag as _sse_env_flag
+            _sse_contract_on = _sse_env_flag("CLM_ASK_P3_CONTRACT", False)
+            _gst, _gpay = _lease_mod.grant_at_entry(_stream_url, "ask_sse",
+                                                    want_on=_sse_contract_on)
+            if _gst == _lease_mod.ACQUIRED and isinstance(_gpay, _lease_mod.LocalLease):
+                _local_lease = _gpay
+                _local_lease.mark_intent()
+            elif _gst == _lease_mod.INACTIVE and isinstance(_gpay, str):
+                _sse_intent = _gpay
+            else:
+                error_name = "ASK_LOCAL_BUSY"
+                raise ValueError("local generation lease held by another owner")
             if not _emit("status", {"stage": "retrieval"}):
                 return
             prep = ask_prepare(body)
@@ -3638,6 +3676,21 @@ class Handler(BaseHTTPRequestHandler):
                 if _emit("sources", {"sources": []}):
                     _emit("done", {"ok": True, "result": "no_context", "note": prep.get("note")})
                 return
+            # R6-N02 (kept): an OFF-era intent revalidates right before POST;
+            # a stale one (epoch re-opened meanwhile) is completed and the
+            # decision re-taken atomically -- never POST on a dead OFF right.
+            if _sse_intent is not None and not _lease_mod.inactive_still_valid(_sse_intent):
+                _lease_mod.complete_legacy_intent(_sse_intent)
+                _sse_intent = None
+                _st2, _res2 = _lease_mod.acquire_if_active(_stream_url, owner="ask_sse")
+                if _st2 == _lease_mod.REFUSED:
+                    error_name = "ASK_LOCAL_BUSY"
+                    raise ValueError("local generation lease held by another owner")
+                if _st2 == _lease_mod.ACQUIRED and isinstance(_res2, _lease_mod.LocalLease):
+                    _local_lease = _res2
+                    _local_lease.mark_intent()
+                elif _st2 == _lease_mod.INACTIVE:
+                    _sse_intent = _res2 if isinstance(_res2, str) else None
             if not _emit("sources", {"sources": prep.get("sources") or []}):
                 return
             _ticket = get_pool().acquire("ask_stream")
@@ -3687,6 +3740,14 @@ class Handler(BaseHTTPRequestHandler):
             req = _ur.Request(_stream_url,
                               data=_json.dumps(payload).encode("utf-8"),
                               headers=_stream_headers, method="POST")
+            # R12-N01/N02: the fence decision was made AT ENTRY under _LOCK
+            # (grant_at_entry), before ask_prepare. It is NOT re-decided here:
+            # re-reading the flag after retrieval let an ON-started stream run
+            # OFF discipline (max_inflight=2, audit R11-N01), and
+            # acquire_if_active on clean OFF left a drained-ON epoch open
+            # (audit R11-N02). Here we only mark the POST on the entry lease.
+            if _local_lease is not None:
+                _local_lease.mark_post()
             # start includes retrieval and admission, not only model generation.
             error_name = "QWEN_UNAVAILABLE"
             resp = _ur.urlopen(req, timeout=min(idle_sec, _remaining()))
@@ -3798,6 +3859,41 @@ class Handler(BaseHTTPRequestHandler):
                     resp.close()
                 except Exception:
                     pass
+            if _sse_intent is not None and _lease_mod is not None:
+                # R6-N02: complete the SSE legacy intent after transport close
+                # so an epoch-open drain knows this OFF-era stream is done.
+                try:
+                    _lease_mod.complete_legacy_intent(_sse_intent)
+                except Exception:
+                    pass
+            if _local_lease is not None and _lease_mod is not None and isinstance(_local_lease, _lease_mod.LocalLease):
+                if _local_lease.post_at is None:
+                    # R12-N01: the entry lease was granted before retrieval but
+                    # this request never POSTed (no_context, prep error, busy
+                    # raise, client gone). No transport existed -> safe direct
+                    # release (same 3-state rule as the JSON wrapper R10-N01);
+                    # never fabricate an idle probe for work that never ran.
+                    try:
+                        _local_lease.note_transport_closed()
+                        _local_lease.idle_proof = True
+                        _local_lease.idle_at = _t.monotonic()
+                        _local_lease.release()
+                    except Exception:
+                        pass
+                else:
+                    # F-02: EOF -- and even a DONE/finish line -- is NOT proof the
+                    # server stopped generating. Release ONLY on transport-closed
+                    # AND an explicit /slots idle proof; a failed probe keeps the
+                    # fence for a bounded reaper (never a fake release).
+                    try:
+                        _local_lease.note_transport_closed()
+                        if _local_lease.wait_idle():
+                            _local_lease.release()
+                        else:
+                            from clm_lib.p3_seam import _schedule_lease_reaper
+                            _schedule_lease_reaper(_local_lease, _SseReceiptSink())
+                    except Exception:
+                        pass
             if _ticket is not None:
                 try:
                     _ticket.release()

@@ -39,3 +39,5 @@ def cohort_metrics(conn, cohort):
         return p3_hooks.deferred("feature_disabled")
     from clm_lib.metrics_cohort import measure
     return measure(conn, cohort)
+async def owned_ask_background(url, steps, **kw):
+    return await p3_hooks.owned_ask_background(url, steps, **kw)

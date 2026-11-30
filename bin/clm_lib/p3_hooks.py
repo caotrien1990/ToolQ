@@ -61,3 +61,13 @@ def scheduled_snapshot(*, acquire_window=None,
         payload, metadata = build()
         return envelope(payload, **metadata)
     return run_scheduled_snapshot(acquire_window, construct, publish)
+async def owned_ask_background(url, steps, *, stage="S0", deadline):
+    """Owned P3 entry (CLM_ASK_P3_CONTRACT). Same BACKGROUND gate as legacy.
+
+    The contract flag is checked by the adapter; this entry only forwards to
+    run_owned_local so the receipt deadline reaches every layer unchanged.
+    """
+    if not enabled("BACKGROUND"):
+        return deferred("feature_disabled")
+    from clm_lib.p3_background import run_owned_local
+    return await run_owned_local(url, steps, stage=stage, deadline=deadline)
