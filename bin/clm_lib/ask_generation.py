@@ -19,6 +19,7 @@ clm_librarian_api.py _ask_stream_local).
 from __future__ import annotations
 
 import json
+import os
 import socket
 import time
 from typing import Any, Callable
@@ -33,20 +34,45 @@ _BODY_BOUND = 8 * 1024 * 1024
 _IDLE_SLICE = 1.0
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Byte-identical local copy of routes_read._env_flag (routes_read.py:48-54).
+
+    WHY a local copy: ask_generation is a leaf module; importing routes_read
+    (or clm_librarian_api) here would drag the whole API surface into every
+    consumer -- the same reason ask_max_tokens below keeps a local clamp.
+    Contract tests pin parity against the REAL routes_read._env_flag.
+    """
+    raw = str(os.environ.get(name, "1" if default else "0") or "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw in ("0", "false", "off", "no", ""):
+        return False
+    return default
+
+
 def build_local_payload(sys_prompt: str, user_content: Any, max_tokens: int) -> dict[str, Any]:
     """The local :8088 wire payload, verbatim from routes_read.py:3673-3677.
 
-    enable_thinking MUST stay True: without it the think block eats the whole
-    token budget and message.content comes back EMPTY (observed live 11-07;
-    the /no_think soft switch is NOT honored by this template, the
+    enable_thinking MUST stay True BY DEFAULT: without it the think block eats
+    the whole token budget and message.content comes back EMPTY (observed live
+    11-07; the /no_think soft switch is NOT honored by this template, the
     chat_template_kwargs flag is, verified against llama-server 8088).
+
+    P1c (2026-12-01, Anh approved): CLM_ASK_ENABLE_THINKING can turn thinking
+    OFF on the measurement API process only, because 128 max_tokens + thinking
+    measured finish_reason=length with EMPTY content (reasoning ate the whole
+    budget -> reasoning_fallback uncited -> ASK_CITATION_INVALID, no
+    answer-level happy path for the host gate). Default True keeps production
+    behavior byte-identical; unset reads as True via _env_flag(default=True),
+    the same convention as CLM_ASK_SLOTS_GATE (routes_read.py:3632). Turning
+    thinking off = set the env to 0 in the runner + restart the API.
     user_content is str, or OpenAI typed parts when images ride along.
     """
     return {"model": "qwen-local",
             "messages": [{"role": "system", "content": sys_prompt},
                          {"role": "user", "content": user_content}],
             "temperature": 0.3, "max_tokens": max_tokens,
-            "chat_template_kwargs": {"enable_thinking": True}}
+            "chat_template_kwargs": {"enable_thinking": _env_flag("CLM_ASK_ENABLE_THINKING", True)}}
 
 
 def ask_max_tokens(env_value: Any) -> int:
@@ -61,6 +87,131 @@ def ask_max_tokens(env_value: Any) -> int:
     except Exception:
         parsed = 2048
     return max(128, min(8192, parsed))
+
+
+def _read_guarded_body(fh: Any, guard: Any) -> dict[str, Any]:
+    """Read one guarded HTTP body via the RAW socket and parse it to JSON.
+
+    WHY raw recv instead of HTTPResponse.read(1) (P2-N01, 2026-12-01): on
+    CPython 3.11 a per-read socket.timeout POISONS the SocketIO reader -- the
+    next read on the same buffered reader raises OSError("cannot read from
+    timed out object") immediately (measured independently: socketpair first
+    timeout 0.219s, second read OSError 0.000s; a fresh SocketIO over the same
+    socket fails WinError 10038, and BufferedReader.detach/peek lose the
+    partial chunk-size line). Raw sock.recv does NOT poison, so a body that
+    goes SILENT after headers is cut by the ABSOLUTE deadline (guard timer
+    shutdown + the between-recv check), never by an escaped per-read OSError.
+
+    Framing is parsed here from the accumulated buffer: Content-Length reads
+    exactly `length` decoded bytes; chunked reads size-line / data / CRLF
+    frames until the 0-size terminal chunk. The buffer is SEEDED with the
+    bytes the header parse already read ahead into fh.fp (BufferedReader.peek)
+    so no body byte is lost. Every recv is bounded by min(_IDLE_SLICE, left)
+    and the absolute deadline is checked before each recv and after the loop;
+    a per-read timeout only ends the idle slice, it never extends D. The
+    8 MiB body bound and guard.note_bytes accounting match the old loop.
+    """
+    sock = getattr(getattr(getattr(fh, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        # No real socket chain (e.g. a test fake response or a future urllib
+        # change): fall back to the buffered read so the body is still consumed
+        # and the guard deadline checked. A real urllib response ALWAYS has the
+        # chain (guard.arm fails loud otherwise); this path only serves fakes.
+        guard.check()
+        data = fh.read()
+        guard.check()
+        guard.note_bytes(len(data))
+        if len(data) > _BODY_BOUND:
+            raise ValueError("upstream response exceeds size budget")
+        return json.loads(data.decode("utf-8"))
+    chunked = bool(getattr(fh, "chunked", False))
+    length = getattr(fh, "length", None)
+    try:
+        buf = fh.fp.peek(_READ_CHUNK)
+    except (OSError, ValueError):
+        buf = b""
+    body = bytearray()
+    total = 0
+    chunk_left: int | None = None
+    done = False
+    eof = False
+
+    def _parse_buffer() -> None:
+        # Parse as many complete frames as the buffer holds into `body`.
+        nonlocal buf, chunk_left, done
+        while True:
+            if not chunked:
+                if length is None:
+                    body.extend(buf)
+                    buf = b""
+                    return
+                need = int(length) - len(body)
+                take = buf[:need]
+                body.extend(take)
+                buf = buf[len(take):]
+                if len(body) >= int(length):
+                    done = True
+                return
+            if chunk_left is None:
+                idx = buf.find(b"\n")
+                if idx < 0:
+                    return
+                line = buf[:idx + 1]
+                buf = buf[idx + 1:]
+                size_str = line.strip().split(b";")[0]
+                try:
+                    chunk_left = int(size_str, 16)
+                except ValueError:
+                    raise ValueError("upstream chunked framing: bad chunk size")
+                if chunk_left == 0:
+                    done = True
+                    return
+            else:
+                take = buf[:chunk_left]
+                body.extend(take)
+                buf = buf[len(take):]
+                chunk_left -= len(take)
+                if chunk_left == 0:
+                    if len(buf) >= 2:
+                        buf = buf[2:]  # discard the chunk-terminating CRLF
+                        chunk_left = None
+                    else:
+                        return  # need the rest of the CRLF
+                else:
+                    return
+
+    # Fast path: the header parse already read the WHOLE body into the buffered
+    # reader (normal small JSON answer, or a chunked body with its terminal
+    # chunk). Parse it from the peeked buffer WITHOUT a recv -- a recv on a
+    # Connection:close socket whose body is fully buffered can hit a peer RST
+    # (Windows loopback race) and lose the answer. Only recv when incomplete.
+    _parse_buffer()
+    while not done and not eof:
+        guard.check()
+        left = float(guard.deadline) - time.monotonic()
+        if left <= 0:
+            guard.mark_expired()
+            raise TimeoutError("P3_DEADLINE_EXCEEDED")
+        guard.set_read_timeout(min(_IDLE_SLICE, left))
+        timed_out = False
+        try:
+            data = sock.recv(_READ_CHUNK)
+        except (socket.timeout, TimeoutError):
+            # A per-read timeout is NOT EOF: the peer may still send after the
+            # idle slice (slow drip). Keep looping under the absolute deadline.
+            data = b""
+            timed_out = True
+        if not data and not timed_out:
+            eof = True
+        elif data:
+            total += len(data)
+            if total > _BODY_BOUND:
+                raise ValueError("upstream response exceeds size budget")
+            guard.note_bytes(len(data))
+        buf += data
+        _parse_buffer()
+    guard.check()
+    return json.loads(bytes(body).decode("utf-8"))
 
 
 def post_and_parse(url: str, headers: dict[str, Any], payload: dict[str, Any],
@@ -123,35 +274,23 @@ def post_and_parse(url: str, headers: dict[str, Any], payload: dict[str, Any],
                 _resp = json.loads(_fh.read().decode("utf-8"))
             else:
                 guard.arm(_fh)
-                parts: list[bytes] = []
-                total = 0
-                # Buffer the body through the buffered reader (handles
-                # Content-Length and chunked framing). read(1) returns as soon
-                # as one byte is available, so a slow drip is recorded
-                # incrementally and the absolute timer can cut mid-body; a
-                # normal full body is consumed quickly byte-by-byte within
-                # the 8 MiB bound.
-                while True:
-                    guard.check()
-                    left = float(guard.deadline) - time.monotonic()
-                    if left <= 0:
-                        guard.mark_expired()
-                        raise TimeoutError("P3_DEADLINE_EXCEEDED")
-                    guard.set_read_timeout(min(_IDLE_SLICE, left))
-                    try:
-                        chunk = _fh.read(1)
-                    except (socket.timeout, TimeoutError):
-                        guard.check()
-                        continue
-                    if not chunk:
-                        break
-                    guard.note_bytes(len(chunk))
-                    total += len(chunk)
-                    if total > _BODY_BOUND:
-                        raise ValueError("upstream response exceeds size budget")
-                    parts.append(chunk)
-                guard.check()
-                _resp = json.loads(b"".join(parts).decode("utf-8"))
+                # P2-N01 (2026-12-01): read the body through the RAW socket,
+                # not the buffered HTTPResponse.read(1) loop. On CPython 3.11
+                # a per-read socket.timeout POISONS the SocketIO reader: the
+                # next read raises OSError("cannot read from timed out object")
+                # IMMEDIATELY (measured: first timeout 0.219s, second OSError
+                # 0.000s). That OSError escaped the old (socket.timeout,
+                # TimeoutError) catch, so a body SILENT after headers cut at
+                # ~one idle slice BEFORE D with expired=False and the wrong
+                # error layer (QWEN_UNAVAILABLE instead of P3_DEADLINE_EXCEEDED).
+                # Raw sock.recv never poisons; framing (Content-Length / chunked)
+                # is parsed here from the accumulated buffer, seeded with the
+                # bytes the header parse already read ahead into the buffered
+                # reader. The absolute deadline is enforced between every recv
+                # and by the guard timer shutdown; a per-read timeout only
+                # bounds the idle slice, never extends D. Fast path (full body
+                # already buffered) and the drip path stay byte-identical.
+                _resp = _read_guarded_body(_fh, guard)
     except Exception as _exc:
         if guard is not None and guard.expired.is_set():
             # The absolute deadline fired (timer shutdown or check): this is a

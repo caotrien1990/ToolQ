@@ -61,10 +61,25 @@ class TestAskLocalThinkingIsolated(unittest.TestCase):
         # without enable_thinking the think block eats the token budget and
         # content comes back empty. The api/cli backstop and the token clamp
         # stay in handle_ask and keep their pins there.
+        # P1c (2026-12-01, Anh approved; deliberate source-pin update): the
+        # literal True became the env-gated _env_flag("CLM_ASK_ENABLE_THINKING",
+        # True) so the measurement API process can turn thinking OFF at 128
+        # max_tokens. Same WHY as above, stronger pin: the DEFAULT must stay
+        # True (default-True semantics pinned against the real routes_read
+        # _env_flag in tests/test_ask_generation_contract.py), and no literal
+        # False may appear in the builder -- OFF is reachable only via env.
+        import os
         from clm_lib import ask_generation
-        src = _src(ask_generation.build_local_payload)
-        self.assertIn('"enable_thinking": True', src)
-        self.assertNotIn('"enable_thinking": False', src)
+        os.environ.pop("CLM_ASK_ENABLE_THINKING", None)
+        try:
+            src = _src(ask_generation.build_local_payload)
+            self.assertIn('_env_flag("CLM_ASK_ENABLE_THINKING", True)', src)
+            self.assertNotIn('"enable_thinking": False', src)
+            self.assertIs(
+                ask_generation.build_local_payload("s", "u", 128)
+                ["chat_template_kwargs"]["enable_thinking"], True)
+        finally:
+            os.environ.pop("CLM_ASK_ENABLE_THINKING", None)
         # R7-N01 (R8): handle_ask is now a thin entry-intent-lifecycle wrapper;
         # the local payload / timeout / token-clamp pins live in the body it
         # delegates to. Same WHY, pin follows the code (deliberate source-pin

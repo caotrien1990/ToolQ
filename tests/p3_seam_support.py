@@ -51,6 +51,11 @@ class FakeLocalServer:
     mode=delayed: receive POST, stay silent `delay` seconds BEFORE headers.
     mode=drip: headers immediately, then one body byte every `drip_interval`
       seconds forever (until the client shuts the socket down).
+    mode=body_silence: headers immediately (Content-Length framing), then NO
+      body byte for `delay` seconds -- the body-silent-after-headers variant
+      that exposes the Py3.11 SocketIO poison (P2-N01). Polls the peer while
+      silent so a client shutdown is recorded promptly. After the silence the
+      full JSON answer is sent (a client that survived the cut would read it).
     linger: after the client disconnects (or the response ends), the fake
       inference keeps running `linger` seconds; /slots reports busy until it
       finishes. EOF is deliberately NOT inference-stop.
@@ -191,6 +196,46 @@ class FakeLocalServer:
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                              b"Content-Length: " + str(len(raw)).encode() +
                              b"\r\nConnection: close\r\n\r\n" + raw)
+            except OSError:
+                with self.lock:
+                    self.disconnects.append(time.monotonic())
+            return
+        if mode == "body_silence":
+            # P2-N01: headers arrive ON TIME, then the body goes SILENT for
+            # `delay` seconds (no byte at all). This is the variant the old
+            # buffered read(1) loop could not survive: a per-read socket.timeout
+            # poisons the Py3.11 SocketIO and the next read raises OSError
+            # immediately, cutting BEFORE the absolute deadline with the wrong
+            # error layer. Poll the peer while silent so a client shutdown is
+            # recorded promptly (same mechanism as mode=delayed).
+            try:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             b"Content-Length: " + str(len(raw)).encode() +
+                             b"\r\nConnection: close\r\n\r\n")
+            except OSError:
+                with self.lock:
+                    self.disconnects.append(time.monotonic())
+                return
+            end = time.monotonic() + delay
+            cut = False
+            while time.monotonic() < end and not self._stop.is_set():
+                conn.settimeout(0.05)
+                try:
+                    probe = conn.recv(1)
+                    if not probe:
+                        cut = True
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    cut = True
+                    break
+            if cut:
+                with self.lock:
+                    self.disconnects.append(time.monotonic())
+                return
+            try:
+                conn.sendall(raw)
             except OSError:
                 with self.lock:
                     self.disconnects.append(time.monotonic())

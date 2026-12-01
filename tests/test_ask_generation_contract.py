@@ -759,3 +759,105 @@ def test_capacity_production_retrieval_path(monkeypatch, tmp_path):
         "route must reach the real blocking handler (checkpoint proof)", checkpoints)
     assert inflight["acq"] == 3 and inflight["rel"] == 3, inflight
     assert inflight["max"] <= 2, inflight
+
+
+# ---------------------------------------------------------------------------
+# P1c (2026-12-01, Anh approved): CLM_ASK_ENABLE_THINKING env gate on the
+# owned-seam payload. Default True keeps production byte-identical; only the
+# measurement API process sets it to "0" (runner). These gates pin: the
+# default wire parity, the flag semantics copied from routes_read._env_flag,
+# and direct parity with the REAL _env_flag so the leaf copy cannot drift.
+# ---------------------------------------------------------------------------
+
+
+def test_p1c_unset_payload_byte_identical_to_pre_change():
+    """WHY (P1c parity oracle): with CLM_ASK_ENABLE_THINKING unset the payload
+    must stay byte-identical to the pre-change wire contract (captured live
+    from HEAD eb5e318 before the flag existed) -- default True must not alter
+    production behavior for any consumer of build_local_payload."""
+    import hashlib
+    import os
+    assert "CLM_ASK_ENABLE_THINKING" not in os.environ
+    p = build_local_payload("sys prompt", "user", 128)
+    assert p["chat_template_kwargs"] == {"enable_thinking": True}
+    assert list(p.keys()) == ["model", "messages", "temperature", "max_tokens",
+                              "chat_template_kwargs"]
+    wire = json.dumps(p)
+    # pre-change oracle, measured on HEAD eb5e318 with the env unset
+    assert hashlib.sha256(wire.encode("utf-8")).hexdigest() == (
+        "44acb7bf4390354e867d4c0de327e1f9312d964eeb9d2e21837ac8ca0665f205")
+    p2 = build_local_payload("sys prompt", "user", 2048)
+    assert hashlib.sha256(json.dumps(p2).encode("utf-8")).hexdigest() == (
+        "fdd156bb17546377be456ece8d89470514109ce88da8c806fddf8076bc853fda")
+
+
+def test_p1c_zero_disables_thinking(monkeypatch):
+    """WHY: the measurement API process sets CLM_ASK_ENABLE_THINKING=0 so the
+    128-token budget lands in message.content instead of reasoning (the
+    measured host-gate blocker); every other payload key must stay identical."""
+    monkeypatch.setenv("CLM_ASK_ENABLE_THINKING", "0")
+    p = build_local_payload("sys", "user", 128)
+    assert p["chat_template_kwargs"] == {"enable_thinking": False}
+    assert p["max_tokens"] == 128 and p["temperature"] == 0.3
+    assert p["model"] == "qwen-local"
+    assert p["messages"] == [{"role": "system", "content": "sys"},
+                             {"role": "user", "content": "user"}]
+    assert list(p.keys()) == ["model", "messages", "temperature", "max_tokens",
+                              "chat_template_kwargs"]
+
+
+@pytest.mark.parametrize("raw", ["1", "true", "on", "yes", "TRUE", "Yes", " true ", " 1 "])
+def test_p1c_truthy_values_keep_thinking_on(monkeypatch, raw):
+    """WHY: the truthy set must match routes_read._env_flag exactly (raw
+    stripped + lowercased, membership in 1/true/on/yes), so operators can use
+    any conventional spelling without changing behavior."""
+    monkeypatch.setenv("CLM_ASK_ENABLE_THINKING", raw)
+    p = build_local_payload("sys", "user", 128)
+    assert p["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("0", False), ("false", False), ("off", False), ("no", False), ("", False),
+    ("2", True), ("abc", True), ("maybe", True),
+])
+def test_p1c_falsy_and_unknown_values_follow_env_flag_default_true(monkeypatch, raw, expected):
+    """WHY: _env_flag(default=True) semantics are pinned, not invented: the
+    explicit falsy set (0/false/off/no/empty-after-strip) turns thinking OFF,
+    while an UNKNOWN value falls through to the default True -- a typo like
+    '2' must NOT silently disable thinking on a production process."""
+    monkeypatch.setenv("CLM_ASK_ENABLE_THINKING", raw)
+    p = build_local_payload("sys", "user", 128)
+    assert p["chat_template_kwargs"] == {"enable_thinking": expected}
+
+
+@pytest.mark.parametrize("raw", [
+    None, "1", "true", "on", "yes", "0", "false", "off", "no", "",
+    "2", "abc", " true ", " 1 ", "TRUE", "Yes", "OFF", " no ",
+])
+def test_p1c_local_env_flag_parity_with_routes_read(monkeypatch, raw):
+    """WHY: ask_generation is a leaf module and keeps a LOCAL copy of
+    _env_flag (importing routes_read would drag the API surface into every
+    consumer). This gate compares the copy against the REAL
+    routes_read._env_flag on the same value set so the two can never drift;
+    the import of routes_read lives in the TEST, never in the leaf module."""
+    if raw is None:
+        monkeypatch.delenv("P1C_PARITY_PROBE", raising=False)
+    else:
+        monkeypatch.setenv("P1C_PARITY_PROBE", raw)
+    assert ask_generation._env_flag("P1C_PARITY_PROBE", True) == (
+        routes_read._env_flag("P1C_PARITY_PROBE", True))
+    # default-False lane too: the copy must be identical for BOTH defaults
+    assert ask_generation._env_flag("P1C_PARITY_PROBE", False) == (
+        routes_read._env_flag("P1C_PARITY_PROBE", False))
+
+
+def test_p1c_flag_read_per_call_not_import_time(monkeypatch):
+    """WHY: process env is fixed at launch, but tests and future callers must
+    see the CURRENT env on every build_local_payload call -- caching the flag
+    at import would make the runner setter and monkeypatch-based gates lie."""
+    monkeypatch.setenv("CLM_ASK_ENABLE_THINKING", "0")
+    assert build_local_payload("s", "u", 128)["chat_template_kwargs"] == {"enable_thinking": False}
+    monkeypatch.setenv("CLM_ASK_ENABLE_THINKING", "1")
+    assert build_local_payload("s", "u", 128)["chat_template_kwargs"] == {"enable_thinking": True}
+    monkeypatch.delenv("CLM_ASK_ENABLE_THINKING")
+    assert build_local_payload("s", "u", 128)["chat_template_kwargs"] == {"enable_thinking": True}

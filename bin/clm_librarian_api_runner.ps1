@@ -250,6 +250,23 @@ try {
   # To disable: remove the line below and restart the API. Changing this
   # flag resets the soak per V2 section 6 if a soak is running.
   $env:CLM_ASK_MAX_TOKENS = "128"
+  # 2026-12-01: Anh approved P1c - allow thinking OFF on THIS measurement API
+  # process only. Measured on the live host (P1, max_tokens=128 above):
+  # enable_thinking=True spends the whole 128-token budget on reasoning
+  # (finish_reason=length, message.content EMPTY, reasoning 438 chars), so
+  # /ask degrades to reasoning_fallback uncited -> ASK_CITATION_INVALID and
+  # the answer-level happy path of the host cancellation gate is unreachable.
+  # Code default stays True (ask_generation._env_flag default-True, same
+  # semantics as routes_read._env_flag); ONLY this API process turns it off.
+  # Scope: the owned seam payload builder build_local_payload
+  # (bin/clm_lib/ask_generation.py) is the ONLY reader of this flag. Legacy
+  # /ask_stream SSE (clm_librarian_api.py:3739) and the legacy P3 adapter leg
+  # (p3_ask_adapter.py:313) hardcode enable_thinking=True and do NOT read it.
+  # Unconditional set, scope THIS API process only (same block as
+  # CLM_ASK_P3_CONTRACT / CLM_ASK_MAX_TOKENS above).
+  # To disable: remove the line below and restart the API. Changing this
+  # flag resets the soak per V2 section 6 if a soak is running.
+  $env:CLM_ASK_ENABLE_THINKING = "0"
   # Cleanup orphan GUID logs (fix 2026-10-09): delete logs older than 7 days.
   # Skip files with mtime < 1 hour (may be in use by a running process).
   try {

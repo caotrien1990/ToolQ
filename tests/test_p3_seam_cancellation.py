@@ -2573,3 +2573,192 @@ def test_r12n01_sse_no_context_releases_entry_lease(monkeypatch, tmp_path):
         srv.shutdown()
         srv.server_close()
         p3_local_lease.reset_for_tests()
+
+
+def test_p2n01_body_silence_after_headers_cut_at_deadline(seam_env, monkeypatch):
+    """WHY (P2-N01, 2026-12-01): headers arrive ON TIME then the body goes
+    SILENT (> one idle slice). On CPython 3.11 a per-read socket.timeout
+    POISONS the SocketIO reader: the old buffered read(1) loop's next read
+    raised OSError("cannot read from timed out object") IMMEDIATELY, escaped
+    the (socket.timeout, TimeoutError) catch, and cut at ~one idle slice
+    BEFORE D with expired=False and the WRONG error layer (QWEN_UNAVAILABLE).
+    Measured RED on the pre-fix code x3: cut-D = -0.985/-0.984/-0.985,
+    error_name=QWEN_UNAVAILABLE, expired=False, bytes_read=0.
+
+    The fix reads the body via the RAW socket (never poisons) and enforces the
+    ABSOLUTE deadline between recvs. This gate asserts the GREEN invariant:
+    cut AT D (|cut-D| <= 0.6), expired=True, error_name=P3_DEADLINE_EXCEEDED,
+    bytes_read=0 (no body byte arrived), transport_closed=True. The fake server
+    body_silence mode (Content-Length framing) models the real :8088
+    stream=false response that goes quiet after headers.
+    """
+    from clm_lib.ask_generation import build_local_payload, post_and_parse
+    from clm_lib.p3_deadline import TransportGuard
+    pool, make_server = seam_env
+    srv = make_server()
+    # body_silence: headers immediately, then 5s of NO body byte. D=1.2s so the
+    # idle slice (1.0s) fires first -- the exact condition that exposed the poison.
+    srv.url = srv.base + "/v1/chat/completions?mode=body_silence&delay=5"
+    payload = build_local_payload("s", "u", 128)
+    budget = 1.2
+    D = time.monotonic() + budget
+    guard = TransportGuard(D)
+    t0 = time.monotonic()
+    ok, ans, mu, en, er, usage, kind, rc, finish = post_and_parse(
+        srv.url, {"Content-Type": "application/json"}, payload,
+        timeout=budget + 3, guard=guard, backend_label="local")
+    wall = time.monotonic() - t0
+    assert ok is False
+    assert en == "P3_DEADLINE_EXCEEDED", ("wrong error layer (poison escape)", en, er)
+    assert guard.expired.is_set(), "absolute deadline must fire"
+    assert abs(wall - budget) <= 0.6, ("cut must land AT D, not one idle slice early", wall, budget)
+    receipt = guard.receipt()
+    assert receipt["bytes_read"] == 0, "body was silent: no byte may be counted"
+    assert receipt["transport_closed"] is True
+    assert receipt["armed"] is True, "urllib socket chain missing -> gate fails loud"
+    # the server must observe the client cut before its 5s silence ends
+    deadline = time.monotonic() + 3.0
+    while not srv.disconnects and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert srv.disconnects, "server must record the forced disconnect at D"
+    assert wait_no_seam_threads(2.0), seam_threads()
+
+
+def test_p2n01_body_silence_chunked_cut_at_deadline(seam_env, monkeypatch):
+    """WHY (P2-N01 chunked variant): the same poison escape occurs with
+    Transfer-Encoding: chunked framing when the body goes silent after headers
+    (no chunk-size line arrives). The raw-socket reader must cut at D with the
+    correct layer for chunked too, not only Content-Length. Uses a local raw
+    loopback server (port 0) sending chunked headers then silence."""
+    import socket as _socket
+    from clm_lib.ask_generation import build_local_payload, post_and_parse
+    from clm_lib.p3_deadline import TransportGuard
+    pool, make_server = seam_env
+    listener = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    listener.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    disconnects = []
+
+    def silent_chunked_peer():
+        conn, _ = listener.accept()
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        except OSError:
+            conn.close()
+            return
+        # body silence: poll the peer so the client cut is recorded promptly
+        end = time.monotonic() + 5
+        conn.settimeout(0.05)
+        while time.monotonic() < end:
+            try:
+                probe = conn.recv(1)
+                if not probe:
+                    disconnects.append(time.monotonic())
+                    break
+            except _socket.timeout:
+                continue
+            except OSError:
+                disconnects.append(time.monotonic())
+                break
+        conn.close()
+
+    th = threading.Thread(target=silent_chunked_peer, daemon=True)
+    th.start()
+    try:
+        url = "http://127.0.0.1:%d/v1/chat/completions" % port
+        payload = build_local_payload("s", "u", 128)
+        budget = 1.2
+        D = time.monotonic() + budget
+        guard = TransportGuard(D)
+        t0 = time.monotonic()
+        ok, ans, mu, en, er, *_ = post_and_parse(
+            url, {"Content-Type": "application/json"}, payload,
+            timeout=budget + 3, guard=guard, backend_label="local")
+        wall = time.monotonic() - t0
+        assert ok is False
+        assert en == "P3_DEADLINE_EXCEEDED", ("chunked wrong layer", en, er)
+        assert guard.expired.is_set()
+        assert abs(wall - budget) <= 0.6, ("chunked cut not at D", wall, budget)
+        assert guard.receipt()["bytes_read"] == 0
+        deadline = time.monotonic() + 3.0
+        while not disconnects and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert disconnects, "chunked peer must record the cut"
+    finally:
+        listener.close()
+        th.join(2)
+
+
+def test_p2n01_slow_drip_slower_than_idle_slice_completes(seam_env, monkeypatch):
+    """WHY (P2-N01 regression guard): a body whose chunks arrive SLOWER than
+    the idle slice (a per-read timeout between EVERY chunk) must still assemble
+    the FULL body and return the answer -- the raw-socket reader must treat a
+    per-read timeout as 'keep waiting under D', NOT as EOF. The pre-fix loop
+    poisoned on the first timeout; a naive raw loop that treats timeout as EOF
+    would truncate the body. This gate sends a valid JSON answer split into 3
+    chunks with 1.3s silence between (> idle slice 1.0s) and asserts the answer
+    survives. D is generous (8s) so the absolute deadline never fires."""
+    import socket as _socket
+    from clm_lib.ask_generation import build_local_payload, post_and_parse
+    from clm_lib.p3_deadline import TransportGuard
+    pool, make_server = seam_env
+    listener = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    listener.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    answer_body = json.dumps({"model": "qwen-local",
+                              "choices": [{"message": {"content": "SD [1].",
+                                                       "reasoning_content": ""},
+                                           "finish_reason": "stop"}],
+                              "usage": {}}).encode("utf-8")
+
+    def slow_peer():
+        conn, _ = listener.accept()
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            parts = [answer_body[:10], answer_body[10:25], answer_body[25:]]
+            for i, part in enumerate(parts):
+                conn.sendall(format(len(part), "x").encode() + b"\r\n" + part + b"\r\n")
+                if i < len(parts) - 1:
+                    time.sleep(1.3)  # silence > idle slice between chunks
+            conn.sendall(b"0\r\n\r\n")
+            time.sleep(0.5)  # linger so the client reads EOF, not a RST
+        except OSError:
+            pass
+        conn.close()
+
+    th = threading.Thread(target=slow_peer, daemon=True)
+    th.start()
+    try:
+        url = "http://127.0.0.1:%d/v1/chat/completions" % port
+        payload = build_local_payload("s", "u", 128)
+        budget = 8.0
+        D = time.monotonic() + budget
+        guard = TransportGuard(D)
+        ok, ans, mu, en, er, *_ = post_and_parse(
+            url, {"Content-Type": "application/json"}, payload,
+            timeout=budget + 3, guard=guard, backend_label="local")
+        assert ok is True, ("slow drip must complete", en, er)
+        assert ans == "SD [1]."
+        assert not guard.expired.is_set()
+        assert guard.receipt()["bytes_read"] > 0
+    finally:
+        listener.close()
+        th.join(3)
