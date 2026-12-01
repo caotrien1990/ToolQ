@@ -224,6 +224,32 @@ try {
   # Do not set CLM_P3_DISTILL / CLM_P3_DELTA here — those would hit live P5/qnight.
   $env:CLM_P3_BACKGROUND = "1"
   $env:CLM_P3_ADAPTIVE = "1"
+  # 2026-12-01: Anh approved option (a) - enable the owned P3 seam
+  # (CLM_ASK_P3_CONTRACT) on THIS API process to measure the host
+  # cancellation gate (4 cases) on the seam before Phase 0. Code default
+  # is OFF (_env_flag("CLM_ASK_P3_CONTRACT", False)); process env is fixed
+  # at launch, so this runner is the only correct setter.
+  # Unconditional set, same as CLM_P3_BACKGROUND / CLM_P3_ADAPTIVE above;
+  # scope is THIS API process only. To disable: remove the line below
+  # and restart the API.
+  $env:CLM_ASK_P3_CONTRACT = "1"
+  # 2026-12-01: Anh approved P1 (01/12) - cap generation tokens so the happy
+  # path completes inside the llm stage cap of 15s (S0; stage_budget.py S0
+  # llm_s=15.0). This lets the host cancellation gate measure case (i) happy
+  # path + worker-level receipts (transport_closed / thread_stopped /
+  # release_at), which are unreachable with the default max_tokens 2048 at
+  # the measured ~10.8 tok/s thinking speed on CPU-only.
+  # Unconditional set, scope THIS API process only (same block as
+  # CLM_P3_BACKGROUND / CLM_P3_ADAPTIVE / CLM_ASK_P3_CONTRACT above).
+  # Impact: /ask JSON uses min(8192, max(128, env)) -> 128
+  # (routes_read.py clamp_int); SSE from_ask=True also 128
+  # (clm_librarian_api.py:3704). Legacy /ask_stream (from_ask=False) reads
+  # CLM_ASK_LOCAL_MAX_TOKENS first (clm_librarian_api.py:3709), so it is
+  # unchanged while that var is set (still 3072); if unset it falls through
+  # to CLM_ASK_MAX_TOKENS and would also become 128.
+  # To disable: remove the line below and restart the API. Changing this
+  # flag resets the soak per V2 section 6 if a soak is running.
+  $env:CLM_ASK_MAX_TOKENS = "128"
   # Cleanup orphan GUID logs (fix 2026-10-09): delete logs older than 7 days.
   # Skip files with mtime < 1 hour (may be in use by a running process).
   try {
