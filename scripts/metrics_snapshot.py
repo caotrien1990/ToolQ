@@ -784,7 +784,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
     health = runtime.get("librarian_8082", {})
     serialize_overrun_telemetry()
     return {
-        "schema_version": 12, "measurement_contract": "S2.3-R4",
+        "schema_version": 12, "measurement_contract": "S2.3-R5",
         "ts_utc": snapshot_at, "timezone": "UTC", "run_id": run_id or uuid.uuid4().hex,
         "source": {"head": head, "dirty": dirty != 0 if dirty is not None else None,
                    "dirty_count": dirty, "loaded_sha256": health.get("runtime_source_sha256"),
@@ -841,6 +841,25 @@ def _publish_readonly_snapshot(db_path, out, started, deadline, diagnostics):
     if any(type(metrics["db"].get(t, {}).get("rowcount")) is not int
            for t in ("raw_turns", "distilled_points", "rag_chunks")):
         raise ValueError("METRICS_CORE_COUNTS_UNAVAILABLE")
+    # Completeness gate (C-4): a CORE MEASUREMENT collector
+    # (quality, coverage) interrupted by its budget leaves the
+    # snapshot without its core quality/coverage measurements.
+    # Publishing that partial snapshot as a fresh success would
+    # replace the prior good artifact with incomplete data, so
+    # fail closed here and keep the prior artifact and timestamp
+    # intact (same contract as the core-count and deadline gates).
+    # Only a recorded slice overrun (budget_slice_exceeded, set by
+    # the watchdog / progress handler / gate / collector-exit paths)
+    # trips this gate: a high none_count from a missing schema is
+    # not an interruption and must still publish. Overruns of the
+    # non-core collectors (db, dimensions, orphan, review, context)
+    # still publish with their slice flag and degraded alarm (C-8
+    # one-sided soundness); the additive orphan_total_not_measured
+    # marker is by design and never trips this gate.
+    collectors = diagnostics.get("collectors") or {}
+    if any(collectors.get(name, {}).get("budget_slice_exceeded")
+           for name in ("quality", "coverage")):
+        raise ValueError("METRICS_INCOMPLETE_SNAPSHOT")
     metrics.update(producer="scheduled_readonly", consistency="sqlite_read_transaction",
                    duration_seconds=time.monotonic() - started)
     diagnostics["site"] = "snapshot_publish"

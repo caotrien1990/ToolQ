@@ -91,7 +91,7 @@ def validate(path):
     checks.append(("lock.method recognized", ok, f"got '{lock.get('method')}'"))
     if not ok:
         errors.append("lock.method unknown")
-    if data.get("measurement_contract") == "S2.3-R4":
+    if data.get("measurement_contract") == "S2.3-R5":
         for key in ("run_id", "timezone", "source"):
             if not data.get(key):
                 errors.append(f"R4 missing {key}")

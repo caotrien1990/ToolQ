@@ -332,7 +332,7 @@ def metrics(tmp_path, monkeypatch):
 
 def _fake_metrics():
     return {
-        "schema_version": 12, "measurement_contract": "S2.3-R4",
+        "schema_version": 12, "measurement_contract": "S2.3-R5",
         "ts_utc": "2026-12-01T00:00:00+00:00", "timezone": "UTC", "run_id": "fixture",
         "db": {t: {"rowcount": 1, "watermark": 1}
                for t in ("raw_turns", "distilled_points", "rag_chunks")},
@@ -2175,7 +2175,7 @@ def test_f1_watchdog_callback_cannot_interrupt_next_collector(metrics, monkeypat
     diagnostics = {}
     try:
         mod.refresh_readonly_snapshot(db, out, budget_sec=3.5, diagnostics=diagnostics)
-    except TimeoutError:
+    except (TimeoutError, ValueError):
         pass
     gate.set()
     assert attr.tracked_done.wait(15), "tracked callback never completed"
@@ -2440,7 +2440,7 @@ def test_f1_descheduled_other_watchdog_is_not_stale(metrics, monkeypatch):
     diagnostics = {}
     try:
         mod.refresh_readonly_snapshot(db, out, budget_sec=3.5, diagnostics=diagnostics)
-    except TimeoutError:
+    except (TimeoutError, ValueError):
         pass
     gate.set()
     b_gate.set()
@@ -2543,7 +2543,7 @@ def test_overlap_stale_a_and_b_keep_own_identity(metrics, monkeypatch):
     diagnostics = {}
     try:
         mod.refresh_readonly_snapshot(db, out, budget_sec=6.0, diagnostics=diagnostics)
-    except TimeoutError:
+    except (TimeoutError, ValueError):
         pass
     a_gate.set()
     b_gate.set()

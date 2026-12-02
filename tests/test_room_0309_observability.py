@@ -36,7 +36,7 @@ def test_snapshot_timestamp_and_unknowns(tmp_path,stamp,stale):
     folder = tmp_path / "metrics"
     folder.mkdir()
     (folder / "metrics.json").write_text(json.dumps({
-        "measurement_contract":"S2.3-R4","ts_utc":stamp,"db":{"raw_turns":{"rowcount":None}},
+        "measurement_contract":"S2.3-R5","ts_utc":stamp,"db":{"raw_turns":{"rowcount":None}},
         "coverage":{"_vector_chunks":3,"_total_chunks":4,"_verified_points":True,"_total_points":4}
     }),encoding="utf-8")
     result = obs.snapshot(tmp_path,now=datetime(2026,9,13,tzinfo=timezone.utc))
@@ -176,7 +176,7 @@ def test_quality_snapshot_contract_and_populations(tmp_path):
         assert q[key]["ratio"] == .5 and q[key]["status"] == "measured"
     folder = tmp_path / "metrics"
     folder.mkdir()
-    payload = {"db": {}, "quality": q, "measurement_contract": "S2.3-R4",
+    payload = {"db": {}, "quality": q, "measurement_contract": "S2.3-R5",
                "ts_utc": "2026-09-13T00:00:00Z",
                "coverage": {"_vector_chunks": 7}, "context": {"corpus_epoch": "c1", "vector_index_epoch": "v1"},
                "zones": [{"zone": "Z1", "raw_turns": 2}], "source_breakdown": [{"source": "writer", "raw_turns": 2}]}

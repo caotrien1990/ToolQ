@@ -125,7 +125,7 @@ def snapshot(home: Path, *, now: datetime | None = None) -> dict[str, Any]:
         result["degraded"].extend("quality_" + key + "_unknown" for key in
                                   ("suspect_ratio", "encoding", "language")
                                   if result["quality"][key]["status"] == "unknown")
-        if data.get("measurement_contract") != "S2.3-R4":
+        if data.get("measurement_contract") != "S2.3-R5":
             result["degraded"].append("legacy_metrics_contract")
         result["status"] = "stale" if result["stale"] else "degraded" if result["degraded"] else "snapshot"
     except (OSError, ValueError, TypeError, AttributeError, OverflowError) as exc:

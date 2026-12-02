@@ -65,11 +65,11 @@ def run_scheduled_snapshot(
         if reason:
             return {"status": "DEFERRED", "executed": False, "reason": reason}
         artifact = build()
-        if artifact.get("measurement_contract") != "S2.3-R4":
+        if artifact.get("measurement_contract") != "S2.3-R5":
             raise ValueError("SNAPSHOT_CONTRACT_INVALID")
         # Never replace good data with a snapshot whose window was lost.
         if proof.still_owned() is not True:
             raise RuntimeError("SNAPSHOT_WINDOW_LOST")
         publish(artifact)
         return {"status": "SNAPSHOT_PUBLISHED", "executed": True,
-                "measurement_contract": "S2.3-R4"}
+                "measurement_contract": "S2.3-R5"}

@@ -22,7 +22,7 @@ def envelope(metrics, *, task_epoch, source_head, dirty_files, duration_seconds)
         raise ValueError("SNAPSHOT_DIRTY_MANIFEST_INVALID")
     canonical = json.dumps(dirty_files, sort_keys=True, separators=(",", ":")).encode()
     body = dict(metrics)
-    body.update(measurement_contract="S2.3-R4", task_epoch=task_epoch,
+    body.update(measurement_contract="S2.3-R5", task_epoch=task_epoch,
                 duration_seconds=duration_seconds, timezone="UTC",
                 ts_utc=datetime.now(timezone.utc).isoformat())
     body["source"] = {**body.get("source", {}), "head": source_head,
@@ -40,7 +40,7 @@ def publish_clone(artifact, path: Path, *, clone_root: Path, owner: str):
     if (destination.parent != root or destination.name != "metrics.json" or
             not owner or json.loads(marker.read_text(encoding="utf-8")) != {"owner": owner}):
         raise ValueError("SNAPSHOT_CLONE_OWNER_MISMATCH")
-    if artifact.get("measurement_contract") != "S2.3-R4" or not artifact.get("task_epoch"):
+    if artifact.get("measurement_contract") != "S2.3-R5" or not artifact.get("task_epoch"):
         raise ValueError("SNAPSHOT_CONTRACT_INVALID")
     raw = json.dumps(artifact, sort_keys=True, allow_nan=False).encode("utf-8")
     staging = root / ("metrics-" + uuid.uuid4().hex + ".pending")

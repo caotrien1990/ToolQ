@@ -47,7 +47,7 @@ def test_validator_reports_unknown_without_crashing(tmp_path):
     validator_spec.loader.exec_module(validator)
     path = tmp_path/"unknown.json"
     path.write_text(json.dumps({"schema_version":12,"db":{"raw_turns":{"rowcount":None}},
-                                "coverage":{"vector_pct":None},"measurement_contract":"S2.3-R4"}), encoding="utf-8")
+                                "coverage":{"vector_pct":None},"measurement_contract":"S2.3-R5"}), encoding="utf-8")
     assert validator.validate(path) is False
 
 def test_epochs_are_not_max_id_and_zero_is_real(tmp_path, monkeypatch):
