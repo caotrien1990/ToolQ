@@ -16,6 +16,7 @@ import json
 import math
 import os
 import time
+import threading
 import uuid
 import sqlite3
 import subprocess
@@ -97,6 +98,31 @@ def _dir_size_bytes(directory):
 # DB helpers
 # ---------------------------------------------------------------------------
 
+# Per-collector budget state, keyed by connection id. collect() registers a
+# fresh entry per collector slice; the build_metrics finally block removes the
+# entry when the connection closes, so an id is never reused with stale state.
+_COLLECTOR_BUDGETS = {}
+
+
+def _mark_overrun(state, budget, within_job, source):
+    """Single writer for the collector slice-overrun state. The progress
+    handler, the wall-clock watchdog, the statement gate and the collector-exit
+    check all record an overrun here, so every path produces the slice
+    flag and degraded alarm. The first recorder wins; later paths keep the
+    original source. Every caller guards now >= slice_end at its own recording
+    instant before calling (no early mark).
+
+    The slice flag reflects the overrun itself and is independent of
+    within_job: a record that lands after the job deadline still sets the
+    slice flag, so the overrun is never published without it. within_job is
+    kept as separate job-deadline telemetry and does not gate the slice flag."""
+    if not budget["overrun"]:
+        budget["overrun"] = True
+        budget["source"] = source
+        budget["within_job"] = within_job
+        state["slice"] = True
+
+
 def _connect(db_path, *, busy_ms=60000):
     conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True,
                            timeout=busy_ms / 1000)
@@ -109,7 +135,9 @@ def _connect(db_path, *, busy_ms=60000):
         raise
 
 
-def _table_rowcount(conn, table):
+def _table_rowcount(conn, table, *, gate=None):
+    if gate is not None and not gate():
+        return None
     try:
         if table == "rag_chunks_fts":
             # Internal FTS stores one docsize row per document. Counting the
@@ -121,21 +149,29 @@ def _table_rowcount(conn, table):
                 "AND type='shadow' AND name IN (?,?)",
                 (table + "_content", table + "_docsize"))}
             if shadows == {table + "_content", table + "_docsize"}:
+                if gate is not None and not gate():
+                    return None
                 return conn.execute("SELECT COUNT(*) FROM rag_chunks_fts_docsize").fetchone()[0]
+        if gate is not None and not gate():
+            return None
         r = conn.execute(f"SELECT COUNT(*) FROM [{table}]").fetchone()
         return r[0] if r else None
     except Exception:
         return None
 
 
-def _table_watermark(conn, table):
+def _table_watermark(conn, table, *, gate=None):
     """Return max(id) or max(rowid) as the watermark."""
+    if gate is not None and not gate():
+        return None
     try:
         r = conn.execute(f"SELECT MAX(id) FROM [{table}]").fetchone()
         if r and r[0] is not None:
             return r[0]
     except Exception:
         pass
+    if gate is not None and not gate():
+        return None
     try:
         r = conn.execute(f"SELECT MAX(rowid) FROM [{table}]").fetchone()
         return r[0] if r else None
@@ -148,13 +184,50 @@ def _table_watermark(conn, table):
 # ---------------------------------------------------------------------------
 
 def collect_db(conn):
-    """Rowcount + watermark per table."""
+    """Rowcount + watermark per table.
+
+    Each statement is gated on the collector budget registered for this
+    connection: once the wall-clock watchdog or the progress handler has
+    recorded an overrun (or the slice end has passed), no further statement
+    starts and the remaining tables stay absent from the result. A statement
+    that started before the overrun was recorded is re-interrupted on the way
+    out, so a collector that swallows SQLITE_INTERRUPT cannot walk on through
+    the rest of the table list.
+    """
+    budget = _COLLECTOR_BUDGETS.get(id(conn))
+
+    def gate():
+        if budget is None:
+            return True
+        if budget["overrun"]:
+            return False
+        now = time.monotonic()
+        if now >= budget["end"]:
+            # Wall-clock slice end reached without a callback having fired
+            # (a descheduled watchdog, or statements too short for the opcode
+            # handler): record the overrun through the same path so the
+            # collector result carries the slice flag and the degraded alarm.
+            _mark_overrun(budget["state"], budget,
+                          now < budget["job_deadline"], "gate")
+            return False
+        return True
+
     db = {}
     for t in TABLES:
+        if not gate():
+            break
         db[t] = {
-            "rowcount": _table_rowcount(conn, t),
-            "watermark": _table_watermark(conn, t),
+            "rowcount": _table_rowcount(conn, t, gate=gate),
+            "watermark": _table_watermark(conn, t, gate=gate),
         }
+        if budget is not None and budget["overrun"]:
+            # Re-arm the interrupt for any statement that started between the
+            # gate check and the overrun being recorded, then stop.
+            try:
+                conn.interrupt()
+            except Exception:
+                pass
+            break
     return db
 
 
@@ -514,12 +587,36 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
 
     degraded: list[str] = []
 
+    def serialize_overrun_telemetry():
+        """Single serializer for the overrun telemetry on diagnostics.
+
+        Every exit path of build_metrics (successful return, collector
+        exception, job-deadline TimeoutError) calls this before the result
+        or error leaves, so a recorded overrun always carries the slice flag
+        and the degraded alarm into the real output. The per-collector flag
+        is set in collect(); this function rebuilds the aggregate alarm list
+        from those flags idempotently, so calling it more than once never
+        duplicates an alarm."""
+        collectors = diagnostics.get("collectors") or {}
+        alarms = [name + "_budget_exhausted"
+                 for name, entry in collectors.items()
+                 if entry.get("budget_slice_exceeded")]
+        for alarm in alarms:
+            if alarm not in degraded:
+                degraded.append(alarm)
+        diagnostics["degraded"] = degraded
+
     def collect(name, fn, conn, remaining_steps, **kwargs):
         diagnostics["collector"] = name
         started = time.monotonic()
         value = None
         slice_end = None
         state = {"slice": False}
+        watchdog = None
+        budget: dict = {}
+        job_deadline: float = 0.0
+        watchdog_lock = threading.Lock()
+        active_watchdog: list = [None]
         if deadline is not None:
             job_deadline = deadline
             # Equal share of the remaining window; unused time rolls forward.
@@ -528,25 +625,111 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
             # of consuming the whole job budget like the old review scan did.
             slice_end = min(job_deadline, started + max(0.5, (job_deadline - started) / remaining_steps))
             end = slice_end
+            # Per-collector budget state: the gate reads it before each
+            # statement; the progress handler and the wall-clock watchdog
+            # record the overrun here. Reset for every collector. The registry
+            # is keyed by connection id and cleared when the connection closes.
+            budget = {"end": slice_end, "overrun": False, "source": None,
+                      "state": state, "job_deadline": job_deadline}
+            _COLLECTOR_BUDGETS[id(conn)] = budget
 
             def handler():
                 now = time.monotonic()
                 if now >= end:
-                    state["slice"] = now < job_deadline
+                    _mark_overrun(state, budget, now < job_deadline, "progress_handler")
                     return 1
                 return 0
 
             conn.set_progress_handler(handler, 1000)
+            token = object()
+            with watchdog_lock:
+                active_watchdog[0] = token
+
+            # Wall-clock watchdog. The progress handler above only fires on
+            # opcode boundaries, so a collector stalled inside one long statement
+            # (I/O wait, a huge CTE) never runs enough opcodes to trip it. A daemon
+            # Timer fires at slice_end regardless of opcode progress: it records
+            # the slice overrun and interrupts the connection. interrupt() is
+            # connection-level and lands at the next opcode boundary, so it cuts
+            # SQL-bound work early; a pure-Python sleep inside a UDF still runs to
+            # its natural return (then the interrupt is delivered). Either way the
+            # overrun is flagged and later collectors run normally.
+            def _watchdog_fire():
+                with watchdog_lock:
+                    if active_watchdog[0] is not token:
+                        return  # stale callback: this collector already ended
+                    now = time.monotonic()
+                    # No early mark: the Timer interval is not the monotonic
+                    # deadline; a callback that fires before the slice end
+                    # stands down without recording or interrupting.
+                    if now >= slice_end:
+                        _mark_overrun(state, budget, now < job_deadline, "watchdog")
+                        try:
+                            conn.interrupt()
+                        except Exception:
+                            pass
+
+            watchdog = threading.Timer(max(0.0, slice_end - time.monotonic()), _watchdog_fire)
+            watchdog.daemon = True
+            watchdog.start()
         try:
             value = fn(conn, **kwargs)
             check_deadline()
             return value
         finally:
+            if watchdog is not None:
+                # Invalidate this collector's token FIRST. Even if the
+                # bounded join below times out with the callback still alive,
+                # the stale callback sees an invalid token and never interrupts
+                # the connection the NEXT collector is using.
+                with watchdog_lock:
+                    active_watchdog[0] = None
+                watchdog.cancel()
+                # cancel() does not wait for an already-started callback.
+                # Join (bounded) so a late callback can never conn.interrupt()
+                # the NEXT collector after this one has finished.
+                watchdog.join(2.0)
+                # Consume any interrupt still armed on the connection (the
+                # collector may have stopped at its budget gate before the
+                # interrupt was delivered) so it cannot land on the next
+                # collector's first statement. The job progress handler is
+                # suspended for this one flush so a crossed job deadline is
+                # still reported by check_deadline, not by the flush query.
+                conn.set_progress_handler(None, 0)
+                try:
+                    conn.execute("SELECT 1").fetchone()
+                except Exception:
+                    pass
             if deadline is not None:
                 final_deadline = deadline
                 conn.set_progress_handler(lambda: int(time.monotonic() >= final_deadline), 1000)
-            entry = {"elapsed_seconds": time.monotonic() - started,
-                     "none_count": _count_unknown(value) if value is not None else None}
+            # Assemble the diagnostic entry first: counting unknowns and
+            # building the record are part of the collector's work and may
+            # themselves be descheduled past the slice end.
+            none_count = _count_unknown(value) if value is not None else None
+            # Final clock check, after all deschedulable work (cleanup above
+            # and the assembly just done). C-8 overrun invariant:
+            # (1) One-sided soundness: every collector that overruns its slice
+            #     through any recording path (progress handler, watchdog,
+            #     gate, collector-exit) carries budget_slice_exceeded and the
+            #     degraded alarm; an overrun is never published without them.
+            # (2) No early mark: no path records an overrun while now is below
+            #     the slice end at the instant it records. The Timer interval
+            #     is not the monotonic deadline (the clock resolution is about
+            #     15.6 ms), so a callback that fires a few ms early reads the
+            #     clock and stands down instead of marking.
+            # (3) Last-check coverage: this single check runs after every
+            #     deschedulable step; only pure computation (the entry record
+            #     below) follows it before the result leaves the collector.
+            # Documented residual: a pure deschedule between this check and
+            # the return can still delay the return a few ms past the slice
+            # end without a record. That residual is outside the C-8 intent
+            # (stopping an opcode-starved collector at its budget); the
+            # guarantees above are the contract.
+            now = time.monotonic()
+            if slice_end is not None and now >= slice_end:
+                _mark_overrun(state, budget, now < job_deadline, "collector_exit")
+            entry = {"elapsed_seconds": now - started, "none_count": none_count}
             if slice_end is not None and state["slice"]:
                 entry["budget_slice_exceeded"] = True
                 degraded.append(name + "_budget_exhausted")
@@ -582,7 +765,14 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         diagnostics.pop("collector", None)
     finally:
         if conn is not None:
+            _COLLECTOR_BUDGETS.pop(id(conn), None)
             conn.close()
+        # Single serializer on the collector try/finally: a collector
+        # exception or a job-deadline TimeoutError propagates through here,
+        # so the aggregate degraded alarms reach diagnostics before the
+        # error leaves build_metrics. The successful path calls it again
+        # before the return (idempotent).
+        serialize_overrun_telemetry()
     diagnostics["site"] = "snapshot_metadata"
     try:
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(TOOLQ_ROOT),
@@ -592,7 +782,7 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
     dirty = _git_dirty_count(TOOLQ_ROOT)
     runtime = collect_runtime() if probe_runtime else {}
     health = runtime.get("librarian_8082", {})
-    diagnostics["degraded"] = degraded
+    serialize_overrun_telemetry()
     return {
         "schema_version": 12, "measurement_contract": "S2.3-R4",
         "ts_utc": snapshot_at, "timezone": "UTC", "run_id": run_id or uuid.uuid4().hex,
@@ -604,6 +794,10 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         "review": review,
         **dimensions,
         "degraded": list(dimensions.get("degraded", [])) + degraded,
+        # Per-collector telemetry is one shared structure: the mapping
+        # recorded in collect() is referenced here, so every serialization
+        # of metrics carries the same overrun flags.
+        "collectors": timings,
         "context": context, "lock": collect_lock(lock_samples, instrumented_writers),
         "latency": {name: {"samples_count": 0, "p50": None, "p95": None, "p99": None}
                     for name in ("pre_search", "query", "ask")},
@@ -650,25 +844,89 @@ def _publish_readonly_snapshot(db_path, out, started, deadline, diagnostics):
     metrics.update(producer="scheduled_readonly", consistency="sqlite_read_transaction",
                    duration_seconds=time.monotonic() - started)
     diagnostics["site"] = "snapshot_publish"
+    # Check the deadline BEFORE serializing or creating any pending file, so
+    # an over-budget run never leaves an orphan pending behind. The post-write
+    # check below stays as a second guard for time spent during serialize/fsync.
+    if time.monotonic() >= deadline:
+        raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
     raw = json.dumps(metrics, ensure_ascii=False, allow_nan=False).encode("utf-8")
     out.parent.mkdir(parents=True, exist_ok=True)
     pending = out.with_name(out.name + "." + uuid.uuid4().hex + ".pending")
-    # A failed replace retains its own pending file for diagnosis.
-    with pending.open("xb") as handle:
-        handle.write(raw)
-        handle.flush()
-        os.fsync(handle.fileno())
-    if time.monotonic() >= deadline:
-        raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
-    os.replace(pending, out)
+    # The pending suffix is a uuid4 hex (NOT a content hash). This run cleans up
+    # its OWN pending on any failure before a successful replace (timeout after
+    # write/fsync, replace error) so no fresh orphan is left behind; the reaper
+    # below only handles leftovers from crashed runs: keep the newest by mtime,
+    # unlink matching files older than 24h.
+    created = False
+    try:
+        with pending.open("xb") as handle:
+            created = True
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if time.monotonic() >= deadline:
+            raise TimeoutError("METRICS_DEADLINE_EXCEEDED")
+        os.replace(pending, out)
+    except BaseException:
+        # Only remove a pending THIS run created. An exclusive-create collision
+        # (FileExistsError) means the file belongs to another run: leave it.
+        if created:
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+        raise
+    # Reaper (whitelist, best-effort): after a successful replace, clean up
+    # orphan pending files left by earlier failed/timed-out publishes. Match ONLY
+    # this producer's own pattern "<out.name>.<32 hex>.pending" in out.parent --
+    # never interactive_hold/semantic_snapshot files, which use other prefixes.
+    # KEEP the newest matching file (by mtime) regardless of age, for forensics;
+    # unlink only matching files older than 24h that are NOT the newest. Any
+    # unlink error is swallowed so reaping can never fail the publish.
+    try:
+        suffix = ".pending"
+        prefix = out.name + "."
+        candidates = []
+        for entry in out.parent.iterdir():
+            name = entry.name
+            if not (name.startswith(prefix) and name.endswith(suffix)):
+                continue
+            middle = name[len(prefix):-len(suffix)]
+            if len(middle) == 32 and all(c in "0123456789abcdef" for c in middle):
+                try:
+                    candidates.append((entry.stat().st_mtime, entry))
+                except OSError:
+                    continue
+        if candidates:
+            newest = max(candidates, key=lambda item: item[0])[1]
+            cutoff = time.time() - 86400
+            for mtime, entry in candidates:
+                if entry == newest or mtime >= cutoff:
+                    continue
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
     return {"status": "SNAPSHOT_PUBLISHED", "executed": True,
             "path": str(out), "ts_utc": metrics["ts_utc"],
-            "duration_seconds": metrics["duration_seconds"]}
+            "duration_seconds": metrics["duration_seconds"],
+            "collectors": diagnostics.get("collectors")}
 
 
 def scheduled_snapshot(*, acquire_window=None, build=None, publish=None,
                        p5_active=None):
-    """Scheduler-only adapter. Unknown P5/coordinator never opens a database."""
+    """Scheduler-only adapter. Unknown P5/coordinator never opens a database.
+
+    No live coordinator caller exists in production -- only the p3_hooks chain
+    and tests reach this adapter. The scheduled-readonly CLI path goes through
+    refresh_readonly_snapshot, NOT this guarded entry (the concurrent-writer
+    behavior is pinned by tests/test_scheduled_readonly_metrics.py).
+    Retained as the guarded contract entry for a scheduler-held exclusive writer
+    window that the CLI deliberately does not have; removing it would break that
+    future contract.
+    """
     from clm_lib.p3_hooks import scheduled_snapshot as guarded_snapshot
     return guarded_snapshot(scheduled=True, acquire_window=acquire_window,
                             build=build, publish=publish, p5_active=p5_active)
@@ -678,10 +936,10 @@ def main():
     parser = argparse.ArgumentParser(description="Export metrics.json for Phase 0 baseline")
     parser.add_argument("--out", default=DEFAULT_OUT, help="Output path for metrics.json")
     parser.add_argument("--db", default=DEFAULT_DB, help="Path to librarian.db")
-    parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES,
-                        help="Latency samples per endpoint")
-    parser.add_argument("--latency-timeout", type=int, default=DEFAULT_LATENCY_TIMEOUT,
-                        help="Timeout per endpoint probe (seconds)")
+    parser.add_argument("--samples", type=int, default=None,
+                        help="Latency samples per endpoint (default DEFAULT_SAMPLES)")
+    parser.add_argument("--latency-timeout", type=int, default=None,
+                        help="Timeout per endpoint probe in seconds (default DEFAULT_LATENCY_TIMEOUT)")
     parser.add_argument("--probe-runtime", action="store_true", help="Read local health endpoints explicitly")
     parser.add_argument("--scheduled-readonly", action="store_true",
                         help="Refresh SQL metrics only; no runtime/model probes or writer window")
@@ -689,6 +947,9 @@ def main():
     if args.scheduled_readonly:
         if args.probe_runtime:
             parser.error("--scheduled-readonly cannot probe runtime")
+        if args.samples is not None or args.latency_timeout is not None:
+            parser.error("--scheduled-readonly does not probe latency; "
+                         "--samples/--latency-timeout are not accepted here")
         diagnostics = {"site": "snapshot_config"}
         try:
             result = refresh_readonly_snapshot(args.db, args.out, diagnostics=diagnostics)
@@ -699,6 +960,13 @@ def main():
             raise SystemExit(1) from exc
         print(json.dumps(result))
         return
+
+    # Resolve the None sentinels to the real defaults on the live path. The
+    # scheduled-readonly branch above rejects these flags outright.
+    if args.samples is None:
+        args.samples = DEFAULT_SAMPLES
+    if args.latency_timeout is None:
+        args.latency_timeout = DEFAULT_LATENCY_TIMEOUT
 
     # Live publication needs a real scheduler-held exclusive writer window.
     # CLI has no coordinator capability; never scan or publish live by accident.

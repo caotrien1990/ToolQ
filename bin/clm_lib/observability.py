@@ -13,10 +13,25 @@ from typing import Any
 MAX_ARTIFACT_BYTES = 1024 * 1024
 
 # The scheduled-readonly producer (scripts/metrics_snapshot.py, invoked by the
-# distill runner) publishes metrics.json on a ~20-minute cadence. "Stale" must
-# mean the producer missed its rhythm, not that the snapshot is minutes old:
-# 1.5 cadences of grace keeps a healthy artifact fresh, while a dead producer
-# (past ~2.5 cadences) is always flagged.
+# distill runner) publishes metrics.json. Measured live rhythm: the Task Scheduler
+# task ClaudeMemLibrarianDistill repeats every PT10M, so the real cadence is 10
+# minutes. That trigger is not versioned in this repo (the installer only sets
+# the action), so the cadence is a live-task fact, not something a reader can
+# confirm from source alone.
+#
+# "Stale" must mean the producer missed its rhythm, not that the snapshot is
+# minutes old. 1800s is three 10-minute cadences of grace: a healthy artifact
+# stays fresh, a dead producer is always flagged. The threshold stays at 1800
+# rather than 1.5 cadences (900s): tests/test_room_0309_observability.py pins
+# 1200s and 1800s as fresh and 2400s as stale, and that pinned behavior wins over
+# a tighter grace window. Change the constant only together with those pins.
+#
+# dashboard_publisher does NOT rewrite metrics.json on its ~60s cadence (commit
+# dc3ceb2's message says otherwise; commit messages are immutable, so the
+# correction lives here). dashboard_publisher.collect() only READS metrics.json
+# (opens it "rb", bin/clm_lib/dashboard_publisher.py:511); interval=60 (Publisher
+# __init__, :736) is an in-memory snapshot refresh. metrics_snapshot.py is the
+# only writer.
 STALE_AFTER_SECONDS = 1800
 
 
