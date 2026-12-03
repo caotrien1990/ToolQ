@@ -390,6 +390,108 @@ def _is_self_log(dirpath: str) -> bool:
     return False
 
 
+# FW-H2 (2026-12-02): the watcher's OWN runtime sidecars live in bin/ (_HERE).
+# bin/ also holds real source (.py/.md knowledge) that MUST stay ingestible, so
+# bin/ is NOT pruned and NOT added to _SELF_LOG_DIRS. Instead the exact sidecar
+# files are FILTERED (Fix-AAE/AAH semantics: recorded in filtered_out, kept out of
+# the data inventory) so a transient read error on a heartbeat being temp+rename-
+# replaced can never raise OSError -> file_errors=1 -> exit 1, and existing rows
+# survive removal-detect / apply_ttl (no destructive soft-delete).
+#
+# Match is anchored to _HERE by absolute path, NOT by bare name: another watched
+# project that happens to have a bin/last_run.json keeps ingesting it.
+#   exact names : last_run.json, purge_cursor.json, purge_escalation_state.json
+#   name forms  : folder_watcher_heartbeat_<name>.json, folder_watcher_progress_<name>.json
+#                 pass_<int>.json, collapse_<int>.json  (+ .visited / .corrupt-* / .tmp)
+# R2-F3: matching is constrained to the PRODUCER name forms, not bare startswith()
+# prefixes -- a real source sharing a prefix (pass_notes.md, collapse_analysis.py,
+# folder_watcher_heartbeat_guide.md) must stay ingestible. A .py / .md file is
+# NEVER a sidecar; pass_/collapse_ require an integer id and a .json base.
+# Off via CLM_SKIP_SELF_BIN_SIDECARS=0 (default ON), mirroring CLM_SKIP_SELF_LOGS.
+_SELF_BIN_SIDECAR_EXACT = frozenset({
+    "last_run.json", "purge_cursor.json", "purge_escalation_state.json",
+})
+
+
+def _skip_self_bin_sidecars_enabled() -> bool:
+    """CLM_SKIP_SELF_BIN_SIDECARS feature flag (lazy env, default ON)."""
+    return os.environ.get("CLM_SKIP_SELF_BIN_SIDECARS", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+
+
+def _ascii_digits(s: str) -> bool:
+    """FW-H2-N2: True only for a non-empty run of ASCII [0-9].
+
+    str.isdigit() also accepts Unicode digits ("²", "①", "٢", fullwidth,
+    Devanagari, subscript) that are outside the producer's integer domain:
+    _PASS_ID = int(time.time()) and the quarantine timestamp
+    str(int(time.time())) only ever mint ASCII digits. A real source named
+    pass_².json / collapse_①.json must stay ingestible.
+    """
+    return s.isascii() and s.isdigit()
+
+
+def _self_bin_sidecar_name_form(name: str) -> bool:
+    """R2-F3 / FW-H2-N1 / FW-H2-N2: True only for the watcher's producer sidecar
+    name forms (lowercased).
+
+    pass_<int>.json / collapse_<int>.json (+ collapse_<int>.visited) and their
+    .tmp variants; folder_watcher_heartbeat_<name>.json /
+    folder_watcher_progress_<name>.json (+ .tmp). A .py / .md source, or a
+    pass_/collapse_ stem that is not an integer id, is NOT a sidecar.
+
+    FW-H2-N1: the quarantine variant is accepted ONLY in the exact producer
+    form <sidecar>.corrupt-<digits> -- _quarantine_unreadable_collapses renames
+    with str(int(time.time())) and nothing follows the timestamp. Stripping at
+    the first ".corrupt-" substring (the R1 code) also matched real sources
+    like collapse_42.json.corrupt-notes.md, silently omitting them. A non-digit
+    tail or any trailing extension is not a producer form.
+
+    FW-H2-N2: every digit run (id stems AND the quarantine tail) must be
+    ASCII-only via _ascii_digits -- isdigit() alone admitted Unicode digits
+    the producer never emits, filtering real pass_².json-style sources.
+    """
+    base = name
+    if base.endswith(".tmp"):
+        base = base[:-4]
+    elif ".corrupt-" in base:
+        base, _, tail = base.rpartition(".corrupt-")
+        if not _ascii_digits(tail):
+            return False
+    for prefix in ("folder_watcher_heartbeat_", "folder_watcher_progress_"):
+        if base.startswith(prefix):
+            return len(base) > len(prefix) and base.endswith(".json")
+    for prefix in ("pass_", "collapse_"):
+        if base.startswith(prefix):
+            stem = base[len(prefix):]
+            if stem.endswith(".json"):
+                return _ascii_digits(stem[:-5])
+            if prefix == "collapse_" and stem.endswith(".visited"):
+                return _ascii_digits(stem[:-8])
+            return False
+    return False
+
+
+def _is_self_bin_sidecar(fp) -> bool:
+    """True when fp is one of ToolQ's own runtime sidecars directly under _HERE.
+
+    Anchored to _HERE (bin/) by normalized absolute path; a similarly named file
+    in any other directory (including another project's bin/) is NOT matched.
+    R2-F3: the name must also be a producer sidecar form, so real bin/ .py/.md
+    sources sharing a prefix are never filtered.
+    """
+    try:
+        parent = os.path.normcase(os.path.abspath(str(Path(fp).parent)))
+        here = os.path.normcase(os.path.abspath(str(_HERE)))
+    except (OSError, ValueError):
+        return False
+    if parent != here:
+        return False
+    name = Path(fp).name.lower()
+    if name in _SELF_BIN_SIDECAR_EXACT:
+        return True
+    return _self_bin_sidecar_name_form(name)
+
 
 def _dead_run_dirs_enabled() -> bool:
     """CLM_SKIP_DEAD_RUN_DIRS feature flag (lazy env, default ON)."""
@@ -507,6 +609,7 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
     _skip_dead = _dead_run_dirs_enabled()
     _skip_qsleep_runtime = _skip_qsleep_runtime_enabled()
     _skip_self_logs = _skip_self_logs_enabled()
+    _skip_self_bin_sidecars = _skip_self_bin_sidecars_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     from clm_lib.ingest_paths import walk_contained
     source = (cursor.directories(walk_contained, recursive, _on_walk_error) if cursor else
@@ -556,6 +659,14 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
                 continue
             fp = Path(dirpath) / fn
             if fp.name == "librarian.db" or fp.suffix in (".db", ".db-wal", ".db-shm", ".bak", ".pyc"):
+                continue
+            # FW-H2: ToolQ's own bin/ runtime sidecars (heartbeat, last_run, purge
+            # cursor/state, progress, pass/collapse markers) are FILTERED, not
+            # pruned: recorded present so removal-detect / apply_ttl keep their
+            # rows, but never read as data (a transient heartbeat read error must
+            # not become file_errors=1). Real bin/ .py/.md source is unaffected.
+            if _skip_self_bin_sidecars and _is_self_bin_sidecar(fp):
+                _filtered(fp)
                 continue
             # Image files only enter the inventory when vision ingest is enabled;
             # otherwise the text-only pipeline ignores them (no empty rows).
@@ -2844,6 +2955,20 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
             stats[key] = result.get("total", 0)
             if result.get("stopped_early"):
                 stats["stopped_early"] = result["stopped_early"]
+        except (WriterBusy, WriterDeadline) as exc:
+            # FW-H3: a transient admission busy on this purge step is a DEFER, not
+            # a step failure. The chunk that raised rolled back its own savepoint;
+            # earlier chunks committed and saved their cursor (commit-then-save),
+            # so the step resumes next cycle. Record stopped_early=writer_busy and
+            # stop the loop WITHOUT appending to errors -- a busy must not fail the
+            # cycle (ok=True / status=deferred). FencingError/_LeaseLostError are
+            # NOT caught here: they cross to run_purge_job's fatal handler.
+            if conn.in_transaction:
+                conn.rollback()
+            stats[key] = 0
+            stats["stopped_early"] = "writer_busy"
+            _append_watcher_log(label + " deferred (writer busy): " + err_type_and_tail(exc, 120))
+            break
         except Exception as exc:
             if conn.in_transaction:
                 conn.rollback()
@@ -3632,6 +3757,52 @@ def _process_contract_file(conn: sqlite3.Connection, db_path: Path, path: str,
     return input_pipeline.run_job(conn, job["job_id"], consume)
 
 
+def _defer_folder_on_writer_busy(stats, folder_db, cursor, dry_run,
+                                 deferred_busy_paths, ordered_paths, durable_paths,
+                                 path, db_path, exc) -> None:
+    """FW-H1 / R2-F1: defer a folder when a commit/flush-point admission busy
+    escapes the per-file handler (rotation progress, cursor save, removal/TTL,
+    final commit).
+
+    Same semantics as the dispatch defer in watcher_scan.run_folder_slices: roll
+    back the uncommitted batch, keep every NOT-YET-DURABLE file pending for the
+    next cycle, mark the folder deferred (processing incomplete -> PARTIAL, never
+    a false "complete"). folder_failed / commit_failed stay unset so the run is not
+    counted as a failure. Extracted from watch_folder's except clause to keep that
+    function under pyright's complexity ceiling (the R3C subroutine pattern).
+
+    R2-F1: pending is computed from durable_paths (files whose work was committed
+    at the last successful commit point), NOT from completed. A shared batch
+    transaction means a visited-but-uncommitted file is rolled back by the
+    rollback below; excluding it from pending (the old completed-based formula)
+    lost it -- the next cycle resumed only the remaining files and reported
+    complete while the rolled-back file never landed.
+    """
+    try:
+        folder_db.rollback()
+    except Exception:
+        pass
+    stats["processing_complete"] = False
+    stats["folder_deferred"] = True
+    pending = sorted(set(deferred_busy_paths) | (set(ordered_paths) - set(durable_paths)))
+    if pending:
+        stats["_remaining_paths"] = sorted(
+            set(stats.get("_remaining_paths") or []) | set(pending))
+    stats["errors"].append(f"folder deferred (writer busy): {type(exc).__name__}: {exc}")
+    _append_watcher_log(f"folder deferred (writer busy) {path}: {type(exc).__name__}: {exc}", db_path)
+    if not dry_run and cursor is not None and stats.get("_remaining_paths"):
+        # Persist the pending files so the next cycle resumes them. A busy gate may
+        # still block this save; the in-memory stats already carry the pending list
+        # for this run's verdict. If the save itself stays busy the cursor row is
+        # unchanged, so the next cycle re-walks the full inventory and rediscover
+        # every pending file (the rolled-back files are in pending now, R2-F1).
+        try:
+            cursor.state["remaining"] = stats["_remaining_paths"]
+            cursor.save()
+        except (WriterBusy, WriterDeadline):
+            pass
+
+
 def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_db_path: Path | None = None,
                  *, slice_deadline: float | None = None, resume_paths: set[str] | None = None,
                  inventory_only: bool = False) -> dict:
@@ -3691,6 +3862,14 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         stats["errors"].append(f"connect error: {e}")
         return stats
 
+    # FW-H1: bind the defer-handler inputs at function scope (before the try) so
+    # pyright sees them bound on every except path, even when a busy fires before
+    # the inventory/work list is built. Real values are assigned inside the try.
+    cursor = None
+    deferred_busy_paths: list = []
+    ordered_paths: list = []
+    completed: set = set()
+    durable_paths: set = set()
     try:
         from clm_lib.input_contract import contract_enabled
         contract_on = contract_enabled()
@@ -3758,6 +3937,24 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         scan_errors: list[str] = list(cursor.state["errors"]) if cursor else []
         current_files = cursor.state["files"] if cursor else {}
         filtered_files = set(cursor.state["filtered"]) if cursor else set()
+        # R2-F2: a cursor created BEFORE the FW-H2 filter (policy key unchanged)
+        # resumes current_files straight from cursor.state["files"]; when dirs is
+        # empty walk_files never runs, so a heartbeat already enumerated would
+        # reach _read_file -> file_errors=1. Apply the same sidecar filter on the
+        # resume path: move self-bin sidecars out of the data inventory into
+        # filtered (Fix-AAE semantics: still on disk, rows preserved) and drop them
+        # from pending. Narrower than bumping the policy key (which would force a
+        # full re-walk of every existing cursor).
+        if cursor is not None and _skip_self_bin_sidecars_enabled():
+            _resumed_sidecars = [fp for fp in current_files if _is_self_bin_sidecar(fp)]
+            for fp in _resumed_sidecars:
+                del current_files[fp]
+                filtered_files.add(fp)
+            if _resumed_sidecars:
+                cursor.state["filtered"] = sorted(filtered_files)
+                if cursor.pending is not None:
+                    cursor.pending.difference_update(_resumed_sidecars)
+                    cursor.state["remaining"] = sorted(cursor.pending)
         if cursor is None or cursor.state["dirs"]:
             walk_options = {"cursor": cursor} if cursor else {}
             for fp, mtime, size in walk_files(Path(path), recursive=recursive_bool,
@@ -3826,12 +4023,14 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             _batch += 1
             if _batch >= 8 and not dry_run:
                 _commit_file_batch(folder_db)
+                durable_paths.update(completed)  # R2-F1: batch commit landed
                 _batch = 0
 
         def _flush():
             nonlocal _batch
             if _batch and not dry_run:
                 _commit_file_batch(folder_db)
+                durable_paths.update(completed)  # R2-F1: flush commit landed
                 _batch = 0
 
         # Compare complete decoded content with all live chunks in deterministic
@@ -4035,6 +4234,17 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # C2 (R3 2026-11-28): files deferred on transient writer busy; merged into
         # _remaining_paths after the loop so the cursor keeps them for next cycle.
         deferred_busy_paths = []
+        # FW-H1: bind the work list + completed set BEFORE any commit point so the
+        # folder-level WriterBusy defer handler can keep unvisited files pending
+        # even when the busy fires at the rotation-progress commit (before the
+        # per-file loop). A commit-point busy must defer the folder, not fail it.
+        ordered_paths = []
+        completed = set()
+        # R2-F1: files whose work is DURABLE (committed) at the last successful
+        # commit point. completed alone is not enough -- a shared batch transaction
+        # means a visited file's INSERT may still be uncommitted when a later
+        # commit-point busy rolls the whole batch back. pending = ordered - durable.
+        durable_paths: set = set()
         ordered_paths = list(dict.fromkeys(
             [fp for fp in (rotation.selected if rotation else []) if fp in current_files]
             + list(current_files)))
@@ -4048,6 +4258,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         if rotation:
             rotation.finish(completed)
             _commit_file_batch(folder_db)  # absent-prefix progress must not span decoding
+            durable_paths.update(completed)  # R2-F1: absent-prefix progress committed
 
         def _visit_with_busy_defer(fp, fp_mtime, fp_size, failures):
             """R3C: pure refactor of the audited R3/R3B per-file handler into a
@@ -4158,6 +4369,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 _flush()
                 rotation.finish(completed)
                 rotation.begin_file(fp, (fp_mtime, fp_size))
+                durable_paths.update(completed)  # R2-F1: begin_file committed prior batch
                 stats["text_verify_attempted"] += 1
             failures, done = _visit_with_busy_defer(fp, fp_mtime, fp_size, failures)
             if done:
@@ -4172,9 +4384,11 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             stats["_remaining_paths"] = sorted(
                 set(stats.get("_remaining_paths") or []) | set(deferred_busy_paths))
         _flush()
+        durable_paths.update(completed)  # R2-F1: post-loop flush landed the batch
         if rotation:
             rotation.finish(completed)
             _commit_file_batch(folder_db)
+            durable_paths.update(completed)  # R2-F1: rotation progress commit landed
             stats["text_rotation_offset"] = rotation.state["offset"]
             stats["text_rotation_bytes"] = rotation.written_bytes
         if stats.get("_remaining_paths"):
@@ -4246,7 +4460,17 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             # Keep the scan and its timestamp on one connection. Updating through
             # main_conn can leave a second write transaction open when this is the
             # single-DB deployment, locking the next watched folder or scan.
-            if stats["inventory_complete"]:
+            # Criterion 7 (R1 deliberate extension): do not advance last_scanned_at
+            # while a writer-busy defer still owes pending work. The C2 per-file
+            # busy defer leaves files in _remaining_paths (files_deferred_busy) yet
+            # the inventory is complete, so pre-fix the stamp advanced while those
+            # files were unprocessed. Guard on the pending list, but EXCLUDE a
+            # budget/slice partial: that path keeps advancing the stamp (pinned by
+            # test_p5_watcher_progress) and a file-error run keeps it too (pinned by
+            # test_ingest_watcher_reliability) -- neither is a writer-busy defer.
+            _busy_pending = bool(stats.get("_remaining_paths")) and not (
+                stats.get("budget_exhausted") or stats.get("slice_exhausted"))
+            if stats["inventory_complete"] and not _busy_pending:
                 folder_db.execute(
                     "UPDATE watched_folders SET last_scanned_at=? WHERE path=?",
                     (utc_now(), path),
@@ -4264,13 +4488,22 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
         # reach main, which stops the lease and exits non-zero.
         raise
     except Exception as e:
-        folder_db.rollback()
-        stats["processing_complete"] = False
-        stats["folder_failed"] = True
-        if isinstance(e, _WatcherCommitError):
-            stats["commit_failed"] = True
-        stats["errors"].append(str(e))
-        _append_watcher_log(f"folder error {path}: {type(e).__name__}: {e}", db_path)
+        if isinstance(e, (WriterBusy, WriterDeadline)):
+            # FW-H1: a commit/flush-point busy outside the per-file handler defers
+            # the folder (not a failure). Dispatched inside the existing except so
+            # watch_folder stays under pyright's complexity ceiling (R3C pattern);
+            # the body lives in _defer_folder_on_writer_busy.
+            _defer_folder_on_writer_busy(stats, folder_db, cursor, dry_run,
+                                         deferred_busy_paths, ordered_paths, durable_paths,
+                                         path, db_path, e)
+        else:
+            folder_db.rollback()
+            stats["processing_complete"] = False
+            stats["folder_failed"] = True
+            if isinstance(e, _WatcherCommitError):
+                stats["commit_failed"] = True
+            stats["errors"].append(str(e))
+            _append_watcher_log(f"folder error {path}: {type(e).__name__}: {e}", db_path)
     finally:
         try:
             folder_db.close()
@@ -4800,6 +5033,9 @@ def run_purge_job(args) -> int:
     alerts: list[dict] = []
     rebuilds: list[dict] = []
     purge_stats: dict = {}
+    # R2-F4: dedicated defer flag, independent of stopped_early (which a prior
+    # step may already have set to purge_deadline / chunk_failed).
+    writer_busy_deferred = False
     fatal = None
     remaining: dict = {"total": None, "by_step": {}, "count_errors": []}
     try:
@@ -4826,6 +5062,25 @@ def run_purge_job(args) -> int:
         purge_conn.commit()
     except (FencingError, _LeaseLostError) as exc:
         fatal = exc
+    except (WriterBusy, WriterDeadline) as exc:
+        # FW-H3 / R2-F4: a transient admission busy on a purge write step is a
+        # DEFER, not a failure. The per-step cursors were saved commit-then-save
+        # by every chunk that landed, so the unfinished step resumes next cycle.
+        # A DEDICATED flag records the defer: setdefault("stopped_early", ...)
+        # could not overwrite a prior purge_deadline / chunk_failed, and the
+        # summary then fell through to "complete" (R2-F4 failed->complete
+        # regression). The summary reports deferred when EITHER this flag is set
+        # (a busy at the final commit / remaining-counts, which never reaches a
+        # step) OR a step already recorded stopped_early=writer_busy (the step
+        # returns normally, so this except never runs for it). stopped_early keeps
+        # the first reason for the log; real errors still fail via the errors key.
+        try:
+            purge_conn.rollback()
+        except Exception:
+            pass
+        writer_busy_deferred = True
+        purge_stats.setdefault("stopped_early", "writer_busy")
+        _append_watcher_log("purge deferred (writer busy): " + err_type_and_tail(exc, 120))
     except Exception as exc:
         purge_stats.setdefault("errors", []).append("purge_job: " + err_type_and_tail(exc, 160))
     finally:
@@ -4853,7 +5108,10 @@ def run_purge_job(args) -> int:
     _write_purge_state(state)
     elapsed = time.monotonic() - _PURGE_T0
     summary = {"ok": not purge_stats.get("errors"),
-               "status": "failed" if purge_stats.get("errors") else "complete",
+               "status": ("failed" if purge_stats.get("errors") else
+                          "deferred" if (writer_busy_deferred or
+                                         purge_stats.get("stopped_early") == "writer_busy") else
+                          "complete"),
                "job": _JOB_TAG,
                "purge_remaining": remaining.get("total"),
                "purge_remaining_by_step": remaining.get("by_step", {}),
@@ -5915,10 +6173,18 @@ def _commit_file_batch(conn):
         raise
     except _LeaseLostError:
         raise
+    except (WriterBusy, WriterDeadline):
+        # FW-H1: a transient admission busy at a flush point is a DEFER signal,
+        # not a storage failure. Re-raise it unchanged so the folder/file defer
+        # handlers can route it; wrapping it in _WatcherCommitError destroyed the
+        # defer identity and turned a busy into folder_failed=True (exit 1).
+        raise
     except Exception:
         try:
             conn.commit()
         except (FencingError, _LeaseLostError):
+            raise
+        except (WriterBusy, WriterDeadline):
             raise
         except Exception as exc:
             raise _WatcherCommitError(f"commit failed after one retry: {exc}") from exc
