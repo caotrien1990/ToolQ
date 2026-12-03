@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS file_state(path TEXT PRIMARY KEY, writer TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS source_signature(source_path TEXT NOT NULL, zone TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, mtime_epoch REAL NOT NULL, text_digest TEXT, recorded_at TEXT NOT NULL, PRIMARY KEY(source_path, zone));
 -- S26: raw_turns / distilled_points / rag_chunks are declared below from their
 -- reconciled LIVE DDL + the generated CHECK backstop (see _S26_LIVE_DDL + DDL_CHECK_COLUMNS).
+-- FW-L8 (documentation only, NO DDL change): the LIVE vector_chunks table has 15
+-- columns; this DDL declares 14. The extra live column is model_version TEXT
+-- DEFAULT 'v1' -- a pre-baseline artifact captured verbatim by the S26 census
+-- (tests/fixtures/s26_live_schema.sql, acb29b7 2026-11-24). No tracked migration
+-- creates it (schema.py TABLE_SQL/COLUMNS never did; the baseline
+-- clm_librarian_vector.py init_db had 11 columns). CREATE TABLE IF NOT EXISTS
+-- leaves the live shape untouched, so the column persists inert: no watcher
+-- query references vector_chunks.model_version. Dropping it is DESTRUCTIVE
+-- (Anh's separate 2-turn approval required) -- deliberately NOT done here.
 CREATE TABLE IF NOT EXISTS vector_chunks(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id));
 CREATE TABLE IF NOT EXISTS vector_chunks_v2(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER NOT NULL, raw_turn_id INTEGER NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL, vector_blob BLOB NOT NULL, text_sha256 TEXT NOT NULL, mood TEXT NOT NULL DEFAULT 'neutral', priority INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model));
 CREATE TABLE IF NOT EXISTS vector_chunks_semantic(id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id INTEGER NOT NULL, point_id INTEGER, embedding BLOB, dim INTEGER NOT NULL DEFAULT 0, model_version TEXT, model TEXT, vector_blob BLOB, created_at TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT, deleted_reason TEXT, UNIQUE(chunk_id, model_version));
@@ -178,6 +187,15 @@ COLUMNS = {
         "anchor_provenance": "TEXT",
     },
     "rag_chunks": {"point_id": "INTEGER", "writer": "TEXT NOT NULL DEFAULT ''", "session_id": "TEXT NOT NULL DEFAULT ''", "project": "TEXT", "subject": "TEXT NOT NULL DEFAULT ''", "subtopic": "TEXT", "chunk_text": "TEXT NOT NULL DEFAULT ''", "tags_json": "TEXT NOT NULL DEFAULT '[]'", "aliases_json": "TEXT NOT NULL DEFAULT '[]'", "source_path": "TEXT NOT NULL DEFAULT ''", "source_line_start": "INTEGER NOT NULL DEFAULT 0", "source_line_end": "INTEGER NOT NULL DEFAULT 0", "token_estimate": "INTEGER NOT NULL DEFAULT 0", "created_at": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
+    # FW-L8 (documentation only, NO DDL change): the LIVE vector_chunks carries a
+    # 15th column model_version TEXT DEFAULT 'v1' that this COLUMNS map does not
+    # declare, so ensure_schema never adds it to a fresh DB and never drops it
+    # from the live one. Origin: a pre-baseline live artifact -- the S26 census
+    # (acb29b7, 2026-11-24) captured the live DDL verbatim into
+    # tests/fixtures/s26_live_schema.sql; _S26_LIVE_DDL reconciles only raw_turns/
+    # distilled_points/rag_chunks, NOT vector_chunks. No tracked code creates the
+    # column; no watcher query reads it. Dropping it is DESTRUCTIVE and needs
+    # Anh's separate 2-turn approval -- deliberately kept. See the TABLE_SQL note.
     "vector_chunks": {"chunk_id": "INTEGER", "model": "TEXT", "point_id": "INTEGER", "raw_turn_id": "INTEGER", "dim": "INTEGER", "vector_blob": "BLOB", "text_sha256": "TEXT", "mood": "TEXT NOT NULL DEFAULT 'neutral'", "priority": "INTEGER NOT NULL DEFAULT 1", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "vector_chunks_v2": {"chunk_id": "INTEGER", "model": "TEXT", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},
     "vector_chunks_semantic": {"point_id": "INTEGER", "embedding": "BLOB", "dim": "INTEGER NOT NULL DEFAULT 0", "model_version": "TEXT", "model": "TEXT", "vector_blob": "BLOB", "deleted_at": "TEXT", "deleted_by": "TEXT", "deleted_reason": "TEXT"},

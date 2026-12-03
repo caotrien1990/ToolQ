@@ -83,6 +83,11 @@ _JOB_TAG = "monolith"
 _ACTIVE_LEASE = None
 # §3.6: sidecar write failures are counted and surfaced, never fatal by themselves.
 _SIDECAR_WRITE_FAILED = 0
+# FW-L10: per-site breakdown of the counter above (purge_cursor / checkpoint /
+# finish_run / collapse_record / purge_state / pass_marker). The aggregate keeps
+# its old meaning (sum, §6); the dict is additive so the operator knows WHICH
+# sidecar write failed. _finish_run surfaces both.
+_SIDECAR_WRITE_FAILED_BY_SITE: dict[str, int] = {}
 # FW-M9: per-category watcher-log event counters (error / defer / info). Each
 # scheduled run is a fresh process, so these start at 0 and accumulate per run;
 # _finish_run surfaces them as watcher_events. error = real failure, defer =
@@ -176,7 +181,7 @@ def _save_purge_cursor(step: str, last_id: int) -> None:
     Pre-fix the memory was updated first, so a failed disk write still advanced
     the in-run cursor and a crash lost the continuation position.
     """
-    global _SIDECAR_WRITE_FAILED
+    global _SIDECAR_WRITE_FAILED, _SIDECAR_WRITE_FAILED_BY_SITE
     new_cursor = dict(_PURGE_CURSOR)
     new_cursor[step] = int(last_id)
     path = _HERE / "purge_cursor.json"
@@ -187,6 +192,7 @@ def _save_purge_cursor(step: str, last_id: int) -> None:
         os.replace(tmp, path)
     except OSError as exc:
         _SIDECAR_WRITE_FAILED += 1
+        _SIDECAR_WRITE_FAILED_BY_SITE["purge_cursor"] = _SIDECAR_WRITE_FAILED_BY_SITE.get("purge_cursor", 0) + 1
         _append_watcher_log("purge cursor write failed: " + err_type_and_tail(exc, 120))
         return
     _PURGE_CURSOR[step] = int(last_id)
@@ -210,7 +216,7 @@ def _load_purge_cursor() -> None:
 
 def _checkpoint(phase: str, last_file: str) -> None:
     """§3.6: progress sidecar, main-thread-only, temp+rename; fail -> counter."""
-    global _SIDECAR_WRITE_FAILED
+    global _SIDECAR_WRITE_FAILED, _SIDECAR_WRITE_FAILED_BY_SITE
     if _ACTIVE_LEASE is None:
         return
     path = _HERE / f"folder_watcher_progress_{_ACTIVE_LEASE.name}.json"
@@ -225,6 +231,7 @@ def _checkpoint(phase: str, last_file: str) -> None:
         os.replace(tmp, path)
     except OSError:
         _SIDECAR_WRITE_FAILED += 1
+        _SIDECAR_WRITE_FAILED_BY_SITE["checkpoint"] = _SIDECAR_WRITE_FAILED_BY_SITE.get("checkpoint", 0) + 1
 
 
 def _write_progress_sidecar(phase: str, last_file: str = "") -> None:
@@ -233,11 +240,12 @@ def _write_progress_sidecar(phase: str, last_file: str = "") -> None:
 
 def _finish_run(summary: dict, db_path) -> None:
     """§3.6/§7: bin\\last_run.json via temp+rename; carries job tag + failures."""
-    global _SIDECAR_WRITE_FAILED
+    global _SIDECAR_WRITE_FAILED, _SIDECAR_WRITE_FAILED_BY_SITE
     try:
         obj = dict(summary)
         obj["job"] = _JOB_TAG
         obj["sidecar_write_failed"] = _SIDECAR_WRITE_FAILED
+        obj["sidecar_write_failed_by_site"] = dict(_SIDECAR_WRITE_FAILED_BY_SITE)
         # FW-M9: per-category event counters so the monitor can recount real
         # errors separately from routine defers / instrumentation (S3).
         obj["watcher_events"] = dict(_WATCHER_EVENT_COUNTS)
@@ -250,6 +258,7 @@ def _finish_run(summary: dict, db_path) -> None:
         os.replace(tmp, path)
     except OSError:
         _SIDECAR_WRITE_FAILED += 1
+        _SIDECAR_WRITE_FAILED_BY_SITE["finish_run"] = _SIDECAR_WRITE_FAILED_BY_SITE.get("finish_run", 0) + 1
 
 
 def _folder_verdict_truth(results: list) -> tuple[bool, bool, bool]:
@@ -266,10 +275,13 @@ def _folder_verdict_truth(results: list) -> tuple[bool, bool, bool]:
                       failure: the M7 abort and the C2 failed-beats-everything
                       pins keep file errors at status=partial / ingest=failed);
       partial       = any folder reports inventory_complete is False OR
-                      processing_complete is False (either half of the work
-                      owed by the pass left unfinished).
-    Each caller keeps its own pinned top-level semantics ON TOP of this core:
-    the monolith applies the muse-confirmed C2 flip (cleanup-defer is stats,
+                      processing_complete is False OR files_deferred_busy > 0
+                      (either half of the work owed by the pass left unfinished;
+                      FW-L9: a per-file busy defer keeps processing_complete=True
+                      per the C2 pin, but the pending file IS unfinished work --
+                      surface it as partial here instead of flipping the C2 flag).
+    partial = any(r.get("inventory_complete") is False or r.get("processing_complete") is False
+                  or int(r.get("files_deferred_busy") or 0) > 0 for r in results)
     overrun is partial, exit keyed on folder/commit failure only); Job 1 keeps
     exit 1 whenever not ok (the M7 marker/abort contract). Same dict -> same
     ok/status.
@@ -277,7 +289,7 @@ def _folder_verdict_truth(results: list) -> tuple[bool, bool, bool]:
     folder_failed = any(r.get("folder_failed") or r.get("commit_failed") for r in results)
     file_errors = any(r.get("file_errors") for r in results)
     partial = any(r.get("inventory_complete") is False or r.get("processing_complete") is False
-                  for r in results)
+                  or int(r.get("files_deferred_busy") or 0) > 0 for r in results)
     return folder_failed, file_errors, partial
 
 
@@ -3069,7 +3081,15 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
                 conn.commit()
             stats[key] = result.get("total", 0)
             if result.get("stopped_early"):
-                stats["stopped_early"] = result["stopped_early"]
+                # FW-L1: keep the FIRST stop reason (a later step must not erase
+                # an earlier purge_deadline/chunk_failed). A chunk_failed is a
+                # REAL error: record it in errors (the verdict reads errors) and
+                # STOP the loop -- the old code overwrote stopped_early and ran
+                # the next step, so a chunk failure reported complete/ok=True.
+                stats.setdefault("stopped_early", result["stopped_early"])
+                if result["stopped_early"] == "chunk_failed":
+                    stats["errors"].append(label + ": chunk_failed")
+                    break
         except (WriterBusy, WriterDeadline) as exc:
             # FW-H3: a transient admission busy on this purge step is a DEFER, not
             # a step failure. The chunk that raised rolled back its own savepoint;
@@ -3212,7 +3232,7 @@ def _read_sidecar_json(path: Path) -> dict | None:
 
 def _write_collapse_record(record: dict, path: Path) -> bool:
     """temp+rename, host idiom (_save_purge_cursor :145-156). False = not durable."""
-    global _SIDECAR_WRITE_FAILED
+    global _SIDECAR_WRITE_FAILED, _SIDECAR_WRITE_FAILED_BY_SITE
     try:
         tmp = str(path) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -3221,6 +3241,7 @@ def _write_collapse_record(record: dict, path: Path) -> bool:
         return True
     except OSError:
         _SIDECAR_WRITE_FAILED += 1
+        _SIDECAR_WRITE_FAILED_BY_SITE["collapse_record"] = _SIDECAR_WRITE_FAILED_BY_SITE.get("collapse_record", 0) + 1
         _append_watcher_log("collapse record write failed: " + str(path))
         return False
 
@@ -4703,7 +4724,8 @@ PURGE_QNIGHT_POLL_SEC = 30.0           # implementation choice (plan pins no pol
 PURGE_ESCALATION_DEFER_CYCLES = 3      # §7: 3 consecutive qnight deferrals -> escalate
 PURGE_ESCALATION_GROWTH_ROWS = 1000    # §7 response rule magnitude floor
 PURGE_ESCALATION_CEILING_ROWS = 10000  # §7 absolute-level alert
-PURGE_ESCALATION_WINDOW_HOURS = 24.0   # §7 decision deadline; re-fire every cycle after
+PURGE_ESCALATION_WINDOW_HOURS = 24.0   # §7 decision deadline; ONE refire per 24h window,
+                                       # re-armed from the LAST fire (FW-L5/W2-M6 pattern)
 PURGE_ESCALATION_HISTORY_MAX = 24      # implementation choice: bounded history in state file
 MARKER_RETENTION_SEC = 7 * 86400.0     # §5 (w_04:92-97): Job 1 end-of-pass marker cleanup
 
@@ -4795,7 +4817,7 @@ def _read_purge_state() -> dict:
 
 
 def _write_purge_state(state: dict) -> None:
-    global _SIDECAR_WRITE_FAILED
+    global _SIDECAR_WRITE_FAILED, _SIDECAR_WRITE_FAILED_BY_SITE
     path = _purge_state_path()
     try:
         tmp = str(path) + ".tmp"
@@ -4804,6 +4826,7 @@ def _write_purge_state(state: dict) -> None:
         os.replace(tmp, path)
     except OSError as exc:
         _SIDECAR_WRITE_FAILED += 1
+        _SIDECAR_WRITE_FAILED_BY_SITE["purge_state"] = _SIDECAR_WRITE_FAILED_BY_SITE.get("purge_state", 0) + 1
         # FW-M8: a state write failure must be LOUD, not a silent counter bump -
         # the streak / history / episode would otherwise be lost without a trace.
         _append_watcher_log("purge state write failed: " + str(path) + ": " + err_type_and_tail(exc, 120))
@@ -5024,9 +5047,10 @@ def _evaluate_purge_escalation(state: dict, remaining_total: int, now: float) ->
     ceiling (a huge STABLE backlog triggers too). The CHANNEL is the monitor's
     alert log (PURGE-BACKLOG-ESCALATION, w_06:142-144) - the FW emits the
     signal + episode id here; the monitor surfaces it to Anh and the
-    USER decides (D-3). A recorded decision suppresses re-fire for that
-    episode; a fresh trigger after the decision mints a NEW episode with its
-    own 24h deadline. No decision within 24h -> re-fire every cycle.
+    USER decides (D-3). A recorded decision suppresses re-fire within the 24h
+    window; the window RE-ARMS from the last fire (one refire per window, the
+    W2-M6 qnight pattern -- FW-L5 unified the old fixed-deadline/every-cycle-log
+    asymmetry). A continuing trigger inside the window is silent.
 
     FW-M8: the remaining_history append moved OUT to _append_remaining_history,
     called by run_purge_job BEFORE the streak reset on every cycle (including a
@@ -5053,25 +5077,39 @@ def _evaluate_purge_escalation(state: dict, remaining_total: int, now: float) ->
         triggered = True
         reason = "absolute_ceiling" if reason is None else reason + "+absolute_ceiling"
     esc = state.get("escalation")
-    if esc and esc.get("decision"):
-        if not triggered:
-            return {"escalation": "suppressed_by_decision", "episode": esc.get("episode")}
-        esc = None  # a NEW growth episode after a decision -> fresh escalation
+    if esc and esc.get("decision") and not triggered:
+        return {"escalation": "suppressed_by_decision", "episode": esc.get("episode")}
     if not triggered:
         if esc:
             esc["active"] = False
         return {"escalation": None}
+    # FW-L5 (C7 asymmetry, verified from code per A1-5): the backlog evaluator
+    # used a FIXED first_fired_at deadline (refire every cycle after the first
+    # expiry), logged on EVERY triggered cycle, and DISCARDED a recorded decision
+    # when triggered (minting a fresh episode). The qnight-defer branch (W2-M6)
+    # already had the conservative pattern: re-arm the 24h window from the LAST
+    # fire, honor a decision within the window, log only on first fire or refire.
+    # Unify the backlog path to that pattern: a continuing backlog is a continuing
+    # condition, not a fresh per-cycle trigger. first_fired_at stays the birth
+    # record; last_fired_at drives the deadline. One refire per 24h window.
+    first_fire = esc is None
     if esc is None:
         esc = {"episode": "purge-backlog-%d" % int(now), "first_fired_at": now,
                "decision": None}
         state["escalation"] = esc
+    deadline = float(esc.get("last_fired_at") or esc.get("first_fired_at") or now) \
+        + PURGE_ESCALATION_WINDOW_HOURS * 3600
+    esc["deadline_at"] = deadline
+    refire = now >= deadline
+    if esc.get("decision") and not refire:
+        return {"escalation": "suppressed_by_decision", "episode": esc.get("episode")}
+    if not (first_fire or refire):
+        # Continuing condition inside the 24h window, no decision -> no refire log.
+        return {"escalation": None}
     esc["active"] = True
     esc["last_fired_at"] = now
     esc["reason"] = reason
     esc["remaining"] = int(remaining_total)
-    deadline = float(esc.get("first_fired_at") or now) + PURGE_ESCALATION_WINDOW_HOURS * 3600
-    esc["deadline_at"] = deadline
-    refire = now >= deadline
     _append_watcher_log("PURGE-BACKLOG-ESCALATION episode=%s remaining=%d reason=%s refire=%s"
                         % (esc["episode"], remaining_total, reason, refire), event="info")
     return {"escalation": "fired", "episode": esc["episode"], "reason": reason,
@@ -5470,13 +5508,18 @@ def run_purge_job(args) -> int:
     # purge_deadline partial semantics (expected budget stop, work resumes next
     # cycle). A writer-busy defer still wins over partial; real errors still fail.
     _count_cut = bool(remaining.get("count_stopped_early"))
+    # FW-L1: a real count error (not a missing-table/column schema variant, which
+    # _count carves out) means the backlog number is UNKNOWN -> the cycle did not
+    # complete its measurement. partial (ok=False), same contract as count_cut;
+    # exit stays 0 (wave-1 purge partial semantics). W2-M3 count_cut is unchanged.
+    _count_err = bool(remaining.get("count_errors"))
     _deferred = (writer_busy_deferred or
                  purge_stats.get("stopped_early") == "writer_busy")
     _failed = bool(purge_stats.get("errors"))
-    summary = {"ok": not (_failed or _count_cut),
+    summary = {"ok": not (_failed or _count_cut or _count_err),
                "status": ("failed" if _failed else
                           "deferred" if _deferred else
-                          "partial" if _count_cut else
+                          "partial" if (_count_cut or _count_err) else
                           "complete"),
                "job": _JOB_TAG,
                "purge_remaining": remaining.get("total"),
@@ -5492,7 +5535,8 @@ def run_purge_job(args) -> int:
                "collapse_alerts": alerts,
                "collapse_rebuilds": rebuilds,
                "qnight_defer_streak": 0,
-               "sidecar_write_failed": _SIDECAR_WRITE_FAILED}
+               "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
+               "sidecar_write_failed_by_site": dict(_SIDECAR_WRITE_FAILED_BY_SITE)}
     summary.update(esc_out)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     _finish_run(summary, db_path)
@@ -5637,7 +5681,7 @@ def _queue_depth(db_path: Path) -> int | None:
 def _write_pass_marker(marker: dict) -> bool:
     """§5 (w_04:80-83): bin/pass_<pass_id>.json, temp+rename (host idiom
     _write_collapse_record). False = not durable; counted, never fatal."""
-    global _SIDECAR_WRITE_FAILED
+    global _SIDECAR_WRITE_FAILED, _SIDECAR_WRITE_FAILED_BY_SITE
     path = _pass_marker_path(marker["pass_id"])
     try:
         tmp = str(path) + ".tmp"
@@ -5647,6 +5691,7 @@ def _write_pass_marker(marker: dict) -> bool:
         return True
     except OSError:
         _SIDECAR_WRITE_FAILED += 1
+        _SIDECAR_WRITE_FAILED_BY_SITE["pass_marker"] = _SIDECAR_WRITE_FAILED_BY_SITE.get("pass_marker", 0) + 1
         _append_watcher_log("pass marker write failed: " + str(path))
         return False
 
@@ -5784,6 +5829,7 @@ def run_inventory_job(args) -> int:
     results: list[dict] = []
     bp_waited = 0.0
     bp_released = False
+    _folders_dropped = 0  # FW-L3: folders the walk dropped before dispatch
     marker = None
     marker_stats = {"markers_removed": 0, "markers_kept": 0}
     reconcile: list[dict] = []
@@ -5916,6 +5962,11 @@ def run_inventory_job(args) -> int:
                 # survives the slice-2 merge (watcher_scan.py is out of scope).
                 results = _run_folder_slices_accumulating(rows, process, remaining, time.monotonic,
                                                           between_folders=between_folders)
+                # FW-L3: surface folders the walk dropped before dispatch.
+                _folders_dropped = max(0, len(rows) - len(results))
+                if _folders_dropped:
+                    _append_watcher_log("Job 1 folders dropped before dispatch: %d of %d"
+                                        % (_folders_dropped, len(rows)), db_path=db_path, event="defer")
             if conn is not None and not args.dry_run:
                 conn.commit()
                 try:
@@ -5988,6 +6039,11 @@ def run_inventory_job(args) -> int:
     # its exit-1-on-not-ok contract.
     folder_failed, _file_errors, partial = _folder_verdict_truth(results)
     _failed = failed or folder_failed
+    # FW-L3: a pass that scanned NOTHING is not "complete"; a drop leaves
+    # configured folders unaccounted -> partial. Job 1 exits 1 on not-ok (M7 pin).
+    if not results and not _failed:
+        partial = True
+    partial = partial or _folders_dropped > 0
     summary = {
         "ok": not (_failed or partial or _file_errors),
         "status": "failed" if _failed else "partial" if (partial or _file_errors) else "complete",
@@ -5996,6 +6052,7 @@ def run_inventory_job(args) -> int:
         "dry_run": args.dry_run,
         "full_rescan": bool(args.full_rescan),
         "watched_folders": len(results),
+        "folders_dropped": _folders_dropped,
         "inventory_seen": walked,
         # FW-M11: read the pass counters BEFORE the finally zeroes them. A
         # no-marker pass (incomplete inventory) still really submitted these.
@@ -6015,6 +6072,7 @@ def run_inventory_job(args) -> int:
         "walk_deadline_exceeded": _walk_deadline_exceeded(),
         "budget_exhausted": _budget_exhausted(),
         "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
+        "sidecar_write_failed_by_site": dict(_SIDECAR_WRITE_FAILED_BY_SITE),
         "policy_skips": dict(_POLICY_SKIPS),
         "details": results,
     }
@@ -6165,6 +6223,7 @@ def run_processor_job(args) -> int:
         "budget_exhausted": _budget_exhausted(),
         "batch_claim_deadline_exceeded": _batch_claim_deadline_exceeded(),
         "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
+        "sidecar_write_failed_by_site": dict(_SIDECAR_WRITE_FAILED_BY_SITE),
         "vision_failures": _VISION_FAILURES,
         "policy_skips": dict(_POLICY_SKIPS),
     }
@@ -6180,11 +6239,14 @@ def _ingest_truth(results: list, failed: bool, overrun: float) -> tuple[bool, st
     cleanup_deferred_dirs la bao ve an toan chong xoa nham (changed-directory
     hold), KHONG phai ingest failure: no khong duoc keo ingest_ok/ingest_status
     xuong. ingest that bai khi: failed (file_errors/folder_failed/commit_failed),
-    processing chua xong (processing_complete is False), hoac overrun.
+    processing chua xong (processing_complete is False, hoac FW-L9:
+    files_deferred_busy > 0 -- file hoan busy giu processing_complete=True theo
+    pin C2, nhung van la viec chua xong), hoac overrun.
     Step 2 flip (muse confirmed B2): ok/status top-level = ingest truth nay;
     cleanup-defer chi con la stats (cleanup_deferred_total + details[]).
     """
-    incomplete = any(r.get("processing_complete") is False for r in results)
+    incomplete = any(r.get("processing_complete") is False
+                     or int(r.get("files_deferred_busy") or 0) > 0 for r in results)
     ingest_ok = not (failed or incomplete or overrun)
     ingest_status = ("failed" if failed else
                      "partial" if (incomplete or overrun) else
@@ -6252,6 +6314,7 @@ def main() -> int:
     global _RUN_T0, _ACTIVE_LEASE
     preamble_start = time.monotonic()
     purge_seconds = 0.0  # §7: the purge left main(); kept at 0 for the summary row
+    _folders_dropped = 0  # FW-L3: folders the walk dropped before dispatch
     _POLICY_SKIPS.clear()
 
     # Fix-7 (2026-08-20) + Fix-7c (2026-08-21) lived on this line: the purge ran
@@ -6466,6 +6529,12 @@ def main() -> int:
         # durable across the slice-2 merge (watcher_scan.py is out of scope).
         results = _run_folder_slices_accumulating(rows, process, remaining, time.monotonic,
                                                   between_folders=_between_folders)
+        # FW-L3: surface folders the walk dropped (between_folders returned False
+        # before dispatch). They are absent from results; the verdict reads this.
+        _folders_dropped = max(0, len(rows) - len(results))
+        if _folders_dropped:
+            _append_watcher_log("folders dropped before dispatch: %d of %d"
+                                % (_folders_dropped, len(rows)), main_db_path, event="defer")
         for result in results:
             if result.get("budget_exhausted") or result.get("slice_exhausted"):
                 _append_watcher_log(json.dumps({k: result.get(k) for k in
@@ -6539,6 +6608,13 @@ def main() -> int:
     _folder_failed, _file_errors, _partial = _folder_verdict_truth(results)
     failed = _folder_failed or _file_errors
     _ingest_ok, _ingest_status, _cleanup_deferred_total = _ingest_truth(results, failed, overrun)
+    # FW-L3: a run that scanned NOTHING is not "complete" (no watched folders, or
+    # every folder dropped before dispatch). A drop (between_folders False stopped
+    # the walk early) leaves configured folders unaccounted -> partial. The exit
+    # stays keyed on failed only (monolith C2 pin); ok flips with partial.
+    if not results and not failed:
+        _partial = True
+    _partial = _partial or _folders_dropped > 0
     _ok = _ingest_ok and not _partial
     _status = ("failed" if failed else
                "partial" if (_partial or _ingest_status == "partial") else
@@ -6557,6 +6633,7 @@ def main() -> int:
         "cleanup_deferred_total": _cleanup_deferred_total,
         "job": _JOB_TAG,
         "watched_folders": len(rows),
+        "folders_dropped": _folders_dropped,
         "dry_run": args.dry_run,
         "total_inserted": total_inserted,
         "total_deleted": total_deleted,
@@ -6571,6 +6648,7 @@ def main() -> int:
         "auto_zone_sec": round(time.monotonic() - auto_zone_start, 3),
         "budget_exhausted": bool(_budget_exhausted()),
         "sidecar_write_failed": _SIDECAR_WRITE_FAILED,
+        "sidecar_write_failed_by_site": dict(_SIDECAR_WRITE_FAILED_BY_SITE),
         "policy_skips": dict(_POLICY_SKIPS),
         "auto_zones": auto_zone_stats,
         "details": results,

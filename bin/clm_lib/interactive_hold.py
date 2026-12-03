@@ -317,8 +317,15 @@ def active(path=GATE_PATH, now=None):
     try:
         return (time.time() if now is None else now) < _expiry(_read(path).get("until"))
     except Exception:
+        # FW-L2: fail CLOSED, symmetric with writer_admission._check_interactive_gate
+        # (a gate it cannot read must not admit a writer). Pre-fix this returned
+        # False (OPEN): the monolith/embed proceeded while an interactive reader
+        # might hold the gate. An unreadable gate is treated as HELD; the caller
+        # yields/defers. Invalid-expiry values still read as 0 via _expiry (the
+        # room_0309 pin: a corrupt expiry cannot hold writers forever) -- only a
+        # READ failure fails closed.
         logging.getLogger(__name__).warning("interactive_gate_read_failed")
-        return False
+        return True
 
 
 def recently_released(path=GATE_PATH, grace_s=180., now=None):

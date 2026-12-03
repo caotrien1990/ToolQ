@@ -236,6 +236,14 @@ def run_folder_slices(rows, process, remaining, clock, guaranteed_seconds=30.0,
         if between_folders is not None and not between_folders():
             break
         left = remaining()
+        if left <= 0:
+            # FW-L6: the surplus slice honours the same hard budget gate as the
+            # first slice -- never start a folder with no time left. Keep the
+            # first-slice result, mark the cut, skip the dispatch.
+            result = results[index]
+            result["budget_exhausted"] = True
+            result["processing_complete"] = False
+            continue
         extra = dispatch(row, clock() + left, set(paths))
         extra.pop("_remaining_paths", None)
         result = results[index]

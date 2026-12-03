@@ -129,8 +129,12 @@ def _close_handle(handle: int) -> None:
 
 
 @contextmanager
-def _verified_handle(path: str | Path, *, directory: bool = False):
-    roots = _roots()
+def _verified_handle(path: str | Path, *, directory: bool = False,
+                     roots: tuple[str, ...] | None = None):
+    # FW-L4: callers that already read the roots pass them down; a direct call
+    # still reads once here. The authorization semantics are unchanged.
+    if roots is None:
+        roots = _roots()
     # A cheap lexical rejection is not the security proof; the handle is.
     requested = _require_inside(os.path.expanduser(str(path)), roots)
     handle = _open_handle(requested, directory=directory)
@@ -142,11 +146,12 @@ def _verified_handle(path: str | Path, *, directory: bool = False):
 
 
 @contextmanager
-def open_contained(path: str | Path, mode: str = "rb") -> Iterator[BinaryIO]:
+def open_contained(path: str | Path, mode: str = "rb", *,
+                   _roots_cache: tuple[str, ...] | None = None) -> Iterator[BinaryIO]:
     """Read from the verified object, never reopen its pathname."""
     if mode != "rb":
         raise ValueError("open_contained only permits rb")
-    with _verified_handle(path) as (handle, _):
+    with _verified_handle(path, roots=_roots_cache) as (handle, _):
         if os.name == "nt":
             import msvcrt
             # Duplicate so the context retains sole ownership of the native handle.
@@ -180,7 +185,12 @@ def open_contained(path: str | Path, mode: str = "rb") -> Iterator[BinaryIO]:
 
 
 def capture_contained(path: str | Path, max_bytes: int) -> tuple[bytes, str]:
-    with open_contained(path) as stream:
+    # FW-L4: read the operator roots ONCE per capture and pass the tuple down
+    # (open_contained -> _verified_handle -> the final provenance check below).
+    # Pre-fix _roots() ran twice per file: once inside the handle verification
+    # and again here. Same authorization, half the config I/O.
+    roots = _roots()
+    with open_contained(path, _roots_cache=roots) as stream:
         if os.name == "nt":
             import msvcrt
             handle = msvcrt.get_osfhandle(stream.fileno())
@@ -188,7 +198,7 @@ def capture_contained(path: str | Path, max_bytes: int) -> tuple[bytes, str]:
             handle = stream.fileno()
         # Save handle-derived provenance for durable snapshot authorization.
         final = _final_path(handle)
-        _require_inside(final, _roots())
+        _require_inside(final, roots)
         data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise IngestPathError("INPUT_TOO_LARGE")
