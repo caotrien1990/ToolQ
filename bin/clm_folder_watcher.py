@@ -252,6 +252,75 @@ def _finish_run(summary: dict, db_path) -> None:
         _SIDECAR_WRITE_FAILED += 1
 
 
+def _folder_verdict_truth(results: list) -> tuple[bool, bool, bool]:
+    """FW-M14: ONE condition core for BOTH verdict paths (monolith + Job 1).
+
+    DESIGN DECISION (claim M14, intent was undetermined -- recorded, not
+    guessed): the two paths used to read different conditions from the same
+    result dict (the monolith never asked inventory_complete, Job 1 did). The
+    unified core reads the SAME three flags on both paths:
+      folder_failed = any folder carries folder_failed / commit_failed
+                      (the folder/commit outcome of the pass);
+      file_errors   = any folder carries file_errors (per-file read/ingest
+                      errors -- ok=False on BOTH paths, but NOT a folder
+                      failure: the M7 abort and the C2 failed-beats-everything
+                      pins keep file errors at status=partial / ingest=failed);
+      partial       = any folder reports inventory_complete is False OR
+                      processing_complete is False (either half of the work
+                      owed by the pass left unfinished).
+    Each caller keeps its own pinned top-level semantics ON TOP of this core:
+    the monolith applies the muse-confirmed C2 flip (cleanup-defer is stats,
+    overrun is partial, exit keyed on folder/commit failure only); Job 1 keeps
+    exit 1 whenever not ok (the M7 marker/abort contract). Same dict -> same
+    ok/status.
+    """
+    folder_failed = any(r.get("folder_failed") or r.get("commit_failed") for r in results)
+    file_errors = any(r.get("file_errors") for r in results)
+    partial = any(r.get("inventory_complete") is False or r.get("processing_complete") is False
+                  for r in results)
+    return folder_failed, file_errors, partial
+
+
+def _run_folder_slices_accumulating(rows, process, remaining, clock, **kwargs):
+    """FW-M14: run_folder_slices with DURABLE folder-failure flags.
+
+    DESIGN DECISION (claim M14 slice-2 merge): watcher_scan.run_folder_slices
+    accumulates counters and extends error lists across slices, but its merge
+    OVERWRITES the boolean outcome flags with the second slice's values -- a
+    first-slice folder_failed=True / commit_failed=True was erased by a clean
+    retry (live 01/12: every partial block showed folderFailedTrue=0 despite
+    WriterBusy folder errors). A folder failure is durable evidence about the
+    PASS, not about one slice: once a slice failed the folder, the pass carries
+    that failure even if the retry slice succeeds.
+
+    watcher_scan.py is OUT of the Wave-3 write scope, so the correction lives
+    here, in the watcher that owns both call sites: each slice result is
+    shadow-copied and its folder_failed / commit_failed are OR-accumulated per
+    row BEFORE the library sees it. The library merge then overwrites a flag
+    only with a value that already carries every earlier slice's failure, and
+    its processing_complete recompute (which reads the accumulated flags)
+    stays honest. The library itself is unchanged; counters and error lists
+    keep their existing accumulate/extend semantics.
+    """
+    from clm_lib.watcher_scan import run_folder_slices
+    durable: dict = {}
+
+    def tracked(row, deadline, paths):
+        result = dict(process(row, deadline, paths))
+        key = row[0]
+        ff, cf = durable.get(key, (False, False))
+        ff = ff or bool(result.get("folder_failed"))
+        cf = cf or bool(result.get("commit_failed"))
+        durable[key] = (ff, cf)
+        if ff:
+            result["folder_failed"] = True
+        if cf:
+            result["commit_failed"] = True
+        return result
+
+    return run_folder_slices(rows, tracked, remaining, clock, **kwargs)
+
+
 def _budget_exhausted() -> bool:
     """True khi run nay da tieu het RUN_MAX_SEC. 0/am = tat tran (test, backfill)."""
     return RUN_MAX_SEC > 0 and (time.monotonic() - _RUN_T0) >= RUN_MAX_SEC
@@ -3767,7 +3836,9 @@ def run_processor(conn: sqlite3.Connection, db_path: Path) -> dict:
             summary["reaper"].append(_reaper_pass(db_path))
         if idle:
             break
-    _finish_run(summary, db_path)
+    # FW-M10: the wrapper run_processor_job owns the SINGLE last_run.json write
+    # (it adds status/failed_items/queue_depth). This inner write was the first
+    # of two writes per Job 2 run; removed.
     return summary
 
 # OPEN QUESTIONS
@@ -5841,8 +5912,10 @@ def run_inventory_job(args) -> int:
                 return conn is not None and lease is not None
 
             if rows and not failed:
-                results = run_folder_slices(rows, process, remaining, time.monotonic,
-                                            between_folders=between_folders)
+                # FW-M14: accumulating wrapper -- a first-slice folder failure
+                # survives the slice-2 merge (watcher_scan.py is out of scope).
+                results = _run_folder_slices_accumulating(rows, process, remaining, time.monotonic,
+                                                          between_folders=between_folders)
             if conn is not None and not args.dry_run:
                 conn.commit()
                 try:
@@ -5868,9 +5941,15 @@ def run_inventory_job(args) -> int:
             except Exception:
                 pass
             lease = None
-        print(json.dumps({"ok": False, "job": "inventory",
+        # FW-M12: record the failed run in last_run.json (purge fatal is the
+        # control). Honest summary: ok=False, status=failed, same error_name /
+        # error stdout carries. Exit stays 1 -> the Wave-2 runner says ERROR.
+        _fatal_summary = {"ok": False, "status": "failed", "job": "inventory",
                           "error_name": type(exc).__name__,
-                          "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+                          "error": err_type_and_tail(exc, 160)}
+        print(json.dumps(_fatal_summary, ensure_ascii=False))
+        _finish_run(_fatal_summary, db_path)
+        _JOB_TAG = "monolith"  # FW-M10: reset AFTER the sidecar write
         return 1
     except Exception as exc:
         failed = True
@@ -5889,8 +5968,13 @@ def run_inventory_job(args) -> int:
                 _append_watcher_log("Job 1 lease.stop failed: " + err_type_and_tail(exc, 160),
                                     db_path=db_path)
         _ACTIVE_LEASE = None
-        _JOB_TAG = "monolith"
+        # FW-M10: _JOB_TAG is reset AFTER _finish_run (below), like the purge
+        # job -- resetting it here stamped last_run.json with "monolith".
         _WALK_DEADLINE = None
+        # FW-M11: snapshot the pass counters BEFORE the reset; the no-marker
+        # summary reads the snapshot, not the zeroed globals.
+        _pass_items = _PASS_ITEM_COUNT
+        _pass_rejected = _PASS_REJECTED_COUNT
         _PASS_ID = None
         _PASS_ITEM_COUNT = 0
         _PASS_REJECTED_COUNT = 0
@@ -5898,19 +5982,25 @@ def run_inventory_job(args) -> int:
     walked = sum(int(r.get("inventory_seen") or 0) for r in results)
     errors = sum(len(r.get("errors") or []) for r in results)
     file_errors = sum(int(r.get("file_errors") or 0) for r in results)
-    folder_failed = any(r.get("folder_failed") or r.get("commit_failed") for r in results)
-    partial = any(r.get("inventory_complete") is False for r in results)
+    # FW-M14: the SAME condition core the monolith uses (_folder_verdict_truth).
+    # File errors flip ok on both paths now, but stay status=partial (the M7
+    # abort pin); inventory OR processing incomplete is partial. Job 1 keeps
+    # its exit-1-on-not-ok contract.
+    folder_failed, _file_errors, partial = _folder_verdict_truth(results)
+    _failed = failed or folder_failed
     summary = {
-        "ok": not (failed or folder_failed or file_errors or partial),
-        "status": "failed" if (failed or folder_failed) else "partial" if partial else "complete",
+        "ok": not (_failed or partial or _file_errors),
+        "status": "failed" if _failed else "partial" if (partial or _file_errors) else "complete",
         "job": "inventory",
         "reason": reason,
         "dry_run": args.dry_run,
         "full_rescan": bool(args.full_rescan),
         "watched_folders": len(results),
         "inventory_seen": walked,
-        "submitted": _PASS_ITEM_COUNT if marker is None else marker["item_count"],
-        "rejected": _PASS_REJECTED_COUNT if marker is None else marker["rejected_count"],
+        # FW-M11: read the pass counters BEFORE the finally zeroes them. A
+        # no-marker pass (incomplete inventory) still really submitted these.
+        "submitted": _pass_items if marker is None else marker["item_count"],
+        "rejected": _pass_rejected if marker is None else marker["rejected_count"],
         "pass_id": marker["pass_id"] if marker else None,
         "marker_written": marker is not None,
         "file_errors": file_errors,
@@ -5932,6 +6022,7 @@ def run_inventory_job(args) -> int:
         summary["marker"] = marker
     _finish_run(summary, db_path)
     print(json.dumps(summary, ensure_ascii=False))
+    _JOB_TAG = "monolith"  # FW-M10: reset AFTER the sidecar write (purge order)
     return 0 if summary["ok"] else 1
 
 
@@ -6016,9 +6107,15 @@ def run_processor_job(args) -> int:
             except Exception:
                 pass
             lease = None
-        print(json.dumps({"ok": False, "job": "processor",
+        # FW-M12: record the failed run in last_run.json (purge fatal is the
+        # control). Honest summary: ok=False, status=failed, same error_name /
+        # error stdout carries. Exit stays 1 -> the Wave-2 runner says ERROR.
+        _fatal_summary = {"ok": False, "status": "failed", "job": "processor",
                           "error_name": type(exc).__name__,
-                          "error": err_type_and_tail(exc, 160)}, ensure_ascii=False))
+                          "error": err_type_and_tail(exc, 160)}
+        print(json.dumps(_fatal_summary, ensure_ascii=False))
+        _finish_run(_fatal_summary, db_path)
+        _JOB_TAG = "monolith"  # FW-M10: reset AFTER the sidecar write
         return 1
     except Exception as exc:
         failed = True
@@ -6037,11 +6134,24 @@ def run_processor_job(args) -> int:
                 _append_watcher_log("Job 2 lease.stop failed: " + err_type_and_tail(exc, 160),
                                     db_path=db_path)
         _ACTIVE_LEASE = None
-        _JOB_TAG = "monolith"
+        # FW-M10: _JOB_TAG is reset AFTER _finish_run (below), like the purge
+        # job -- resetting it here stamped last_run.json with "monolith".
         _BATCH_CLAIM_DEADLINE = None
 
+    # FW-M13: failed_items ARE failures of this run. ok/exit must count them;
+    # status gives the runner a classifiable string (Wave-2 taxonomy). A
+    # budget/claim cut with work still owed is PARTIAL: ok=False and exit 1,
+    # the same not-ok contract Job 1 uses (an unfinished cycle is not a
+    # success; the queue resumes next cycle).
+    _failed_items = int(proc.get("failed") or 0)
+    _cut = bool(_budget_exhausted() or _batch_claim_deadline_exceeded())
+    _failed = failed or _failed_items > 0
+    _status = ("failed" if _failed else
+               "partial" if _cut else
+               "complete")
     summary = {
-        "ok": not failed,
+        "ok": not (_failed or _cut),
+        "status": _status,
         "job": "processor",
         "reason": reason,
         "batches": proc.get("batches"),
@@ -6060,6 +6170,7 @@ def run_processor_job(args) -> int:
     }
     _finish_run(summary, db_path)
     print(json.dumps(summary, ensure_ascii=False))
+    _JOB_TAG = "monolith"  # FW-M10: reset AFTER the sidecar write (purge order)
     return 0 if summary["ok"] else 1
 
 
@@ -6351,8 +6462,10 @@ def main() -> int:
         return not _walk_deadline_exceeded()
 
     try:
-        results = run_folder_slices(rows, process, remaining, time.monotonic,
-                                    between_folders=_between_folders)
+        # FW-M14: the accumulating wrapper keeps a first-slice folder failure
+        # durable across the slice-2 merge (watcher_scan.py is out of scope).
+        results = _run_folder_slices_accumulating(rows, process, remaining, time.monotonic,
+                                                  between_folders=_between_folders)
         for result in results:
             if result.get("budget_exhausted") or result.get("slice_exhausted"):
                 _append_watcher_log(json.dumps({k: result.get(k) for k in
@@ -6403,21 +6516,42 @@ def main() -> int:
             pass
         if _ACTIVE_LEASE is not None:
             _ACTIVE_LEASE.stop()
-        print(json.dumps({"ok": False, "error_name": type(_fatal).__name__,
-                          "job": _JOB_TAG, "error": str(_fatal)}, ensure_ascii=False))
+        # FW-M12: a fatal run must still stamp last_run.json (the purge fatal
+        # path is the control). The summary is HONEST: ok=False, status=failed,
+        # the same error_name/error stdout carries -- never a false "complete".
+        # Exit stays 1, so the Wave-2 runner classifies ERROR (never DEFERRED).
+        _fatal_summary = {"ok": False, "status": "failed", "job": _JOB_TAG,
+                          "error_name": type(_fatal).__name__, "error": str(_fatal)}
+        print(json.dumps(_fatal_summary, ensure_ascii=False))
+        _finish_run(_fatal_summary, main_db_path)
         return 1
 
     elapsed = time.monotonic() - preamble_start
     overrun = max(0., elapsed - RUN_MAX_SEC) if RUN_MAX_SEC > 0 else 0.
-    failed = any(r.get("file_errors") or r.get("folder_failed") or r.get("commit_failed") for r in results)
+    # FW-M14: ONE shared condition core feeds both verdict paths (monolith and
+    # Job 1): folder/commit failure, file errors, inventory OR processing
+    # incomplete. The monolith keeps the muse-confirmed C2 flip EXACTLY on top:
+    # ok/status = ingest truth (failed = file_errors/folder_failed/commit_failed,
+    # incomplete processing or overrun = partial), cleanup-defer is stats
+    # (never a downgrade), exit keyed on failed only. The shared core ADDS the
+    # inventory_complete ask Job 1 already had: an incomplete inventory is
+    # partial on both paths now (ok=False, status=partial, exit stays 0).
+    _folder_failed, _file_errors, _partial = _folder_verdict_truth(results)
+    failed = _folder_failed or _file_errors
     _ingest_ok, _ingest_status, _cleanup_deferred_total = _ingest_truth(results, failed, overrun)
+    _ok = _ingest_ok and not _partial
+    _status = ("failed" if failed else
+               "partial" if (_partial or _ingest_status == "partial") else
+               "complete")
     summary = {
         # C2 step 2 flip (2026-11-28, muse confirmed B2): ok/status = ingest truth.
         # cleanup-defer la stats rieng (cleanup_deferred_total +
         # details[].cleanup_deferred_dirs), KHONG ha status. Runner chi gan nhan
         # log tu stdout; monitor doc ingest_ok/ingest_status trong last_run head.
-        "ok": _ingest_ok,
-        "status": "failed" if failed else _ingest_status,
+        # FW-M14: the shared core adds the inventory_complete ask Job 1 already
+        # had; ingest_ok/ingest_status keep their C2 meaning (processing truth).
+        "ok": _ok,
+        "status": _status,
         "ingest_ok": _ingest_ok,
         "ingest_status": _ingest_status,
         "cleanup_deferred_total": _cleanup_deferred_total,
