@@ -162,6 +162,17 @@ def _run_owned(adapter: AskAdapter, body: dict[str, Any], admission,
                         "model", "usage", "sources", "citation_validation"):
                 if key in llm_out:
                     envelope[key] = llm_out[key]
+        elif (isinstance(llm_out, dict) and llm_out.get("result") == "no_context"
+                and all(envelope.get(k) is None for k in ("answer", "note"))):
+            # S1 (gate 2c): the no-data refusal from ask_prepare passes through
+            # seam_llm into outputs.llm ONLY (no "answer" key), so the hoist
+            # above never fires and the grader reads a silent empty. Surface
+            # the refusal label + note top-level; "no_context" is the only
+            # ok=True refusal label ask_prepare emits. Answer-bearing and
+            # degraded envelopes keep their exact legacy shape.
+            envelope["result"] = llm_out["result"]
+            if "note" in llm_out:
+                envelope["note"] = llm_out["note"]
         # Generation residue after socket shutdown is ~one syscall; join a
         # short bounded window so the healthy/cancelled generation cases
         # release synchronously with a thread_stopped receipt (spec 3.2C).
