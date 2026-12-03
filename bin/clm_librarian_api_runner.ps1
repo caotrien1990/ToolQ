@@ -267,6 +267,8 @@ try {
   # To disable: remove the line below and restart the API. Changing this
   # flag resets the soak per V2 section 6 if a soak is running.
   $env:CLM_ASK_ENABLE_THINKING = "0"
+  $env:CLM_ASKFIX_S07 = "1"
+  $env:CLM_ASKFIX_S06 = "1"
   # Cleanup orphan GUID logs (fix 2026-10-09): delete logs older than 7 days.
   # Skip files with mtime < 1 hour (may be in use by a running process).
   try {
