@@ -551,9 +551,14 @@ class SingletonLease:
         # IH precedent, with the FW difference: a failure sets _lease_error,
         # logs, and KEEPS LOOPING (retry every interval). This thread only
         # writes the heartbeat file -- never the lock, DB, or a connection.
+        # FW-M5: a SUCCESSFUL write clears _lease_error, so one transient failure
+        # (e.g. the 30/11 PermissionError) no longer kills the whole run. A
+        # PERSISTENT failure keeps the flag set (check_lease stays False). The
+        # cumulative sidecar_write_failed counter is kept as a diagnostic.
         while not self._stop.wait(LEASE_HEARTBEAT_INTERVAL_S):
             try:
                 self._write_heartbeat()
+                self._lease_error = None
             except OSError as exc:
                 self.sidecar_write_failed += 1
                 self._lease_error = f"heartbeat write failed: {exc}"

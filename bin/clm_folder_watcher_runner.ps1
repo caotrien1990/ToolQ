@@ -85,13 +85,120 @@ try {
     }
     Write-Log ($output | Out-String)
     $stderrRecords = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
-    if ($code -ne 0) {
+    # FW-M2: a DELIBERATE defer (overlap exit 75 / purge qnight / writer-busy
+    # exit 0) is DEFERRED, not ERROR. FW-M1: status="deferred" is recognised
+    # alongside yielded|skipped_overlap.
+    # W2-R2 N1: identify the summary by SHAPE + FIELD TYPES, collect EVERY JSON
+    # object (compact single lines AND multi-line indent=2 blocks), and let the
+    # LAST valid one win. ConvertFrom-Json success alone is not validity: a
+    # diagnostic {"event":...} or a wrong-typed {"status":["deferred"]} must not
+    # classify. A child that crashes after printing a deferred summary (nonzero
+    # exit other than the overlap 75, or any stderr) is ERROR, never DEFERRED.
+    $stdoutLines = @($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { [string]$_ })
+    # Parse every brace-balanced block that starts at a line whose first non-space
+    # char is '{'. A compact summary is one line; a pretty summary spans lines.
+    # Prose lines never start a block, so diagnostic text cannot masquerade.
+    # W2-R3 N1: the brace scan must be STRING-AWARE. The old scan counted EVERY
+    # {/} including those INSIDE a JSON string value, so a valid purge summary
+    # (indent=2) whose error string carries an unbalanced brace -- a real
+    # producer shape: err_type_and_tail keeps the message TAIL, which can end
+    # mid dict-repr/JSON fragment -- closed the block early (or never closed
+    # it), ConvertFrom-Json failed, and the summary fell through to done OK.
+    # Braces are now counted only OUTSIDE strings, honouring JSON escapes (\
+    # and "). A prose line that merely starts with '{' is a failed candidate:
+    # the scan resumes at the NEXT line instead of swallowing the rest of the
+    # output, so a valid summary after it is still found.
+    $objects = @()
+    $i = 0
+    while ($i -lt $stdoutLines.Count) {
+        if ($stdoutLines[$i].TrimStart().StartsWith("{")) {
+            $depth = 0; $inString = $false; $escaped = $false
+            $j = $i; $block = @(); $closed = $false
+            while ($j -lt $stdoutLines.Count) {
+                $ln = $stdoutLines[$j]
+                $block += $ln
+                foreach ($ch in $ln.ToCharArray()) {
+                    if ($inString) {
+                        if ($escaped) { $escaped = $false }
+                        elseif ($ch -eq '\') { $escaped = $true }
+                        elseif ($ch -eq '"') { $inString = $false }
+                    } else {
+                        if ($ch -eq '"') { $inString = $true }
+                        elseif ($ch -eq '{') { $depth++ }
+                        elseif ($ch -eq '}') {
+                            $depth--
+                            if ($depth -le 0) { $closed = $true; break }
+                        }
+                    }
+                }
+                $j++
+                if ($closed) { break }
+                # a newline inside a JSON string is invalid; treat the string
+                # as ended at the line boundary so a prose '{' line cannot
+                # swallow the following summary lines as "string" content
+                $inString = $false; $escaped = $false
+            }
+            $text = ($block -join "`n")
+            $parsed = $false
+            try {
+                $obj = $text | ConvertFrom-Json
+                if ($obj -is [System.Management.Automation.PSCustomObject]) { $objects += $obj; $parsed = $true }
+            } catch { }
+            if ($parsed -and $closed) {
+                $i = $j
+            } else {
+                # failed candidate (prose starting '{', or a truncated block):
+                # do NOT skip the consumed span -- resume at the next line so a
+                # valid summary behind it is still collected
+                $i = $i + 1
+            }
+        } else { $i++ }
+    }
+    # A valid watcher summary carries ok + (job|runner), OR a standalone
+    # yielded/skipped_overlap defer marker (the reliability bare-JSON pin), OR a
+    # details[] inventory/processing report. Field TYPES are checked: status must
+    # be a string, yielded/skipped_overlap real booleans, the completion flags
+    # real booleans -- an array/string coercion is not a summary.
+    function Test-FWSummary($o) {
+        if ($null -eq $o) { return $false }
+        $hasOk = $o.PSObject.Properties.Name -contains "ok"
+        $hasJob = ($o.PSObject.Properties.Name -contains "job") -or ($o.PSObject.Properties.Name -contains "runner")
+        if ($hasOk -and $hasJob) { return $true }
+        if (($o.PSObject.Properties.Name -contains "yielded") -and $o.yielded -is [bool]) { return $true }
+        if (($o.PSObject.Properties.Name -contains "skipped_overlap") -and $o.skipped_overlap -is [bool]) { return $true }
+        if ($o.PSObject.Properties.Name -contains "details") { return $true }
+        return $false
+    }
+    $summary = $null
+    foreach ($o in $objects) { if (Test-FWSummary $o) { $summary = $o } }
+    $isDeferred = $false
+    $isPartial = $false
+    if ($null -ne $summary) {
+        $statusIsString = ($summary.PSObject.Properties.Name -contains "status") -and ($summary.status -is [string])
+        $yieldedTrue = ($summary.PSObject.Properties.Name -contains "yielded") -and ($summary.yielded -is [bool]) -and ($summary.yielded -eq $true)
+        $overlapTrue = ($summary.PSObject.Properties.Name -contains "skipped_overlap") -and ($summary.skipped_overlap -is [bool]) -and ($summary.skipped_overlap -eq $true)
+        if (($statusIsString -and $summary.status -eq "deferred") -or $yieldedTrue -or $overlapTrue) { $isDeferred = $true }
+        if ($statusIsString -and $summary.status -eq "partial") { $isPartial = $true }
+        foreach ($d in @($summary.details)) {
+            if ($null -eq $d) { continue }
+            if ((($d.PSObject.Properties.Name -contains "inventory_complete") -and ($d.inventory_complete -is [bool]) -and ($d.inventory_complete -eq $false)) -or
+                (($d.PSObject.Properties.Name -contains "processing_complete") -and ($d.processing_complete -is [bool]) -and ($d.processing_complete -eq $false))) {
+                $isPartial = $true
+            }
+        }
+    }
+    # A deliberate defer exits 0 (qnight/writer-busy) or 75 (overlap). Any OTHER
+    # nonzero exit, or any stderr record, means the child failed -- ERROR wins
+    # over a deferred-looking summary (a crash after printing the summary is a
+    # failure). M2 overlap exit 75 with no stderr stays DEFERRED.
+    $deferExitOk = ($code -eq 0) -or ($code -eq 75 -and $stderrRecords.Count -eq 0)
+    if ($isDeferred -and $deferExitOk -and $stderrRecords.Count -eq 0) {
+        Write-Log "[$ts] folder_watcher DEFERRED (see structured reason above)"
+    } elseif ($code -ne 0) {
         Write-Log "[$ts] folder_watcher ERROR: child exit=$code stderr_records=$($stderrRecords.Count)"
     } elseif ($stderrRecords.Count -gt 0) {
         throw "unexpected stderr: $($stderrRecords.Count) record(s); child exit=0"
-    } elseif (($output | Out-String) -match '"(yielded|skipped_overlap)"\s*:\s*true') {
-        Write-Log "[$ts] folder_watcher DEFERRED (see structured reason above)"
-    } elseif (($output | Out-String) -match '"status"\s*:\s*"partial"|"(inventory_complete|processing_complete)"\s*:\s*false') {
+    } elseif ($isPartial) {
         Write-Log "[$ts] folder_watcher PARTIAL (see inventory/processing details)"
     } else {
         Write-Log "[$ts] folder_watcher done OK"

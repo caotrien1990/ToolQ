@@ -83,6 +83,11 @@ _JOB_TAG = "monolith"
 _ACTIVE_LEASE = None
 # §3.6: sidecar write failures are counted and surfaced, never fatal by themselves.
 _SIDECAR_WRITE_FAILED = 0
+# FW-M9: per-category watcher-log event counters (error / defer / info). Each
+# scheduled run is a fresh process, so these start at 0 and accumulate per run;
+# _finish_run surfaces them as watcher_events. error = real failure, defer =
+# routine expected deferral, info = instrumentation / alert signal.
+_WATCHER_EVENT_COUNTS: dict[str, int] = {"error": 0, "defer": 0, "info": 0}
 # §3.4: walk deadline for Job 1 — true hold 240s + one slice (<=270s).
 _WALK_DEADLINE = None
 # §5: Job 2 batch-claim deadline (240s); reaper runs between batches.
@@ -164,17 +169,27 @@ def _step_budget_exhausted() -> bool:
 
 
 def _save_purge_cursor(step: str, last_id: int) -> None:
-    """§7: commit-then-save, always. temp+rename; failure counts, never fatal."""
+    """§7: commit-then-save, always. temp+rename; failure counts, never fatal.
+
+    FW-M8: the cursor is only "saved" once it is ON DISK. Build the new dict,
+    write it via temp+rename, and advance the in-memory cursor ONLY on success.
+    Pre-fix the memory was updated first, so a failed disk write still advanced
+    the in-run cursor and a crash lost the continuation position.
+    """
     global _SIDECAR_WRITE_FAILED
-    _PURGE_CURSOR[step] = int(last_id)
+    new_cursor = dict(_PURGE_CURSOR)
+    new_cursor[step] = int(last_id)
     path = _HERE / "purge_cursor.json"
     try:
         tmp = str(path) + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(_PURGE_CURSOR, fh)
+            json.dump(new_cursor, fh)
         os.replace(tmp, path)
-    except OSError:
+    except OSError as exc:
         _SIDECAR_WRITE_FAILED += 1
+        _append_watcher_log("purge cursor write failed: " + err_type_and_tail(exc, 120))
+        return
+    _PURGE_CURSOR[step] = int(last_id)
 
 
 def _load_purge_cursor() -> None:
@@ -223,6 +238,9 @@ def _finish_run(summary: dict, db_path) -> None:
         obj = dict(summary)
         obj["job"] = _JOB_TAG
         obj["sidecar_write_failed"] = _SIDECAR_WRITE_FAILED
+        # FW-M9: per-category event counters so the monitor can recount real
+        # errors separately from routine defers / instrumentation (S3).
+        obj["watcher_events"] = dict(_WATCHER_EVENT_COUNTS)
         obj["finished_at"] = time.time()
         path = Path(db_path or MAIN_DB).parent / "bin" / "last_run.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -707,7 +725,7 @@ def _content_digest(content: str) -> str:
 
 
 def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png",
-                     outcome: dict | None = None) -> str | None:
+                     outcome: dict | None = None, *, slice_deadline: float | None = None) -> str | None:
     """Describe an image via the local Qwen-VL server (mmproj on :8088).
 
     OpenAI typed-content + base64 data URI (verified format). enable_thinking is
@@ -731,6 +749,11 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png",
     if not VISION_INGEST_ENABLED or _budget_exhausted() or _VISION_FAILURES >= 3:
         return None
     remaining = (RUN_MAX_SEC - (time.monotonic() - _RUN_T0)) if RUN_MAX_SEC > 0 else 180.0
+    # FW-M4: the folder slice is a SECOND, tighter window. Cap the call by the
+    # slice remaining so one decode cannot overrun the slice and swallow the next
+    # scheduled trigger. The <60s floor below then defers cleanly (no call).
+    if slice_deadline is not None:
+        remaining = min(remaining, slice_deadline - time.monotonic())
     if remaining < 60.0:
         # §9.2 floor: never start a call that will time out; defer cleanly.
         return None
@@ -793,16 +816,19 @@ def _vision_describe(image_bytes: bytes, prompt: str, mime: str = "image/png",
     finally:
         # §12 instrumentation: per-page vision time (the FW log had ZERO such
         # lines; the 180s cap is a starting value pending this measurement).
-        _append_watcher_log("vision_sec=%.3f" % (time.monotonic() - t0))
+        _append_watcher_log("vision_sec=%.3f" % (time.monotonic() - t0), event="info")
 
 
-def _read_pdf_text(path: str) -> str | None:
+def _read_pdf_text(path: str, *, slice_deadline: float | None = None) -> str | None:
     """Extract a PDF's text, one block per page with a '[trang N]' marker.
 
     Text-layer pages use pypdf. Pages with no text layer (scanned/image) are
     rendered to PNG (pymupdf) and described by the Qwen-VL vision model when
     CLM_VISION_INGEST=1; otherwise they are skipped. A decode failure or budget
     exhaustion returns None for the whole file, preserving its last complete copy.
+
+    FW-M4: slice_deadline (monotonic) bounds the whole visit - the prescan, the
+    page loop and every vision call - so one PDF cannot overrun the folder slice.
     """
     global _VISION_FAILURES
     # FW v15 §9.2: entry time IS the file-start time (one call per file).
@@ -838,6 +864,8 @@ def _read_pdf_text(path: str) -> str | None:
         # below and the 'auto' augment decision share it. page_texts[i] is page i+1.
         page_texts: list[str] = []
         for page in reader.pages:
+            if slice_deadline is not None and time.monotonic() >= slice_deadline:
+                return None
             if _budget_exhausted():
                 return None
             try:
@@ -857,6 +885,10 @@ def _read_pdf_text(path: str) -> str | None:
             if _with_text:
                 augment_this_file = (_short / _with_text) >= VISION_PDF_AUGMENT_AUTO_RATIO
         for i, txt in enumerate(page_texts, 1):
+            # FW-M4: the folder slice bounds this visit too - stop at the slice
+            # deadline so a multi-page PDF cannot swallow the next trigger.
+            if slice_deadline is not None and time.monotonic() >= slice_deadline:
+                return None
             # FW v15 §9.2: per-file 300s wall-clock budget, checked BETWEEN pages.
             # A page STARTED before the deadline may run past it (one in-flight
             # POST <=180s). Deadline reached -> defer remaining pages, not fail.
@@ -881,6 +913,7 @@ def _read_pdf_text(path: str) -> str | None:
                             "đã được trích riêng, hãy TẬP TRUNG mô tả phần đồ họa: hình "
                             "ảnh, logo, biểu đồ, bố cục, màu sắc — bằng tiếng Việt, ngắn gọn.",
                             outcome=outcome,
+                            slice_deadline=slice_deadline,
                         )
                         _attempted += 1
                         if outcome["timed_out"]:
@@ -901,6 +934,7 @@ def _read_pdf_text(path: str) -> str | None:
                 "Đây là một trang tài liệu dạng ảnh/scan. Trích xuất toàn bộ chữ đọc được "
                 "và mô tả ngắn gọn hình ảnh/bố cục bằng tiếng Việt.",
                 outcome=outcome,
+                slice_deadline=slice_deadline,
             )
             _attempted += 1
             if outcome["timed_out"]:
@@ -931,8 +965,11 @@ def _read_pdf_text(path: str) -> str | None:
                     pass
 
 
-def _read_image_file(path: str) -> str | None:
-    """Describe a standalone image file via vision; None when disabled/failed."""
+def _read_image_file(path: str, *, slice_deadline: float | None = None) -> str | None:
+    """Describe a standalone image file via vision; None when disabled/failed.
+
+    FW-M4: slice_deadline caps the single vision call to the folder slice window.
+    """
     if not VISION_INGEST_ENABLED:
         return None
     try:
@@ -951,6 +988,7 @@ def _read_image_file(path: str) -> str | None:
         "ngắn gọn hình ảnh/biểu đồ/bố cục.",
         mime=mime,
         outcome=outcome,
+        slice_deadline=slice_deadline,
     )
     if outcome["timed_out"]:
         global _VISION_FAILURES
@@ -960,18 +998,24 @@ def _read_image_file(path: str) -> str | None:
     return "[ảnh] %s\n%s" % (os.path.basename(path), desc)
 
 
-def _read_file(path: str, on_skip=None) -> str | None:
+def _read_file(path: str, on_skip=None, *, slice_deadline: float | None = None) -> str | None:
     """Read a file for ingest. Returns None when the file must be skipped.
 
     on_skip, when given, is called with a short reason string for skips that
     are NOT read errors (currently: "undecodable"), so callers can count
     them separately from I/O failures.
+
+    FW-M4: slice_deadline (monotonic) bounds a single file visit so one slow
+    vision decode / multi-page PDF cannot overrun the folder slice and swallow
+    the next scheduled trigger. It is forwarded to the PDF / image readers and
+    on to _vision_describe. None (the default) keeps the legacy run-budget-only
+    behaviour for callers without a slice context (e.g. ingest_file fallbacks).
     """
     ext = os.path.splitext(path)[1].lower()
     if ext in PDF_EXT:
-        return _read_pdf_text(path)
+        return _read_pdf_text(path, slice_deadline=slice_deadline)
     if ext in IMAGE_EXT:
-        return _read_image_file(path)
+        return _read_image_file(path, slice_deadline=slice_deadline)
     try:
         from clm_lib.ingest_paths import read_contained
         raw = read_contained(path, int(MAX_FILE_MB * 1024 * 1024))
@@ -2929,6 +2973,7 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
     theo, va loi phai noi ro ten purge nao de operator khong phai doan.
     """
     stats: dict = {"errors": []}
+    step_timings: dict = {}
     steps = (
         ("orphans_cleaned", reconcile_orphans, "reconcile_orphans"),
         ("hard_purged", hard_purge_dead, "hard_purge"),
@@ -2946,6 +2991,7 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
         if stop is not None:
             stats["stopped_early"] = stop
             break
+        _step_t0 = time.monotonic()
         try:
             result = fn(conn)
             # Step 5 already commits each page. The other steps commit per chunk
@@ -2967,13 +3013,18 @@ def run_maintenance_purges(conn: sqlite3.Connection) -> dict:
                 conn.rollback()
             stats[key] = 0
             stats["stopped_early"] = "writer_busy"
-            _append_watcher_log(label + " deferred (writer busy): " + err_type_and_tail(exc, 120))
+            _append_watcher_log(label + " deferred (writer busy): " + err_type_and_tail(exc, 120), event="defer")
             break
         except Exception as exc:
             if conn.in_transaction:
                 conn.rollback()
             stats[key] = 0
             stats["errors"].append(label + ": " + err_type_and_tail(exc, 120))
+        finally:
+            # FW-M3: per-step timing (S1 needs these numbers to attribute a long
+            # purge: loop vs count vs rebuild). Recorded even on a busy/error stop.
+            step_timings[label] = round(time.monotonic() - _step_t0, 3)
+    stats["step_timings"] = step_timings
     return stats
 
 
@@ -3258,7 +3309,7 @@ def _collapse_start(conn: sqlite3.Connection, pass_id, marker: dict) -> dict | N
                   "resubmit_pass_id": None}
         if not _write_collapse_record(record, record_path):
             return None
-        _append_watcher_log("collapse re-fire: rebuilt record from %d cancelled rows; resuming at step 4" % len(rederived))
+        _append_watcher_log("collapse re-fire: rebuilt record from %d cancelled rows; resuming at step 4" % len(rederived), event="defer")
         return record
     queued = _enumerate_pass_jobs(conn, pass_id, "queued")
     tallies = _pass_state_tallies(conn, pass_id)
@@ -3516,9 +3567,22 @@ def _reaper_pass(db_path: Path) -> dict:
         rconn = connect_writer(uri, uri=True, timeout=60, writer="folder_watcher.reaper",
                                lock_name=("folder_watcher" if lease is not None else None),
                                lease_identity=(lease.identity if lease is not None else None))
-    except Exception as exc:
+    except (FencingError, _LeaseLostError):
+        # W2-R2 N4: identity lost is the FATAL lease signal - propagate, never
+        # swallow as a routine defer (the body branch below already documents
+        # FencingError as fatal; the connect side must match).
+        raise
+    except (WriterBusy, WriterDeadline) as exc:
         stats["blocked"] = True
-        _append_watcher_log("reaper connect deferred: " + err_type_and_tail(exc, 160), db_path)
+        _append_watcher_log("reaper connect deferred: " + err_type_and_tail(exc, 160), db_path, event="defer")
+        return stats
+    except Exception as exc:
+        # W2-R2 N4: a non-busy connect failure (FileNotFoundError, schema error,
+        # ...) is a REAL error, not a routine defer. Keep the fail-safe blocked
+        # return (the reaper must not kill the scan) but log it in the error
+        # category so the monitor's error counter sees it.
+        stats["blocked"] = True
+        _append_watcher_log("reaper connect error: " + err_type_and_tail(exc, 160), db_path, event="error")
         return stats
     try:
         rconn.execute("PRAGMA busy_timeout=%d" % REAPER_BUSY_TIMEOUT_MS)
@@ -3555,18 +3619,32 @@ def _reaper_pass(db_path: Path) -> dict:
             # Logged + alerted (S10 metric) + manually recoverable via the
             # --resubmit-job CLI flag (w_04:30-37); never silently dropped.
             _append_watcher_log("reaper dead-letter count=%d (attempt>=%d; manual path --resubmit-job)"
-                                % (stats["dead_letter"], REAPER_MAX_ATTEMPTS), db_path)
+                                % (stats["dead_letter"], REAPER_MAX_ATTEMPTS), db_path, event="info")
     except sqlite3.OperationalError as exc:
         # Wedged writer-holder: BEGIN IMMEDIATE blocked past the 5s busy_timeout.
         # Fail fast, log, retry next cycle (w_04:39-43). FencingError is a
         # RuntimeError, NOT caught here - it propagates as the fatal lease signal.
+        # W2-R2 N4: only the DESIGNED busy/locked wedge is a routine defer; any
+        # other OperationalError (e.g. "no such table" = schema missing) is a REAL
+        # error and must land in the error category, not masquerade as a defer.
         stats["blocked"] = True
         try:
             rconn.rollback()
         except sqlite3.Error:
             pass
-        _append_watcher_log("reaper blocked (busy_timeout=%dms); retry next cycle: %s"
-                            % (REAPER_BUSY_TIMEOUT_MS, err_type_and_tail(exc, 160)), db_path)
+        _msg = str(exc).lower()
+        # W2-R3 L1: a schema error ("no such table"/"no such column") is ALWAYS a
+        # real error, even when the missing object's NAME contains busy/locked
+        # (e.g. "no such table: busy_queue"). The old substring test matched the
+        # name and mislabelled it a routine defer. Check the schema-error prefix
+        # FIRST; only then fall back to the busy/locked wedge substring.
+        _schema_error = "no such table" in _msg or "no such column" in _msg
+        if not _schema_error and ("locked" in _msg or "busy" in _msg):
+            _append_watcher_log("reaper blocked (busy_timeout=%dms); retry next cycle: %s"
+                                % (REAPER_BUSY_TIMEOUT_MS, err_type_and_tail(exc, 160)), db_path, event="defer")
+        else:
+            _append_watcher_log("reaper error (not a busy wedge): " + err_type_and_tail(exc, 160),
+                                db_path, event="error")
     finally:
         rconn.close()
     return stats
@@ -3789,7 +3867,7 @@ def _defer_folder_on_writer_busy(stats, folder_db, cursor, dry_run,
         stats["_remaining_paths"] = sorted(
             set(stats.get("_remaining_paths") or []) | set(pending))
     stats["errors"].append(f"folder deferred (writer busy): {type(exc).__name__}: {exc}")
-    _append_watcher_log(f"folder deferred (writer busy) {path}: {type(exc).__name__}: {exc}", db_path)
+    _append_watcher_log(f"folder deferred (writer busy) {path}: {type(exc).__name__}: {exc}", db_path, event="defer")
     if not dry_run and cursor is not None and stats.get("_remaining_paths"):
         # Persist the pending files so the next cycle resumes them. A busy gate may
         # still block this save; the in-memory stats already carry the pending list
@@ -3918,7 +3996,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     f"{path}: {type(_stop_check_error).__name__}: "
                     f"{_stop_check_error}", db_path)
             else:
-                _append_watcher_log(f"root stopped; scan skipped: {path}", db_path)
+                _append_watcher_log(f"root stopped; scan skipped: {path}", db_path, event="defer")
             return stats
 
         project = os.path.basename(path)
@@ -3978,7 +4056,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 message = "inventory budget exhausted; scan incomplete"
                 stats.update(budget_exhausted=_budget_exhausted(), slice_exhausted=True, inventory_complete=False)
                 stats["errors"].append(message)
-                _append_watcher_log(f"{message}: root={path} cursor={cursor.state['after']} seen={len(current_files)}", db_path)
+                _append_watcher_log(f"{message}: root={path} cursor={cursor.state['after']} seen={len(current_files)}", db_path, event="defer")
                 return stats
         if any("inventory budget exhausted" in error for error in scan_errors):
             stats["budget_exhausted"] = True
@@ -4160,7 +4238,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     stats["text_skipped_unchanged"] += 1
                     return
             _undecodable: list = []
-            content = _read_file(fp, on_skip=_undecodable.append)
+            content = _read_file(fp, on_skip=_undecodable.append, slice_deadline=slice_deadline)
             if _undecodable:
                 stats["guard_skipped_undecodable"] += 1
                 return
@@ -4288,7 +4366,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                     if busy_attempts >= 2 or not budget_left:
                         stats["files_deferred_busy"] = stats.get("files_deferred_busy", 0) + 1
                         _append_watcher_log(
-                            f"file deferred (writer busy): {fp}: {type(exc).__name__}", db_path)
+                            f"file deferred (writer busy): {fp}: {type(exc).__name__}", db_path, event="defer")
                         deferred_busy_paths.append(fp)
                         if verifying and rotation is not None:
                             _flush()
@@ -4376,6 +4454,18 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 completed.add(fp)
             if failures >= 3:
                 stats["errors"].append("stopped folder after 3 consecutive file errors")
+                # FW-M7: a systemic abort is NOT a completed inventory. Mark it
+                # incomplete so Job 1's pass-marker decision (which reads
+                # inventory_complete) suppresses the "complete" marker, the
+                # last_scanned_at stamp guard holds, and cursor.finish() does not
+                # wipe the continuation. Keep the UNVISITED tail pending so the
+                # next cycle resumes it (the 3 failed files keep their existing
+                # rows and are re-evaluated by the manifest diff). A single file
+                # error and a budget/slice partial do NOT reach this branch, so
+                # their stamp-advance behaviour is unchanged.
+                stats["processing_complete"] = False
+                stats["inventory_complete"] = False
+                stats["_remaining_paths"] = ordered_paths[index + 1:]
                 break
         # C2 (R3 2026-11-28): a busy-deferred file stays pending for the next
         # cycle. Merge it into _remaining_paths so cursor.save() keeps it; when
@@ -4392,7 +4482,7 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
             stats["text_rotation_offset"] = rotation.state["offset"]
             stats["text_rotation_bytes"] = rotation.written_bytes
         if stats.get("_remaining_paths"):
-            _append_watcher_log(f"processing deferred: root={path} pending={len(stats['_remaining_paths'])}", db_path)
+            _append_watcher_log(f"processing deferred: root={path} pending={len(stats['_remaining_paths'])}", db_path, event="defer")
         # The walk finished, but a later rename/create can invalidate negative evidence
         # under that directory. Retain these sources for both removal and TTL. Actual
         # enumeration errors continue to disable absence-based cleanup for the whole root.
@@ -4556,15 +4646,80 @@ def _purge_state_path() -> Path:
 
 
 def _read_purge_state() -> dict:
-    obj = _read_sidecar_json(_purge_state_path())
+    # FW-M8 (W2-R1): the READ path must be loud too. _read_sidecar_json already
+    # logs an unparseable / unreadable file; a file that EXISTS but parses to a
+    # non-dict, or is missing/mistyping its known keys, was normalised silently.
+    # Corrupt state is abnormal (the streak / history / episode were lost), so it
+    # is logged as an error -- while the treat-as-absent fail-safe is KEPT: the
+    # purge still runs on defaults and must not die on a corrupt state file.
+    # An ABSENT file is the normal first run and stays silent.
+    path = _purge_state_path()
+    obj = _read_sidecar_json(path)
+    if obj is None and path.exists():
+        # exists but unreadable/unparseable/non-dict: the sidecar reader already
+        # logged unparseable/OSError; a non-dict JSON value lands here silently
+        # otherwise, so name it explicitly.
+        _append_watcher_log("purge state corrupt (not a JSON object), treated as absent: "
+                            + str(path))
     if not isinstance(obj, dict):
         obj = {}
+    bad_keys = [k for k, want in (("remaining_history", list),
+                                  ("qnight_defer_streak", int),
+                                  ("escalation", dict))
+                if k in obj and not isinstance(obj[k], want)
+                and not (k == "escalation" and obj[k] is None)]
+    if bad_keys:
+        _append_watcher_log("purge state corrupt field(s) " + ",".join(bad_keys)
+                            + ", normalised to defaults: " + str(path))
+    # W2-R2 N2: validate DEEP, not just the shell. Nested corrupt values used to
+    # crash downstream (history elements that are not dicts -> evaluator .get()
+    # AttributeError; escalation first_fired_at non-numeric -> M6 float()
+    # ValueError; escalation missing episode -> KeyError). Each bad nested piece
+    # is logged loud and normalised to a safe default; the purge still runs.
     if not isinstance(obj.get("remaining_history"), list):
         obj["remaining_history"] = []
-    if not isinstance(obj.get("qnight_defer_streak"), int):
+    else:
+        clean_hist = []
+        dropped = 0
+        for entry in obj["remaining_history"]:
+            if (isinstance(entry, dict)
+                    and isinstance(entry.get("at"), (int, float))
+                    and not isinstance(entry.get("at"), bool)
+                    and (entry.get("remaining") is None
+                         or (isinstance(entry.get("remaining"), int)
+                             and not isinstance(entry.get("remaining"), bool)))):
+                clean_hist.append(entry)
+            else:
+                dropped += 1
+        if dropped:
+            _append_watcher_log("purge state corrupt remaining_history: dropped %d non-conforming "
+                                "entry/entries, kept %d: %s" % (dropped, len(clean_hist), path))
+        obj["remaining_history"] = clean_hist
+    if not isinstance(obj.get("qnight_defer_streak"), int) or isinstance(obj.get("qnight_defer_streak"), bool):
         obj["qnight_defer_streak"] = 0
-    if not isinstance(obj.get("escalation"), dict):
-        obj["escalation"] = None
+    esc = obj.get("escalation")
+    if esc is not None:
+        if not isinstance(esc, dict):
+            obj["escalation"] = None
+        else:
+            bad = []
+            if not isinstance(esc.get("episode"), str) or not esc.get("episode"):
+                bad.append("episode")
+            for tk in ("first_fired_at", "last_fired_at"):
+                if tk in esc and (not isinstance(esc[tk], (int, float)) or isinstance(esc[tk], bool)):
+                    bad.append(tk)
+            if "reason" in esc and not isinstance(esc["reason"], str):
+                bad.append("reason")
+            if "decision" in esc and esc["decision"] is not None and not isinstance(esc["decision"], str):
+                bad.append("decision")
+            if bad:
+                # A corrupt episode cannot drive the compression/refire arithmetic
+                # safely; drop it to None so the next trigger mints a fresh one
+                # (fail-safe, loud). first_fired_at may be absent on a legacy
+                # episode; only a PRESENT non-numeric value is corrupt.
+                _append_watcher_log("purge state corrupt escalation field(s) " + ",".join(bad)
+                                    + ", episode dropped to defaults: " + str(path))
+                obj["escalation"] = None
     return obj
 
 
@@ -4576,8 +4731,26 @@ def _write_purge_state(state: dict) -> None:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh, ensure_ascii=False)
         os.replace(tmp, path)
-    except OSError:
+    except OSError as exc:
         _SIDECAR_WRITE_FAILED += 1
+        # FW-M8: a state write failure must be LOUD, not a silent counter bump -
+        # the streak / history / episode would otherwise be lost without a trace.
+        _append_watcher_log("purge state write failed: " + str(path) + ": " + err_type_and_tail(exc, 120))
+
+
+def _append_remaining_history(state: dict, total, now: float) -> None:
+    """FW-M8: record one remaining-count observation, bounded to HISTORY_MAX.
+
+    Called by run_purge_job BEFORE the qnight streak reset on EVERY cycle -
+    including a fatal / partial one where the count is unavailable (total None) -
+    so a crash mid-purge cannot persist a streak reset with no history. A None
+    observation is recorded honestly; the growth rule treats it as NO baseline
+    (W2-R2 N3: a failed count is evidence of neither shrink nor growth).
+    """
+    history = state.setdefault("remaining_history", [])
+    history.append({"at": now, "remaining": (int(total) if total is not None else None)})
+    if len(history) > PURGE_ESCALATION_HISTORY_MAX:
+        del history[:-PURGE_ESCALATION_HISTORY_MAX]
 
 
 def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
@@ -4597,11 +4770,46 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
     """
     counts: dict = {}
     errors: list = []
+    # FW-M3: the count step ran ~17 queries (167s live) with NO budget check, so a
+    # purge could overrun the outer cap and still report ok=True. Bound it by the
+    # OUTER purge budget (_purge_budget_exhausted; inert when _PURGE_T0 is None, so
+    # the monolith / direct-call tests stay complete). Once exhausted, every later
+    # query is skipped and the partial result is flagged count_stopped_early.
+    # W2-R1: the pre-query check alone could not cut a RUNNING query (one COUNT
+    # measured 51.2s live). Arm a sqlite3 progress_handler for the whole step: it
+    # fires every 10 VM opcodes INSIDE a statement and aborts it with
+    # OperationalError("interrupted") the moment the outer budget is spent. WHY
+    # progress_handler over conn.interrupt(): same-thread, no timer thread, aborts
+    # only the current statement and leaves the connection usable for the
+    # caller's commit/close (probed); the repo already uses this idiom
+    # (dashboard_publisher / graph_deadline / review_ingest). The interval is 10,
+    # not the repo's usual 1000: a per-row callback (UDF / small-row scan) runs
+    # only tens of opcodes per row, and at 1000 a short-but-slow statement could
+    # finish before the handler ever fires (probed: 5 rows x 100s NOT cut at
+    # 1000/100, cut at 10). One monotonic comparison per 10 opcodes is negligible
+    # against the 51.2s scans this bounds. The abort is caught as a STOP
+    # (count_stopped), never as a count error. Disarmed in finally so the handler
+    # cannot outlive the step on the shared purge connection.
+    count_stopped: str | None = None
+    _handler_armed = False
+    if _PURGE_T0 is not None and CLM_PURGE_MAX_SEC > 0:
+        conn.set_progress_handler(lambda: int(_purge_budget_exhausted()), 10)
+        _handler_armed = True
 
     def _count(key: str, sql: str, params=()) -> None:
+        nonlocal count_stopped
+        if count_stopped is not None:
+            return
+        if _purge_budget_exhausted():
+            count_stopped = "purge_budget_exhausted"
+            return
         try:
             counts[key] = int(conn.execute(sql, params).fetchone()[0])
         except sqlite3.OperationalError as exc:
+            if count_stopped is None and "interrupted" in str(exc) and _purge_budget_exhausted():
+                # our progress_handler aborted this query at the budget cap
+                count_stopped = "purge_budget_exhausted"
+                return
             counts[key] = 0
             if "no such table" not in str(exc) and "no such column" not in str(exc):
                 errors.append(key + ": " + err_type_and_tail(exc, 120))
@@ -4609,115 +4817,132 @@ def _purge_remaining_counts(conn: sqlite3.Connection) -> dict:
     def _count_add(key: str, sql: str, params=()) -> None:
         # Accumulating variant for steps whose reported total spans several
         # tables (hard_purge_skipped_derived = distilled_points + rag_chunks).
+        nonlocal count_stopped
+        if count_stopped is not None:
+            return
+        if _purge_budget_exhausted():
+            count_stopped = "purge_budget_exhausted"
+            return
         try:
             counts[key] = counts.get(key, 0) + int(conn.execute(sql, params).fetchone()[0])
         except sqlite3.OperationalError as exc:
+            if count_stopped is None and "interrupted" in str(exc) and _purge_budget_exhausted():
+                count_stopped = "purge_budget_exhausted"
+                return
             counts.setdefault(key, 0)
             if "no such table" not in str(exc) and "no such column" not in str(exc):
                 errors.append(key + ": " + err_type_and_tail(exc, 120))
+    out: dict = {}
     try:
-        grace = int(os.environ.get("CLM_HARD_PURGE_MISSING_DAYS", "5"))
-    except Exception:
-        grace = 5
-    _count("hard_purge_dead_changed",
-           "SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NOT NULL "
-           "AND deleted_reason LIKE '%chunk changed%' AND id > ?",
-           (int(_PURGE_CURSOR.get("hard_purge_dead:changed", 0)),))
-    _count("hard_purge_dead_grace",
-           "SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NOT NULL "
-           "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
-           "AND datetime(deleted_at) < datetime('now', ?) AND id > ?",
-           (f"-{grace} days", int(_PURGE_CURSOR.get("hard_purge_dead:grace", 0))))
-    # The step KEEPS the skipped raw_turns (content_hash tombstone, :1567-1572)
-    # and deletes only derived rows; its own total = rag_chunks + distilled_points
-    # (:1653). Count those, paginated in the step's parent-id cursor space.
-    _skip_cursor = int(_PURGE_CURSOR.get("hard_purge_skipped_derived", 0))
-    _skip_parents = ("SELECT id FROM raw_turns WHERE status='skipped' "
-                     "AND deleted_at IS NULL AND id > ?")
-    _count_add("hard_purge_skipped_derived",
-               "SELECT COUNT(*) FROM distilled_points WHERE raw_turn_id IN ("
-               + _skip_parents + ")", (_skip_cursor,))
-    _count_add("hard_purge_skipped_derived",
-               "SELECT COUNT(*) FROM rag_chunks WHERE raw_turn_id IN ("
-               + _skip_parents + ") OR point_id IN (SELECT id FROM distilled_points "
-               "WHERE raw_turn_id IN (" + _skip_parents + "))",
-               (_skip_cursor, _skip_cursor))
-    try:
-        orphan_grace = int(os.environ.get("CLM_PURGE_ORPHAN_DERIVED_DAYS", "5"))
-    except Exception:
-        orphan_grace = 5
-    _orphan = (" AND {t}.deleted_at IS NOT NULL"
-               " AND ({t}.deleted_by IS NULL OR {t}.deleted_by <> 'folder_watcher')"
-               " AND datetime({t}.deleted_at) < datetime('now', ?)")
-    _count("hard_purge_orphan_chunks",
-           "SELECT COUNT(*) FROM rag_chunks ch JOIN raw_turns rt ON rt.id=ch.raw_turn_id "
-           "WHERE rt.deleted_at IS NULL" + _orphan.format(t="ch") + " AND ch.id > ?",
-           (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:chunks", 0))))
-    _count("hard_purge_orphan_points",
-           "SELECT COUNT(*) FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
-           "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp") + " AND dp.id > ?",
-           (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:points", 0))))
-    # F2 (25/11): the semantic safe-delete step processes soft-deleted rows
-    # past the orphan grace - STRIP near_duplicate tombstones (BLOB only, the
-    # row stays) + DELETE the rest behind a non-live chunk (folder_watcher
-    # rows kept for revive_derived). Count exactly that set in the step's own
-    # id-cursor space; live vectors and within-grace rows are not backlog.
-    _count("hard_purge_semantic_soft_deleted",
-           "SELECT COUNT(*) FROM vector_chunks_semantic s "
-           "LEFT JOIN rag_chunks ch ON ch.id = s.chunk_id "
-           "WHERE s.deleted_at IS NOT NULL "
-           "AND datetime(s.deleted_at) < datetime('now', ?) AND s.id > ? "
-           "AND ((s.deleted_reason LIKE 'near_duplicate%' AND LENGTH(s.embedding) > 0) "
-           "OR (COALESCE(s.deleted_reason, '') NOT LIKE 'near_duplicate%' "
-           "AND (s.deleted_by IS NULL OR s.deleted_by <> 'folder_watcher') "
-           "AND (ch.id IS NULL OR ch.deleted_at IS NOT NULL)))",
-           (f"-{orphan_grace} days",
-            int(_PURGE_CURSOR.get("hard_purge_semantic_soft_deleted", 0))))
-    for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2",
-                "vector_chunks_semantic"):
-        col = "chunk_id" if tbl == "vector_chunks_semantic" else "raw_turn_id"
-        parent = "rag_chunks" if tbl == "vector_chunks_semantic" else "raw_turns"
-        _count("reconcile_" + tbl,
-               f"SELECT COUNT(*) FROM {tbl} WHERE deleted_at IS NULL "
-               f"AND {col} IN (SELECT id FROM {parent} WHERE deleted_at IS NOT NULL) "
+        try:
+            grace = int(os.environ.get("CLM_HARD_PURGE_MISSING_DAYS", "5"))
+        except Exception:
+            grace = 5
+        _count("hard_purge_dead_changed",
+               "SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NOT NULL "
+               "AND deleted_reason LIKE '%chunk changed%' AND id > ?",
+               (int(_PURGE_CURSOR.get("hard_purge_dead:changed", 0)),))
+        _count("hard_purge_dead_grace",
+               "SELECT COUNT(*) FROM raw_turns WHERE deleted_at IS NOT NULL "
+               "AND (deleted_reason IS NULL OR deleted_reason NOT LIKE '%chunk changed%') "
+               "AND datetime(deleted_at) < datetime('now', ?) AND id > ?",
+               (f"-{grace} days", int(_PURGE_CURSOR.get("hard_purge_dead:grace", 0))))
+        # The step KEEPS the skipped raw_turns (content_hash tombstone, :1567-1572)
+        # and deletes only derived rows; its own total = rag_chunks + distilled_points
+        # (:1653). Count those, paginated in the step's parent-id cursor space.
+        _skip_cursor = int(_PURGE_CURSOR.get("hard_purge_skipped_derived", 0))
+        _skip_parents = ("SELECT id FROM raw_turns WHERE status='skipped' "
+                         "AND deleted_at IS NULL AND id > ?")
+        _count_add("hard_purge_skipped_derived",
+                   "SELECT COUNT(*) FROM distilled_points WHERE raw_turn_id IN ("
+                   + _skip_parents + ")", (_skip_cursor,))
+        _count_add("hard_purge_skipped_derived",
+                   "SELECT COUNT(*) FROM rag_chunks WHERE raw_turn_id IN ("
+                   + _skip_parents + ") OR point_id IN (SELECT id FROM distilled_points "
+                   "WHERE raw_turn_id IN (" + _skip_parents + "))",
+                   (_skip_cursor, _skip_cursor))
+        try:
+            orphan_grace = int(os.environ.get("CLM_PURGE_ORPHAN_DERIVED_DAYS", "5"))
+        except Exception:
+            orphan_grace = 5
+        _orphan = (" AND {t}.deleted_at IS NOT NULL"
+                   " AND ({t}.deleted_by IS NULL OR {t}.deleted_by <> 'folder_watcher')"
+                   " AND datetime({t}.deleted_at) < datetime('now', ?)")
+        _count("hard_purge_orphan_chunks",
+               "SELECT COUNT(*) FROM rag_chunks ch JOIN raw_turns rt ON rt.id=ch.raw_turn_id "
+               "WHERE rt.deleted_at IS NULL" + _orphan.format(t="ch") + " AND ch.id > ?",
+               (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:chunks", 0))))
+        _count("hard_purge_orphan_points",
+               "SELECT COUNT(*) FROM distilled_points dp JOIN raw_turns rt ON rt.id=dp.raw_turn_id "
+               "WHERE rt.deleted_at IS NULL" + _orphan.format(t="dp") + " AND dp.id > ?",
+               (f"-{orphan_grace} days", int(_PURGE_CURSOR.get("hard_purge_orphan:points", 0))))
+        # F2 (25/11): the semantic safe-delete step processes soft-deleted rows
+        # past the orphan grace - STRIP near_duplicate tombstones (BLOB only, the
+        # row stays) + DELETE the rest behind a non-live chunk (folder_watcher
+        # rows kept for revive_derived). Count exactly that set in the step's own
+        # id-cursor space; live vectors and within-grace rows are not backlog.
+        _count("hard_purge_semantic_soft_deleted",
+               "SELECT COUNT(*) FROM vector_chunks_semantic s "
+               "LEFT JOIN rag_chunks ch ON ch.id = s.chunk_id "
+               "WHERE s.deleted_at IS NOT NULL "
+               "AND datetime(s.deleted_at) < datetime('now', ?) AND s.id > ? "
+               "AND ((s.deleted_reason LIKE 'near_duplicate%' AND LENGTH(s.embedding) > 0) "
+               "OR (COALESCE(s.deleted_reason, '') NOT LIKE 'near_duplicate%' "
+               "AND (s.deleted_by IS NULL OR s.deleted_by <> 'folder_watcher') "
+               "AND (ch.id IS NULL OR ch.deleted_at IS NOT NULL)))",
+               (f"-{orphan_grace} days",
+                int(_PURGE_CURSOR.get("hard_purge_semantic_soft_deleted", 0))))
+        for tbl in ("distilled_points", "rag_chunks", "vector_chunks", "vector_chunks_v2",
+                    "vector_chunks_semantic"):
+            col = "chunk_id" if tbl == "vector_chunks_semantic" else "raw_turn_id"
+            parent = "rag_chunks" if tbl == "vector_chunks_semantic" else "raw_turns"
+            _count("reconcile_" + tbl,
+                   f"SELECT COUNT(*) FROM {tbl} WHERE deleted_at IS NULL "
+                   f"AND {col} IN (SELECT id FROM {parent} WHERE deleted_at IS NOT NULL) "
+                   "AND id > ?",
+                   (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
+        # rag_indexed drift guard (reconcile_orphans' rag_indexed phase) has its OWN
+        # cursor key and its OWN predicate - a flagged row on an already-deleted
+        # point. Counting only the five derived tables would understate
+        # purge_remaining, and the §7 trend rule compares growth against that
+        # number over 3 cycles, so the set must be complete. Column absent on older
+        # schema -> _count records 0 via the no-such-column path, like the step.
+        _count("reconcile_rag_indexed",
+               "SELECT COUNT(*) FROM distilled_points WHERE rag_indexed != 0 "
+               "AND deleted_at IS NOT NULL "
+               "AND raw_turn_id IN (SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL) "
                "AND id > ?",
-               (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
-    # rag_indexed drift guard (reconcile_orphans' rag_indexed phase) has its OWN
-    # cursor key and its OWN predicate - a flagged row on an already-deleted
-    # point. Counting only the five derived tables would understate
-    # purge_remaining, and the §7 trend rule compares growth against that
-    # number over 3 cycles, so the set must be complete. Column absent on older
-    # schema -> _count records 0 via the no-such-column path, like the step.
-    _count("reconcile_rag_indexed",
-           "SELECT COUNT(*) FROM distilled_points WHERE rag_indexed != 0 "
-           "AND deleted_at IS NOT NULL "
-           "AND raw_turn_id IN (SELECT id FROM raw_turns WHERE deleted_at IS NOT NULL) "
-           "AND id > ?",
-           (int(_PURGE_CURSOR.get("reconcile:rag_indexed", 0)),))
-    # zone/fts reconcile DELETEs the CHILD rows and keeps the deleted parent
-    # (:2118-2120), paginating by parent id - count the children that remain,
-    # bounded in that same parent-id cursor space (fix 25/11, see docstring).
-    for tbl, col, parent in (("zone_index", "raw_turn_id", "raw_turns"),
-                             ("rag_chunks_fts", "rowid", "rag_chunks")):
-        _count("reconcile_" + tbl,
-               f"SELECT COUNT(*) FROM {tbl} WHERE {col} IN "
-               f"(SELECT id FROM {parent} WHERE deleted_at IS NOT NULL AND id > ?)",
-               (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
-    if (_dead_run_dirs_enabled() and os.environ.get("CLM_PURGE_DEAD_RUN_DERIVED", "1")
-            .strip().lower() not in ("0", "false", "off", "no")):
-        # Same segment-match construction as hard_purge_dead_run_derived (:1795-1802).
-        _bs = chr(92)
-        _norm = ("('" + _bs + "' || replace(lower(rt.source_path), '/', '"
-                 + _bs + "') || '" + _bs + "')")
-        _seg = " OR ".join("instr(" + _norm + ", ?)>0" for _ in DEAD_RUN_DIRS)
-        _pats = [_bs + d.lower() + _bs for d in sorted(DEAD_RUN_DIRS)]
-        _count("dead_run_derived",
-               "SELECT COUNT(*) FROM raw_turns rt WHERE rt.source_type='file' "
-               "AND rt.deleted_at IS NULL AND (" + _seg + ")", tuple(_pats))
-    else:
-        counts["dead_run_derived"] = 0
-    return {"total": sum(int(v) for v in counts.values()), "by_step": counts,
-            "count_errors": errors}
+               (int(_PURGE_CURSOR.get("reconcile:rag_indexed", 0)),))
+        # zone/fts reconcile DELETEs the CHILD rows and keeps the deleted parent
+        # (:2118-2120), paginating by parent id - count the children that remain,
+        # bounded in that same parent-id cursor space (fix 25/11, see docstring).
+        for tbl, col, parent in (("zone_index", "raw_turn_id", "raw_turns"),
+                                 ("rag_chunks_fts", "rowid", "rag_chunks")):
+            _count("reconcile_" + tbl,
+                   f"SELECT COUNT(*) FROM {tbl} WHERE {col} IN "
+                   f"(SELECT id FROM {parent} WHERE deleted_at IS NOT NULL AND id > ?)",
+                   (int(_PURGE_CURSOR.get("reconcile:" + tbl, 0)),))
+        if (_dead_run_dirs_enabled() and os.environ.get("CLM_PURGE_DEAD_RUN_DERIVED", "1")
+                .strip().lower() not in ("0", "false", "off", "no")):
+            # Same segment-match construction as hard_purge_dead_run_derived (:1795-1802).
+            _bs = chr(92)
+            _norm = ("('" + _bs + "' || replace(lower(rt.source_path), '/', '"
+                     + _bs + "') || '" + _bs + "')")
+            _seg = " OR ".join("instr(" + _norm + ", ?)>0" for _ in DEAD_RUN_DIRS)
+            _pats = [_bs + d.lower() + _bs for d in sorted(DEAD_RUN_DIRS)]
+            _count("dead_run_derived",
+                   "SELECT COUNT(*) FROM raw_turns rt WHERE rt.source_type='file' "
+                   "AND rt.deleted_at IS NULL AND (" + _seg + ")", tuple(_pats))
+        else:
+            counts["dead_run_derived"] = 0
+        out = {"total": sum(int(v) for v in counts.values()), "by_step": counts,
+               "count_errors": errors}
+        if count_stopped:
+            out["count_stopped_early"] = count_stopped
+        return out
+    finally:
+        if _handler_armed:
+            conn.set_progress_handler(None, 0)
 
 
 def _evaluate_purge_escalation(state: dict, remaining_total: int, now: float) -> dict:
@@ -4727,22 +4952,32 @@ def _evaluate_purge_escalation(state: dict, remaining_total: int, now: float) ->
     counter does not reset on a shrink), OR remaining above the 10,000-row
     ceiling (a huge STABLE backlog triggers too). The CHANNEL is the monitor's
     alert log (PURGE-BACKLOG-ESCALATION, w_06:142-144) - the FW emits the
-    signal + history + episode id here; the monitor surfaces it to Anh and the
+    signal + episode id here; the monitor surfaces it to Anh and the
     USER decides (D-3). A recorded decision suppresses re-fire for that
     episode; a fresh trigger after the decision mints a NEW episode with its
     own 24h deadline. No decision within 24h -> re-fire every cycle.
+
+    FW-M8: the remaining_history append moved OUT to _append_remaining_history,
+    called by run_purge_job BEFORE the streak reset on every cycle (including a
+    fatal one), so the trend survives a crash. This evaluator is now pure
+    trigger / decision logic over the history it is handed.
     """
     history = state.setdefault("remaining_history", [])
-    history.append({"at": now, "remaining": int(remaining_total)})
-    if len(history) > PURGE_ESCALATION_HISTORY_MAX:
-        del history[:-PURGE_ESCALATION_HISTORY_MAX]
     triggered = False
     reason = None
     if len(history) >= 4:
-        base = int(history[-4].get("remaining") or 0)
-        if remaining_total > base and remaining_total - base > PURGE_ESCALATION_GROWTH_ROWS:
-            triggered = True
-            reason = "growth_over_3_cycles"
+        # W2-R2 N3: a None observation (failed/unavailable count) is NOT a valid
+        # growth baseline. `int(None or 0)` read it as 0, so a flat 5000 backlog
+        # with one failed count 3 cycles back minted a phantom +5000 growth.
+        # A failed count is evidence of NEITHER shrink NOR growth (claim M8):
+        # only a real numeric baseline 3 cycles back may trigger the trend rule.
+        # The absolute_ceiling below is unaffected (it needs no baseline).
+        base_obs = history[-4].get("remaining")
+        if base_obs is not None:
+            base = int(base_obs)
+            if remaining_total > base and remaining_total - base > PURGE_ESCALATION_GROWTH_ROWS:
+                triggered = True
+                reason = "growth_over_3_cycles"
     if remaining_total > PURGE_ESCALATION_CEILING_ROWS:
         triggered = True
         reason = "absolute_ceiling" if reason is None else reason + "+absolute_ceiling"
@@ -4767,7 +5002,7 @@ def _evaluate_purge_escalation(state: dict, remaining_total: int, now: float) ->
     esc["deadline_at"] = deadline
     refire = now >= deadline
     _append_watcher_log("PURGE-BACKLOG-ESCALATION episode=%s remaining=%d reason=%s refire=%s"
-                        % (esc["episode"], remaining_total, reason, refire))
+                        % (esc["episode"], remaining_total, reason, refire), event="info")
     return {"escalation": "fired", "episode": esc["episode"], "reason": reason,
             "refire": refire, "deadline_at": deadline}
 
@@ -4990,25 +5225,52 @@ def run_purge_job(args) -> int:
                    "yielded_for_sec": yielded,
                    "qnight_defer_streak": state["qnight_defer_streak"]}
         if state["qnight_defer_streak"] >= PURGE_ESCALATION_DEFER_CYCLES:
-            # 3 consecutive deferrals -> the SAME escalation as backlog growth:
-            # monitor PURGE-BACKLOG-ESCALATION, user decides, 24h deadline.
-            esc = state.get("escalation") or {}
-            episode = esc.get("episode") or ("purge-qnight-%d" % int(time.time()))
-            state["escalation"] = {"episode": episode, "active": True,
-                                   "first_fired_at": esc.get("first_fired_at") or time.time(),
-                                   "last_fired_at": time.time(),
-                                   "decision": esc.get("decision"),
-                                   "reason": "qnight_defer_3_cycles"}
-            summary["escalation"] = {"episode": episode, "reason": "qnight_defer_3_cycles"}
-            _append_watcher_log("PURGE-BACKLOG-ESCALATION episode=%s reason=qnight_defer_3_cycles streak=%d"
-                                % (episode, state["qnight_defer_streak"]))
+            # FW-M6: 3 consecutive deferrals escalate, but with the SAME compression
+            # + 24h refire block the backlog evaluator uses. A qnight defer is a
+            # CONTINUING condition (not a fresh per-cycle trigger), so the episode
+            # is minted once and then only refires after the 24h deadline; a recorded
+            # decision suppresses refire within that window. Pre-fix this logged
+            # every cycle ignoring the decision (11 events on 01/12, one episode).
+            now = time.time()
+            reason = "qnight_defer_3_cycles"
+            esc = state.get("escalation")
+            first_fire = esc is None or esc.get("reason") != reason
+            if first_fire:
+                esc = {"episode": "purge-qnight-%d" % int(now), "first_fired_at": now,
+                       "decision": None, "reason": reason}
+                state["escalation"] = esc
+            assert esc is not None  # minted above when first_fire; else it already existed
+            # W2-R1 (M6 multi-cycle chain probe): the 24h window re-arms from the
+            # LAST fire, not from first_fired_at. With a fixed first-fire deadline
+            # every cycle after the first expiry refired forever (chain probe:
+            # fires [1,1,1,2,3,4]); the claim's "hết hạn -> bắn lại 1 lần" means
+            # ONE refire per 24h window. first_fired_at stays as the episode
+            # birth record; last_fired_at drives the deadline.
+            deadline = float(esc.get("last_fired_at") or esc.get("first_fired_at") or now) \
+                + PURGE_ESCALATION_WINDOW_HOURS * 3600
+            esc["deadline_at"] = deadline
+            refire = now >= deadline
+            if esc.get("decision") and not refire:
+                # A recorded decision compresses refire until the deadline expires.
+                summary["escalation"] = {"episode": esc["episode"], "suppressed_by_decision": True}
+            elif first_fire or refire:
+                esc["active"] = True
+                esc["last_fired_at"] = now
+                summary["escalation"] = {"episode": esc["episode"], "reason": reason,
+                                         "refire": refire, "deadline_at": deadline}
+                _append_watcher_log("PURGE-BACKLOG-ESCALATION episode=%s reason=%s streak=%d refire=%s"
+                                    % (esc["episode"], reason, state["qnight_defer_streak"], refire),
+                                    event="info")
+            # else: continuing condition inside the 24h window, no decision -> no refire log.
         _write_purge_state(state)
         print(json.dumps(summary, ensure_ascii=False))
         _finish_run(summary, db_path)
         lease.stop()
         _ACTIVE_LEASE = None
         return 0
-    state["qnight_defer_streak"] = 0
+    # FW-M8: the streak reset moved to AFTER the history append at the cycle tail
+    # (and the fatal tail), so a crash mid-purge cannot persist a reset with no
+    # history. The qnight-defer branch above increments instead of resetting.
     _PURGE_T0 = time.monotonic()  # AFTER the wait (coordinator decision D2)
     purge_deadline = _PURGE_T0 + min(120.0, 0.4 * CLM_PURGE_MAX_SEC)
     _load_purge_cursor()  # corrupt cursor file -> log + treat-as-absent (cursor ONLY)
@@ -5038,10 +5300,17 @@ def run_purge_job(args) -> int:
     writer_busy_deferred = False
     fatal = None
     remaining: dict = {"total": None, "by_step": {}, "count_errors": []}
+    # FW-M3: per-phase timing so a long purge can be attributed (S1) - the count
+    # step alone measured 167s live with no instrumentation.
+    phase_timings: dict = {}
     try:
+        _t = time.monotonic()
         alerts.extend(_quarantine_unreadable_collapses(str(int(time.time()))))
+        phase_timings["quarantine"] = round(time.monotonic() - _t, 3)
+        _t = time.monotonic()
         for pid, qpath, ts in _list_quarantined_collapses():
             rebuilds.append(_rebuild_quarantined_collapse(purge_conn, pid, qpath, ts, db_path))
+        phase_timings["rebuild"] = round(time.monotonic() - _t, 3)
         # FW v15 §7 (audit D.2 fix): the rescan above ran on the SAME _PURGE_T0 as
         # the chunk loop, so a rebuild that used up its 120s left purge_deadline in
         # the PAST - chunk 1 then stopped on "purge_deadline" having drained zero
@@ -5056,10 +5325,18 @@ def run_purge_job(args) -> int:
             # quarantine). Prior quarantines were still rebuilt above.
             purge_stats = {"errors": ["collapse_record_corrupt: cycle failed per §7"]}
         else:
+            _t = time.monotonic()
             purge_stats = run_maintenance_purges(purge_conn)
+            phase_timings["purge_loop"] = round(time.monotonic() - _t, 3)
+            _t = time.monotonic()
             _mirror_purge_cursor_into_collapses()
+            phase_timings["mirror"] = round(time.monotonic() - _t, 3)
+        _t = time.monotonic()
         remaining = _purge_remaining_counts(purge_conn)
+        phase_timings["remaining_counts"] = round(time.monotonic() - _t, 3)
+        _t = time.monotonic()
         purge_conn.commit()
+        phase_timings["commit"] = round(time.monotonic() - _t, 3)
     except (FencingError, _LeaseLostError) as exc:
         fatal = exc
     except (WriterBusy, WriterDeadline) as exc:
@@ -5080,7 +5357,7 @@ def run_purge_job(args) -> int:
             pass
         writer_busy_deferred = True
         purge_stats.setdefault("stopped_early", "writer_busy")
-        _append_watcher_log("purge deferred (writer busy): " + err_type_and_tail(exc, 120))
+        _append_watcher_log("purge deferred (writer busy): " + err_type_and_tail(exc, 120), event="defer")
     except Exception as exc:
         purge_stats.setdefault("errors", []).append("purge_job: " + err_type_and_tail(exc, 160))
     finally:
@@ -5091,6 +5368,10 @@ def run_purge_job(args) -> int:
     if fatal is not None:
         # §3.7: identity lost mid-run. Stop the lease BEFORE exit so the next
         # contender sees a clean release; fail loudly, never silently.
+        # FW-M8: record history (remaining unavailable -> None) BEFORE the streak
+        # reset so a fatal mid-purge cycle still leaves the trend in the state.
+        _append_remaining_history(state, remaining.get("total"), time.time())
+        state["qnight_defer_streak"] = 0
         _write_purge_state(state)
         lease.stop()
         _ACTIVE_LEASE = None
@@ -5102,23 +5383,39 @@ def run_purge_job(args) -> int:
         _finish_run(summary, db_path)
         return 1
     now = time.time()
+    # FW-M8: record the remaining history BEFORE resetting the qnight streak, and
+    # record it even when the count is unavailable (fatal / skipped / partial), so
+    # a crash mid-cycle does not lose the trend. The evaluator no longer appends.
+    _append_remaining_history(state, remaining.get("total"), now)
+    state["qnight_defer_streak"] = 0
     esc_out: dict = {}
     if remaining.get("total") is not None:
         esc_out = _evaluate_purge_escalation(state, int(remaining["total"]), now)
     _write_purge_state(state)
     elapsed = time.monotonic() - _PURGE_T0
-    summary = {"ok": not purge_stats.get("errors"),
-               "status": ("failed" if purge_stats.get("errors") else
-                          "deferred" if (writer_busy_deferred or
-                                         purge_stats.get("stopped_early") == "writer_busy") else
+    # FW-M3 (W2-R1): a count cut over the outer budget is a PARTIAL cycle, not a
+    # complete one -- the cycle did not finish its measured work inside the cap.
+    # ok flips with it (§6: no false complete); the exit stays 0 on the wave-1
+    # purge_deadline partial semantics (expected budget stop, work resumes next
+    # cycle). A writer-busy defer still wins over partial; real errors still fail.
+    _count_cut = bool(remaining.get("count_stopped_early"))
+    _deferred = (writer_busy_deferred or
+                 purge_stats.get("stopped_early") == "writer_busy")
+    _failed = bool(purge_stats.get("errors"))
+    summary = {"ok": not (_failed or _count_cut),
+               "status": ("failed" if _failed else
+                          "deferred" if _deferred else
+                          "partial" if _count_cut else
                           "complete"),
                "job": _JOB_TAG,
                "purge_remaining": remaining.get("total"),
                "purge_remaining_by_step": remaining.get("by_step", {}),
                "purge_remaining_count_errors": remaining.get("count_errors", []),
+               "purge_remaining_count_stopped_early": remaining.get("count_stopped_early"),
                "purge_budget_sec": CLM_PURGE_MAX_SEC,
                "purge_deadline_sec": round(purge_deadline - _PURGE_T0, 3),
                "purge_elapsed_sec": round(elapsed, 3),
+               "purge_phase_timings": phase_timings,
                "stopped_early": purge_stats.get("stopped_early"),
                "purge_stats": purge_stats,
                "collapse_alerts": alerts,
@@ -5132,7 +5429,9 @@ def run_purge_job(args) -> int:
     _ACTIVE_LEASE = None
     _PURGE_T0 = None
     purge_deadline = None
-    return 0 if summary["ok"] else 1
+    # W2-R1: a count-cut partial keeps exit 0 (wave-1 purge_deadline partial
+    # semantics: an expected budget stop, not a failure); real errors still exit 1.
+    return 1 if summary["status"] == "failed" else 0
 
 
 def _cleanup_pass_markers() -> dict:
@@ -5176,7 +5475,7 @@ def _cleanup_pass_markers() -> dict:
             removed += 1
         except OSError:
             kept += 1
-    _append_watcher_log("pass marker retention: removed=%d kept=%d (7-day window)" % (removed, kept))
+    _append_watcher_log("pass marker retention: removed=%d kept=%d (7-day window)" % (removed, kept), event="info")
     return {"markers_removed": removed, "markers_kept": kept}
 
 
@@ -5236,7 +5535,7 @@ def _maybe_test_wedge() -> None:
     """
     if not _TEST_WEDGE_ARMED or _TEST_WEDGE_SEC <= 0:
         return
-    _append_watcher_log("test-wedge: sleeping %.1fs (lease-takeover drill)" % _TEST_WEDGE_SEC)
+    _append_watcher_log("test-wedge: sleeping %.1fs (lease-takeover drill)" % _TEST_WEDGE_SEC, event="info")
     time.sleep(_TEST_WEDGE_SEC)
 
 
@@ -5304,7 +5603,7 @@ def _wait_for_queue_space(conn, db_path: Path, lease):
     t0 = time.monotonic()
     _append_watcher_log(
         "Job 1 backpressure: depth=%d >= high-water %d; releasing folder_watcher"
-        % (depth, int(QUEUE_MAX_ITEMS * QUEUE_HIGH_WATER)), db_path=db_path)
+        % (depth, int(QUEUE_MAX_ITEMS * QUEUE_HIGH_WATER)), db_path=db_path, event="info")
     try:
         if conn is not None and conn.in_transaction:
             conn.commit()
@@ -5340,7 +5639,7 @@ def _wait_for_queue_space(conn, db_path: Path, lease):
         # Honesty (w_05:23): a wedged Job 2 keeps the lock live; Job 1 keeps
         # waiting for the next cycle instead of taking over.
         _append_watcher_log("Job 1 backpressure: space free but folder_watcher still held; deferring",
-                            db_path=db_path)
+                            db_path=db_path, event="defer")
         return None, None, time.monotonic() - t0, True
     if not lease.check_lease() or not _verify_own_singleton_lock(lease.lock_path):
         try:
@@ -5364,7 +5663,7 @@ def _wait_for_queue_space(conn, db_path: Path, lease):
         return None, None, time.monotonic() - t0, True
     _ACTIVE_LEASE = lease
     _append_watcher_log("Job 1 backpressure: resumed with new lease epoch=%s depth=%s"
-                        % (lease.identity[1], depth), db_path=db_path)
+                        % (lease.identity[1], depth), db_path=db_path, event="defer")
     return conn, lease, time.monotonic() - t0, True
 
 
@@ -6059,7 +6358,7 @@ def main() -> int:
                 _append_watcher_log(json.dumps({k: result.get(k) for k in
                     ("path", "zone", "inventory_complete", "inventory_seen", "processing_complete",
                      "budget_exhausted", "slice_exhausted", "inventory_sec", "processing_sec", "errors")
-                }), main_db_path)
+                }), main_db_path, event="defer")
         total_inserted = sum(r["inserted"] for r in results)
         total_deleted = sum(r["deleted"] for r in results)
         total_ttl = sum(r["ttl_purged"] for r in results)
@@ -6190,14 +6489,26 @@ def _commit_file_batch(conn):
             raise _WatcherCommitError(f"commit failed after one retry: {exc}") from exc
 
 
-def _append_watcher_log(detail: str, db_path: Path | None = None) -> None:
+def _append_watcher_log(detail: str, db_path: Path | None = None, *, event: str = "error") -> None:
+    # FW-M9: every line used to carry event="file_error", lumping real failures
+    # together with routine defers (writer busy, processing deferred, backpressure)
+    # and instrumentation (vision_sec, retention, escalation alerts). The monitor
+    # could not recount real errors (S3). Lines are now categorised:
+    #   error - a real failure (read/chunk/state/commit/job failure)
+    #   defer - a routine, expected deferral (not a failure)
+    #   info  - instrumentation / alert signal (not a failure, not a defer)
+    # The default is "error" so an untagged site stays a real-error line; defer /
+    # info sites pass event= explicitly. A consumer survey found NO in-repo reader
+    # of the old "file_error" event name, so the rename breaks no known consumer.
+    # _WATCHER_EVENT_COUNTS is surfaced per run via _finish_run (watcher_events).
+    _WATCHER_EVENT_COUNTS[event] = _WATCHER_EVENT_COUNTS.get(event, 0) + 1
     log_path = _WATCHER_LOG or (Path(db_path or MAIN_DB).parent / "bin" / "clm_folder_watcher.log")
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as stream:
             # §10: every FW log line carries the job tag at log time, so the
             # monitor can attribute a line to inventory | processor | purge.
-            stream.write(json.dumps({"at": utc_now(), "event": "file_error",
+            stream.write(json.dumps({"at": utc_now(), "event": event,
                                      "job": _JOB_TAG,
                                      "detail": "[%s] %s" % (_JOB_TAG, detail)}, ensure_ascii=False) + "\n")
     except OSError as exc:
