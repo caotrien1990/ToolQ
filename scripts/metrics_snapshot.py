@@ -811,7 +811,10 @@ def build_metrics(db_path=DEFAULT_DB, *, probe_runtime=False, run_id=None,
         },
     }
 
-def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=60.0, diagnostics=None):
+def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=300.0, diagnostics=None):
+    # TIMEOUT300 chosen route: raise the DEFAULT (was 60.0). CLI call site :974 and
+    # runner --scheduled-readonly pass no budget_sec, so every non-passing caller
+    # inherits 300s; no call-site argument added (claim: one route, not both).
     """Periodic SQL-only producer, independent of generative P3/post-dedup.
 
     A SQLite read transaction pins one committed epoch without blocking WAL
@@ -819,7 +822,11 @@ def refresh_readonly_snapshot(db_path, out_path, *, budget_sec=60.0, diagnostics
     measurements; this producer never calls it or measures services/models.
     Failure keeps the prior artifact and timestamp intact.
     """
-    if isinstance(budget_sec, bool) or not math.isfinite(budget_sec) or not 0 < budget_sec <= 120:
+    # TIMEOUT300 (Anh 2026-12-02): stability over speed -- ToolQ runs 24/24 on a busy
+    # machine; a slow-but-complete snapshot beats a fast cut one. 300s covers cold
+    # USB T7 page-cache residency recovery (stall investigation a6070717: cold review
+    # 45.4s vs warm 0.25s). Cap raised 120 -> 300; bool/isfinite/0< validation kept.
+    if isinstance(budget_sec, bool) or not math.isfinite(budget_sec) or not 0 < budget_sec <= 300:
         raise ValueError("METRICS_BUDGET_INVALID")
     out = Path(out_path)
     if out.resolve() == Path(db_path).resolve():
