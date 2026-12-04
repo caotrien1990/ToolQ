@@ -113,9 +113,10 @@ def test_junction_escape_and_directory_handle_enumeration(boundary, monkeypatch)
     monkeypatch.setattr(os, "scandir", lambda *a, **k: pytest.fail("pathname enumeration"))
     (home / "ordinary.txt").write_bytes(b"inside")
     errors = []
-    rows = list(policy.walk_contained(home, onerror=errors.append))
+    filtered = []
+    rows = list(policy.walk_contained(home, onerror=errors.append, onfiltered=filtered.append))
     assert "ordinary.txt" in rows[0][2]
-    assert errors and all("reparse" in str(error) for error in errors)
+    assert any(str(junction) == str(p) for p in filtered) and not errors
 
 
 def test_symlink_flip_never_reads_outside(boundary):

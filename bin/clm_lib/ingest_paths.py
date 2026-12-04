@@ -271,8 +271,16 @@ def open_directory_contained(path: str | Path):
         yield handle, Path(final)
 
 
-def walk_contained(root: str | Path, *, recursive: bool = True, onerror=None):
-    """os.walk-shaped, prunable traversal; authorize each new directory handle."""
+def walk_contained(root: str | Path, *, recursive: bool = True, onerror=None, onfiltered=None):
+    """os.walk-shaped, prunable traversal; authorize each new directory handle.
+
+    FW-REPARSE: a reparse entry (symlink/junction dir) is a deterministic POLICY
+    exclusion, not an I/O error. When onfiltered is given it receives the entry
+    Path and the walk never descends it; the entry is recorded as filtered, never
+    as a walk error. Callers that pass only onerror keep the legacy behaviour
+    (reparse reported through onerror) so out-of-scope callers stay unchanged.
+    Genuine OSError / IngestPathError still reach onerror (or raise when absent).
+    """
     pending = [Path(root)]
     while pending:
         path = pending.pop()
@@ -281,8 +289,11 @@ def walk_contained(root: str | Path, *, recursive: bool = True, onerror=None):
                 dirs, files = [], []
                 for name, is_dir, reparse in _directory_entries(handle):
                     if reparse:
-                        if onerror:
-                            onerror(IngestPathError("INGEST_PATH_REJECTED: reparse entry " + str(path / name)))
+                        entry = path / name
+                        if onfiltered is not None:
+                            onfiltered(entry)
+                        elif onerror is not None:
+                            onerror(IngestPathError("INGEST_PATH_REJECTED: reparse entry " + str(entry)))
                         continue
                     (dirs if is_dir else files).append(name)
                 # Keep the parent handle until the caller consumes its inventory.

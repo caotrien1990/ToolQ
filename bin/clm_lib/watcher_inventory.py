@@ -160,7 +160,7 @@ class Inventory:
             self.state["after"] = name
             self.steps += 1
 
-    def directories(self, walk, recursive, onerror):
+    def directories(self, walk, recursive, onerror, *, onfiltered=None):
         # walk keeps its verified directory handle open until our caller consumes the names.
         stack = self.state["dirs"]
         queued = set(stack)
@@ -172,7 +172,10 @@ class Inventory:
             try:
                 stamp = directory_stamp(directory)
                 self.state["stamps"].setdefault(directory, stamp)
-                for path, dirs, names in walk(directory, recursive=False, onerror=onerror):
+                walk_kw = {"onerror": onerror}
+                if onfiltered is not None:
+                    walk_kw["onfiltered"] = onfiltered
+                for path, dirs, names in walk(directory, recursive=False, **walk_kw):
                     yield path, dirs, self.filenames(names)
                     if self.paused:
                         return

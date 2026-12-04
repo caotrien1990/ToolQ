@@ -711,8 +711,8 @@ def walk_files(root: Path, recursive: bool = True, scan_errors: list[str] | None
     _skip_self_bin_sidecars = _skip_self_bin_sidecars_enabled()
     _blocked = SKIP_DIRS | DEAD_RUN_DIRS if _skip_dead else SKIP_DIRS
     from clm_lib.ingest_paths import walk_contained
-    source = (cursor.directories(walk_contained, recursive, _on_walk_error) if cursor else
-              walk_contained(root, recursive=recursive, onerror=_on_walk_error))
+    source = (cursor.directories(walk_contained, recursive, _on_walk_error, onfiltered=_filtered) if cursor else
+              walk_contained(root, recursive=recursive, onerror=_on_walk_error, onfiltered=_filtered))
     for dirpath, dirnames, filenames in source:
         if cursor is None and _budget_exhausted():
             errors.append("inventory budget exhausted; scan incomplete")
@@ -4619,14 +4619,31 @@ def watch_folder(main_conn: sqlite3.Connection, row: tuple, dry_run: bool, main_
                 if fp in filtered_files:
                     stats["filtered_kept"] += 1
                     continue
+                # FW-REPARSE: rows under a filtered reparse dir (junction/symlink)
+                # resolve to the target; when the target is absent they must not be
+                # soft-deleted -- the entry is policy-excluded, not removed.
+                _nfp = os.path.normcase(str(fp))
+                if any(_nfp == _d or _nfp.startswith(_d + os.sep)
+                       for _d in (os.path.normcase(p) for p in filtered_files)):
+                    stats["filtered_kept"] += 1
+                    continue
                 stats["deleted"] += soft_delete_source(folder_db, fp, zone, subzone=subzone)
                 _tick()
 
         # TTL cleanup is also absence-driven and must not run on partial scans.
         if ttl and not dry_run and not scan_errors:
+            # FW-REPARSE: a filtered reparse DIR excludes its whole subtree from
+            # the walk, so rows under it are absent from current_files. Keep them
+            # in the TTL keep-set (the entry is policy-excluded, not removed).
+            _reparse_dirs = [os.path.normcase(p) for p in filtered_files]
+            _ttl_keep = set(current_files) | filtered_files | outside_scan_scope | held_sources
+            for _src in db_state:
+                _n = os.path.normcase(str(_src))
+                if any(_n == _d or _n.startswith(_d + os.sep) for _d in _reparse_dirs):
+                    _ttl_keep.add(_src)
             stats["ttl_purged"] = apply_ttl(
                 folder_db, zone, path, int(ttl),
-                set(current_files) | filtered_files | outside_scan_scope | held_sources,
+                _ttl_keep,
                 subzone=subzone,
             )
 

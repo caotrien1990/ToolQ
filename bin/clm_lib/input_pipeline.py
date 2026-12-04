@@ -264,8 +264,9 @@ def submit_folder(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[str, A
     with open_directory_contained(root):
         pass
     from .ingest_paths import walk_contained
+    filtered = []
     paths = (Path(directory) / name
-             for directory, _, names in walk_contained(root, recursive=body.get("recursive", True))
+             for directory, _, names in walk_contained(root, recursive=body.get("recursive", True), onfiltered=filtered.append)
              for name in names)
     jobs=[]
     captured_bytes=0
@@ -280,7 +281,7 @@ def submit_folder(conn: sqlite3.Connection, body: dict[str, Any]) -> dict[str, A
             raise ValueError("INPUT_FOLDER_BYTES_LIMIT")
         jobs.append(submit(conn,{**body,"source_type":"file","path":str(path)}))
     return {"ok":all(j["ok"] for j in jobs),"state":"queued","jobs":jobs,
-            "rejected":sum(j["state"]=="rejected" for j in jobs)}
+            "rejected":sum(j["state"]=="rejected" for j in jobs),"filtered":[str(p) for p in filtered]}
 
 def handle(conn: sqlite3.Connection, body: dict[str, Any],
            consume: Callable[[dict[str, Any]],dict[str, Any]]) -> dict[str, Any]:
